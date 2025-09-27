@@ -1,14 +1,14 @@
 use burn::prelude::*;
 use burn::tensor::DType;
 use log::{debug, info};
-use midly::num::*;
 use midly::Smf;
+use midly::num::*;
 use soundfont::{
+    SoundFont2,
     raw::{
         ControllerPalette, GeneralPalette, GeneratorType, ModulatorSource, ModulatorTransform,
         SourceDirection, SourcePolarity, SourceType,
     },
-    SoundFont2,
 };
 use std::collections::HashMap;
 use std::collections::HashSet;

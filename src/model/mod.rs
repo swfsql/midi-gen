@@ -8,8 +8,7 @@ use burn::prelude::*;
 use burn::tensor::backend::AutodiffBackend;
 use burn::train::{ClassificationOutput, RegressionOutput, TrainOutput, TrainStep, ValidStep};
 use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
-use burn_mamba::mamba2_block::Mamba2BlockConfig;
-use burn_mamba::mamba2_block::step::Mamba2BlockCache;
+use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 use burn_mamba::{mamba2, mamba2_block};
 use regression_output2::RegressionOutput2;
 use std::f32::consts::PI;
@@ -18,6 +17,7 @@ use crate::model::data::MidiFileBatch;
 // use burn_mamba::mamba2::Mamba2Config;
 
 pub mod data;
+pub mod data_vec;
 pub mod regression_output2;
 
 // pub const VOCAB_SIZE: usize = 2;
@@ -70,7 +70,7 @@ impl ModelConfig {
     }
 }
 
-#[derive(Config, Debug)]
+#[derive(Config, Debug, PartialEq)]
 pub struct PreOutputConfig {
     /// Gaussians for metrical timing.
     #[config(default = 2)]
@@ -198,12 +198,13 @@ impl<B: Backend> Model<B> {
     /// # Shapes
     ///   - Input [batch_size, sequence, io_channels]
     ///   - Output [batch_size, sequence, pre_output_channels]
-    pub fn forward(
+    pub fn forward_with_caches(
         &self,
         x: Tensor<B, 3>,
+        mut caches: Vec<Mamba2BlockCache<B>>,
         chunk_size: Option<usize>,
         pre_output_config: PreOutputConfig,
-    ) -> Tensor<B, 3> {
+    ) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
         let [batch_size, sequence, _io_channels] = x.dims();
 
         // panic!("batch_size: {batch_size}; sequence: {sequence}; d_model: {d_model}");
@@ -215,8 +216,10 @@ impl<B: Backend> Model<B> {
         let chunk_size = chunk_size.unwrap_or(256);
         // let chunk_size = chunk_size.unwrap_or(256);
 
-        for layer in self.layers.iter() {
-            x = layer.forward(x, chunk_size);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
+            x = x_;
+            caches[i] = cache_;
         }
 
         // x = self.norm_f.forward(x);
@@ -228,7 +231,7 @@ impl<B: Backend> Model<B> {
             pre_output.dims()
         );
 
-        pre_output
+        (pre_output, caches)
 
         // let mut x = self.proj.weight.val().unsqueeze().matmul(x.swap_dims(1, 2));
         // x = nn::Sigmoid::new().forward(x);
@@ -352,9 +355,11 @@ impl<B: Backend> Model<B> {
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
+        mut caches: Vec<Mamba2BlockCache<B>>,
         pre_output_config: PreOutputConfig,
         loss_mask: Tensor<B, 3>,
-    ) -> RegressionOutput2<B> {
+        chunk_size: Option<usize>,
+    ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
         // let device = self.pre_out_proj.weight.device();
         let [batch, sequence, _io_channels] = inputs.dims();
         // let [_io_channels, _d_model] = self.in_proj.weight.dims();
@@ -368,7 +373,8 @@ impl<B: Backend> Model<B> {
         drop(loss_mask);
 
         let pre_output_channels = pre_output_config.pre_output_channels();
-        let pre_output = self.forward(inputs_narrow, None, pre_output_config.clone());
+        let (pre_output, caches) =
+            self.forward_with_caches(inputs_narrow, caches, chunk_size, pre_output_config.clone());
         assert_eq!(
             [batch, sequence_narrow, pre_output_channels],
             pre_output.dims()
@@ -498,28 +504,51 @@ impl<B: Backend> Model<B> {
             + l_cc91
             + l_cc93;
 
-        RegressionOutput2::new(loss, pre_output, targets_narrow, loss_mask_narrow)
+        (
+            RegressionOutput2::new(loss, pre_output, targets_narrow, loss_mask_narrow),
+            caches,
+        )
     }
 }
 
-impl<B: AutodiffBackend> TrainStep<MidiFileBatch<B>, RegressionOutput2<B>> for Model<B> {
-    fn step(&self, midi_batch: MidiFileBatch<B>) -> TrainOutput<RegressionOutput2<B>> {
-        let regression_output = self.forward_regression(
+impl<B: AutodiffBackend>
+    TrainStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> for Model<B>
+{
+    fn step(
+        &self,
+        midi_batch: MidiFileBatch<B>,
+    ) -> TrainOutput<(RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> {
+        let caches = midi_batch.caches.unwrap();
+        let (regression_output, caches) = self.forward_regression(
             midi_batch.inputs,
+            caches,
             midi_batch.pre_output_config,
             midi_batch.loss_mask,
+            None,
         );
-        TrainOutput::new(self, regression_output.loss.backward(), regression_output)
+        TrainOutput::new(
+            self,
+            regression_output.loss.backward(),
+            (regression_output, caches),
+        )
     }
 }
 
-impl<B: Backend> ValidStep<MidiFileBatch<B>, RegressionOutput2<B>> for Model<B> {
-    fn step(&self, midi_batch: MidiFileBatch<B>) -> RegressionOutput2<B> {
-        let regression_output = self.forward_regression(
+impl<B: Backend> ValidStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)>
+    for Model<B>
+{
+    fn step(
+        &self,
+        midi_batch: MidiFileBatch<B>,
+    ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
+        let caches = midi_batch.caches.unwrap();
+        let (regression_output, caches) = self.forward_regression(
             midi_batch.inputs,
+            caches,
             midi_batch.pre_output_config,
             midi_batch.loss_mask,
+            None,
         );
-        regression_output
+        (regression_output, caches)
     }
 }

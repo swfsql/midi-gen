@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    run_training::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
+    run_training::<burn::backend::Autodiff<MyBackend>>(&sf2)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
@@ -79,76 +79,81 @@ pub fn run<B: Backend, AutoB: burn::tensor::backend::AutodiffBackend>(
     Ok(())
 }
 
-// 3.2 KB | 750-250 MB VRAM
-fn config_01() -> (String, usize, Mamba2BlockConfig) {
+// 100 KB | 1100 MB VRAM
+fn config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
-        "mambascape-01".into(),
-        1, // layers
-        Mamba2BlockConfig::new(2) // d_model
-            .with_d_state(2)
-            .with_d_conv(2)
-            .with_expand(2)
-            .with_headdim(2)
-            .with_ngroups(1)
-            .with_has_proj_bias(true)
-    )
-}
-
-// 1 MB | 5840-250 MB VRAM @ chunk=256
-fn config_02() -> (String, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-02".into(),
-        8, // layers
+        "mambascape-03".into(),
+        2,   // num_epochs
+        16,  // layers
+        32,  // batch_size
+        128, // seq_len
+        32,  // chunk_size
         Mamba2BlockConfig::new(16) // d_model
             .with_d_state(16)
             .with_d_conv(4)
             .with_expand(2)
             .with_headdim(4)
             .with_ngroups(1)
-            .with_has_proj_bias(true)
+            .with_has_proj_bias(true),
     )
 }
 
-// X KB | X-250 MB VRAM
-fn config_03() -> (String, usize, Mamba2BlockConfig) {
+// 9.5 MB | 4.5 GB VRAM
+fn config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
-        "mambascape-03".into(),
-        16, // layers
-        Mamba2BlockConfig::new(64) // d_model
+        "mambascape-04".into(),
+        2,   // num_epochs
+        20,  // layers
+        16,  // batch_size
+        128, // seq_len
+        32,  // chunk_size
+        Mamba2BlockConfig::new(192) // d_model
             .with_d_state(32)
             .with_d_conv(4)
             .with_expand(2)
             .with_headdim(8)
             .with_ngroups(1)
-            .with_has_proj_bias(true)
+            .with_has_proj_bias(true),
     )
 }
 
-pub fn run_training<B: Backend, AutoB: burn::tensor::backend::AutodiffBackend>(
+// 8.6 MB | 5 GB VRAM
+fn config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
+    (
+        "mambascape-05".into(),
+        2,   // num_epochs
+        10,  // layers
+        16,  // batch_size
+        128, // seq_len
+        32,  // chunk_size
+        Mamba2BlockConfig::new(256) // d_model
+            .with_d_state(48)
+            .with_d_conv(4)
+            .with_expand(2)
+            .with_headdim(8)
+            .with_ngroups(1)
+            .with_has_proj_bias(true),
+    )
+}
+
+pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     sf2: &SoundFont2,
 ) -> anyhow::Result<()> {
     log::info!("started run_training()");
-    //let device: <B as Backend>::Device = Default::default();
-    //let train_device: <AutoB as Backend>::Device = Default::default();
 
-    // let mamba_block_config = Mamba2BlockConfig::new(8)
-    //     .with_d_state(16)
-    //     .with_d_conv(4)
-    //     .with_expand(2)
-    //     .with_headdim(4)
-    //     .with_ngroups(1)
-    //     .with_has_proj_bias(true);
-
-    let config = config_03();
+    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = config_05();
 
     let () = mambascape::train::train::<AutoB>(
-        &config.0,
+        &sub_dir,
         TrainingConfig::new(
-            ModelConfig::new(PreOutputConfig::new(), config.1, config.2),
+            ModelConfig::new(PreOutputConfig::new(), layers, config),
             burn::optim::AdamConfig::new(),
-        ),
-        //train_device,
-    );
+        )
+        .with_num_epochs(num_epochs)
+        .with_batch_size(batch_size)
+        .with_max_seq_len(seq_len)
+        .with_chunk_size(chunk_size),
+    )?;
 
     Ok(())
 }

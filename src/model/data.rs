@@ -1,14 +1,15 @@
 use burn::data::dataloader::batcher::Batcher;
 // use burn::data::dataloader::batcher::Batcher;
+use crate::midi_data::INPUT_PROJECTION;
 use burn::data::dataset::transform::{
     Mapper, MapperDataset, PartialDataset, ShuffledDataset, WindowsDataset,
 };
 use burn::data::dataset::{Dataset, InMemDataset};
 use burn::prelude::*;
+use burn_mamba::mamba2_block::Mamba2BlockCache;
 use log::info;
 use midly::Smf;
 use soundfont::SoundFont2;
-use crate::midi_data::INPUT_PROJECTION;
 
 use crate::MidiTickerData;
 use crate::model::PreOutputConfig;
@@ -64,6 +65,15 @@ pub struct SingleMidiFile {
     pub pre_output_config: PreOutputConfig,
 }
 
+impl Default for SingleMidiFile {
+    fn default() -> Self {
+        Self {
+            midi_data: Vec::new(),
+            pre_output_config: PreOutputConfig::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MidiFileBatcher<B: Backend> {
     device: B::Device,
@@ -96,6 +106,7 @@ impl<B: Backend> Batcher<B, SingleMidiFile, MidiFileBatch<B>> for MidiFileBatche
                 inputs: inputs.unsqueeze_dim(0),
                 pre_output_config: item.pre_output_config.clone(),
                 loss_mask: loss_mask.unsqueeze_dim(0),
+                caches: None,
             }
         } else if items
             .iter()
@@ -118,4 +129,5 @@ pub struct MidiFileBatch<B: Backend> {
     pub pre_output_config: PreOutputConfig,
     /// dims = [batch_size, sequence, io_channels].
     pub loss_mask: Tensor<B, 3>,
+    pub caches: Option<Vec<Mamba2BlockCache<B>>>,
 }

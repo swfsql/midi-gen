@@ -39,7 +39,7 @@ impl<B: Backend> Adaptor<LossInput<B>> for RegressionOutput2<B> {
  */
 
 impl<B: Backend> ItemLazy for RegressionOutput2<B> {
-    type ItemSync = RegressionOutput2<burn::backend::Cuda<f32, i32>>;
+    type ItemSync = RegressionOutput2<B>;
 
     fn sync(self) -> Self::ItemSync {
         let [output, loss, targets, targets_mask] = Transaction::default()

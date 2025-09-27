@@ -255,8 +255,6 @@ pub fn gen_midi_statistics() -> anyhow::Result<()> {
                     midly::TrackEventKind::Meta(meta_message) => {
                         match meta_message {
                             midly::MetaMessage::TrackName(items) => {
-                                // TODO: can have random strings, deal with this
-                                // can the instrument really come from this?
                                 assert_eq!(e, 0); // for Type 1
                                 assert_eq!(delta, 0);
                                 debug!(
