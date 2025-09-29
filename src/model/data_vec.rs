@@ -1,21 +1,8 @@
-use burn::data::dataloader::batcher::Batcher;
-// use burn::data::dataloader::batcher::Batcher;
-use crate::midi_data::INPUT_PROJECTION;
-use crate::model::data::SingleMidiFile;
-use burn::data::dataset::transform::{
-    Mapper, MapperDataset, PartialDataset, ShuffledDataset, WindowsDataset,
-};
-use burn::data::dataset::{Dataset, InMemDataset};
-use burn::prelude::*;
-use burn_mamba::mamba2_block::Mamba2BlockCache;
-use log::info;
-use midly::Smf;
-use soundfont::SoundFont2;
-
 use crate::MidiTickerData;
 use crate::model::PreOutputConfig;
-// use mini_ascii::{MiniAscii, byte_oriented::ByteOriented};
-// use unicode_normalization::UnicodeNormalization;
+use crate::model::data::SingleMidiFile;
+use midly::Smf;
+use soundfont::SoundFont2;
 
 #[derive(Clone, Debug, Default)]
 pub struct MidiFile {
@@ -44,7 +31,8 @@ impl MidiFiles {
             let bytes = std::fs::read(&path)?;
             let smf = Smf::parse(&bytes)?;
 
-            let midi_data: Vec<MidiTickerData> = crate::gen_data(&sf2, &smf)?;
+            let midi_data: Vec<MidiTickerData> =
+                crate::ticker_data::smf::smf_to_ticker_data(&sf2, &smf)?;
             let single_midi_file = SingleMidiFile {
                 midi_data,
                 pre_output_config,

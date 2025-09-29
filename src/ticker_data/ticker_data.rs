@@ -1,0 +1,806 @@
+use burn::prelude::*;
+use midly::num::*;
+use rand::Rng;
+
+use crate::model::PreOutputConfig;
+
+/// A Midi Data input.
+///
+/// Doesn't necessarily refer to a single MIDI 1.0 event.
+/// Assumes a single track is used (MIDI Type 0).
+#[derive(Default, Clone, Debug, PartialOrd, PartialEq)]
+pub struct MidiTickerData {
+    // /// Whether the information not only has a channel information,
+    // /// but it is *only* specific to channels (not to notes).
+    // pub is_channel_specific: bool,
+    /// Whether this is an EndOfTrack meta message.
+    ///
+    /// Only has timing information.
+    /// Only the last EndOfTrack is considered.
+    pub is_end_of_track: bool,
+
+    // /// Whether this is a NoteOff MIDI message.
+    // pub is_note_off: bool,
+    /// Whether this is a NoteOn MIDI message.
+    pub is_note: bool,
+
+    // /// Whether this is a PitchBend MIDI message.
+    // pub is_pitch_bend: bool,
+    // /// Whether this is a ChannelAftertouch MIDI message.
+    // pub is_channel_aftertouch: bool,
+    /// Whether this is a channel effect or a channel control change.
+    ///
+    /// Applies for: channel_aftertouch | pitch_bend | cc1 | cc7 | cc10 | cc91 | cc93.
+    pub is_control_change: bool,
+
+    /// In Ticks Per Quarter Note (TPQN).
+    ///
+    /// Either 480 or 960.
+    ///
+    /// u15 (0~960/32_767) -> -1.0~+1.0.
+    pub metrical_timing: Bipolar,
+    /// In Microseconds Per Quarter Note.
+    ///
+    /// usually in between 333333 and 882353.
+    ///
+    /// u24 (0~1_200_000/16_777_215) -> -1.0~+1.0.
+    pub tempo: Bipolar,
+    /// In Ticks. u28 (0~84_480/268_435_455) -> -1.0~+1.0.
+    pub delta: Bipolar,
+
+    /// The Channel index this data refers to.
+    /// Defaults to 0.
+    ///
+    /// Onehot 0~15.
+    pub channel: u4,
+    // /// Whether this data should refer to a channel.
+    // ///
+    // /// Decides whether to mask out some losses.
+    // pub has_channel: bool,
+
+    //
+    /// Onehot 0~16 (16_i0 one is for the channel 9_i0 drums).
+    ///
+    /// Bank 0 Program (instrument index) / 8.
+    pub instrument_group: usize,
+    /// Onehot 0~7. The index within the group.
+    ///
+    /// For group 16_i0 (Bank 128, drums), missing instruments fallback to 0.
+    pub instrument_sub_index: usize,
+
+    /// u7 (0~127) -> -1.0~+1.0.
+    pub note: Bipolar,
+    /// In Ticks. u28 (0~61_279/268_435_455) -> -1.0~+1.0.
+    pub duration: Bipolar,
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub on_velocity: Bipolar,
+    pub off_velocity: Bipolar,
+
+    /// Considered similar to a CC message.
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub channel_aftertouch: Bipolar,
+    pub has_channel_aftertouch: bool,
+
+    /// Considered similar to a CC message.
+    ///
+    /// u14 (0-16_383) -> -1.0~+1.0.
+    pub pitch_bend: Bipolar,
+    pub has_pitch_bend: bool,
+
+    // TODO: consider dealing with insturments that has a different meaning to CC1.
+    ///  Vibrato (Modulation Wheel).
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub cc1_vibrato: Bipolar,
+    pub has_cc1_vibrato: bool,
+
+    /// Channel volume.
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub cc7_channel_volume: Bipolar,
+    pub has_cc7_channel_volume: bool,
+
+    /// Pan.
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub cc10_pan: Bipolar,
+    pub has_cc10_pan: bool,
+
+    // TODO: deal with instruments that have a different sf2 intensity
+    /// Reverb (Effects 1 Depth).
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub cc91_reverb: Bipolar,
+    pub has_cc91_reverb: bool,
+
+    // TODO: deal with instruments that have a different sf2 intensity
+    /// Chorus (Effects 3 Depth).
+    ///
+    /// u7 (0-127) -> -1.0~+1.0.
+    pub cc93_chorus: Bipolar,
+    pub has_cc93_chorus: bool,
+}
+
+/// Usually valued in between -1.0 ~ +1.0.
+#[derive(Clone, Default, Debug, PartialOrd, PartialEq)]
+pub struct Bipolar(f32);
+impl Bipolar {
+    pub fn new(value: f32) -> Self {
+        Self(value)
+    }
+    pub fn from_max(value: usize, max: usize) -> Self {
+        let max = max as f32;
+        Bipolar(((value * 2) as f32 - max) / max)
+    }
+    pub fn into_value(&self, max: usize) -> usize {
+        let max = max as f32;
+        let value = ((self.0 * max) + max) / 2.;
+        value as usize
+    }
+    pub fn from_metrical_timing(value: u15) -> Self {
+        Bipolar::from_max(value.as_int() as usize, 960)
+    }
+    pub fn into_metrical_timing(&self) -> u15 {
+        u15::new(self.into_value(960) as u16)
+    }
+    pub fn from_tempo(value: u24) -> Self {
+        Bipolar::from_max(value.as_int() as usize, 1_200_000)
+    }
+    pub fn into_tempo(&self) -> u24 {
+        u24::new(self.into_value(1_200_000) as u32)
+    }
+    pub fn from_delta(value: u28) -> Self {
+        Bipolar::from_max(value.as_int() as usize, 84_480)
+    }
+    pub fn into_delta(&self) -> u28 {
+        u28::new(self.into_value(84_480) as u32)
+    }
+    pub fn from_duration(value: u28) -> Self {
+        Bipolar::from_max(value.as_int() as usize, 61_279)
+    }
+    pub fn into_duration(&self) -> u28 {
+        u28::new(self.into_value(61_279) as u32)
+    }
+}
+impl From<u7> for Bipolar {
+    fn from(value: u7) -> Self {
+        Self::from_max(value.as_int() as usize, u7::max_value().as_int() as usize)
+    }
+}
+impl Into<u7> for Bipolar {
+    fn into(self) -> u7 {
+        u7::new(self.into_value(u7::max_value().as_int() as usize) as u8)
+    }
+}
+impl From<u14> for Bipolar {
+    fn from(value: u14) -> Self {
+        Self::from_max(value.as_int() as usize, u14::max_value().as_int() as usize)
+    }
+}
+impl Into<u14> for Bipolar {
+    fn into(self) -> u14 {
+        u14::new(self.into_value(u14::max_value().as_int() as usize) as u16)
+    }
+}
+impl From<u15> for Bipolar {
+    fn from(value: u15) -> Self {
+        Self::from_max(value.as_int() as usize, u15::max_value().as_int() as usize)
+    }
+}
+impl Into<u15> for Bipolar {
+    fn into(self) -> u15 {
+        u15::new(self.into_value(u15::max_value().as_int() as usize) as u16)
+    }
+}
+impl From<u24> for Bipolar {
+    fn from(value: u24) -> Self {
+        Self::from_max(value.as_int() as usize, u24::max_value().as_int() as usize)
+    }
+}
+impl Into<u24> for Bipolar {
+    fn into(self) -> u24 {
+        u24::new(self.into_value(u24::max_value().as_int() as usize) as u32)
+    }
+}
+impl From<u28> for Bipolar {
+    fn from(value: u28) -> Self {
+        Self::from_max(value.as_int() as usize, u28::max_value().as_int() as usize)
+    }
+}
+impl Into<u28> for Bipolar {
+    fn into(self) -> u28 {
+        u28::new(self.into_value(u28::max_value().as_int() as usize) as u32)
+    }
+}
+
+pub const INPUT_PROJECTION: usize = 3 + 3 + 16 + 17 + 8 + 4 + 7 + 7;
+impl MidiTickerData {
+    pub fn from_end_of_track(metrical_timing: u15, tempo: u24, delta: u28) -> Self {
+        MidiTickerData {
+            is_end_of_track: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            ..Default::default()
+        }
+    }
+    pub fn from_note_on(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        instrument_group: usize,
+        instrument_sub_index: usize,
+        note: u7,
+        velocity: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_note: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            instrument_group,
+            instrument_sub_index,
+            note: note.into(),
+            duration: Bipolar(-1.),
+            on_velocity: velocity.into(),
+            off_velocity: Bipolar(-1.),
+            ..Default::default()
+        }
+    }
+    pub fn from_channel_aftertouch(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        channel_aftertouch: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            channel_aftertouch: channel_aftertouch.into(),
+            has_channel_aftertouch: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_channel_pitch_bend(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        pitch_bend: u14,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            pitch_bend: pitch_bend.into(),
+            has_pitch_bend: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_cc1_vibrato(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        vibrato: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            cc1_vibrato: vibrato.into(),
+            has_cc1_vibrato: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_cc7_channel_volume(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        channel_volume: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            cc7_channel_volume: channel_volume.into(),
+            has_cc7_channel_volume: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_cc10_pan(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        pan: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            cc10_pan: pan.into(),
+            has_cc10_pan: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_cc91_reverb(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        reverb: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            cc91_reverb: reverb.into(),
+            has_cc91_reverb: true,
+            ..Default::default()
+        }
+    }
+    pub fn from_cc93_chorus(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        channel: u4,
+        chorus: u7,
+    ) -> Self {
+        MidiTickerData {
+            is_control_change: true,
+            metrical_timing: Bipolar::from_metrical_timing(metrical_timing),
+            tempo: Bipolar::from_tempo(tempo),
+            delta: Bipolar::from_delta(delta),
+            channel,
+            cc93_chorus: chorus.into(),
+            has_cc93_chorus: true,
+            ..Default::default()
+        }
+    }
+
+    /// Returns the input tensor and it's loss mask.
+    ///
+    /// # Shapes
+    ///   - Input [INPUT_PROJECTION]
+    ///   - Loss Mask [INPUT_PROJECTION]
+    pub fn to_tensor<B: Backend>(
+        &self,
+        device: &<B as Backend>::Device,
+    ) -> (Tensor<B, 1>, Tensor<B, 1>) {
+        assert_eq!(INPUT_PROJECTION, 65);
+
+        // TODO: the following comment is outdated
+        //
+        // output projection: 4+6+6+36+16+17+8+48+9+7+9*7 values = 220 values
+        //
+        // 4 overall class bins: is_end_of_track | is_note_off | is_note_on | is_control_change
+        // 6 metrical timing (2 Gaussian Mixture)
+        // 6 tempo (2 Gaussian Mixture)
+        // 36 delta (12 Gaussian Mixture)
+        // 16 channel bins: 0~8 & drums & 10~15
+        // 17 instrument group bins:
+        //   | Piano | Chromatic Percussion | Organ | Guitar
+        //   | Bass | Strings | Ensemble | Brass
+        //   | Reed | Pipe | Synth Lead | Synth Pad
+        //   | Synth Effects | Ethnic | Percursive | Sound Effects
+        //   | Drum Kits
+        // 8 instrument sub index bins: 0~7
+        // 48 note key (16 Gaussian Mixture)
+        // 9 note velocity (3 Gaussian Mixture)
+        // 7 channel effects bins: channel_aftertouch | pitch_bend | cc1 | cc7 | cc10 | cc91 | cc93
+        // 9 channel effect channel_aftertouch (3 Gaussian Mixture)
+        // 9 channel effect pitch_bend (3 Gaussian Mixture)
+        // 9 channel effect cc1 (3 Gaussian Mixture)
+        // 9 channel effect cc7 (3 Gaussian Mixture)
+        // 9 channel effect cc10 (3 Gaussian Mixture)
+        // 9 channel effect cc91 (3 Gaussian Mixture)
+        // 9 channel effect cc93 (3 Gaussian Mixture)
+
+        let sum_to_one = |v: &[f32]| -> bool { v.iter().sum::<f32>() == 1. };
+        let sum_to_zero_or_one =
+            |v: &[f32]| -> bool { v.iter().sum::<f32>() == 0. || v.iter().sum::<f32>() == 1. };
+
+        let classes: Vec<f32> = vec![self.is_end_of_track, self.is_note, self.is_control_change]
+            .into_iter()
+            .map(|b| if b { 1.0f32 } else { 0. })
+            .collect();
+        assert!(sum_to_one(&classes));
+        assert_eq!(classes.len(), 3);
+
+        let timings = vec![self.metrical_timing.0, self.tempo.0, self.delta.0];
+        assert_eq!(timings.len(), 3);
+
+        let mut channel = vec![0.; 16];
+        channel[self.channel.as_int() as usize] = 1.0;
+        assert!(sum_to_one(&channel));
+        assert_eq!(channel.len(), 16);
+
+        let mut instrument_group = vec![0.; 17];
+        instrument_group[self.instrument_group] = 1.0;
+        assert!(sum_to_one(&instrument_group));
+        assert_eq!(instrument_group.len(), 17);
+
+        let mut instrument_sub_index = vec![0.; 8];
+        instrument_sub_index[self.instrument_sub_index] = 1.0;
+        assert!(sum_to_one(&instrument_sub_index));
+        assert_eq!(instrument_sub_index.len(), 8);
+
+        let key = vec![
+            self.note.0,
+            self.duration.0,
+            self.on_velocity.0,
+            self.off_velocity.0,
+        ];
+        assert_eq!(key.len(), 4);
+
+        let effect_bins: Vec<f32> = vec![
+            self.has_channel_aftertouch,
+            self.has_pitch_bend,
+            self.has_cc1_vibrato,
+            self.has_cc7_channel_volume,
+            self.has_cc10_pan,
+            self.has_cc91_reverb,
+            self.has_cc93_chorus,
+        ]
+        .into_iter()
+        .map(|b| if b { 1.0f32 } else { 0. })
+        .collect();
+        assert!(sum_to_zero_or_one(&effect_bins));
+        assert_eq!(effect_bins.len(), 7);
+
+        let effects = vec![
+            self.channel_aftertouch.0,
+            self.pitch_bend.0,
+            self.cc1_vibrato.0,
+            self.cc7_channel_volume.0,
+            self.cc10_pan.0,
+            self.cc91_reverb.0,
+            self.cc93_chorus.0,
+        ];
+        assert_eq!(effects.len(), 7);
+
+        let tensor = vec![
+            classes,              // 3
+            timings,              // 3
+            channel,              // 16
+            instrument_group,     // 17
+            instrument_sub_index, // 8
+            key,                  // 4
+            effect_bins.clone(),  // 7
+            effects,              // 7
+        ]
+        .concat();
+        assert_eq!(tensor.len(), INPUT_PROJECTION);
+
+        let tensor: Tensor<B, 1> = Tensor::from_floats(tensor.as_slice(), device);
+
+        let mut loss_mask = vec![0.; INPUT_PROJECTION];
+        loss_mask[0..3].fill(1.); // classes
+        loss_mask[3..3 + 3].fill(1.); // timings
+        if !self.is_end_of_track {
+            loss_mask[6..6 + 16].fill(1.); // channel
+        }
+        if self.is_note {
+            loss_mask[22..22 + 17].fill(1.); // instrument_group
+            loss_mask[39..39 + 8].fill(1.); // instrument_sub_index
+            loss_mask[47..47 + 4].fill(1.); // key
+        }
+        if self.is_control_change {
+            loss_mask[51..51 + 7].fill(1.); // effect_bins
+            loss_mask[58..58 + 7].copy_from_slice(&effect_bins); // effetcs
+        }
+        assert_eq!(loss_mask.len(), INPUT_PROJECTION);
+        let loss_mask: Tensor<B, 1> = Tensor::from_floats(loss_mask.as_slice(), device);
+
+        (tensor, loss_mask)
+    }
+
+    /// Returns the input tensor and it's loss mask.
+    ///
+    /// # Shapes
+    ///   - pre_output [pre_output_channels]
+    pub fn from_pre_output_tensor<B: Backend, R: Rng + ?Sized>(
+        pre_output: Tensor<B, 1>,
+        pre_output_config: PreOutputConfig,
+        rng: &mut R,
+    ) -> Self {
+        // classes
+        // end of track | note | effect
+        let classes_length = 3;
+        let mut start = 0;
+        let classes = pre_output.clone().narrow(0, start, classes_length);
+        let classes = multinomial_class(classes, rng);
+        start += classes_length;
+
+        // metrical_timing
+        let metrical_timing_guassian_3 = pre_output_config.metrical_timing * 3;
+        let metrical_timing = pre_output
+            .clone()
+            .narrow(0, start, metrical_timing_guassian_3);
+        let metrical_timing = Bipolar::new(mdn(metrical_timing, rng)).into_metrical_timing();
+        start += metrical_timing_guassian_3;
+
+        // tempo
+        let tempo_guassian_3 = pre_output_config.tempo * 3;
+        let tempo = pre_output.clone().narrow(0, start, tempo_guassian_3);
+        let tempo = Bipolar::new(mdn(tempo, rng)).into_tempo();
+        start += tempo_guassian_3;
+
+        // delta
+        let delta_guassian_3 = pre_output_config.delta * 3;
+        let delta = pre_output.clone().narrow(0, start, delta_guassian_3);
+        let delta = Bipolar::new(mdn(delta, rng)).into_delta();
+        start += delta_guassian_3;
+
+        // end of track
+        if classes == 0 {
+            return Self::from_end_of_track(metrical_timing, tempo, delta);
+        };
+
+        // channel
+        // 0-15
+        let channels_length = 16;
+        let channel = pre_output.clone().narrow(0, start, channels_length);
+        let channel = u4::new(multinomial_class(channel, rng) as u8);
+        start += channels_length;
+
+        // note
+        let instrument_group_length = 17;
+        let instrument_sub_length = 8;
+        let note_guassian_3 = pre_output_config.note * 3;
+        let duration_guassian_3 = pre_output_config.duration * 3;
+        let on_velocity_guassian_3 = pre_output_config.on_velocity * 3;
+        let off_velocity_guassian_3 = pre_output_config.off_velocity * 3;
+        if classes == 1 {
+            // instrument group
+            // 0-16
+            let instrument_group = pre_output.clone().narrow(0, start, instrument_group_length);
+            let instrument_group = multinomial_class(instrument_group, rng);
+            start += instrument_group_length;
+
+            // instrument sub index
+            // 0-7
+            let instrument_sub = pre_output.clone().narrow(0, start, instrument_sub_length);
+            let instrument_sub = multinomial_class(instrument_sub, rng);
+            start += instrument_sub_length;
+
+            // note
+            // 0-127
+            let note = pre_output.clone().narrow(0, start, note_guassian_3);
+            let note: u7 = Bipolar::new(mdn(note, rng)).into();
+            start += note_guassian_3;
+
+            // duration
+            // 0-127
+            let duration = pre_output.clone().narrow(0, start, duration_guassian_3);
+            let duration = Bipolar::new(mdn(duration, rng));
+            start += duration_guassian_3;
+
+            // on-velocity
+            // 0-127
+            let on_velocity = pre_output.clone().narrow(0, start, on_velocity_guassian_3);
+            let on_velocity: u7 = Bipolar::new(mdn(on_velocity, rng)).into();
+            start += on_velocity_guassian_3;
+
+            // off-velocity
+            // 0-127
+            let off_velocity = pre_output.clone().narrow(0, start, off_velocity_guassian_3);
+            let off_velocity = Bipolar::new(mdn(off_velocity, rng));
+            start += off_velocity_guassian_3;
+
+            let mut note_event = Self::from_note_on(
+                metrical_timing,
+                tempo,
+                delta,
+                channel,
+                instrument_group,
+                instrument_sub,
+                note,
+                on_velocity,
+            );
+            note_event.duration = duration;
+            note_event.off_velocity = off_velocity;
+            let _start = start;
+            return note_event;
+        };
+        start += instrument_group_length;
+        start += instrument_sub_length;
+        start += note_guassian_3;
+        start += duration_guassian_3;
+        start += on_velocity_guassian_3;
+        start += off_velocity_guassian_3;
+
+        // effect
+        // channel_aftertouch | pitch_bend | vibrato cc1 | channel_volume cc7 | pan cc10 | reverb cc91 | chorus cc93
+        let effect_length = 7;
+        let channel_aftertouch_guassian_3 = pre_output_config.channel_aftertouch * 3;
+        let pitch_bend_guassian_3 = pre_output_config.pitch_bend * 3;
+        let vibrato_guassian_3 = pre_output_config.cc1 * 3; // vibrato
+        let channel_volume_guassian_3 = pre_output_config.cc7 * 3; // channel_volume
+        let pan_guassian_3 = pre_output_config.cc10 * 3; // pan
+        let reverb_guassian_3 = pre_output_config.cc91 * 3; // reverb
+        let chorus_guassian_3 = pre_output_config.cc93 * 3; // chorus
+        if classes == 2 {
+            // effect
+            // 0-6
+            let effect = pre_output.clone().narrow(0, start, effect_length);
+            let effect = multinomial_class(effect, rng);
+            start += effect_length;
+
+            // channel_aftertouch
+            if effect == 0 {
+                // 0-127
+                let channel_aftertouch =
+                    pre_output
+                        .clone()
+                        .narrow(0, start, channel_aftertouch_guassian_3);
+                let channel_aftertouch: u7 = Bipolar::new(mdn(channel_aftertouch, rng)).into();
+                return Self::from_channel_aftertouch(
+                    metrical_timing,
+                    tempo,
+                    delta,
+                    channel,
+                    channel_aftertouch,
+                );
+            }
+            start += channel_aftertouch_guassian_3;
+
+            // pitch_bend
+            if effect == 1 {
+                // 0-127
+                let channel_pitch_bend = pre_output.clone().narrow(0, start, pitch_bend_guassian_3);
+                let channel_pitch_bend: u14 = Bipolar::new(mdn(channel_pitch_bend, rng)).into();
+                return Self::from_channel_pitch_bend(
+                    metrical_timing,
+                    tempo,
+                    delta,
+                    channel,
+                    channel_pitch_bend,
+                );
+            }
+            start += pitch_bend_guassian_3;
+
+            // vibrato cc1
+            if effect == 2 {
+                // 0-127
+                let vibrato = pre_output.clone().narrow(0, start, vibrato_guassian_3);
+                let vibrato: u7 = Bipolar::new(mdn(vibrato, rng)).into();
+                return Self::from_cc1_vibrato(metrical_timing, tempo, delta, channel, vibrato);
+            }
+            start += vibrato_guassian_3;
+
+            // channel_volume cc7
+            if effect == 3 {
+                // 0-127
+                let channel_volume = pre_output
+                    .clone()
+                    .narrow(0, start, channel_volume_guassian_3);
+                let channel_volume: u7 = Bipolar::new(mdn(channel_volume, rng)).into();
+                return Self::from_cc7_channel_volume(
+                    metrical_timing,
+                    tempo,
+                    delta,
+                    channel,
+                    channel_volume,
+                );
+            }
+            start += channel_volume_guassian_3;
+
+            // pan cc10
+            if effect == 4 {
+                // 0-127
+                let pan = pre_output.clone().narrow(0, start, pan_guassian_3);
+                let pan: u7 = Bipolar::new(mdn(pan, rng)).into();
+                return Self::from_cc10_pan(metrical_timing, tempo, delta, channel, pan);
+            }
+            start += pan_guassian_3;
+
+            // reverb cc91
+            if effect == 5 {
+                // 0-127
+                let reverb = pre_output.clone().narrow(0, start, reverb_guassian_3);
+                let reverb: u7 = Bipolar::new(mdn(reverb, rng)).into();
+                return Self::from_cc91_reverb(metrical_timing, tempo, delta, channel, reverb);
+            }
+            start += reverb_guassian_3;
+
+            // chorus cc93
+            if effect == 6 {
+                // 0-127
+                let chorus = pre_output.clone().narrow(0, start, chorus_guassian_3);
+                let chorus: u7 = Bipolar::new(mdn(chorus, rng)).into();
+                return Self::from_cc93_chorus(metrical_timing, tempo, delta, channel, chorus);
+            }
+            start += chorus_guassian_3;
+
+            let _start = start;
+            unreachable!()
+        };
+        unreachable!();
+    }
+}
+
+/// Multinominal classification.
+///
+/// The `tensor` gets normalized by this function.
+///
+/// # Shapes
+///   - tensor [num_classes]
+pub fn multinomial_class<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, rng: &mut R) -> usize {
+    let [num_classes] = tensor.dims();
+    let probabilities = burn::tensor::activation::softmax(tensor, 0);
+    let probabilities = probabilities.into_data().to_vec::<B::FloatElem>().unwrap();
+    let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
+    let class = rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
+    class.iter().next().unwrap()
+}
+
+/// Gaussian Mixture.
+///
+/// The `pi_logits` gets normalized by this function.
+///
+/// # Shapes
+///   - inputs[0 * gaussian..1 * gaussian] as pi_logits [gaussian]
+///   - inputs[1 * gaussian..2 * gaussian] as mu [gaussian]
+///   - inputs[2 * gaussian..3 * gaussian] as logsigma [gaussian]
+pub fn mdn<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, rng: &mut R) -> f32 {
+    use rand_distr::{Distribution, Normal};
+    let [gaussian_3] = tensor.dims();
+    let gaussian_1 = gaussian_3 / 3;
+    assert_eq!(gaussian_1 * 3, gaussian_3);
+    let pi_logits = tensor.clone().narrow(0, 0, gaussian_1);
+    let mu = tensor.clone().narrow(0, gaussian_1, gaussian_1);
+    let log_sigma = tensor.clone().narrow(0, gaussian_1 * 2, gaussian_1);
+
+    let pi_logits: Vec<f32> = burn::tensor::activation::softmax(pi_logits, 0)
+        .into_data()
+        .to_vec::<B::FloatElem>()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.to_f32())
+        .collect();
+    let mu: Vec<f32> = mu
+        .into_data()
+        .to_vec::<B::FloatElem>()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.to_f32())
+        .collect();
+    let sigma: Vec<f32> = log_sigma
+        .exp()
+        .into_data()
+        .to_vec::<B::FloatElem>()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.to_f32())
+        .collect();
+
+    let mut acc = 0f32;
+    for i in 0..gaussian_1 {
+        let pi_logit = pi_logits[i];
+        let mu = mu[i];
+        let sigma = sigma[i];
+        let normal = Normal::new(mu, sigma).unwrap();
+        acc += normal.sample(rng) * pi_logit;
+    }
+    acc
+}

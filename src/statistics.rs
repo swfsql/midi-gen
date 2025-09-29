@@ -1,13 +1,8 @@
-use burn::prelude::*;
 use log::{debug, info};
 use midly::Smf;
-use midly::num::*;
-use soundfont::{
-    SoundFont2,
-    raw::{
-        ControllerPalette, GeneralPalette, GeneratorType, ModulatorSource, ModulatorTransform,
-        SourceDirection, SourcePolarity, SourceType,
-    },
+use soundfont::raw::{
+    ControllerPalette, GeneralPalette, GeneratorType, ModulatorSource, ModulatorTransform,
+    SourceDirection, SourcePolarity, SourceType,
 };
 use std::collections::HashSet;
 
@@ -156,10 +151,11 @@ pub fn gen_midi_statistics() -> anyhow::Result<()> {
         // TODO: if header.format is parallel, check if first track is about the tempo
 
         match midi.header.timing {
+            // 480 or 960
             midly::Timing::Metrical(u15) => {
                 timing[0] += 1;
                 metrical_vals.push(u15.as_int());
-                log::info!("metrical timing: {u15} TPQN (Ticks Per Quarter Note)");
+                log::info!("metrical timing¹: {u15} TPQN (Ticks Per Quarter Note)");
             }
             midly::Timing::Timecode(_fps, _) => timing[1] += 1,
         };
@@ -296,7 +292,7 @@ pub fn gen_midi_statistics() -> anyhow::Result<()> {
                             }
                             midly::MetaMessage::Tempo(u24) => {
                                 info!(
-                                    "{f} {t} {e}: delta {delta} tempo: {} us Per Quarter Note",
+                                    "{f} {t} {e}: delta {delta} tempo²: {} us Per Quarter Note",
                                     u24.as_int()
                                 );
                                 assert_eq!(t, 0); // for Type 1

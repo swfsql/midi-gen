@@ -1,7 +1,5 @@
 use burn::prelude::*;
-use burn::train::metric::AccuracyInput;
 use burn::{
-    // backend::NdArray,
     tensor::Transaction,
     train::metric::{Adaptor, ItemLazy, LossInput},
 };

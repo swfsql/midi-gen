@@ -1,22 +1,12 @@
-use burn::nn::Linear;
-use burn::nn::LinearConfig;
 use burn::prelude::*;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
-use log::{debug, info};
+use log::info;
 use mambascape::ModelConfig;
 use mambascape::Precision;
+use mambascape::generation::GenerationConfig;
 use mambascape::model::PreOutputConfig;
 use mambascape::train::TrainingConfig;
-use midly::Smf;
-use midly::num::*;
-use soundfont::{
-    SoundFont2,
-    raw::{
-        ControllerPalette, GeneralPalette, GeneratorType, ModulatorSource, ModulatorTransform,
-        SourceDirection, SourcePolarity, SourceType,
-    },
-};
-use std::collections::HashSet;
+use soundfont::SoundFont2;
 
 fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
@@ -26,7 +16,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     info!("init");
 
-    let mut sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
+    let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
     let mut cursor = std::io::Cursor::new(sf);
     let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
@@ -41,48 +31,17 @@ fn main() -> anyhow::Result<()> {
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    run_training::<burn::backend::Autodiff<MyBackend>>(&sf2)?;
+    // run_training::<burn::backend::Autodiff<MyBackend>>(&sf2)?;
+    run_generation::<MyBackend>(&sf2)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
     Ok(())
 }
 
-pub fn run<B: Backend, AutoB: burn::tensor::backend::AutodiffBackend>(
-    sf2: &SoundFont2,
-) -> anyhow::Result<()> {
-    log::info!("started run()");
-    //let device: <B as Backend>::Device = Default::default();
-    //let train_device: <AutoB as Backend>::Device = Default::default();
-
-    let mut f = 0;
-    for entry in glob::glob("/shared/data/runescape/*.mid")? {
-        f += 1;
-
-        let path = entry?;
-        let filename = path.file_name().unwrap().to_string_lossy();
-        let bytes = std::fs::read(&path)?;
-        let smf = Smf::parse(&bytes)?;
-
-        log::info!("{f} filename: {filename}");
-        let data = mambascape::gen_data(&sf2, &smf)?;
-        log::info!("{f} filename: {filename} data generated");
-        // let (tensors, loss_masks): (Vec<_>, Vec<_>) =
-        //     data.iter().map(|data| data.to_tensor::<B>(&device)).unzip();
-        // let tensors = Tensor::stack::<2>(tensors, 0);
-        // let loss_masks = Tensor::stack::<2>(loss_masks, 0);
-        // assert_eq!(tensors.dims()[1], 64);
-        // assert_eq!(loss_masks.dims()[1], 64);
-        // log::info!("{f} filename: {filename} data to tensor ok");
-        // log::info!("tensors: {tensors}");
-
-        // break;
-    }
-    Ok(())
-}
-
 // 100 KB | 1100 MB VRAM
-fn config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
+#[allow(dead_code)]
+fn train_config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
         "mambascape-03".into(),
         2,   // num_epochs
@@ -101,7 +60,8 @@ fn config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig)
 }
 
 // 9.5 MB | 4.0 GB VRAM
-fn config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
+#[allow(dead_code)]
+fn train_config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
         "mambascape-04".into(),
         20000, // num_epochs
@@ -120,7 +80,8 @@ fn config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig)
 }
 
 // 8.6 MB | 5 GB VRAM
-fn config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
+#[allow(dead_code)]
+fn train_config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
         "mambascape-05".into(),
         2,   // num_epochs
@@ -138,12 +99,10 @@ fn config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig)
     )
 }
 
-pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
-    sf2: &SoundFont2,
-) -> anyhow::Result<()> {
+pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>() -> anyhow::Result<()> {
     log::info!("started run_training()");
 
-    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = config_04();
+    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_04();
 
     let () = mambascape::train::train::<AutoB>(
         &sub_dir,
@@ -155,6 +114,40 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
         .with_batch_size(batch_size)
         .with_max_seq_len(seq_len)
         .with_chunk_size(chunk_size),
+    )?;
+
+    Ok(())
+}
+
+// 9.5 MB | 4.0 GB VRAM
+fn generation_config_04() -> (String, usize, usize, Mamba2BlockConfig) {
+    (
+        "mambascape-04".into(),
+        10, // items
+        20, // layers
+        Mamba2BlockConfig::new(192) // d_model
+            .with_d_state(32)
+            .with_d_conv(4)
+            .with_expand(2)
+            .with_headdim(8)
+            .with_ngroups(1)
+            .with_has_proj_bias(true),
+    )
+}
+
+pub fn run_generation<B: Backend>(_sf2: &SoundFont2) -> anyhow::Result<()> {
+    log::info!("started run_generation()");
+
+    let (sub_dir, items, layers, config) = generation_config_04();
+
+    let () = mambascape::generation::generate::<B>(
+        &sub_dir,
+        GenerationConfig::new(ModelConfig::new(
+            PreOutputConfig::new(),
+            layers,
+            config.clone(),
+        ))
+        .with_items(items as u64),
     )?;
 
     Ok(())
