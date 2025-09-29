@@ -1,3 +1,5 @@
+use burn::nn::Linear;
+use burn::nn::LinearConfig;
 use burn::prelude::*;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
 use log::{debug, info};
@@ -98,15 +100,15 @@ fn config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig)
     )
 }
 
-// 9.5 MB | 4.5 GB VRAM
+// 9.5 MB | 4.0 GB VRAM
 fn config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
         "mambascape-04".into(),
-        2,   // num_epochs
-        20,  // layers
-        16,  // batch_size
-        128, // seq_len
-        32,  // chunk_size
+        20000, // num_epochs
+        20,    // layers
+        16,    // batch_size
+        128,   // seq_len
+        32,    // chunk_size
         Mamba2BlockConfig::new(192) // d_model
             .with_d_state(32)
             .with_d_conv(4)
@@ -123,7 +125,7 @@ fn config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig)
         "mambascape-05".into(),
         2,   // num_epochs
         10,  // layers
-        16,  // batch_size
+        12,  // batch_size
         128, // seq_len
         32,  // chunk_size
         Mamba2BlockConfig::new(256) // d_model
@@ -141,12 +143,12 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
 ) -> anyhow::Result<()> {
     log::info!("started run_training()");
 
-    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = config_05();
+    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = config_04();
 
     let () = mambascape::train::train::<AutoB>(
         &sub_dir,
         TrainingConfig::new(
-            ModelConfig::new(PreOutputConfig::new(), layers, config),
+            ModelConfig::new(PreOutputConfig::new(), layers, config.clone()),
             burn::optim::AdamConfig::new(),
         )
         .with_num_epochs(num_epochs)

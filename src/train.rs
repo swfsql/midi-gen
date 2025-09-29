@@ -64,13 +64,16 @@ pub fn create_artifact_sub_dir(artifact_sub_dir: &Path) {
     std::fs::create_dir_all(&artifact_sub_dir).ok();
 }
 
+const LOAD_FILE: bool = true;
 pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> anyhow::Result<()> {
     // tries to check the base artifact dir is correct
     let artifact_sub_dir = get_sub_dir(sub_dir);
     #[allow(unused_variables)]
     let sub_dir = ();
 
-    let () = create_artifact_sub_dir(&artifact_sub_dir);
+    if !LOAD_FILE {
+        let () = create_artifact_sub_dir(&artifact_sub_dir);
+    }
     let () = config
         .save(artifact_sub_dir.join("config.json"))
         .expect("Config should be saved successfully");
@@ -89,7 +92,7 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
     let midis_len = midi_files.midis.len();
 
     let batcher_train = MidiFileBatcher::<AutoB>::new(train_device.clone());
-    // let batcher_valid = MidiFileBatcher::<B::InnerBackend>::new(device.clone());
+    // let batcher_valid = MidiFileBatcher::<B::InnerBackend>::new(sevice.clone());
 
     // let dataset_type = crate::data::DatasetTypeConfig::new(0.8, 0.1, 0.1);
     let dataloader_train = DataLoaderBuilder::new(batcher_train)
@@ -104,6 +107,16 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
     //     .build(MidiDataset::try_new(&sf2, config.seed).unwrap());
 
     let mut model = config.model.init::<AutoB>(&train_device);
+    if LOAD_FILE {
+        model = model.load_file(
+            artifact_sub_dir.join(&format!("model-init")),
+            &CompactRecorder::new(),
+            &train_device,
+        )
+        .expect("Model should be loaded successfully");
+        info!("model-init loaded");
+    }
+
     let mut optim = config.optimizer.init();
 
     let mut total_batch_iterations = 0;
@@ -111,8 +124,8 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
     info!("started training");
     // Iterate over our training and validation loop for X epochs.
     for epoch in 1..config.num_epochs + 1 {
-        info!("e: {epoch}; start");
-        if total_batch_iterations == 0 {
+        debug!("e: {epoch}; start");
+        if total_batch_iterations == 0 && !LOAD_FILE {
             info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
             model
                 .clone()
@@ -165,29 +178,37 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
         }
 
         // prepare cache (once per epoch)
-        use burn::nn::Initializer;
         let layer0_block = &model.layers[0].mamba_block;
         let [conv_dim, _, d_conv] = layer0_block.conv1d.weight.dims();
         let mut caches: Vec<Mamba2BlockCache<AutoB>> = Vec::with_capacity(model.layers.len());
         for _ in 0..model.layers.len() {
-            let conv =
-                Initializer::Zeros.init([config.batch_size, conv_dim, d_conv], &train_device);
-            let ssm = Initializer::Zeros.init(
-                [
+            let conv = Tensor::zeros(
+                Shape::new([config.batch_size, conv_dim, d_conv]),
+                &train_device,
+            );
+            let ssm = Tensor::zeros(
+                Shape::new([
                     config.batch_size,
                     layer0_block.nheads(),
                     layer0_block.headdim(),
                     layer0_block.d_state,
-                ],
+                ]),
                 &train_device,
             );
+            // let conv = conv.set_require_grad(false);
+            // let ssm = ssm.set_require_grad(false);
             let cache = Mamba2BlockCache { conv, ssm };
             caches.push(cache);
         }
         debug!("e: {epoch}; RAM MIDI data created");
 
+        let max_shuper_chunks = level0_midi_lanes[0].len();
         let mut max_sub_chunk_index = 1;
-        for i in 0..max_sub_chunk_index {
+        let mut fixed_max_i = 2; // used for finetuning on zeroed initial cache
+        for i in 0.. {
+            if i + 1 > max_sub_chunk_index || i > max_shuper_chunks || i > fixed_max_i {
+                break;
+            }
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; creating VRAM MIDI data");
             let batch: Vec<(Tensor<AutoB, 2>, Tensor<AutoB, 2>)> = level0_midi_lanes
                 .iter()
@@ -222,11 +243,15 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
                 Some(config.chunk_size),
             );
             caches = caches_;
+
             let loss: Tensor<AutoB, 1> = output.loss;
             assert_eq!([1], loss.dims());
             let loss_val = loss.clone().into_scalar();
-            if i == max_sub_chunk_index - 1 && loss_val.to_f32() < 0.1 {
+            if i == max_sub_chunk_index - 1 && loss_val.to_f32() < -3. {
                 max_sub_chunk_index += 1;
+            } else if max_sub_chunk_index > 1 && loss_val.to_f32() > 0. {
+                // not necessary
+                max_sub_chunk_index -= 1;
             }
 
             info!(
@@ -236,13 +261,28 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
 
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
             let grads = loss.backward();
+
+            // calculate and discard grads from the cache, preventing their AutoDiff graphs from building up
+            for cache in caches.iter() {
+                let _grads_cache = (cache.conv.clone().sum() + cache.ssm.clone().sum()).backward();
+            }
+
+            // log::warn!(
+            //     "e: {epoch}; it {i}/{max_sub_chunk_index}; grads len: {}",
+            //     grads.len()
+            // );
             let grads = burn::optim::GradientsParams::from_grads(grads, &model);
+            // log::warn!(
+            //     "e: {epoch}; it {i}/{max_sub_chunk_index}; grads len: {}",
+            //     grads.len()
+            // );
+            // assert!(grads.is_empty());
             // Update the model using the optimizer.
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
             model = optim.step(config.learning_rate, model, grads);
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
 
-            if total_batch_iterations % 20 == 0 {
+            if total_batch_iterations != 0 && total_batch_iterations % 20 == 0 {
                 info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
                 model
                     .clone()
@@ -255,7 +295,13 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
                 info!("e: {epoch}; checkpoint saved");
             }
             total_batch_iterations += 1;
+
+            drop(loss);
+            let () = AutoB::sync(&train_device);
+            let () = AutoB::memory_cleanup(&train_device);
+            // return Ok(());
         }
+        drop(caches);
         debug!("e: {epoch}; end of epoch");
     }
     info!("finished training");

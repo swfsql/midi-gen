@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "burn-mamba"
 version = "0.4.0"
-source = "git+https://github.com/swfsql/burn-mamba.git?rev=b88c13c98d3ba9214f8fbb63e6def7dd61d71e36#b88c13c98d3ba9214f8fbb63e6def7dd61d71e36"
+source = "git+https://github.com/swfsql/burn-mamba.git?rev=9b76a56165c8822540f7206ac519920ad4410f45#9b76a56165c8822540f7206ac519920ad4410f45"
 dependencies = [
  "burn",
  "num-traits",
@@ -3491,7 +3491,6 @@ dependencies = [
  "anyhow",
  "burn",
  "burn-mamba",
- "cudarc",
  "derive-new",
  "glob",
  "half",
