@@ -4,11 +4,21 @@ use burn::{
     train::metric::{Adaptor, ItemLazy, LossInput},
 };
 
+#[derive(Clone, Debug, derive_new::new)]
+pub struct Loss<B: Backend> {
+    pub loss: Tensor<B, 1>,
+    pub classes: f32,
+    pub channels: f32,
+    pub instrument_group: f32,
+    pub instrument_sub_index: f32,
+    pub channel_effects: f32,
+}
+
 /// Simple regression output adapted for multiple metrics.
 #[derive(derive_new::new)]
 pub struct RegressionOutput2<B: Backend> {
     /// The loss.
-    pub loss: Tensor<B, 1>,
+    pub loss: Loss<B>,
 
     /// The pre-outputs.
     pub pre_output: Tensor<B, 3>,
@@ -19,11 +29,11 @@ pub struct RegressionOutput2<B: Backend> {
     pub targets_mask: Tensor<B, 3>,
 }
 
-impl<B: Backend> Adaptor<LossInput<B>> for RegressionOutput2<B> {
-    fn adapt(&self) -> LossInput<B> {
-        LossInput::new(self.loss.clone())
-    }
-}
+// impl<B: Backend> Adaptor<LossInput<B>> for RegressionOutput2<B> {
+//     fn adapt(&self) -> LossInput<B> {
+//         LossInput::new(self.loss.loss.clone())
+//     }
+// }
 
 /*
  * #[cfg(feature = "ndarray")]
@@ -36,26 +46,26 @@ impl<B: Backend> Adaptor<LossInput<B>> for RegressionOutput2<B> {
  *
  */
 
-impl<B: Backend> ItemLazy for RegressionOutput2<B> {
-    type ItemSync = RegressionOutput2<B>;
+// impl<B: Backend> ItemLazy for RegressionOutput2<B> {
+//     type ItemSync = RegressionOutput2<B>;
 
-    fn sync(self) -> Self::ItemSync {
-        let [output, loss, targets, targets_mask] = Transaction::default()
-            .register(self.pre_output)
-            .register(self.loss)
-            .register(self.targets)
-            .register(self.targets_mask)
-            .execute()
-            .try_into()
-            .expect("Correct amount of tensor data");
+//     fn sync(self) -> Self::ItemSync {
+//         let [output, loss, targets, targets_mask] = Transaction::default()
+//             .register(self.pre_output)
+//             .register(self.loss.loss)
+//             .register(self.targets)
+//             .register(self.targets_mask)
+//             .execute()
+//             .try_into()
+//             .expect("Correct amount of tensor data");
 
-        let device = &Default::default();
+//         let device = &Default::default();
 
-        RegressionOutput2 {
-            pre_output: Tensor::from_data(output, device),
-            loss: Tensor::from_data(loss, device),
-            targets: Tensor::from_data(targets, device),
-            targets_mask: Tensor::from_data(targets_mask, device),
-        }
-    }
-}
+//         RegressionOutput2 {
+//             pre_output: Tensor::from_data(output, device),
+//             loss: Tensor::from_data(loss, device),
+//             targets: Tensor::from_data(targets, device),
+//             targets_mask: Tensor::from_data(targets_mask, device),
+//         }
+//     }
+// }

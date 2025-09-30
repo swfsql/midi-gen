@@ -5,6 +5,7 @@ use mambascape::ModelConfig;
 use mambascape::Precision;
 use mambascape::generation::GenerationConfig;
 use mambascape::model::PreOutputConfig;
+use mambascape::ticker_data::stats::StatsConfig;
 use mambascape::train::TrainingConfig;
 use soundfont::SoundFont2;
 
@@ -30,9 +31,14 @@ fn main() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
+    let stats = mambascape::ticker_data::stats::gen_normalized_smf_stats()?;
+    {
+        assert_ne!(stats.channel_aftertouch.stddev, 0.);
+    }
+
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    // run_training::<burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    run_generation::<MyBackend>(&sf2)?;
+    run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
+    // run_generation::<MyBackend>(&sf2, &stats)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
@@ -79,18 +85,18 @@ fn train_config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockC
     )
 }
 
-// 8.6 MB | 5 GB VRAM
+// 9.5 MB | 4.0 GB VRAM
 #[allow(dead_code)]
 fn train_config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
     (
         "mambascape-05".into(),
-        2,   // num_epochs
-        10,  // layers
-        12,  // batch_size
-        128, // seq_len
-        32,  // chunk_size
-        Mamba2BlockConfig::new(256) // d_model
-            .with_d_state(48)
+        20000, // num_epochs
+        20,    // layers
+        32,    // batch_size
+        64,    // seq_len
+        8,     // chunk_size
+        Mamba2BlockConfig::new(192) // d_model
+            .with_d_state(32)
             .with_d_conv(4)
             .with_expand(2)
             .with_headdim(8)
@@ -99,10 +105,13 @@ fn train_config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockC
     )
 }
 
-pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>() -> anyhow::Result<()> {
+pub const LOAD_FILE: bool = false;
+pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
+    stats: &StatsConfig,
+) -> anyhow::Result<()> {
     log::info!("started run_training()");
 
-    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_04();
+    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_05();
 
     let () = mambascape::train::train::<AutoB>(
         &sub_dir,
@@ -114,6 +123,8 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>() -> anyhow::
         .with_batch_size(batch_size)
         .with_max_seq_len(seq_len)
         .with_chunk_size(chunk_size),
+        stats,
+        LOAD_FILE,
     )?;
 
     Ok(())
@@ -135,7 +146,7 @@ fn generation_config_04() -> (String, usize, usize, Mamba2BlockConfig) {
     )
 }
 
-pub fn run_generation<B: Backend>(_sf2: &SoundFont2) -> anyhow::Result<()> {
+pub fn run_generation<B: Backend>(_sf2: &SoundFont2, stats: &StatsConfig) -> anyhow::Result<()> {
     log::info!("started run_generation()");
 
     let (sub_dir, items, layers, config) = generation_config_04();
@@ -148,6 +159,7 @@ pub fn run_generation<B: Backend>(_sf2: &SoundFont2) -> anyhow::Result<()> {
             config.clone(),
         ))
         .with_items(items as u64),
+        stats,
     )?;
 
     Ok(())

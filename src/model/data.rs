@@ -1,5 +1,6 @@
 use crate::MidiTickerData;
 use crate::model::PreOutputConfig;
+use crate::ticker_data::stats::StatsConfig;
 use burn::data::dataset::transform::ShuffledDataset;
 use burn::data::dataset::{Dataset, InMemDataset};
 use burn::prelude::*;
@@ -12,7 +13,7 @@ pub struct MidiDataset {
 }
 
 impl MidiDataset {
-    pub fn try_new(sf2: &SoundFont2, seed: u64) -> anyhow::Result<Self> {
+    pub fn try_new(sf2: &SoundFont2, stats: &StatsConfig, seed: u64) -> anyhow::Result<Self> {
         let pre_output_config = PreOutputConfig::new();
         let mut dataset = vec![];
         for entry in glob::glob("/shared/data/runescape/*.mid")? {
@@ -24,7 +25,7 @@ impl MidiDataset {
             let bytes = std::fs::read(&path)?;
             let smf = Smf::parse(&bytes)?;
 
-            let midi_data = crate::ticker_data::smf::smf_to_ticker_data(&sf2, &smf)?;
+            let midi_data = crate::ticker_data::smf::smf_to_ticker_data(&sf2, &smf, stats)?;
             let single_midi_file = SingleMidiFile {
                 midi_data,
                 pre_output_config,

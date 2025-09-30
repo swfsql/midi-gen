@@ -1,6 +1,7 @@
 use crate::MidiTickerData;
 use crate::model::{ModelConfig, PreOutputConfig};
 use crate::ticker_data::Bipolar;
+use crate::ticker_data::stats::StatsConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
 use burn_mamba::mamba2_block::Mamba2BlockCache;
@@ -23,7 +24,11 @@ pub struct GenerationConfig {
     pub sequence_limit: u64,
 }
 
-pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::Result<()> {
+pub fn generate<B: Backend>(
+    sub_dir: &str,
+    config: GenerationConfig,
+    stats: &StatsConfig,
+) -> anyhow::Result<()> {
     // tries to check the base artifact dir is correct
     let artifact_sub_dir = crate::utils::get_sub_dir(sub_dir);
     #[allow(unused_variables)]
@@ -89,20 +94,21 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
         let mut last_tempo = u24::new(rng.random_range(333333..882353)); // max ~ 1_200_000
         let mut current_tempo = last_tempo;
         let mut delta = u28::new(0); // max ~ 84_480
-        // let mut input =
-        //     MidiTickerData::from_end_of_track(last_metrical_timing, current_tempo, delta);
-        let mut input = MidiTickerData::from_note_on(
-            last_metrical_timing,
-            current_tempo,
-            delta,
-            u4::new(0),
-            0,
-            0,
-            u7::new(63),
-            u7::new(63),
-        );
-        input.duration = u28::new(2).into();
-        input.off_velocity = u7::new(63).into();
+        let mut input =
+            MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &stats);
+        // let mut input = MidiTickerData::from_note_on(
+        //     last_metrical_timing,
+        //     current_tempo,
+        //     delta,
+        //     u4::new(0),
+        //     0,
+        //     0,
+        //     u7::new(63),
+        //     u7::new(63),
+        //     &stats,
+        // );
+        // input.duration = u28::new(2).into();
+        // input.off_velocity = u7::new(63).into();
 
         // (channel, note) => (starting_tick, duration, off_velocity)
         let mut active_notes: HashMap<(u4, u7), (u28, u28, u7)> = HashMap::new();
@@ -124,12 +130,16 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
             let midi_data = MidiTickerData::from_pre_output_tensor(
                 pre_output,
                 global_pre_output_config.clone(),
+                &stats,
                 &mut rng,
             );
 
-            let metrical_timing = midi_data.metrical_timing.into_metrical_timing();
-            delta = midi_data.delta.into_delta();
-            current_tempo = midi_data.tempo.into_tempo();
+            let metrical_timing = midi_data
+                .metrical_timing
+                .denormalize(&stats.metrical_timing);
+            let metrical_timing = u15::from(metrical_timing as u16);
+            current_tempo = u24::from(midi_data.tempo.denormalize(&stats.tempo) as u32);
+            delta = u28::from(midi_data.delta.denormalize(&stats.delta) as u32);
             let mut negative_delta = u28::new(0);
 
             // header and general setup
@@ -217,8 +227,12 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
                 smf.tracks[0].push(eot);
                 #[allow(unused_assignments)]
                 {
-                    next_input =
-                        MidiTickerData::from_end_of_track(metrical_timing, last_tempo, delta);
+                    next_input = MidiTickerData::from_end_of_track(
+                        metrical_timing,
+                        last_tempo,
+                        delta,
+                        &stats,
+                    );
                 };
                 info!("e: {epoch}; i: {i}; pushed end of track; tick {current_tick} + {delta}");
                 current_tick += delta;
@@ -280,10 +294,14 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
                 }
 
                 // note-on
-                let note: u7 = midi_data.note.into();
-                let on_vel: u7 = midi_data.on_velocity.into();
-                let off_vel: u7 = midi_data.off_velocity.into();
-                let duration = midi_data.duration.into_duration();
+                let note = midi_data.note.denormalize(&stats.note);
+                let note = u7::from(note as u8);
+                let on_vel = midi_data.on_velocity.denormalize(&stats.on_velocity);
+                let on_vel = u7::from(on_vel as u8);
+                let off_vel = midi_data.off_velocity.denormalize(&stats.off_velocity);
+                let off_vel = u7::from(off_vel as u8);
+                let duration = midi_data.duration.denormalize(&stats.duration);
+                let duration = u28::from(duration as u32);
                 let note_on = MidiMessage::NoteOn {
                     key: note,
                     vel: on_vel,
@@ -311,9 +329,11 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
                     instrument_sub_index,
                     note,
                     on_vel,
+                    &stats,
                 );
-                next_input.duration = Bipolar::from_duration(duration);
-                next_input.off_velocity = off_vel.into();
+                next_input.duration = Bipolar::normalize(duration.as_int() as f32, &stats.duration);
+                next_input.off_velocity =
+                    Bipolar::normalize(off_vel.as_int() as f32, &stats.off_velocity);
                 info!("e: {epoch}; i: {i}; pushed note-on; tick {current_tick} + {delta}");
                 current_tick += delta;
             }
@@ -321,23 +341,29 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
             if midi_data.is_control_change {
                 if midi_data.has_channel_aftertouch || midi_data.has_pitch_bend {
                     let message = if midi_data.has_channel_aftertouch {
-                        let vel = midi_data.channel_aftertouch.into();
+                        let vel = midi_data
+                            .channel_aftertouch
+                            .denormalize(&stats.channel_aftertouch);
+                        let vel = u7::from(vel as u8);
                         next_input = MidiTickerData::from_channel_aftertouch(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             vel,
+                            &stats,
                         );
                         MidiMessage::ChannelAftertouch { vel: vel }
                     } else if midi_data.has_pitch_bend {
-                        let bend: u14 = midi_data.pitch_bend.into();
+                        let bend = midi_data.pitch_bend.denormalize(&stats.pitch_bend);
+                        let bend = u14::from(bend as u16);
                         next_input = MidiTickerData::from_channel_pitch_bend(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             bend,
+                            &stats,
                         );
                         MidiMessage::PitchBend {
                             bend: midly::PitchBend(bend),
@@ -367,53 +393,65 @@ pub fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> anyhow::
                     || midi_data.has_cc93_chorus
                 {
                     let (controller, value) = if midi_data.has_cc1_vibrato {
-                        let value: u7 = midi_data.cc1_vibrato.into();
+                        let value = midi_data.cc1_vibrato.denormalize(&stats.cc1_vibrato);
+                        let value = u7::from(value as u8);
                         next_input = MidiTickerData::from_cc1_vibrato(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             value,
+                            &stats,
                         );
                         (u7::new(1), value)
                     } else if midi_data.has_cc7_channel_volume {
-                        let value: u7 = midi_data.cc7_channel_volume.into();
+                        let value = midi_data
+                            .cc7_channel_volume
+                            .denormalize(&stats.cc7_channel_volume);
+                        let value = u7::from(value as u8);
                         next_input = MidiTickerData::from_cc7_channel_volume(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             value,
+                            &stats,
                         );
                         (u7::new(7), value)
                     } else if midi_data.has_cc10_pan {
-                        let value: u7 = midi_data.cc10_pan.into();
+                        let value = midi_data.cc10_pan.denormalize(&stats.cc10_pan);
+                        let value = u7::from(value as u8);
                         next_input = MidiTickerData::from_cc10_pan(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             value,
+                            &stats,
                         );
                         (u7::new(10), value)
                     } else if midi_data.has_cc91_reverb {
-                        let value: u7 = midi_data.cc91_reverb.into();
+                        let value = midi_data.cc91_reverb.denormalize(&stats.cc91_reverb);
+                        let value = u7::from(value as u8);
                         next_input = MidiTickerData::from_cc91_reverb(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             value,
+                            &stats,
                         );
                         (u7::new(91), value)
                     } else if midi_data.has_cc93_chorus {
-                        let value: u7 = midi_data.cc93_chorus.into();
+                        let value = midi_data.cc93_chorus.denormalize(&stats.cc93_chorus);
+                        let value = u7::from(value as u8);
                         next_input = MidiTickerData::from_cc93_chorus(
                             metrical_timing,
                             last_tempo,
                             delta,
                             channel,
                             value,
+                            &stats,
                         );
                         (u7::new(93), value)
                     } else {

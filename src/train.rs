@@ -3,6 +3,7 @@ use crate::model::data::SingleMidiFile;
 use crate::model::data_vec::MidiFiles;
 use crate::model::{ModelConfig, PreOutputConfig};
 use crate::ticker_data::INPUT_PROJECTION;
+use crate::ticker_data::stats::StatsConfig;
 use burn::optim::{AdamConfig, Optimizer};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -22,6 +23,11 @@ pub struct TrainingConfig {
     pub batch_size: usize,
     #[config(default = 128)]
     pub max_seq_len: usize,
+    /// Maximum amount of mini-batches.
+    ///
+    /// Each mini-batch sequencially follows from the previous one.
+    #[config(default = 1)]
+    pub max_mini_batch: usize,
     #[config(default = 32)]
     pub chunk_size: usize,
     #[config(default = 1)]
@@ -32,16 +38,18 @@ pub struct TrainingConfig {
     pub learning_rate: f64,
 }
 
-pub const LOAD_FILE: bool = true;
-/// Used for finetuning on zeroed initial cache.
-pub const FIXED_MAX_I: usize = 2;
-pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> anyhow::Result<()> {
+pub fn train<AutoB: AutodiffBackend>(
+    sub_dir: &str,
+    config: TrainingConfig,
+    stats: &StatsConfig,
+    load_file: bool,
+) -> anyhow::Result<()> {
     // tries to check the base artifact dir is correct
     let artifact_sub_dir = crate::utils::get_sub_dir(sub_dir);
     #[allow(unused_variables)]
     let sub_dir = ();
 
-    if !LOAD_FILE {
+    if !load_file {
         let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
     }
     let () = config
@@ -60,11 +68,11 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
 
     // TODO: re-create midi files at every epoch
     // (so the channels are always shuffled)
-    let midi_files = MidiFiles::try_new(&sf2)?;
+    let midi_files = MidiFiles::try_new(&sf2, stats)?;
     let midis_len = midi_files.midis.len();
 
     let mut model = config.model.init::<AutoB>(&train_device);
-    if LOAD_FILE {
+    if load_file {
         model = model
             .load_file(
                 artifact_sub_dir.join(&format!("model-init")),
@@ -83,7 +91,7 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
     // Iterate over our training and validation loop for X epochs.
     for epoch in 1..config.num_epochs + 1 {
         debug!("e: {epoch}; start");
-        if total_batch_iterations == 0 && !LOAD_FILE {
+        if total_batch_iterations == 0 && !load_file {
             info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
             model
                 .clone()
@@ -161,9 +169,8 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
 
         let max_shuper_chunks = level0_midi_lanes[0].len();
         let mut max_sub_chunk_index = 1;
-        // let fixed_max_i = 2; //
         for i in 0.. {
-            if i + 1 > max_sub_chunk_index || i > max_shuper_chunks || i > FIXED_MAX_I {
+            if i + 1 > max_sub_chunk_index || i > max_shuper_chunks || i >= config.max_mini_batch {
                 break;
             }
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; creating VRAM MIDI data");
@@ -201,7 +208,7 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
             );
             caches = caches_;
 
-            let loss: Tensor<AutoB, 1> = output.loss;
+            let loss: Tensor<AutoB, 1> = output.loss.loss;
             assert_eq!([1], loss.dims());
             let loss_val = loss.clone().into_scalar();
             if i == max_sub_chunk_index - 1 && loss_val.to_f32() < -20. {
@@ -212,17 +219,33 @@ pub fn train<AutoB: AutodiffBackend>(sub_dir: &str, config: TrainingConfig) -> a
             }
 
             info!(
-                "e: {epoch}; it {i}/{max_sub_chunk_index}; loss: {:.3}",
+                "e: {epoch}; it {i}/{max_sub_chunk_index}; loss: {:.3}; classes: {:.3}; channels: {:.3}; instrument_group: {:.3}; instrument_sub_index: {:.3}; channel_effects: {:.3}",
                 loss.clone().into_scalar(),
+                output.loss.classes,
+                output.loss.channels,
+                output.loss.instrument_group,
+                output.loss.instrument_sub_index,
+                output.loss.channel_effects,
             );
 
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
             let grads = loss.backward();
 
             // calculate and discard grads from the cache, preventing their AutoDiff graphs from building up
+
             for cache in caches.iter() {
                 let _grads_cache = (cache.conv.clone().sum() + cache.ssm.clone().sum()).backward();
             }
+
+            // let mut detached_cache = vec![];
+            // for cache in caches {
+            //         detached_cache.push(Mamba2BlockCache {
+            //             // 3.. 2.. 1.. detach
+            //             conv: cache.conv.detach(),
+            //             ssm: cache.ssm.detach(),
+            //         });
+            // }
+            // caches = detached_cache;
 
             // log::warn!(
             //     "e: {epoch}; it {i}/{max_sub_chunk_index}; grads len: {}",

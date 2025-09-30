@@ -1,5 +1,6 @@
 use crate::ticker_data::Bipolar;
 use crate::ticker_data::MidiTickerData;
+use crate::ticker_data::stats::StatsConfig;
 use midly::Smf;
 use midly::num::*;
 use soundfont::SoundFont2;
@@ -10,6 +11,7 @@ pub const DRUM_SETS: [usize; 8] = [0usize, 8, 16, 24, 25, 32, 40, 48];
 pub fn smf_to_ticker_data<'a>(
     _sf2: &SoundFont2,
     smf: &Smf<'a>,
+    stats: &StatsConfig,
 ) -> anyhow::Result<Vec<MidiTickerData>> {
     let drum_track = 9;
 
@@ -116,6 +118,11 @@ pub fn smf_to_ticker_data<'a>(
 
     // midi data and absolute tick
     let mut midi_data: Vec<(MidiTickerData, u28)> = vec![];
+    // always add an "empty" end of track at the start of each song
+    midi_data.push((
+        MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &stats),
+        u28::new(0),
+    ));
     let mut channel_instruments: Vec<Option<(usize, usize)>> = vec![None; 16];
     reset_current_tempo(&mut last_tempo_index, &mut current_tempo);
     let mut current_tick;
@@ -140,8 +147,10 @@ pub fn smf_to_ticker_data<'a>(
                         if let Some(note_event_index) = active_notes.get(&(channel, key)) {
                             let (note, note_tick) = midi_data.get_mut(*note_event_index).unwrap();
                             let note_duration = current_tick - *note_tick;
-                            note.duration = Bipolar::from_duration(note_duration);
-                            note.off_velocity = vel.into();
+                            note.duration =
+                                Bipolar::normalize(note_duration.as_int() as f32, &stats.duration);
+                            note.off_velocity =
+                                Bipolar::normalize(vel.as_int() as f32, &stats.off_velocity);
                         } else {
                             // ignore a note-off from a note that wasn't open
                         }
@@ -160,8 +169,12 @@ pub fn smf_to_ticker_data<'a>(
                                 let (note, note_tick) =
                                     midi_data.get_mut(*note_event_index).unwrap();
                                 let note_duration = current_tick - *note_tick;
-                                note.duration = Bipolar::from_duration(note_duration);
-                                note.off_velocity = vel.into();
+                                note.duration = Bipolar::normalize(
+                                    note_duration.as_int() as f32,
+                                    &stats.duration,
+                                );
+                                note.off_velocity =
+                                    Bipolar::normalize(vel.as_int() as f32, &stats.off_velocity);
                             } else {
                                 // ignore a note-off from a note that wasn't open
                             }
@@ -178,6 +191,7 @@ pub fn smf_to_ticker_data<'a>(
                                     instrument.1,
                                     key,
                                     vel,
+                                    &stats,
                                 ),
                                 current_tick,
                             ));
@@ -194,6 +208,7 @@ pub fn smf_to_ticker_data<'a>(
                                         actual_delta,
                                         channel,
                                         value,
+                                        &stats,
                                     ),
                                     current_tick,
                                 ));
@@ -207,6 +222,7 @@ pub fn smf_to_ticker_data<'a>(
                                         actual_delta,
                                         channel,
                                         value,
+                                        &stats,
                                     ),
                                     current_tick,
                                 ));
@@ -220,6 +236,7 @@ pub fn smf_to_ticker_data<'a>(
                                         actual_delta,
                                         channel,
                                         value,
+                                        &stats,
                                     ),
                                     current_tick,
                                 ));
@@ -233,6 +250,7 @@ pub fn smf_to_ticker_data<'a>(
                                         actual_delta,
                                         channel,
                                         value,
+                                        &stats,
                                     ),
                                     current_tick,
                                 ));
@@ -246,6 +264,7 @@ pub fn smf_to_ticker_data<'a>(
                                         actual_delta,
                                         channel,
                                         value,
+                                        &stats,
                                     ),
                                     current_tick,
                                 ));
@@ -288,6 +307,7 @@ pub fn smf_to_ticker_data<'a>(
                                 actual_delta,
                                 channel,
                                 vel,
+                                &stats,
                             ),
                             current_tick,
                         ));
@@ -300,6 +320,7 @@ pub fn smf_to_ticker_data<'a>(
                                 actual_delta,
                                 channel,
                                 bend.0,
+                                &stats,
                             ),
                             current_tick,
                         ));
@@ -321,6 +342,7 @@ pub fn smf_to_ticker_data<'a>(
                                 metrical_timing,
                                 current_tempo,
                                 actual_delta,
+                                &stats,
                             ),
                             current_tick,
                         ));

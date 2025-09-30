@@ -1,5 +1,5 @@
 use crate::model::data::MidiFileBatch;
-use crate::model::regression_output2::RegressionOutput2;
+use crate::model::regression_output2::{Loss, RegressionOutput2};
 use crate::ticker_data::INPUT_PROJECTION;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
@@ -285,9 +285,11 @@ pub fn categorical_nll_loss<B: Backend>(
     nll.sum() / (loss_mask.sum() + 1e-8)
 }
 
+/// Minimum standard deviation allowed.
+pub const MIN_STD: f32 = 0.001;
 /// Negative Log-Likelihood Loss for Gaussian Mixture.
 ///
-/// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
+/// The `logits` gets normalized by this function.
 ///
 /// # Shapes
 ///   - inputs[0 * gaussian..1 * gaussian] as pi_logits [batch_size, sequence, gaussian]
@@ -310,6 +312,12 @@ pub fn mdn_nll_loss<B: Backend>(
     let pi_logits: Tensor<B, 3> = inputs[0].clone();
     let mu: Tensor<B, 3> = inputs[1].clone();
     let logsigma: Tensor<B, 3> = inputs[2].clone();
+
+    // regularization
+    let logsigma = logsigma.clamp_min(MIN_STD.ln());
+
+    // TODO: may add a cost to low variances as well:
+    // logsigma.mean()
 
     // log probabilities for mixture weights (stable softmax in log space)
     let log_pi = burn::tensor::activation::log_softmax(pi_logits, 2);
@@ -470,7 +478,39 @@ impl<B: Backend> Model<B> {
         // TODO: manipulate the loss?
         // - bump l_classes loss for end of track events
         // - properly separate the losses for better logging
-        // - increase importance of some losses over others (eg. l_instrument_group first, then l_instrument_sub_index)
+
+        let lf32_classes = 0.;
+        let lf32_channels = 0.;
+        let lf32_instrument_group = 0.;
+        let lf32_instrument_sub_index = 0.;
+        let lf32_channel_effects = 0.;
+
+        // let lf32_classes = l_classes.clone().into_scalar().to_f32();
+        // let lf32_channels = l_channels.clone().into_scalar().to_f32();
+        // let lf32_instrument_group = l_instrument_group.clone().into_scalar().to_f32();
+        // let lf32_instrument_sub_index = l_instrument_sub_index.clone().into_scalar().to_f32();
+        // let lf32_channel_effects = l_channel_effects.clone().into_scalar().to_f32();
+
+        // // linking losses
+        // let l_classes = l_classes;
+        // let l_metrical_timing = l_metrical_timing / (l_classes.clone() + 1.);
+        // let l_tempo = l_tempo / (l_classes.clone() + 1.);
+        // let l_delta = l_delta / (l_classes.clone() + 1.);
+        // let l_channels = l_channels / (l_classes.clone() + 1.);
+        // let l_instrument_group = l_instrument_group / (l_channels.clone() + 1.);
+        // let l_instrument_sub_index = l_instrument_sub_index / (l_instrument_group.clone() + 1.);
+        // let l_note = l_note / (l_instrument_sub_index.clone() + 1.);
+        // let l_duration = l_duration / (l_note.clone() + 1.);
+        // let l_on_velocity = l_on_velocity / (l_note.clone() + 1.);
+        // let l_off_velocity = l_off_velocity / (l_note.clone() + 1.);
+        // let l_channel_effects = l_channel_effects / (l_classes.clone() + 1.);
+        // let l_channel_aftertouch = l_channel_aftertouch / (l_channel_effects.clone() + 1.);
+        // let l_pitch_bend = l_pitch_bend / (l_channel_effects.clone() + 1.);
+        // let l_cc1 = l_cc1 / (l_channel_effects.clone() + 1.);
+        // let l_cc7 = l_cc7 / (l_channel_effects.clone() + 1.);
+        // let l_cc10 = l_cc10 / (l_channel_effects.clone() + 1.);
+        // let l_cc91 = l_cc91 / (l_channel_effects.clone() + 1.);
+        // let l_cc93 = l_cc93 / (l_channel_effects.clone() + 1.);
 
         let loss: Tensor<B, 1> = l_classes
             + l_metrical_timing
@@ -493,50 +533,62 @@ impl<B: Backend> Model<B> {
             + l_cc93;
 
         (
-            RegressionOutput2::new(loss, pre_output, targets_narrow, loss_mask_narrow),
+            RegressionOutput2::new(
+                Loss {
+                    loss,
+                    classes: lf32_classes,
+                    channels: lf32_channels,
+                    instrument_group: lf32_instrument_group,
+                    instrument_sub_index: lf32_instrument_sub_index,
+                    channel_effects: lf32_channel_effects,
+                },
+                pre_output,
+                targets_narrow,
+                loss_mask_narrow,
+            ),
             caches,
         )
     }
 }
 
-impl<B: AutodiffBackend>
-    TrainStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> for Model<B>
-{
-    fn step(
-        &self,
-        midi_batch: MidiFileBatch<B>,
-    ) -> TrainOutput<(RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> {
-        let caches = midi_batch.caches.unwrap();
-        let (regression_output, caches) = self.forward_regression(
-            midi_batch.inputs,
-            caches,
-            midi_batch.pre_output_config,
-            midi_batch.loss_mask,
-            None,
-        );
-        TrainOutput::new(
-            self,
-            regression_output.loss.backward(),
-            (regression_output, caches),
-        )
-    }
-}
+// impl<B: AutodiffBackend>
+//     TrainStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> for Model<B>
+// {
+//     fn step(
+//         &self,
+//         midi_batch: MidiFileBatch<B>,
+//     ) -> TrainOutput<(RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> {
+//         let caches = midi_batch.caches.unwrap();
+//         let (regression_output, caches) = self.forward_regression(
+//             midi_batch.inputs,
+//             caches,
+//             midi_batch.pre_output_config,
+//             midi_batch.loss_mask,
+//             None,
+//         );
+//         TrainOutput::new(
+//             self,
+//             regression_output.loss.loss.backward(),
+//             (regression_output, caches),
+//         )
+//     }
+// }
 
-impl<B: Backend> ValidStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)>
-    for Model<B>
-{
-    fn step(
-        &self,
-        midi_batch: MidiFileBatch<B>,
-    ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
-        let caches = midi_batch.caches.unwrap();
-        let (regression_output, caches) = self.forward_regression(
-            midi_batch.inputs,
-            caches,
-            midi_batch.pre_output_config,
-            midi_batch.loss_mask,
-            None,
-        );
-        (regression_output, caches)
-    }
-}
+// impl<B: Backend> ValidStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)>
+//     for Model<B>
+// {
+//     fn step(
+//         &self,
+//         midi_batch: MidiFileBatch<B>,
+//     ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
+//         let caches = midi_batch.caches.unwrap();
+//         let (regression_output, caches) = self.forward_regression(
+//             midi_batch.inputs,
+//             caches,
+//             midi_batch.pre_output_config,
+//             midi_batch.loss_mask,
+//             None,
+//         );
+//         (regression_output, caches)
+//     }
+// }
