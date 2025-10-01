@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["wgpu"]
-ndarray = ["burn/ndarray", "burn/simd", "burn/default"]
-wgpu = ["burn/wgpu"]
-cuda = ["burn/cuda"]
+default = ["cuda"]
+ndarray = ["burn/ndarray"]
+wgpu = ["burn/wgpu", "dep:burn-wgpu"]
+cuda = ["burn/cuda", "dep:burn-cuda"]
 
 [dependencies]
 anyhow = "1.0.0"
@@ -22,7 +22,7 @@ derive-new = { version = "0.7.0", default-features = false }
 # conflicts
 unicode-width = "=0.2.0"
 serde_json = "=1.0.145"
-
+cudarc = {version = "0.17.3", features = ["cuda-12020"]}
 
 # MIDI format
 [dependencies.midly]
@@ -40,6 +40,24 @@ git = "https://github.com/tracel-ai/burn.git"
 rev = "8e0474c22887dc64d0bb3d1eda719062d1bfb956"
 default-features = false
 features = ["train", "metrics"]
+
+[dependencies.burn-cuda]
+# version = "0.19.0"
+git = "https://github.com/tracel-ai/burn.git"
+# 2025-09-23 main
+rev = "8e0474c22887dc64d0bb3d1eda719062d1bfb956"
+default-features = false
+features = ["std", "autotune"]
+optional = true
+
+[dependencies.burn-wgpu]
+# version = "0.19.0"
+git = "https://github.com/tracel-ai/burn.git"
+# 2025-09-23 main
+rev = "8e0474c22887dc64d0bb3d1eda719062d1bfb956"
+default-features = false
+features = ["std", "autotune"]
+optional = true
 
 # machine learning architecture
 [dependencies.burn-mamba]

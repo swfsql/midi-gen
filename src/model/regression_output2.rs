@@ -1,17 +1,18 @@
 use burn::prelude::*;
-use burn::{
-    tensor::Transaction,
-    train::metric::{Adaptor, ItemLazy, LossInput},
-};
 
 #[derive(Clone, Debug, derive_new::new)]
 pub struct Loss<B: Backend> {
     pub loss: Tensor<B, 1>,
-    pub classes: f32,
-    pub channels: f32,
-    pub instrument_group: f32,
-    pub instrument_sub_index: f32,
-    pub channel_effects: f32,
+    pub classes_loss: f32,
+    pub classes_acc: f32,
+    pub channels_loss: f32,
+    pub channels_acc: f32,
+    pub instrument_group_loss: f32,
+    pub instrument_group_acc: f32,
+    pub instrument_sub_index_loss: f32,
+    pub instrument_sub_index_acc: f32,
+    pub channel_effects_loss: f32,
+    pub channel_effects_acc: f32,
 }
 
 /// Simple regression output adapted for multiple metrics.

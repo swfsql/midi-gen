@@ -92,8 +92,8 @@ pub fn generate<B: Backend>(
             960
         }); // max = 960
         let mut last_tempo = u24::new(rng.random_range(333333..882353)); // max ~ 1_200_000
-        let mut current_tempo = last_tempo;
-        let mut delta = u28::new(0); // max ~ 84_480
+        let mut current_tempo;
+        let mut delta;
         let mut input =
             MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &stats);
         // let mut input = MidiTickerData::from_note_on(

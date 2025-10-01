@@ -1,11 +1,8 @@
-use crate::model::data::MidiFileBatch;
 use crate::model::regression_output2::{Loss, RegressionOutput2};
 use crate::ticker_data::INPUT_PROJECTION;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::backend::AutodiffBackend;
-use burn::train::{TrainOutput, TrainStep, ValidStep};
 use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
 use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 
@@ -296,7 +293,7 @@ pub const MIN_STD: f32 = 0.001;
 ///   - inputs[1 * gaussian..2 * gaussian] as mu [batch_size, sequence, gaussian]
 ///   - inputs[2 * gaussian..3 * gaussian] as logsigma [batch_size, sequence, gaussian]
 ///   - targets [batch_size, sequence, gaussian]
-///   - loss_mask [batch_size, sequence, gaussian]
+///   - loss_mask [batch_size, sequence, 1]
 ///   - output [1]
 pub fn mdn_nll_loss<B: Backend>(
     inputs: Tensor<B, 3>,
@@ -479,38 +476,20 @@ impl<B: Backend> Model<B> {
         // - bump l_classes loss for end of track events
         // - properly separate the losses for better logging
 
-        let lf32_classes = 0.;
-        let lf32_channels = 0.;
-        let lf32_instrument_group = 0.;
-        let lf32_instrument_sub_index = 0.;
-        let lf32_channel_effects = 0.;
+        // pseudo-accuracy for classification
+        let acc_classes = (f32::ln(3.) - l_classes.clone().detach()) / f32::ln(3.);
+        let acc_channels = (f32::ln(16.) - l_channels.clone().detach()) / f32::ln(16.);
+        let acc_instrument_group =
+            (f32::ln(17.) - l_instrument_group.clone().detach()) / f32::ln(17.);
+        let acc_instrument_sub_index =
+            (f32::ln(8.) - l_instrument_sub_index.clone().detach()) / f32::ln(8.);
+        let acc_channel_effects = (f32::ln(7.) - l_channel_effects.clone().detach()) / f32::ln(7.);
 
-        // let lf32_classes = l_classes.clone().into_scalar().to_f32();
-        // let lf32_channels = l_channels.clone().into_scalar().to_f32();
-        // let lf32_instrument_group = l_instrument_group.clone().into_scalar().to_f32();
-        // let lf32_instrument_sub_index = l_instrument_sub_index.clone().into_scalar().to_f32();
-        // let lf32_channel_effects = l_channel_effects.clone().into_scalar().to_f32();
-
-        // // linking losses
-        // let l_classes = l_classes;
-        // let l_metrical_timing = l_metrical_timing / (l_classes.clone() + 1.);
-        // let l_tempo = l_tempo / (l_classes.clone() + 1.);
-        // let l_delta = l_delta / (l_classes.clone() + 1.);
-        // let l_channels = l_channels / (l_classes.clone() + 1.);
-        // let l_instrument_group = l_instrument_group / (l_channels.clone() + 1.);
-        // let l_instrument_sub_index = l_instrument_sub_index / (l_instrument_group.clone() + 1.);
-        // let l_note = l_note / (l_instrument_sub_index.clone() + 1.);
-        // let l_duration = l_duration / (l_note.clone() + 1.);
-        // let l_on_velocity = l_on_velocity / (l_note.clone() + 1.);
-        // let l_off_velocity = l_off_velocity / (l_note.clone() + 1.);
-        // let l_channel_effects = l_channel_effects / (l_classes.clone() + 1.);
-        // let l_channel_aftertouch = l_channel_aftertouch / (l_channel_effects.clone() + 1.);
-        // let l_pitch_bend = l_pitch_bend / (l_channel_effects.clone() + 1.);
-        // let l_cc1 = l_cc1 / (l_channel_effects.clone() + 1.);
-        // let l_cc7 = l_cc7 / (l_channel_effects.clone() + 1.);
-        // let l_cc10 = l_cc10 / (l_channel_effects.clone() + 1.);
-        // let l_cc91 = l_cc91 / (l_channel_effects.clone() + 1.);
-        // let l_cc93 = l_cc93 / (l_channel_effects.clone() + 1.);
+        let lf32_classes = l_classes.clone().into_scalar().to_f32();
+        let lf32_channels = l_channels.clone().into_scalar().to_f32();
+        let lf32_instrument_group = l_instrument_group.clone().into_scalar().to_f32();
+        let lf32_instrument_sub_index = l_instrument_sub_index.clone().into_scalar().to_f32();
+        let lf32_channel_effects = l_channel_effects.clone().into_scalar().to_f32();
 
         let loss: Tensor<B, 1> = l_classes
             + l_metrical_timing
@@ -536,11 +515,17 @@ impl<B: Backend> Model<B> {
             RegressionOutput2::new(
                 Loss {
                     loss,
-                    classes: lf32_classes,
-                    channels: lf32_channels,
-                    instrument_group: lf32_instrument_group,
-                    instrument_sub_index: lf32_instrument_sub_index,
-                    channel_effects: lf32_channel_effects,
+                    classes_loss: lf32_classes,
+                    classes_acc: acc_classes.into_scalar().to_f32() * 100.,
+                    channels_loss: lf32_channels,
+                    channels_acc: acc_channels.into_scalar().to_f32() * 100.,
+                    instrument_group_loss: lf32_instrument_group,
+                    instrument_group_acc: acc_instrument_group.into_scalar().to_f32() * 100.,
+                    instrument_sub_index_loss: lf32_instrument_sub_index,
+                    instrument_sub_index_acc: acc_instrument_sub_index.into_scalar().to_f32()
+                        * 100.,
+                    channel_effects_loss: lf32_channel_effects,
+                    channel_effects_acc: acc_channel_effects.into_scalar().to_f32() * 100.,
                 },
                 pre_output,
                 targets_narrow,
