@@ -32,11 +32,11 @@ fn main() -> anyhow::Result<()> {
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
     let stats = mambascape::ticker_data::stats::gen_normalized_smf_stats()?;
-    info!("{stats:?}");
+    info!("{stats:#?}");
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
     // run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
-    run_generation::<MyBackend>(&sf2, &stats)?;
+    // run_generation::<MyBackend>(&sf2, &stats)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");

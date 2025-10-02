@@ -203,6 +203,7 @@ pub fn train<AutoB: AutodiffBackend>(
                 caches,
                 global_pre_output_config.clone(),
                 batch_loss_mask,
+                stats,
                 Some(config.chunk_size),
             );
             caches = caches_;
