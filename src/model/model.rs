@@ -256,14 +256,6 @@ impl<B: Backend> Model<B> {
     }
 }
 
-/// Computes log_probs.exp().sum().log() along the specified dimension.
-/// Avoids overflow/underflow by subtracting max before exp and summing.
-pub fn logsumexp_manual<B: Backend>(log_probs: Tensor<B, 3>, dim: usize) -> Tensor<B, 3> {
-    let max_log_probs: Tensor<B, 3> = log_probs.clone().max_dim(dim);
-    let stable_log_probs: Tensor<B, 3> = log_probs - max_log_probs.clone();
-    stable_log_probs.exp().sum_dim(2) + max_log_probs
-}
-
 pub mod categorical {
     use super::*;
 
@@ -325,6 +317,15 @@ pub const MIN_STDDEV: f32 = 0.001;
 pub mod mdn {
     use super::*;
 
+    /// Computes log_probs.exp().sum().log() along the specified dimension.
+    /// Avoids overflow/underflow by subtracting max before exp and summing.
+    pub fn logsumexp_manual<B: Backend>(log_probs: Tensor<B, 3>, dim: usize) -> Tensor<B, 3> {
+        // note: max_dim finds the maximum value along the given dimension.
+        let max_log_probs: Tensor<B, 3> = log_probs.clone().max_dim(dim);
+        let stable_log_probs: Tensor<B, 3> = log_probs - max_log_probs.clone();
+        stable_log_probs.exp().sum_dim(dim).log() + max_log_probs
+    }
+
     /// Minimum standard deviation allowed.
 
     /// Negative Log-Likelihood Loss for Gaussian Mixture.
@@ -351,25 +352,26 @@ pub mod mdn {
         let pi_logits: Tensor<B, 3> = inputs[0].clone();
         let mu: Tensor<B, 3> = inputs[1].clone();
         let logsigma: Tensor<B, 3> = inputs[2].clone();
+        assert_eq!([batch_size, sequence, gaussian_1], pi_logits.dims());
+        assert_eq!([batch_size, sequence, gaussian_1], mu.dims());
+        assert_eq!([batch_size, sequence, gaussian_1], logsigma.dims());
         assert_eq!([batch_size, sequence, 1], targets.dims());
+        assert_eq!([batch_size, sequence, 1], loss_mask.dims());
 
         // regularization
         let logsigma = logsigma.clamp_min(MIN_STDDEV.ln());
 
-        // TODO: may add a cost to low variances as well:
-        // logsigma.mean()
-        // TODO: add cost to avoid mode collapse
-
         // log probabilities for mixture weights (stable softmax in log space)
         let log_pi = burn::tensor::activation::log_softmax(pi_logits, 2);
+        assert_eq!([batch_size, sequence, gaussian_1], log_pi.dims());
 
         // log Gaussian probabilities for each component
         let log_2pi: Tensor<B, 1> =
             Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<B, 3> = 2. * logsigma;
-        let log_gauss = -0.5
-            * (log_2pi + _2logsigma.clone() + ((targets - mu).powi_scalar(2) / _2logsigma.exp()));
+        let sq_term = (targets - mu).powi_scalar(2) / _2logsigma.clone().exp();
+        let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
         let log_prob: Tensor<B, 3> = logsumexp_manual(log_pi + log_gauss, 2);

@@ -55,16 +55,21 @@ pub fn train<AutoB: AutodiffBackend>(
     let log_topdir = "/shared/logs";
     let mut log_subdir;
 
-    // always tries to create a new empty directory
-    loop {
+    if load_file {
         artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
         log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
-        if std::fs::exists(&artifact_sub_dir)? || std::fs::exists(&log_subdir)? {
-            dir_increment += 1;
-            subdir_ext = format!("--{dir_increment}");
-            continue;
+    } else {
+        // always tries to create a new empty directory
+        loop {
+            artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
+            log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
+            if std::fs::exists(&artifact_sub_dir)? || std::fs::exists(&log_subdir)? {
+                dir_increment += 1;
+                subdir_ext = format!("--{dir_increment}");
+                continue;
+            }
+            break;
         }
-        break;
     }
 
     #[allow(unused_variables)]
