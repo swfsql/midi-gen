@@ -1,8 +1,6 @@
-use crate::ticker_data::Bipolar;
 use crate::ticker_data::MidiTickerData;
 use midly::Smf;
 use midly::num::*;
-use soundfont::SoundFont2;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
@@ -249,7 +247,6 @@ pub fn gen_normalized_smf_stats() -> anyhow::Result<StatsConfig> {
 }
 
 pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
-    let drum_track = 9;
     let mut stats = RawStats::default();
 
     match smf.header.format {

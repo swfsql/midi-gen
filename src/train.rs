@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use crate::MidiTickerData;
 use crate::model::data::SingleMidiFile;
 use crate::model::data_vec::MidiFiles;
@@ -12,6 +15,7 @@ use burn_mamba::mamba2_block::Mamba2BlockCache;
 use log::{debug, info};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use tensorboard_rs::summary_writer::SummaryWriter;
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -46,8 +50,12 @@ pub fn train<AutoB: AutodiffBackend>(
 ) -> anyhow::Result<()> {
     // tries to check the base artifact dir is correct
     let artifact_sub_dir = crate::utils::get_sub_dir(sub_dir);
+    let log_topdir = "/shared/logs";
+    let log_subdir = PathBuf::from(log_topdir).join(sub_dir);
     #[allow(unused_variables)]
     let sub_dir = ();
+
+    let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
     if !load_file {
         let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
@@ -239,29 +247,88 @@ pub fn train<AutoB: AutodiffBackend>(
             let grads = burn::optim::GradientsParams::from_grads(grads, &model);
             let grads_len = grads.len();
 
+            // tensorboard logging
+            {
+                let mut log_write: HashMap<String, f32> = HashMap::new();
+                log_write.insert("classes_loss".into(), output.loss.classes_loss);
+                log_write.insert("classes_acc".into(), output.loss.classes_acc);
+                log_write.insert(
+                    "metrical_timing_loss".into(),
+                    output.loss.metrical_timing_loss,
+                );
+                log_write.insert(
+                    "metrical_timing_acc".into(),
+                    output.loss.metrical_timing_acc,
+                );
+                log_write.insert("tempo_loss".into(), output.loss.tempo_loss);
+                log_write.insert("tempo_acc".into(), output.loss.tempo_acc);
+                log_write.insert("delta_loss".into(), output.loss.delta_loss);
+                log_write.insert("delta_acc".into(), output.loss.delta_acc);
+                log_write.insert("channels_loss".into(), output.loss.channels_loss);
+                log_write.insert("channels_acc".into(), output.loss.channels_acc);
+                log_write.insert(
+                    "instrument_group_loss".into(),
+                    output.loss.instrument_group_loss,
+                );
+                log_write.insert(
+                    "instrument_group_acc".into(),
+                    output.loss.instrument_group_acc,
+                );
+                log_write.insert(
+                    "instrument_sub_index_loss".into(),
+                    output.loss.instrument_sub_index_loss,
+                );
+                log_write.insert(
+                    "instrument_sub_index_acc".into(),
+                    output.loss.instrument_sub_index_acc,
+                );
+                log_write.insert("note_loss".into(), output.loss.note_loss);
+                log_write.insert("note_acc".into(), output.loss.note_acc);
+                log_write.insert("duration_loss".into(), output.loss.duration_loss);
+                log_write.insert("duration_acc".into(), output.loss.duration_acc);
+                log_write.insert("on_velocity_loss".into(), output.loss.on_velocity_loss);
+                log_write.insert("on_velocity_acc".into(), output.loss.on_velocity_acc);
+                log_write.insert("off_velocity_loss".into(), output.loss.off_velocity_loss);
+                log_write.insert("off_velocity_acc".into(), output.loss.off_velocity_acc);
+                log_write.insert(
+                    "channel_effects_loss".into(),
+                    output.loss.channel_effects_loss,
+                );
+                log_write.insert(
+                    "channel_effects_acc".into(),
+                    output.loss.channel_effects_acc,
+                );
+                log_write.insert(
+                    "channel_aftertouch_loss".into(),
+                    output.loss.channel_aftertouch_loss,
+                );
+                log_write.insert(
+                    "channel_aftertouch_acc".into(),
+                    output.loss.channel_aftertouch_acc,
+                );
+                log_write.insert("pitch_bend_loss".into(), output.loss.pitch_bend_loss);
+                log_write.insert("pitch_bend_acc".into(), output.loss.pitch_bend_acc);
+                log_write.insert("cc1_loss".into(), output.loss.cc1_loss);
+                log_write.insert("cc1_acc".into(), output.loss.cc1_acc);
+                log_write.insert("cc7_loss".into(), output.loss.cc7_loss);
+                log_write.insert("cc7_acc".into(), output.loss.cc7_acc);
+                log_write.insert("cc10_loss".into(), output.loss.cc10_loss);
+                log_write.insert("cc10_acc".into(), output.loss.cc10_acc);
+                log_write.insert("cc91_loss".into(), output.loss.cc91_loss);
+                log_write.insert("cc91_acc".into(), output.loss.cc91_acc);
+                log_write.insert("cc93_loss".into(), output.loss.cc93_loss);
+                log_write.insert("cc93_acc".into(), output.loss.cc93_acc);
+                log_writer.add_scalars(&log_subdir.to_string_lossy().to_string(), &log_write, total_batch_iterations);
+                log_writer.flush();
+            }
+
             info!(
-                "e: {epoch}; it {i}/{max_sub_chunk_index}; loss: {:.3}; grads_len: {grads_len}; cls: {:.3}; chs: {:.3}; intrsgrp: {:.3}; instr: {:.3}; fx: {:.3}",
+                "e: {epoch}; it {i}/{max_sub_chunk_index}; loss: {:.3}; grads_len: {grads_len}; cls: {:.2}/{:.1}%",
                 loss.clone().into_scalar(),
                 output.loss.classes_loss,
-                output.loss.channels_loss,
-                output.loss.instrument_group_loss,
-                output.loss.instrument_sub_index_loss,
-                output.loss.channel_effects_loss,
-            );
-            info!(
-                "e: {epoch}; it {i}/{max_sub_chunk_index}; cls: {:.3}% chs: {:.3}% intrsgrp: {:.3}% instr: {:.3}% fx: {:.3}%",
-                output.loss.classes_acc,
-                output.loss.channels_acc,
-                output.loss.instrument_group_acc,
-                output.loss.instrument_sub_index_acc,
-                output.loss.channel_effects_acc,
+                output.loss.classes_acc * 100.,
             );
 
-            // log::warn!(
-            //     "e: {epoch}; it {i}/{max_sub_chunk_index}; grads len: {}",
-            //     grads.len()
-            // );
-            // assert!(grads.is_empty());
             // Update the model using the optimizer.
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
             model = optim.step(config.learning_rate, model, grads);

@@ -19,9 +19,12 @@ rand_chacha = "0.9.0"
 half = "2.6.0"
 glob = "0.3.2"
 derive-new = { version = "0.7.0", default-features = false }
+# caution
+tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 # conflicts
 unicode-width = "=0.2.0"
 serde_json = "=1.0.145"
+# hardware-specific
 cudarc = {version = "0.17.3", features = ["cuda-12020"]}
 
 # MIDI format

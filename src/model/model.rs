@@ -6,7 +6,6 @@ use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
 use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
-use serde_json::error::Category;
 
 pub const N_LAYER: usize = 12;
 pub const D_MODEL: usize = 4;

@@ -19,15 +19,19 @@ fn main() -> anyhow::Result<()> {
 
     let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
     let mut cursor = std::io::Cursor::new(sf);
+    #[allow(unused_variables)]
     let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
     // mambascape::statistics::gen_sf2_statistics(&sf2)?;
     // mambascape::statistics::gen_midi_statistics()?;
 
+    #[allow(dead_code)]
     #[cfg(feature = "ndarray")]
     type MyBackend = burn::backend::NdArray<Precision, i32>;
+    #[allow(dead_code)]
     #[cfg(feature = "wgpu")]
     type MyBackend = burn::backend::Wgpu<Precision, i32>;
+    #[allow(dead_code)]
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
@@ -35,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     info!("{stats:#?}");
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    // run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
+    run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
     // run_generation::<MyBackend>(&sf2, &stats)?;
 
     // gen_data("TODO")?;
