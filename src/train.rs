@@ -49,9 +49,24 @@ pub fn train<AutoB: AutodiffBackend>(
     load_file: bool,
 ) -> anyhow::Result<()> {
     // tries to check the base artifact dir is correct
-    let artifact_sub_dir = crate::utils::get_sub_dir(sub_dir);
+    let mut subdir_ext = String::new();
+    let mut dir_increment = 0;
+    let mut artifact_sub_dir;
     let log_topdir = "/shared/logs";
-    let log_subdir = PathBuf::from(log_topdir).join(sub_dir);
+    let mut log_subdir;
+
+    // always tries to create a new empty directory
+    loop {
+        artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
+        log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
+        if std::fs::exists(&artifact_sub_dir)? || std::fs::exists(&log_subdir)? {
+            dir_increment += 1;
+            subdir_ext = format!("--{dir_increment}");
+            continue;
+        }
+        break;
+    }
+
     #[allow(unused_variables)]
     let sub_dir = ();
 
@@ -318,7 +333,11 @@ pub fn train<AutoB: AutodiffBackend>(
                 log_write.insert("cc91_acc".into(), output.loss.cc91_acc);
                 log_write.insert("cc93_loss".into(), output.loss.cc93_loss);
                 log_write.insert("cc93_acc".into(), output.loss.cc93_acc);
-                log_writer.add_scalars(&log_subdir.to_string_lossy().to_string(), &log_write, total_batch_iterations);
+                log_writer.add_scalars(
+                    &log_subdir.to_string_lossy().to_string(),
+                    &log_write,
+                    total_batch_iterations,
+                );
                 log_writer.flush();
             }
 

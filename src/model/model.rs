@@ -288,7 +288,7 @@ pub mod categorical {
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities * loss_mask.clone()).sum_dim(2);
         assert_eq!([batch_size, sequence, 1], nll.dims());
-        let nll = nll.sum() / (loss_mask.sum() + 1e-8);
+        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + 1e-8);
         assert_eq!([1], nll.dims());
 
         nll
@@ -551,10 +551,6 @@ impl<B: Backend> Model<B> {
         let l_cc91 = mdn::nll_loss(cc91, t_cc91, lm_cc91);
         let l_cc93 = mdn::nll_loss(cc93, t_cc93, lm_cc93);
 
-        // TODO: manipulate the loss?
-        // - bump l_classes loss for end of track events
-        // - properly separate the losses for better logging
-
         // pseudo-accuracy for classification
         let lf32_classes = l_classes.clone().detach().into_scalar().to_f32();
         let lf32_metrical_timing = l_metrical_timing.clone().detach().into_scalar().to_f32();
@@ -650,6 +646,8 @@ impl<B: Backend> Model<B> {
                     on_velocity_acc: acc_on_velocity,
                     off_velocity_loss: lf32_off_velocity,
                     off_velocity_acc: acc_off_velocity,
+                    channel_effects_loss: lf32_channel_effects,
+                    channel_effects_acc: acc_channel_effects,
                     channel_aftertouch_loss: lf32_channel_aftertouch,
                     channel_aftertouch_acc: acc_channel_aftertouch,
                     pitch_bend_loss: lf32_pitch_bend,
@@ -664,8 +662,6 @@ impl<B: Backend> Model<B> {
                     cc91_acc: acc_cc91,
                     cc93_loss: lf32_cc93,
                     cc93_acc: acc_cc93,
-                    channel_effects_loss: lf32_channel_effects,
-                    channel_effects_acc: acc_channel_effects,
                 },
                 pre_output,
                 targets_narrow,
@@ -675,45 +671,3 @@ impl<B: Backend> Model<B> {
         )
     }
 }
-
-// impl<B: AutodiffBackend>
-//     TrainStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> for Model<B>
-// {
-//     fn step(
-//         &self,
-//         midi_batch: MidiFileBatch<B>,
-//     ) -> TrainOutput<(RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)> {
-//         let caches = midi_batch.caches.unwrap();
-//         let (regression_output, caches) = self.forward_regression(
-//             midi_batch.inputs,
-//             caches,
-//             midi_batch.pre_output_config,
-//             midi_batch.loss_mask,
-//             None,
-//         );
-//         TrainOutput::new(
-//             self,
-//             regression_output.loss.loss.backward(),
-//             (regression_output, caches),
-//         )
-//     }
-// }
-
-// impl<B: Backend> ValidStep<MidiFileBatch<B>, (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>)>
-//     for Model<B>
-// {
-//     fn step(
-//         &self,
-//         midi_batch: MidiFileBatch<B>,
-//     ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
-//         let caches = midi_batch.caches.unwrap();
-//         let (regression_output, caches) = self.forward_regression(
-//             midi_batch.inputs,
-//             caches,
-//             midi_batch.pre_output_config,
-//             midi_batch.loss_mask,
-//             None,
-//         );
-//         (regression_output, caches)
-//     }
-// }

@@ -58,6 +58,20 @@ fn block_config() -> Mamba2BlockConfig {
         .with_has_proj_bias(true)
 }
 
+/// For testing.
+#[allow(dead_code)]
+fn train_config_00() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
+    (
+        "mambascape-00".into(),
+        9, // num_epochs
+        1, // layers
+        1, // batch_size
+        9, // seq_len
+        1, // chunk_size
+        block_config(),
+    )
+}
+
 /// Config focusing on batch-size.
 ///
 /// This is likely appropriate for pre-training, focusing on the start of each song.
@@ -158,6 +172,8 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     stats: &StatsConfig,
 ) -> anyhow::Result<()> {
     log::info!("started run_training()");
+
+    // let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_00();
 
     let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_01();
 

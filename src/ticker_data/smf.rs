@@ -102,7 +102,7 @@ pub fn smf_to_ticker_data<'a>(
     merged_events.sort_by(|a, b| a.delta.cmp(&b.delta));
 
     // drums are guaranteed to be kept at 9 (10th).
-    let channel_shuffle = {
+    let channel_shuffled = {
         use rand::seq::SliceRandom;
         let mut numbers: Vec<u4> = (0..16).into_iter().map(|n| u4::new(n)).collect();
         numbers.shuffle(&mut rand::rng());
@@ -119,8 +119,14 @@ pub fn smf_to_ticker_data<'a>(
     // midi data and absolute tick
     let mut midi_data: Vec<(MidiTickerData, u28)> = vec![];
     // always add an "empty" end of track at the start of each song
+    // we use the average values (aka zscore raw value of 0)
     midi_data.push((
-        MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &stats),
+        MidiTickerData::from_end_of_track(
+            u15::new(stats.metrical_timing.mean as u16),
+            u24::new(stats.tempo.mean as u32),
+            u28::new(stats.delta.mean as u32),
+            &stats,
+        ),
         u28::new(0),
     ));
     let mut channel_instruments: Vec<Option<(usize, usize)>> = vec![None; 16];
@@ -140,7 +146,7 @@ pub fn smf_to_ticker_data<'a>(
         match event.kind {
             midly::TrackEventKind::Midi { channel, message } => {
                 // use shuffled channel
-                let channel = channel_shuffle[channel.as_int() as usize];
+                let channel = channel_shuffled[channel.as_int() as usize];
 
                 match message {
                     midly::MidiMessage::NoteOff { key, vel } => {

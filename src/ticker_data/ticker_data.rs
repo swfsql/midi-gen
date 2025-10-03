@@ -65,6 +65,13 @@ pub struct MidiTickerData {
     /// Onehot 0~16 (16_i0 one is for the channel 9_i0 drums).
     ///
     /// Bank 0 Program (instrument index) / 8.
+    ///
+    /// 17 instrument group bins:
+    /// | Piano | Chromatic Percussion | Organ | Guitar
+    /// | Bass | Strings | Ensemble | Brass
+    /// | Reed | Pipe | Synth Lead | Synth Pad
+    /// | Synth Effects | Ethnic | Percursive | Sound Effects
+    /// | Drum Kits
     pub instrument_group: usize,
     /// Onehot 0~7. The index within the group.
     ///
@@ -141,6 +148,14 @@ impl Bipolar {
     }
 }
 
+/// - 3 classes: [`MidiTickerData::is_end_of_track`] | [`MidiTickerData::is_note`] | [`MidiTickerData::is_control_change`]
+/// - 3 timing values: [`MidiTickerData::metrical_timing`] | [`MidiTickerData::tempo`] | [`MidiTickerData::delta`]
+/// - 16 channels: [`MidiTickerData::channel`]
+/// - 17 instrument groups: [`MidiTickerData::instrument_group`]
+/// - 8 instrument sub index: [`MidiTickerData::instrument_sub_index`]
+/// - 4 note values: [`MidiTickerData::note`] | [`MidiTickerData::duration`] | [`MidiTickerData::on_velocity`] | [`MidiTickerData::off_velocity`]
+/// - 7 effects choice: [`MidiTickerData::has_channel_aftertouch`] | [`MidiTickerData::has_pitch_bend`] | [`MidiTickerData::has_cc1_vibrato`] | [`MidiTickerData::has_cc7_channel_volume`] | [`MidiTickerData::has_cc10_pan`] | [`MidiTickerData::has_cc91_reverb`] | [`MidiTickerData::has_cc93_chorus`]
+/// - 7 effects values (same order as above)
 pub const INPUT_PROJECTION: usize = 3 + 3 + 16 + 17 + 8 + 4 + 7 + 7;
 impl MidiTickerData {
     pub fn from_end_of_track(
@@ -361,33 +376,6 @@ impl MidiTickerData {
     ) -> (Tensor<B, 1>, Tensor<B, 1>) {
         assert_eq!(INPUT_PROJECTION, 65);
 
-        // TODO: the following comment is outdated
-        //
-        // output projection: 4+6+6+36+16+17+8+48+9+7+9*7 values = 220 values
-        //
-        // 4 overall class bins: is_end_of_track | is_note_off | is_note_on | is_control_change
-        // 6 metrical timing (2 Gaussian Mixture)
-        // 6 tempo (2 Gaussian Mixture)
-        // 36 delta (12 Gaussian Mixture)
-        // 16 channel bins: 0~8 & drums & 10~15
-        // 17 instrument group bins:
-        //   | Piano | Chromatic Percussion | Organ | Guitar
-        //   | Bass | Strings | Ensemble | Brass
-        //   | Reed | Pipe | Synth Lead | Synth Pad
-        //   | Synth Effects | Ethnic | Percursive | Sound Effects
-        //   | Drum Kits
-        // 8 instrument sub index bins: 0~7
-        // 48 note key (16 Gaussian Mixture)
-        // 9 note velocity (3 Gaussian Mixture)
-        // 7 channel effects bins: channel_aftertouch | pitch_bend | cc1 | cc7 | cc10 | cc91 | cc93
-        // 9 channel effect channel_aftertouch (3 Gaussian Mixture)
-        // 9 channel effect pitch_bend (3 Gaussian Mixture)
-        // 9 channel effect cc1 (3 Gaussian Mixture)
-        // 9 channel effect cc7 (3 Gaussian Mixture)
-        // 9 channel effect cc10 (3 Gaussian Mixture)
-        // 9 channel effect cc91 (3 Gaussian Mixture)
-        // 9 channel effect cc93 (3 Gaussian Mixture)
-
         let sum_to_one = |v: &[f32]| -> bool { v.iter().sum::<f32>() == 1. };
         let sum_to_zero_or_one =
             |v: &[f32]| -> bool { v.iter().sum::<f32>() == 0. || v.iter().sum::<f32>() == 1. };
@@ -475,7 +463,7 @@ impl MidiTickerData {
         if self.is_note {
             loss_mask[22..22 + 17].fill(1.); // instrument_group
             loss_mask[39..39 + 8].fill(1.); // instrument_sub_index
-            loss_mask[47..47 + 4].fill(1.); // key
+            loss_mask[47..47 + 4].fill(1.); // note, duration, on_vel, off_vel
         }
         if self.is_control_change {
             loss_mask[51..51 + 7].fill(1.); // effect_bins
