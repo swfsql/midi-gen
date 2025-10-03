@@ -583,17 +583,14 @@ impl<B: Backend> Model<B> {
         let acc_tempo = mdn::acc(lf32_tempo);
         let acc_delta = mdn::acc(lf32_delta);
         let acc_channels = categorical::acc(lf32_channels, stats.channels);
-        let acc_instrument_group = categorical::acc(
-            l_instrument_group.clone().detach().into_scalar().to_f32(),
-            stats.instrument_group,
-        );
+        let acc_instrument_group = categorical::acc(lf32_instrument_group, stats.instrument_group);
         let acc_instrument_sub_index =
-            categorical::acc(lf32_instrument_group, stats.instrument_sub_index);
+            categorical::acc(lf32_instrument_sub_index, stats.instrument_sub_index);
         let acc_note = mdn::acc(lf32_note);
         let acc_duration = mdn::acc(lf32_duration);
         let acc_on_velocity = mdn::acc(lf32_on_velocity);
         let acc_off_velocity = mdn::acc(lf32_off_velocity);
-        let acc_channel_effects = mdn::acc(lf32_instrument_sub_index);
+        let acc_channel_effects = mdn::acc(lf32_channel_effects);
         let acc_channel_aftertouch = mdn::acc(lf32_channel_aftertouch);
         let acc_pitch_bend = mdn::acc(lf32_pitch_bend);
         let acc_cc1 = mdn::acc(lf32_cc1);
