@@ -1,13 +1,13 @@
 use burn::prelude::*;
-use burn_mamba::mamba2_block::Mamba2BlockConfig;
 use log::info;
 use mambascape::ModelConfig;
 use mambascape::Precision;
 use mambascape::generation::GenerationConfig;
-use mambascape::model::PreOutputConfig;
 use mambascape::ticker_data::stats::StatsConfig;
 use mambascape::train::TrainingConfig;
 use soundfont::SoundFont2;
+
+pub mod config;
 
 fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
@@ -39,135 +39,15 @@ fn main() -> anyhow::Result<()> {
     info!("{stats:#?}");
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
-    // run_generation::<MyBackend>(&sf2, &stats)?;
+    // run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
+    run_generation::<MyBackend>(&sf2, &stats)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
     Ok(())
 }
 
-/// With 16 layers, this results in a 7.7 MB model.
-fn block_config() -> Mamba2BlockConfig {
-    Mamba2BlockConfig::new(192) // d_model
-        .with_d_state(32)
-        .with_d_conv(4)
-        .with_expand(2)
-        .with_headdim(8)
-        .with_ngroups(1)
-        .with_has_proj_bias(true)
-}
-
-/// For testing.
-#[allow(dead_code)]
-fn train_config_00() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-00".into(),
-        9, // num_epochs
-        1, // layers
-        1, // batch_size
-        9, // seq_len
-        1, // chunk_size
-        block_config(),
-    )
-}
-
-/// Config focusing on batch-size.
-///
-/// This is likely appropriate for pre-training, focusing on the start of each song.
-/// Iteration: 3-6s.
-///
-/// Model 7.7 MB | ~5.3 GB VRAM.
-#[allow(dead_code)]
-fn train_config_01() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-01".into(),
-        20000, // num_epochs
-        16,    // layers
-        64,    // batch_size
-        32,    // seq_len
-        16,    // chunk_size
-        block_config(),
-    )
-}
-
-/// Config focusing on batch-size.
-///
-/// This is likely appropriate for pre-training, focusing on the start of each song.
-/// Iteration: 3-6s.
-///
-/// Model 7.7 MB | ~5.1 GB VRAM.
-#[allow(dead_code)]
-fn train_config_02() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-02".into(),
-        20000, // num_epochs
-        16,    // layers
-        36,    // batch_size
-        64,    // seq_len
-        16,    // chunk_size
-        block_config(),
-    )
-}
-
-/// Config focusing on both batch-size and sequence length.
-///
-/// This is likely appropriate for pre-training, focusing on the start of each song.
-/// Iteration: 3-6s.
-///
-/// Model 7.7 MB | ~5.0 GB VRAM.
-#[allow(dead_code)]
-fn train_config_03() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-03".into(),
-        20000, // num_epochs
-        16,    // layers
-        16,    // batch_size
-        128,   // seq_len
-        32,    // chunk_size
-        block_config(),
-    )
-}
-
-/// Config focusing on both batch-size and sequence length.
-///
-/// This is likely appropriate for pre-training, focusing on the start of each song.
-/// Iteration: 3-6s.
-///
-/// Model 7.7 MB | ~4.2 GB VRAM.
-#[allow(dead_code)]
-fn train_config_04() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-04".into(),
-        20000, // num_epochs
-        16,    // layers
-        6,     // batch_size
-        256,   // seq_len
-        32,    // chunk_size
-        block_config(),
-    )
-}
-
-/// Config focusing on sequence length.
-///
-/// This is likely appropriate for post-training, focusing on the longer ranges of each song.
-/// Iteration: 30-60s.
-///
-/// Model 7.7 MB | <5 GB VRAM.
-#[allow(dead_code)]
-fn train_config_05() -> (String, usize, usize, usize, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-05".into(),
-        20000, // num_epochs
-        16,    // layers
-        1,     // batch_size
-        1280,  // seq_len
-        32,    // chunk_size
-        block_config(),
-    )
-}
-
-pub const LOAD_FILE: bool = false;
+pub const LOAD_FILE: bool = true;
 pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     stats: &StatsConfig,
 ) -> anyhow::Result<()> {
@@ -175,18 +55,21 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
 
     // let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_00();
 
-    let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_01();
+    let conf = config::b::train::config_01();
+    // let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) =
+    //     config::a::train::config_01();
 
     let () = mambascape::train::train::<AutoB>(
-        &sub_dir,
+        &conf.name,
         TrainingConfig::new(
-            ModelConfig::new(PreOutputConfig::new(), layers, config.clone()),
+            ModelConfig::new(conf.pre_output_config, conf.layers, conf.block_config),
             burn::optim::AdamConfig::new(),
         )
-        .with_num_epochs(num_epochs)
-        .with_batch_size(batch_size)
-        .with_max_seq_len(seq_len)
-        .with_chunk_size(chunk_size),
+        .with_num_epochs(conf.epochs)
+        .with_batch_size(conf.batch_size)
+        .with_max_seq_len(conf.seq_len)
+        .with_chunk_size(conf.chunk_size)
+        .with_learning_rate(1e-5),
         stats,
         LOAD_FILE,
     )?;
@@ -194,29 +77,20 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     Ok(())
 }
 
-// 9.5 MB | 4.0 GB VRAM
-fn generation_config() -> (String, usize, usize, Mamba2BlockConfig) {
-    (
-        "mambascape-gen".into(),
-        10, // items
-        16, // layers
-        block_config(),
-    )
-}
-
 pub fn run_generation<B: Backend>(_sf2: &SoundFont2, stats: &StatsConfig) -> anyhow::Result<()> {
     log::info!("started run_generation()");
 
-    let (sub_dir, items, layers, config) = generation_config();
+    let conf = config::b::generation::config_01();
 
     let () = mambascape::generation::generate::<B>(
-        &sub_dir,
+        &conf.name,
         GenerationConfig::new(ModelConfig::new(
-            PreOutputConfig::new(),
-            layers,
-            config.clone(),
+            conf.pre_output_config,
+            conf.layers,
+            conf.block_config,
         ))
-        .with_items(items as u64),
+        .with_items(conf.items as u64)
+        .with_sequence_limit(256),
         stats,
     )?;
 

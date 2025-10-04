@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::MidiTickerData;
+use crate::model::ModelConfig;
 use crate::model::data::SingleMidiFile;
 use crate::model::data_vec::MidiFiles;
-use crate::model::{ModelConfig, PreOutputConfig};
 use crate::ticker_data::INPUT_PROJECTION;
 use crate::ticker_data::stats::StatsConfig;
 use burn::optim::{AdamConfig, Optimizer};
@@ -92,7 +92,7 @@ pub fn train<AutoB: AutodiffBackend>(
     let mut cursor = std::io::Cursor::new(sf);
     let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
-    let global_pre_output_config = PreOutputConfig::new();
+    let pre_output_conf = &config.model.pre_output_config;
 
     let mut model = config.model.init::<AutoB>(&train_device);
     if load_file {
@@ -116,7 +116,7 @@ pub fn train<AutoB: AutodiffBackend>(
         debug!("e: {epoch}; start");
 
         // the midi channels are shuffled per epoch
-        let midi_files = MidiFiles::try_new(&sf2, stats)?;
+        let midi_files = MidiFiles::try_new(&sf2, stats, config.model.pre_output_config.clone())?;
         let midis_len = midi_files.midis.len();
 
         if total_batch_iterations == 0 && !load_file {
@@ -134,7 +134,13 @@ pub fn train<AutoB: AutodiffBackend>(
         debug!("e: {epoch}; creating RAM MIDI data");
 
         // each midi lane has a concatenated sequence of midis
-        let mut midi_lanes = vec![SingleMidiFile::default(); config.batch_size];
+        let mut midi_lanes = vec![
+            SingleMidiFile {
+                midi_data: Vec::new(),
+                pre_output_config: config.model.pre_output_config.clone()
+            };
+            config.batch_size
+        ];
 
         // lanes_len: (len, index)
         let mut lanes_len: Vec<(usize, usize)> = (0..config.batch_size).map(|i| (0, i)).collect();
@@ -152,7 +158,7 @@ pub fn train<AutoB: AutodiffBackend>(
             let midi = &midi_files.midis[midi_index];
             let lane = &mut midi_lanes[lane_index];
             assert_eq!(lane.pre_output_config, midi.midi.pre_output_config);
-            assert_eq!(lane.pre_output_config, global_pre_output_config);
+            assert_eq!(&lane.pre_output_config, pre_output_conf);
             lanes_len[0].0 += midi.midi.midi_data.len();
             let () = lane.midi_data.append(&mut midi.midi.midi_data.clone());
         }
@@ -195,7 +201,7 @@ pub fn train<AutoB: AutodiffBackend>(
         debug!("e: {epoch}; RAM MIDI data created");
 
         let max_shuper_chunks = level0_midi_lanes[0].len();
-        let max_sub_chunk_index = 1;
+        let mut max_sub_chunk_index = 1;
         for i in 0.. {
             if i + 1 > max_sub_chunk_index || i > max_shuper_chunks || i >= config.max_mini_batch {
                 break;
@@ -229,22 +235,19 @@ pub fn train<AutoB: AutodiffBackend>(
             let (output, caches_) = model.forward_regression(
                 batch_input,
                 caches,
-                global_pre_output_config.clone(),
+                pre_output_conf.clone(),
                 batch_loss_mask,
                 stats,
                 Some(config.chunk_size),
             );
             caches = caches_;
 
+            let f32_loss = output.loss.loss.clone().detach().into_scalar().to_f32();
             let loss: Tensor<AutoB, 1> = output.loss.loss;
             assert_eq!([1], loss.dims());
-            // let loss_val = loss.clone().into_scalar();
-            // if i == max_sub_chunk_index - 1 && loss_val.to_f32() < -20. {
-            //     max_sub_chunk_index += 1;
-            // } else if max_sub_chunk_index > 1 && loss_val.to_f32() > 0. {
-            //     // not necessary
-            //     max_sub_chunk_index -= 1;
-            // }
+            if output.loss.classes_acc > 0.5 {
+                max_sub_chunk_index += 1;
+            }
 
             debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
             let grads = loss.backward();
@@ -270,6 +273,8 @@ pub fn train<AutoB: AutodiffBackend>(
             // tensorboard logging
             {
                 let mut log_write: HashMap<String, f32> = HashMap::new();
+                log_write.insert("loss".into(), f32_loss);
+                log_write.insert("acc".into(), output.loss.acc);
                 log_write.insert("classes_loss".into(), output.loss.classes_loss);
                 log_write.insert("classes_acc".into(), output.loss.classes_acc);
                 log_write.insert(

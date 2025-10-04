@@ -1,5 +1,5 @@
 use crate::MidiTickerData;
-use crate::model::{ModelConfig, PreOutputConfig};
+use crate::model::ModelConfig;
 use crate::ticker_data::Bipolar;
 use crate::ticker_data::stats::StatsConfig;
 use burn::prelude::*;
@@ -42,7 +42,7 @@ pub fn generate<B: Backend>(
     let () = B::seed(&device, config.seed);
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
 
-    let global_pre_output_config = PreOutputConfig::new();
+    // let global_pre_output_config = PreOutputConfig::new();
 
     let mut model = config.model.init::<B>(&device);
 
@@ -86,29 +86,16 @@ pub fn generate<B: Backend>(
         info!("e: {epoch}; initial cache created");
 
         // initial input (an end-of-track signal)
-        let last_metrical_timing = u15::new(if rng.random_bool(291. / 415.) {
-            480
-        } else {
-            960
-        }); // max = 960
-        let mut last_tempo = u24::new(rng.random_range(333333..882353)); // max ~ 1_200_000
+        let last_metrical_timing = u15::new(stats.metrical_timing.mean as u16); // max = 960
+        let mut last_tempo = u24::new(stats.tempo.mean as u32); // max ~ 1_200_000
         let mut current_tempo;
         let mut delta;
-        let mut input =
-            MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &stats);
-        // let mut input = MidiTickerData::from_note_on(
-        //     last_metrical_timing,
-        //     current_tempo,
-        //     delta,
-        //     u4::new(0),
-        //     0,
-        //     0,
-        //     u7::new(63),
-        //     u7::new(63),
-        //     &stats,
-        // );
-        // input.duration = u28::new(2).into();
-        // input.off_velocity = u7::new(63).into();
+        let mut input = MidiTickerData::from_end_of_track(
+            u15::new(stats.metrical_timing.mean as u16),
+            u24::new(stats.tempo.mean as u32),
+            u28::new(stats.delta.mean as u32),
+            &stats,
+        );
 
         // (channel, note) => (starting_tick, duration, off_velocity)
         let mut active_notes: HashMap<(u4, u7), (u28, u28, u7)> = HashMap::new();
@@ -125,11 +112,11 @@ pub fn generate<B: Backend>(
             let (input_tensor, _loss_mask) = input.to_tensor(&device);
 
             let (pre_output, caches_) =
-                model.step(input_tensor, caches, global_pre_output_config.clone());
+                model.step(input_tensor, caches, config.model.pre_output_config.clone());
             caches = caches_;
             let midi_data = MidiTickerData::from_pre_output_tensor(
                 pre_output,
-                global_pre_output_config.clone(),
+                config.model.pre_output_config.clone(),
                 &stats,
                 &mut rng,
             );

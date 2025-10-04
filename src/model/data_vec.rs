@@ -20,8 +20,11 @@ pub struct MidiFiles {
 }
 
 impl MidiFiles {
-    pub fn try_new(sf2: &SoundFont2, stats: &StatsConfig) -> anyhow::Result<Self> {
-        let pre_output_config = PreOutputConfig::new();
+    pub fn try_new(
+        sf2: &SoundFont2,
+        stats: &StatsConfig,
+        pre_output_config: PreOutputConfig,
+    ) -> anyhow::Result<Self> {
         let mut midis = vec![];
         for entry in glob::glob("/shared/data/runescape/*.mid")? {
             let pre_output_config = pre_output_config.clone();

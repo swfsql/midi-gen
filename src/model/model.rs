@@ -619,10 +619,30 @@ impl<B: Backend> Model<B> {
             + l_cc91
             + l_cc93;
 
+        let acc = acc_classes
+            + acc_metrical_timing
+            + acc_tempo
+            + acc_delta
+            + acc_channels
+            + acc_instrument_group
+            + acc_instrument_sub_index
+            + acc_note
+            + acc_duration
+            + acc_on_velocity
+            + acc_off_velocity
+            + acc_channel_effects
+            + acc_channel_aftertouch
+            + acc_pitch_bend
+            + acc_cc1
+            + acc_cc7
+            + acc_cc10
+            + acc_cc91
+            + acc_cc93;
         (
             RegressionOutput2::new(
                 Loss {
                     loss,
+                    acc: acc / 19.,
                     classes_loss: lf32_classes,
                     classes_acc: acc_classes,
                     metrical_timing_loss: lf32_metrical_timing,
