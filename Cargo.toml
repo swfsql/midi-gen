@@ -12,6 +12,7 @@ cuda = ["burn/cuda", "dep:burn-cuda"]
 [dependencies]
 anyhow = "1.0.0"
 log = "0.4.26"
+thiserror = "2.0.0"
 pretty_env_logger = "0.5.0"
 rand = "0.9.2"
 rand_distr = "0.5.1"
@@ -19,6 +20,7 @@ rand_chacha = "0.9.0"
 half = "2.6.0"
 glob = "0.3.2"
 derive-new = { version = "0.7.0", default-features = false }
+async-channel = "2.5.0"
 # caution
 tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 # conflicts
@@ -26,6 +28,11 @@ unicode-width = "=0.2.0"
 serde_json = "=1.0.145"
 # hardware-specific
 cudarc = {version = "0.17.3", features = ["cuda-12020"]}
+
+[dependencies.tokio]
+version = "1.47.1"
+default-features = false
+features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"]
 
 # MIDI format
 [dependencies.midly]
@@ -69,3 +76,8 @@ git = "https://github.com/swfsql/burn-mamba.git"
 rev = "9b76a56165c8822540f7206ac519920ad4410f45"
 default-features = false
 features = ["mamba2"]
+
+# temporary settings for testing
+[profile.release]
+overflow-checks = true
+debug-assertions = true

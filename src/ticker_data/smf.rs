@@ -3,16 +3,11 @@ use crate::ticker_data::MidiTickerData;
 use crate::ticker_data::stats::StatsConfig;
 use midly::Smf;
 use midly::num::*;
-use soundfont::SoundFont2;
 use std::collections::HashMap;
 
 // note: index 56 is never used, so we are kept with 8 drum instruments
 pub const DRUM_SETS: [usize; 8] = [0usize, 8, 16, 24, 25, 32, 40, 48];
-pub fn smf_to_ticker_data<'a>(
-    _sf2: &SoundFont2,
-    smf: &Smf<'a>,
-    stats: &StatsConfig,
-) -> anyhow::Result<Vec<MidiTickerData>> {
+pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTickerData> {
     let drum_track = 9;
 
     match smf.header.format {
@@ -389,5 +384,5 @@ pub fn smf_to_ticker_data<'a>(
 
     let midi_data = midi_data.into_iter().map(|(data, _tick)| data).collect();
 
-    Ok(midi_data)
+    midi_data
 }

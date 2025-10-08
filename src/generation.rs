@@ -28,7 +28,7 @@ pub fn generate<B: Backend>(
     sub_dir: &str,
     config: GenerationConfig,
     stats: &StatsConfig,
-) -> anyhow::Result<()> {
+) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
     let artifact_sub_dir = crate::utils::get_sub_dir(sub_dir);
     #[allow(unused_variables)]
