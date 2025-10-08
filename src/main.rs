@@ -39,8 +39,8 @@ fn main() -> anyhow::Result<()> {
     info!("{stats:#?}");
 
     // run::<MyBackend, burn::backend::Autodiff<MyBackend>>(&sf2)?;
-    // run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
-    run_generation::<MyBackend>(&sf2, &stats)?;
+    run_training::<burn::backend::Autodiff<MyBackend>>(&stats)?;
+    // run_generation::<MyBackend>(&sf2, &stats)?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
@@ -69,7 +69,8 @@ pub fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
         .with_batch_size(conf.batch_size)
         .with_max_seq_len(conf.seq_len)
         .with_chunk_size(conf.chunk_size)
-        .with_learning_rate(1e-5),
+        .with_max_mini_batch(500)
+        .with_learning_rate(3e-6),
         stats,
         LOAD_FILE,
     )?;

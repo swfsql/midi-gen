@@ -245,7 +245,10 @@ pub fn train<AutoB: AutodiffBackend>(
             let f32_loss = output.loss.loss.clone().detach().into_scalar().to_f32();
             let loss: Tensor<AutoB, 1> = output.loss.loss;
             assert_eq!([1], loss.dims());
-            if output.loss.classes_acc > 0.5 {
+            if output.loss.acc
+                >= (-(-(max_sub_chunk_index as f32 - 1.) / 30.).exp() + 1.2).clamp(0.2, 0.5)
+            {
+                // note: min required acc grows from 20% to 50% in about 10 steps
                 max_sub_chunk_index += 1;
             }
 
@@ -352,8 +355,10 @@ pub fn train<AutoB: AutodiffBackend>(
             }
 
             info!(
-                "e: {epoch}; it {i}/{max_sub_chunk_index}; loss: {:.3}; grads_len: {grads_len}; cls: {:.2}/{:.1}%",
-                loss.clone().into_scalar(),
+                "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {:.2}/{:.1}%; class: {:.2}/{:.1}%; grads: {grads_len};",
+                i + 1,
+                loss.clone().detach().into_scalar(),
+                output.loss.acc,
                 output.loss.classes_loss,
                 output.loss.classes_acc * 100.,
             );
