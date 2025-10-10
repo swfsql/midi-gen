@@ -4,6 +4,7 @@ use rand::Rng;
 
 use crate::{
     model::PreOutputConfig,
+    statistics::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS},
     ticker_data::stats::{StatsConfig, ZScore},
 };
 
@@ -50,6 +51,8 @@ pub struct MidiTickerData {
     pub tempo: Bipolar,
     /// In Ticks. u28 (0~84_480/268_435_455) -> -1.0~+1.0.
     pub delta: Bipolar,
+    /// Absolute tick (after applying delta).
+    pub tick_after_delta: u28,
 
     /// The Channel index this data refers to.
     /// Defaults to 0.
@@ -62,22 +65,24 @@ pub struct MidiTickerData {
     // pub has_channel: bool,
 
     //
-    /// Onehot 0~16 (16_i0 one is for the channel 9_i0 drums).
-    ///
-    /// Bank 0 Program (instrument index) / 8.
-    ///
-    /// 17 instrument group bins:
-    /// | Piano | Chromatic Percussion | Organ | Guitar
-    /// | Bass | Strings | Ensemble | Brass
-    /// | Reed | Pipe | Synth Lead | Synth Pad
-    /// | Synth Effects | Ethnic | Percursive | Sound Effects
-    /// | Drum Kits
-    pub instrument_group: usize,
-    /// Onehot 0~7. The index within the group.
-    ///
-    /// For group 16_i0 (Bank 128, drums), missing instruments fallback to 0.
-    pub instrument_sub_index: usize,
+    pub instrument_index: InstrumentIndex,
 
+    // //
+    // /// Onehot 0~16 (16_i0 one is for the channel 9_i0 drums).
+    // ///
+    // /// Bank 0 Program (instrument index) / 8.
+    // ///
+    // /// 17 instrument group bins:
+    // /// | Piano | Chromatic Percussion | Organ | Guitar
+    // /// | Bass | Strings | Ensemble | Brass
+    // /// | Reed | Pipe | Synth Lead | Synth Pad
+    // /// | Synth Effects | Ethnic | Percursive | Sound Effects
+    // /// | Drum Kits
+    // pub instrument_group: u8,
+    // /// Onehot 0~7. The index within the group.
+    // ///
+    // /// For group 16_i0 (Bank 128, drums), missing instruments fallback to 0.
+    // pub instrument_sub_index: u4,
     /// u7 (0~127) -> -1.0~+1.0.
     pub note: Bipolar,
     /// In Ticks. u28 (0~61_279/268_435_455) -> -1.0~+1.0.
@@ -151,17 +156,17 @@ impl Bipolar {
 /// - 3 classes: [`MidiTickerData::is_end_of_track`] | [`MidiTickerData::is_note`] | [`MidiTickerData::is_control_change`]
 /// - 3 timing values: [`MidiTickerData::metrical_timing`] | [`MidiTickerData::tempo`] | [`MidiTickerData::delta`]
 /// - 16 channels: [`MidiTickerData::channel`]
-/// - 17 instrument groups: [`MidiTickerData::instrument_group`]
-/// - 8 instrument sub index: [`MidiTickerData::instrument_sub_index`]
+/// - 121 instrument indexes: [`MidiTickerData::instrument_index`]
 /// - 4 note values: [`MidiTickerData::note`] | [`MidiTickerData::duration`] | [`MidiTickerData::on_velocity`] | [`MidiTickerData::off_velocity`]
 /// - 7 effects choice: [`MidiTickerData::has_channel_aftertouch`] | [`MidiTickerData::has_pitch_bend`] | [`MidiTickerData::has_cc1_vibrato`] | [`MidiTickerData::has_cc7_channel_volume`] | [`MidiTickerData::has_cc10_pan`] | [`MidiTickerData::has_cc91_reverb`] | [`MidiTickerData::has_cc93_chorus`]
 /// - 7 effects values (same order as above)
-pub const INPUT_PROJECTION: usize = 3 + 3 + 16 + 17 + 8 + 4 + 7 + 7;
+pub const INPUT_PROJECTION: usize = 3 + 3 + 16 + 121 + 4 + 7 + 7;
 impl MidiTickerData {
     pub fn from_end_of_track(
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         stats: &StatsConfig,
     ) -> Self {
         MidiTickerData {
@@ -172,20 +177,25 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             ..Default::default()
         }
     }
-    pub fn from_note_on(
+    pub fn from_non_drum_note_on(
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
-        instrument_group: usize,
-        instrument_sub_index: usize,
+        instrument_index: InstrumentIndex,
         note: u7,
         velocity: u7,
         stats: &StatsConfig,
     ) -> Self {
+        assert!(
+            !instrument_index.is_drum(),
+            "{instrument_index:?} should not be a drum"
+        );
         MidiTickerData {
             is_note: true,
             metrical_timing: Bipolar::normalize(
@@ -194,9 +204,9 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
-            instrument_group,
-            instrument_sub_index,
+            instrument_index,
             note: Bipolar::normalize(note.as_int() as f32, &stats.note),
             duration: Bipolar::default(),
             on_velocity: Bipolar::normalize(velocity.as_int() as f32, &stats.on_velocity),
@@ -204,10 +214,44 @@ impl MidiTickerData {
             ..Default::default()
         }
     }
+    pub fn from_drum_note_on(
+        metrical_timing: u15,
+        tempo: u24,
+        delta: u28,
+        tick_after_delta: u28,
+        channel: u4,
+        instrument_index: InstrumentIndex,
+        note: u7,
+        velocity: u7,
+        stats: &StatsConfig,
+    ) -> Self {
+        assert!(
+            instrument_index.is_drum(),
+            "{instrument_index:?} should be a drum"
+        );
+        MidiTickerData {
+            is_note: true,
+            metrical_timing: Bipolar::normalize(
+                metrical_timing.as_int() as f32,
+                &stats.metrical_timing,
+            ),
+            tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
+            delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
+            channel,
+            instrument_index,
+            note: Bipolar::normalize(note.as_int() as f32, &stats.note),
+            duration: Bipolar::normalize(0., &stats.duration), // zero duration by default
+            on_velocity: Bipolar::normalize(velocity.as_int() as f32, &stats.on_velocity),
+            off_velocity: Bipolar::normalize(0., &stats.off_velocity),
+            ..Default::default()
+        }
+    }
     pub fn from_channel_aftertouch(
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         channel_aftertouch: u7,
         stats: &StatsConfig,
@@ -220,6 +264,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             channel_aftertouch: Bipolar::normalize(
                 channel_aftertouch.as_int() as f32,
@@ -233,6 +278,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         pitch_bend: u14,
         stats: &StatsConfig,
@@ -245,6 +291,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             pitch_bend: Bipolar::normalize(pitch_bend.as_int() as f32, &stats.pitch_bend),
             has_pitch_bend: true,
@@ -255,6 +302,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         vibrato: u7,
         stats: &StatsConfig,
@@ -267,6 +315,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             cc1_vibrato: Bipolar::normalize(vibrato.as_int() as f32, &stats.cc1_vibrato),
             has_cc1_vibrato: true,
@@ -277,6 +326,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         channel_volume: u7,
         stats: &StatsConfig,
@@ -289,6 +339,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             cc7_channel_volume: Bipolar::normalize(
                 channel_volume.as_int() as f32,
@@ -302,6 +353,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         pan: u7,
         stats: &StatsConfig,
@@ -314,6 +366,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             cc10_pan: Bipolar::normalize(pan.as_int() as f32, &stats.cc10_pan),
             has_cc10_pan: true,
@@ -324,6 +377,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         reverb: u7,
         stats: &StatsConfig,
@@ -336,6 +390,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             cc91_reverb: Bipolar::normalize(reverb.as_int() as f32, &stats.cc91_reverb),
             has_cc91_reverb: true,
@@ -346,6 +401,7 @@ impl MidiTickerData {
         metrical_timing: u15,
         tempo: u24,
         delta: u28,
+        tick_after_delta: u28,
         channel: u4,
         chorus: u7,
         stats: &StatsConfig,
@@ -358,6 +414,7 @@ impl MidiTickerData {
             ),
             tempo: Bipolar::normalize(tempo.as_int() as f32, &stats.tempo),
             delta: Bipolar::normalize(delta.as_int() as f32, &stats.delta),
+            tick_after_delta,
             channel,
             cc93_chorus: Bipolar::normalize(chorus.as_int() as f32, &stats.cc93_chorus),
             has_cc93_chorus: true,
@@ -395,15 +452,10 @@ impl MidiTickerData {
         assert!(sum_to_one(&channel));
         assert_eq!(channel.len(), 16);
 
-        let mut instrument_group = vec![0.; 17];
-        instrument_group[self.instrument_group] = 1.0;
-        assert!(sum_to_one(&instrument_group));
-        assert_eq!(instrument_group.len(), 17);
-
-        let mut instrument_sub_index = vec![0.; 8];
-        instrument_sub_index[self.instrument_sub_index] = 1.0;
-        assert!(sum_to_one(&instrument_sub_index));
-        assert_eq!(instrument_sub_index.len(), 8);
+        let mut instrument_index = vec![0.; NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()];
+        instrument_index[self.instrument_index.0] = 1.0;
+        assert!(sum_to_one(&instrument_index));
+        assert_eq!(instrument_index.len(), 114 + 7);
 
         let key = vec![
             self.note.0,
@@ -440,35 +492,47 @@ impl MidiTickerData {
         assert_eq!(effects.len(), 7);
 
         let tensor = vec![
-            classes,              // 3
-            timings,              // 3
-            channel,              // 16
-            instrument_group,     // 17
-            instrument_sub_index, // 8
-            key,                  // 4
-            effect_bins.clone(),  // 7
-            effects,              // 7
+            classes,             // 3
+            timings,             // 3
+            channel,             // 16
+            instrument_index,    // 114 + 7
+            key,                 // 4
+            effect_bins.clone(), // 7
+            effects,             // 7
         ]
         .concat();
         assert_eq!(tensor.len(), INPUT_PROJECTION);
 
         let tensor: Tensor<B, 1> = Tensor::from_floats(tensor.as_slice(), device);
 
+        let mut start = 0;
         let mut loss_mask = vec![0.; INPUT_PROJECTION];
-        loss_mask[0..3].fill(1.); // classes
-        loss_mask[3..3 + 3].fill(1.); // timings
+        loss_mask[start..start + 3].fill(1.); // classes
+        start += 3;
+        loss_mask[start..start + 3].fill(1.); // timings
+        start += 3;
         if !self.is_end_of_track {
-            loss_mask[6..6 + 16].fill(1.); // channel
+            loss_mask[start..start + 16].fill(1.); // channel
         }
+        start += 16;
+        assert_eq!(121, NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len());
         if self.is_note {
-            loss_mask[22..22 + 17].fill(1.); // instrument_group
-            loss_mask[39..39 + 8].fill(1.); // instrument_sub_index
-            loss_mask[47..47 + 4].fill(1.); // note, duration, on_vel, off_vel
+            loss_mask[start..start + 121].fill(1.); // instrument_index
+            start += 121;
+            loss_mask[start..start + 4].fill(1.); // note, duration, on_vel, off_vel
+            start += 4;
+        } else {
+            start += 121 + 4;
         }
         if self.is_control_change {
-            loss_mask[51..51 + 7].fill(1.); // effect_bins
-            loss_mask[58..58 + 7].copy_from_slice(&effect_bins); // effetcs
+            loss_mask[start..start + 7].fill(1.); // effect_bins
+            start += 7;
+            loss_mask[start..start + 7].copy_from_slice(&effect_bins); // effetcs
+            start += 7;
+        } else {
+            start += 7 + 7;
         }
+        assert_eq!(start, INPUT_PROJECTION);
         assert_eq!(loss_mask.len(), INPUT_PROJECTION);
         let loss_mask: Tensor<B, 1> = Tensor::from_floats(loss_mask.as_slice(), device);
 
@@ -481,6 +545,7 @@ impl MidiTickerData {
         pre_output: Tensor<B, 1>,
         pre_output_config: PreOutputConfig,
         stats: &StatsConfig,
+        tick_before_delta: u28,
         rng: &mut R,
     ) -> Self {
         // classes
@@ -515,9 +580,17 @@ impl MidiTickerData {
         let delta = u28::from(delta as u32);
         start += delta_guassian_3;
 
+        let tick_after_delta = tick_before_delta + delta;
+
         // end of track
         if classes == 0 {
-            return Self::from_end_of_track(metrical_timing, tempo, delta, &stats);
+            return Self::from_end_of_track(
+                metrical_timing,
+                tempo,
+                delta,
+                tick_after_delta,
+                &stats,
+            );
         };
 
         // channel
@@ -528,24 +601,18 @@ impl MidiTickerData {
         start += channels_length;
 
         // note
-        let instrument_group_length = 17;
-        let instrument_sub_length = 8;
+        let instrument_index_length = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len();
         let note_guassian_3 = pre_output_config.note * 3;
         let duration_guassian_3 = pre_output_config.duration * 3;
         let on_velocity_guassian_3 = pre_output_config.on_velocity * 3;
         let off_velocity_guassian_3 = pre_output_config.off_velocity * 3;
         if classes == 1 {
-            // instrument group
-            // 0-16
-            let instrument_group = pre_output.clone().narrow(0, start, instrument_group_length);
-            let instrument_group = multinomial_class(instrument_group, rng);
-            start += instrument_group_length;
-
-            // instrument sub index
-            // 0-7
-            let instrument_sub = pre_output.clone().narrow(0, start, instrument_sub_length);
-            let instrument_sub = multinomial_class(instrument_sub, rng);
-            start += instrument_sub_length;
+            // instrument index
+            // 114 non-drums | 7 drums
+            let instrument_index = pre_output.clone().narrow(0, start, instrument_index_length);
+            let instrument_index = multinomial_class(instrument_index, rng);
+            let instrument_index = InstrumentIndex(instrument_index);
+            start += instrument_index_length;
 
             // note
             // 0-127
@@ -573,13 +640,13 @@ impl MidiTickerData {
             let off_velocity = Bipolar::raw(mdn(off_velocity, rng));
             start += off_velocity_guassian_3;
 
-            let mut note_event = Self::from_note_on(
+            let mut note_event = Self::from_non_drum_note_on(
                 metrical_timing,
                 tempo,
                 delta,
+                tick_after_delta,
                 channel,
-                instrument_group,
-                instrument_sub,
+                instrument_index,
                 note,
                 on_velocity,
                 &stats,
@@ -589,8 +656,7 @@ impl MidiTickerData {
             let _start = start;
             return note_event;
         };
-        start += instrument_group_length;
-        start += instrument_sub_length;
+        start += instrument_index_length;
         start += note_guassian_3;
         start += duration_guassian_3;
         start += on_velocity_guassian_3;
@@ -627,6 +693,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     channel_aftertouch,
                     &stats,
@@ -645,6 +712,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     channel_pitch_bend,
                     &stats,
@@ -662,6 +730,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     vibrato,
                     &stats,
@@ -682,6 +751,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     channel_volume,
                     &stats,
@@ -695,7 +765,15 @@ impl MidiTickerData {
                 let pan = pre_output.clone().narrow(0, start, pan_guassian_3);
                 let pan = Bipolar::raw(mdn(pan, rng)).denormalize(&stats.cc10_pan);
                 let pan = u7::from(pan as u8);
-                return Self::from_cc10_pan(metrical_timing, tempo, delta, channel, pan, &stats);
+                return Self::from_cc10_pan(
+                    metrical_timing,
+                    tempo,
+                    delta,
+                    tick_after_delta,
+                    channel,
+                    pan,
+                    &stats,
+                );
             }
             start += pan_guassian_3;
 
@@ -709,6 +787,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     reverb,
                     &stats,
@@ -726,6 +805,7 @@ impl MidiTickerData {
                     metrical_timing,
                     tempo,
                     delta,
+                    tick_after_delta,
                     channel,
                     chorus,
                     &stats,

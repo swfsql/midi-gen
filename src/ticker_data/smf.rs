@@ -1,3 +1,4 @@
+use crate::statistics::InstrumentIndex;
 use crate::ticker_data::Bipolar;
 use crate::ticker_data::MidiTickerData;
 use crate::ticker_data::stats::StatsConfig;
@@ -112,30 +113,28 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
     };
 
     // midi data and absolute tick
-    let mut midi_data: Vec<(MidiTickerData, u28)> = vec![];
+    let mut midi_data: Vec<MidiTickerData> = vec![];
     // always add an "empty" end of track at the start of each song
-    // we use the average values (aka zscore raw value of 0)
-    midi_data.push((
-        MidiTickerData::from_end_of_track(
-            u15::new(stats.metrical_timing.mean as u16),
-            u24::new(stats.tempo.mean as u32),
-            u28::new(stats.delta.mean as u32),
-            &stats,
-        ),
+    // we mostly use the average values (aka zscore raw value of 0)
+    midi_data.push(MidiTickerData::from_end_of_track(
+        u15::new(stats.metrical_timing.mean as u16),
+        u24::new(stats.tempo.mean as u32),
         u28::new(0),
+        u28::new(0),
+        &stats,
     ));
-    let mut channel_instruments: Vec<Option<(usize, usize)>> = vec![None; 16];
+    let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
     reset_current_tempo(&mut last_tempo_index, &mut current_tempo);
-    let mut current_tick;
-    let mut prev_tick = u28::new(0);
+    let mut current_tick = u28::new(0);
+    let mut prev_tick;
     assert!(merged_events.len() > 0);
     let last_event_index = merged_events.len() - 1;
     // log::info!("starting ordered events");
     let mut active_notes: HashMap<(u4, u7), usize> = HashMap::new();
     for (e, event) in merged_events.iter().enumerate() {
+        prev_tick = current_tick;
         current_tick = event.delta;
         let actual_delta = current_tick - prev_tick;
-        prev_tick = current_tick;
         update_current_tempo(current_tick, &mut last_tempo_index, &mut current_tempo);
 
         match event.kind {
@@ -146,8 +145,8 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
                 match message {
                     midly::MidiMessage::NoteOff { key, vel } => {
                         if let Some(note_event_index) = active_notes.get(&(channel, key)) {
-                            let (note, note_tick) = midi_data.get_mut(*note_event_index).unwrap();
-                            let note_duration = current_tick - *note_tick;
+                            let note = midi_data.get_mut(*note_event_index).unwrap();
+                            let note_duration = current_tick - note.tick_after_delta;
                             note.duration =
                                 Bipolar::normalize(note_duration.as_int() as f32, &stats.duration);
                             note.off_velocity =
@@ -158,18 +157,18 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
                         active_notes.remove(&(channel, key));
                     }
                     midly::MidiMessage::NoteOn { key, vel } => {
-                        let instrument = channel_instruments
+                        let instrument_index = channel_instruments
                             .get(channel.as_int() as usize)
-                            .unwrap()
-                            .unwrap_or_default();
+                            .cloned()
+                            .unwrap() // channel selection should always be valid
+                            .unwrap(); // an instrument should always be configured for it
                         let event_index = midi_data.len();
 
-                        if vel == 0 {
-                            // treat as a note_off
+                        if channel != 9 && vel == 0 {
+                            // treat as a note_off (for non-drums)
                             if let Some(note_event_index) = active_notes.get(&(channel, key)) {
-                                let (note, note_tick) =
-                                    midi_data.get_mut(*note_event_index).unwrap();
-                                let note_duration = current_tick - *note_tick;
+                                let note = midi_data.get_mut(*note_event_index).unwrap();
+                                let note_duration = current_tick - note.tick_after_delta;
                                 note.duration = Bipolar::normalize(
                                     note_duration.as_int() as f32,
                                     &stats.duration,
@@ -177,97 +176,98 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
                                 note.off_velocity =
                                     Bipolar::normalize(vel.as_int() as f32, &stats.off_velocity);
                             } else {
-                                // ignore a note-off from a note that wasn't open
+                                // ignore a "note-off" from a note that wasn't open
                             }
                             active_notes.remove(&(channel, key));
                         } else {
                             active_notes.insert((channel, key), event_index);
-                            midi_data.push((
-                                MidiTickerData::from_note_on(
+                            if channel == 9 {
+                                midi_data.push(MidiTickerData::from_drum_note_on(
                                     metrical_timing,
                                     current_tempo,
                                     actual_delta,
+                                    current_tick,
                                     channel,
-                                    instrument.0,
-                                    instrument.1,
+                                    instrument_index,
                                     key,
                                     vel,
                                     &stats,
-                                ),
-                                current_tick,
-                            ));
+                                ));
+                            } else {
+                                midi_data.push(MidiTickerData::from_non_drum_note_on(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
+                                    current_tick,
+                                    channel,
+                                    instrument_index,
+                                    key,
+                                    vel,
+                                    &stats,
+                                ));
+                            }
                         }
                     }
                     midly::MidiMessage::Controller { controller, value } => {
                         match controller.as_int() {
                             // Vibrato (Modulation Wheel)
                             1 => {
-                                midi_data.push((
-                                    MidiTickerData::from_cc1_vibrato(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc1_vibrato(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &stats,
                                 ));
                             }
                             // Channel volume
                             7 => {
-                                midi_data.push((
-                                    MidiTickerData::from_cc7_channel_volume(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc7_channel_volume(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &stats,
                                 ));
                             }
                             // Pan
                             10 => {
-                                midi_data.push((
-                                    MidiTickerData::from_cc10_pan(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc10_pan(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &stats,
                                 ));
                             }
                             // Reverb (Effects 1 Depth)
                             91 => {
-                                midi_data.push((
-                                    MidiTickerData::from_cc91_reverb(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc91_reverb(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &stats,
                                 ));
                             }
                             // Chorus (Effects 3 Depth)
                             93 => {
-                                midi_data.push((
-                                    MidiTickerData::from_cc93_chorus(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc93_chorus(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &stats,
                                 ));
                             }
                             // ignore
@@ -275,55 +275,33 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
                         };
                     }
                     midly::MidiMessage::ProgramChange { program } => {
-                        let program = program.as_int() as usize;
-                        let instrument_group;
-                        let sub_index;
-                        // drums
-                        if channel == 9 {
-                            instrument_group = 16;
-                            if let Some((index, _val)) = DRUM_SETS
-                                .iter()
-                                .enumerate()
-                                .find(|(_i, val)| **val == program)
-                            {
-                                sub_index = index;
-                            } else {
-                                // missing program fallbacks sub_index to 0
-                                sub_index = 0;
-                            };
-                        }
-                        // non-drums
-                        else {
-                            instrument_group = program / 8;
-                            sub_index = program % 8;
-                        }
-                        channel_instruments[channel.as_int() as usize] =
-                            Some((instrument_group, sub_index));
+                        let instrument_index: InstrumentIndex = if channel == 9 {
+                            InstrumentIndex::from_drum_program(program)
+                        } else {
+                            InstrumentIndex::from_non_drum_program(program)
+                        };
+                        channel_instruments[channel.as_int() as usize] = Some(instrument_index);
                     }
                     midly::MidiMessage::ChannelAftertouch { vel } => {
-                        midi_data.push((
-                            MidiTickerData::from_channel_aftertouch(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                channel,
-                                vel,
-                                &stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_channel_aftertouch(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            channel,
+                            vel,
+                            &stats,
                         ));
                     }
                     midly::MidiMessage::PitchBend { bend } => {
-                        midi_data.push((
-                            MidiTickerData::from_channel_pitch_bend(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                channel,
-                                bend.0,
-                                &stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_channel_pitch_bend(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            channel,
+                            bend.0,
+                            &stats,
                         ));
                     }
                     //
@@ -338,14 +316,12 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
             midly::TrackEventKind::Meta(meta_message) => match meta_message {
                 midly::MetaMessage::EndOfTrack => {
                     if e == last_event_index {
-                        midi_data.push((
-                            MidiTickerData::from_end_of_track(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                &stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_end_of_track(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            &stats,
                         ));
                     }
                 }
@@ -381,8 +357,6 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
             midly::TrackEventKind::Escape(_items) => unimplemented!(),
         }
     }
-
-    let midi_data = midi_data.into_iter().map(|(data, _tick)| data).collect();
 
     midi_data
 }

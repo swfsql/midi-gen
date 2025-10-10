@@ -1,6 +1,10 @@
+use crate::statistics::DRUM_PROGRAMS;
+use crate::statistics::InstrumentIndex;
+use crate::statistics::NON_DRUM_PROGRAMS;
 use crate::ticker_data::MidiTickerData;
 use midly::Smf;
 use midly::num::*;
+use rand_distr::num_traits::Zero;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
@@ -19,12 +23,12 @@ pub struct RawStats {
     ///
     /// Non-drums | drums.
     pub channel: [usize; 2],
-    /// Instrument groups count.
-    ///
-    /// 16 normal instruments | drums.
-    pub instrument_group: [usize; 17],
-    /// Instrument sub index count.
-    pub instrument_sub_index: [usize; 8],
+    // /// Instrument groups count.
+    // ///
+    // /// 16 normal instruments | drums.
+    // pub instrument_group: [usize; 17],
+    // /// Instrument sub index count.
+    // pub instrument_sub_index: [usize; 8],
     /// Raw value (int to f32).
     pub note: Vec<f32>,
     /// Raw value (int to f32).
@@ -33,6 +37,10 @@ pub struct RawStats {
     pub on_velocity: Vec<f32>,
     /// Raw value (int to f32).
     pub off_velocity: Vec<f32>,
+    /// 0-127. See [`crate::statistics::NON_DRUM_PROGRAMS`].
+    pub non_drum_instr_stats: HashMap<InstrumentIndex, IntrumentRawStats>,
+    /// 0-48. See [`crate::statistics::DRUM_PROGRAMS`].
+    pub drum_instr_stats: HashMap<InstrumentIndex, IntrumentRawStats>,
     /// Channel effects count.
     ///
     /// channel_aftertouch | pitch_bend | cc1_vibrato | cc7_channel_volume | cc10_pan | cc91_reverb | cc93_chorus.
@@ -53,13 +61,34 @@ pub struct RawStats {
     pub cc93_chorus: Vec<f32>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct IntrumentRawStats {
+    /// Absolute tick position for the same instrument.
+    ///
+    /// Raw value.
+    pub tick: Vec<u28>,
+    /// Raw value (int to f32).
+    pub note: Vec<f32>,
+    /// Raw value (int to f32).
+    pub duration: Vec<f32>,
+    /// Raw value (int to f32).
+    pub on_velocity: Vec<f32>,
+    /// Raw value (int to f32).
+    pub off_velocity: Vec<f32>,
+    // TODO: account for channel effects.
+}
+
 /// Informaiton required to normalize or denormalize to and from a zscore.
-#[derive(burn::config::Config, Debug, PartialOrd, PartialEq)]
+#[derive(Debug, PartialEq, PartialOrd, burn::config::Config)]
 pub struct ZScore {
     #[config(default = 0.0)]
     pub mean: f32,
     #[config(default = 1.0)]
     pub stddev: f32,
+    #[config(default = "core::f32::MAX")]
+    pub min: f32,
+    #[config(default = "core::f32::MIN")]
+    pub max: f32,
 }
 
 impl Default for ZScore {
@@ -67,50 +96,70 @@ impl Default for ZScore {
         Self {
             mean: 0.,
             stddev: 1.,
+            min: core::f32::MAX,
+            max: core::f32::MIN,
         }
     }
 }
 
-#[derive(Default, burn::config::Config, Debug, PartialOrd, PartialEq)]
+#[derive(Default, burn::config::Config, Debug, PartialEq)]
 pub struct StatsConfig {
-    /// Negative entropy, value=0.5193263.
+    /// Negative entropy, value=0.4854508.
     pub classes: f32,
-    /// mean: 765.55927, stddev: 240.91792.
+    /// mean: 723.52484, stddev: 240.04999, min: 480.0, max: 960.0.
     pub metrical_timing: ZScore,
-    /// mean: 519317.6, stddev: 120441.07.
+    /// mean: 523600.38, stddev: 121489.82, min: 240000.0, max: 1200000.0.
     pub tempo: ZScore,
-    /// mean: 27.422987, stddev: 133.79115.
+    /// mean: 24.196474, stddev: 146.81992, min: 0.0, max: 84480.0.
     pub delta: ZScore,
-    /// Negative entropy, e.g. value=2.724209.
+    /// Negative entropy, e.g. value=2.4200113.
     pub channels: f32,
-    /// Negative entropy, e.g. value=2.3510323.
-    pub instrument_group: f32,
-    /// Negative entropy, e.g. value=1.8241191.
-    pub instrument_sub_index: f32,
-    /// mean: 57.877808, stddev: 14.354342.
+    /// 0-127. See [`crate::statistics::NON_DRUM_PROGRAMS`].
+    pub non_drum_instr_stats: HashMap<InstrumentIndex, InstrumentStatsConfig>,
+    /// 0-48. See [`crate::statistics::DRUM_PROGRAMS`].
+    pub drum_instr_stats: HashMap<InstrumentIndex, InstrumentStatsConfig>,
+    /// Negative entropy e.g. value=2.981226.
+    pub instrument_index: f32,
+    /// mean: 57.27597, stddev: 14.302738, min: 0.0, max: 122.0.
     pub note: ZScore,
-    /// mean: 341.19888, stddev: 906.29706.
+    /// mean: 368.18378, stddev: 979.77423, min: 0.0, max: 61279.0.
     pub duration: ZScore,
-    /// mean: 90.90815, stddev: 22.736103.
+    /// mean: 78.59086, stddev: 37.53874, min: 0.0, max: 127.0.
     pub on_velocity: ZScore,
-    /// mean: 0.10162079, stddev: 2.5462103.
+    /// mean: 0.12048812, stddev: 2.7717478, min: 0.0, max: 64.0.
     pub off_velocity: ZScore,
     /// Negative entropy, e.g. value=1.0978588.
     pub channel_effects: f32,
-    /// mean: 0.0, stddev: 0.001.
+    /// mean: 0.0, stddev: 0.001, min: 0.0, max: 0.0.
     pub channel_aftertouch: ZScore,
-    /// mean: 6557.9956, stddev: 3400.4094.
+    /// mean: 6557.9956, stddev: 3400.4094, min: 0.0, max: 16383.0.
     pub pitch_bend: ZScore,
-    /// mean: 57.62447, stddev: 35.49382.
+    /// mean: 57.62447, stddev: 35.49382, min: 0.0, max: 127.0.
     pub cc1_vibrato: ZScore,
-    /// mean: 59.027996, stddev: 32.336575.
+    /// mean: 59.027996, stddev: 32.336575, min: 0.0, max: 127.0.
     pub cc7_channel_volume: ZScore,
-    /// mean: 62.19319, stddev: 33.294777.
+    /// mean: 62.19319, stddev: 33.294777, min: 0.0, max: 127.0.
     pub cc10_pan: ZScore,
-    /// mean: 66.04762, stddev: 41.717274.
+    /// mean: 66.04762, stddev: 41.717274, min: 0.0, max: 127.0.
     pub cc91_reverb: ZScore,
-    /// mean: 24.5, stddev: 28.98994.
+    ///  mean: 24.5, stddev: 28.98994, min: 0.0, max: 74.0.
     pub cc93_chorus: ZScore,
+}
+
+/// Stats about a given instrument.
+#[derive(Clone, Default, Debug, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+pub struct InstrumentStatsConfig {
+    /// Delta over the same instrument on the same channel.
+    pub delta: ZScore,
+    ///
+    pub note: ZScore,
+    ///
+    pub duration: ZScore,
+    ///
+    pub on_velocity: ZScore,
+    ///
+    pub off_velocity: ZScore,
+    // TODO: measure channel effects.
 }
 
 pub fn mean(data: &[f32]) -> f32 {
@@ -153,9 +202,25 @@ impl ZScore {
     }
 
     pub fn from_values(data: &[f32]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
         let mean = mean(data);
         let stddev = stddev(data, mean);
-        Self { mean, stddev }
+        let min = *data
+            .iter()
+            .min_by(|a, b| (**a).partial_cmp(*b).unwrap())
+            .unwrap();
+        let max = *data
+            .iter()
+            .max_by(|a, b| (**a).partial_cmp(*b).unwrap())
+            .unwrap();
+        Self {
+            mean,
+            stddev,
+            min,
+            max,
+        }
     }
 }
 
@@ -178,11 +243,61 @@ pub fn gen_normalized_smf_stats() -> anyhow::Result<StatsConfig> {
         acc_stats.tempo.extend(stats.tempo);
         acc_stats.delta.extend(stats.delta);
         array_add(&mut acc_stats.channel, &stats.channel);
-        array_add(&mut acc_stats.instrument_group, &stats.instrument_group);
-        array_add(
-            &mut acc_stats.instrument_sub_index,
-            &stats.instrument_sub_index,
-        );
+
+        // instr already existing on the acc
+        for (instrument_index, instr_acc_stats) in acc_stats.non_drum_instr_stats.iter_mut() {
+            if let Some(instr_stats) = stats.non_drum_instr_stats.get(instrument_index) {
+                instr_acc_stats.note.extend(&instr_stats.note);
+                instr_acc_stats.tick.extend(&instr_stats.tick);
+                instr_acc_stats.on_velocity.extend(&instr_stats.on_velocity);
+                instr_acc_stats
+                    .off_velocity
+                    .extend(&instr_stats.off_velocity);
+            }
+        }
+        for (instrument_index, instr_acc_stats) in acc_stats.drum_instr_stats.iter_mut() {
+            if let Some(instr_stats) = stats.drum_instr_stats.get(instrument_index) {
+                instr_acc_stats.note.extend(&instr_stats.note);
+                instr_acc_stats.tick.extend(&instr_stats.tick);
+                instr_acc_stats.on_velocity.extend(&instr_stats.on_velocity);
+                instr_acc_stats
+                    .off_velocity
+                    .extend(&instr_stats.off_velocity);
+            }
+        }
+        // instr not already existing on the acc
+        for (instrument_index, instr_stats) in stats.non_drum_instr_stats.iter() {
+            if !acc_stats
+                .non_drum_instr_stats
+                .contains_key(instrument_index)
+            {
+                acc_stats.non_drum_instr_stats.insert(
+                    instrument_index.clone(),
+                    IntrumentRawStats {
+                        tick: instr_stats.tick.clone(),
+                        note: instr_stats.note.clone(),
+                        duration: instr_stats.duration.clone(),
+                        on_velocity: instr_stats.on_velocity.clone(),
+                        off_velocity: instr_stats.off_velocity.clone(),
+                    },
+                );
+            }
+        }
+        for (instrument_index, instr_stats) in stats.drum_instr_stats.iter() {
+            if !acc_stats.drum_instr_stats.contains_key(instrument_index) {
+                acc_stats.drum_instr_stats.insert(
+                    instrument_index.clone(),
+                    IntrumentRawStats {
+                        tick: instr_stats.tick.clone(),
+                        note: instr_stats.note.clone(),
+                        duration: instr_stats.duration.clone(),
+                        on_velocity: instr_stats.on_velocity.clone(),
+                        off_velocity: instr_stats.off_velocity.clone(),
+                    },
+                );
+            }
+        }
+
         acc_stats.note.extend(stats.note);
         acc_stats.duration.extend(stats.duration);
         acc_stats.on_velocity.extend(stats.on_velocity);
@@ -204,7 +319,13 @@ pub fn gen_normalized_smf_stats() -> anyhow::Result<StatsConfig> {
         item_probs
             .into_iter()
             // element-wise entropy, i.e. element-wise expectation of the probability
-            .map(|prob| prob * f32::ln(*prob))
+            .map(|prob| {
+                if prob.is_zero() {
+                    0.
+                } else {
+                    prob * f32::ln(*prob)
+                }
+            })
             .sum()
     };
     let entropy_from_count = |num_items: &[usize]| -> f32 {
@@ -223,14 +344,119 @@ pub fn gen_normalized_smf_stats() -> anyhow::Result<StatsConfig> {
     let mut channel_probs = vec![channel_non_drum_average; 15]; // non-drums
     channel_probs.push(acc_stats.channel[1] as f32 / channel_total as f32); // drums
 
+    let mut instrument_index = vec![0; DRUM_PROGRAMS.len() + NON_DRUM_PROGRAMS.len()];
+    let mut non_drums = HashMap::new();
+    for (instr_index, instr_stats) in acc_stats.non_drum_instr_stats {
+        instrument_index[instr_index.0] += instr_stats.tick.len();
+        let mut curr_tick = instr_stats
+            .tick
+            .iter()
+            .cloned()
+            .next()
+            .unwrap_or(u28::new(0));
+        let deltas: Vec<f32> = instr_stats
+            .tick
+            .iter()
+            .map(|tick| {
+                if *tick >= curr_tick {
+                    let delta = *tick - curr_tick;
+                    curr_tick = *tick;
+                    delta.as_int() as f32
+                } else {
+                    // abs tick got reset, separated song
+                    curr_tick = *tick;
+                    // assumes first tick to be at zero delta
+                    0.
+                }
+            })
+            .collect();
+        {
+            let mut sort_deltas: Vec<f32> =
+                deltas.iter().filter(|d| !d.is_zero()).cloned().collect();
+            sort_deltas.sort_by(|a, b| a.partial_cmp(&b).unwrap());
+            if sort_deltas.len() < 4 {
+                log::info!("non_drum instr: {}, {sort_deltas:?}", instr_index.0,);
+            } else {
+                log::info!(
+                    "non_drum instr: {}, min deltas (non-zero): {:?}, max deltas (non-zero): {:?}",
+                    instr_index.0,
+                    &sort_deltas[0..3],
+                    &sort_deltas[sort_deltas.len() - 3..]
+                );
+            }
+        }
+        non_drums.insert(
+            instr_index,
+            InstrumentStatsConfig {
+                delta: ZScore::from_values(&deltas),
+                note: ZScore::from_values(&instr_stats.note),
+                duration: ZScore::from_values(&instr_stats.duration),
+                on_velocity: ZScore::from_values(&instr_stats.on_velocity),
+                off_velocity: ZScore::from_values(&instr_stats.off_velocity),
+            },
+        );
+    }
+    let mut drums = HashMap::new();
+    for (instr_index, instr_stats) in acc_stats.drum_instr_stats {
+        instrument_index[instr_index.0] += instr_stats.tick.len();
+        let mut curr_tick = instr_stats
+            .tick
+            .iter()
+            .cloned()
+            .next()
+            .unwrap_or(u28::new(0));
+        let deltas: Vec<f32> = instr_stats
+            .tick
+            .iter()
+            .map(|tick| {
+                if *tick >= curr_tick {
+                    let delta = *tick - curr_tick;
+                    curr_tick = *tick;
+                    delta.as_int() as f32
+                } else {
+                    // abs tick got reset, separated song
+                    curr_tick = *tick;
+                    // assumes first tick to be at zero delta
+                    0.
+                }
+            })
+            .collect();
+        {
+            let mut sort_deltas: Vec<f32> =
+                deltas.iter().filter(|d| !d.is_zero()).cloned().collect();
+            sort_deltas.sort_by(|a, b| a.partial_cmp(&b).unwrap());
+            if sort_deltas.len() < 4 {
+                log::info!("drum instr: {}, {sort_deltas:?}", instr_index.0,);
+            } else {
+                log::info!(
+                    "drum instr: {}, min deltas (non-zero): {:?}, max deltas (non-zero): {:?}",
+                    instr_index.0,
+                    &sort_deltas[0..3],
+                    &sort_deltas[sort_deltas.len() - 3..]
+                );
+            }
+        }
+        drums.insert(
+            instr_index,
+            InstrumentStatsConfig {
+                delta: ZScore::from_values(&deltas),
+                note: ZScore::from_values(&instr_stats.note),
+                duration: ZScore::from_values(&instr_stats.duration),
+                on_velocity: ZScore::from_values(&instr_stats.on_velocity),
+                off_velocity: ZScore::from_values(&instr_stats.off_velocity),
+            },
+        );
+    }
+
     Ok(StatsConfig {
         classes: -entropy_from_count(&acc_stats.classes),
         metrical_timing: ZScore::from_values(&acc_stats.metrical_timing),
         tempo: ZScore::from_values(&acc_stats.tempo),
         delta: ZScore::from_values(&acc_stats.delta),
         channels: -entropy_from_probs(&channel_probs),
-        instrument_group: -entropy_from_count(&acc_stats.instrument_group),
-        instrument_sub_index: -entropy_from_count(&acc_stats.instrument_sub_index),
+        non_drum_instr_stats: non_drums,
+        drum_instr_stats: drums,
+        instrument_index: -entropy_from_count(&instrument_index),
         note: ZScore::from_values(&acc_stats.note),
         duration: ZScore::from_values(&acc_stats.duration),
         on_velocity: ZScore::from_values(&acc_stats.on_velocity),
@@ -341,14 +567,10 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
     assert_ne!(default_stats.cc10_pan.stddev, 0.);
 
     // midi data and absolute tick
-    let mut midi_data: Vec<(MidiTickerData, u28)> = vec![];
+    let mut midi_data: Vec<MidiTickerData> = vec![];
 
-    // TODO: check statistics and use the averages
-    // midi_data.push((
-    //     MidiTickerData::from_end_of_track(u15::new(0), u24::new(0), u28::new(0), &default_stats),
-    //     u28::new(0),
-    // ));
-    let mut channel_instruments: Vec<Option<(usize, usize)>> = vec![None; 16];
+    // vec of (instrument groups, instrument sub index)
+    let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
     reset_current_tempo(&mut last_tempo_index, &mut current_tempo);
     let mut current_tick = u28::new(0);
     let mut prev_tick;
@@ -356,6 +578,7 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
     let last_event_index = merged_events.len() - 1;
     // log::info!("starting ordered events");
     let mut active_notes: HashMap<(u4, u7), usize> = HashMap::new();
+
     for (e, event) in merged_events.iter().enumerate() {
         prev_tick = current_tick;
         current_tick = event.delta;
@@ -368,10 +591,27 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                     midly::MidiMessage::NoteOff { key, vel } => {
                         // note: this is not considered a new event, but changes a previously defined one.
                         if let Some(note_event_index) = active_notes.get(&(channel, key)) {
-                            let (_note, note_tick) = midi_data.get(*note_event_index).unwrap();
-                            let note_duration = current_tick - *note_tick;
+                            let note = midi_data.get(*note_event_index).unwrap();
+                            let note_duration = current_tick - note.tick_after_delta;
                             stats.duration.push(note_duration.as_int() as f32);
                             stats.off_velocity.push(vel.as_int() as f32);
+
+                            let instrument_index = channel_instruments
+                                .get(channel.as_int() as usize)
+                                .cloned()
+                                .unwrap() // channel selection should always be valid
+                                .unwrap(); // an instrument should always be configured for it
+
+                            let instr_stats = if channel == 9 {
+                                stats.drum_instr_stats.get_mut(&instrument_index).unwrap()
+                            } else {
+                                stats
+                                    .non_drum_instr_stats
+                                    .get_mut(&instrument_index)
+                                    .unwrap()
+                            };
+                            instr_stats.duration.push(note_duration.as_int() as f32);
+                            instr_stats.off_velocity.push(vel.as_int() as f32);
                         } else {
                             // ignore a note-off from a note that wasn't open
                         }
@@ -380,53 +620,126 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                     }
                     midly::MidiMessage::NoteOn { key, vel } => {
                         // note: this is a new event that encompasses of an instrument and note.
-                        let instrument = channel_instruments
+                        let instrument_index = match channel_instruments
                             .get(channel.as_int() as usize)
-                            .unwrap()
-                            .unwrap_or_default();
+                            .cloned()
+                            .unwrap() // channel selection should always be valid
+                        {
+                            Some(i) => i,
+                            // using a channel without any instrument configured for it yet
+                            None => {
+                                let instrument_index = if channel == 9 {
+                                    // defaults to the first drum
+                                    let instrument_index =
+                                        InstrumentIndex::from_drum_program(u7::new(DRUM_PROGRAMS[0]));
+                                    log::warn!("default instrument set to {instrument_index:?} drum");
+                                    stats
+                                        .drum_instr_stats
+                                        .insert(instrument_index.clone(), Default::default());
+                                    instrument_index
+                                } else {
+                                    let instrument_index =
+                                        InstrumentIndex::from_non_drum_program(u7::new(NON_DRUM_PROGRAMS[0]));
+                                    log::warn!("default instrument set to {instrument_index:?}");
+                                    stats
+                                        .non_drum_instr_stats
+                                        .insert(instrument_index.clone(), Default::default());
+                                    instrument_index
+                                };
+                                channel_instruments[channel.as_int() as usize] = Some(instrument_index.clone());
+                                instrument_index
+                            }
+                        };
                         let event_index = midi_data.len();
 
-                        if vel == 0 {
-                            // treat as a note_off
+                        if channel != 9 && vel == 0 {
+                            // treat as a note_off (for non-drums)
                             if let Some(note_event_index) = active_notes.get(&(channel, key)) {
-                                let (_note, note_tick) = midi_data.get(*note_event_index).unwrap();
-                                let note_duration = current_tick - *note_tick;
+                                let note = midi_data.get(*note_event_index).unwrap();
+                                let note_duration = current_tick - note.tick_after_delta;
                                 stats.duration.push(note_duration.as_int() as f32);
                                 stats.off_velocity.push(vel.as_int() as f32);
+
+                                let instr_stats = if channel == 9 {
+                                    stats.drum_instr_stats.get_mut(&instrument_index).unwrap()
+                                } else {
+                                    stats
+                                        .non_drum_instr_stats
+                                        .get_mut(&instrument_index)
+                                        .unwrap()
+                                };
+                                instr_stats.duration.push(note_duration.as_int() as f32);
+                                instr_stats.off_velocity.push(vel.as_int() as f32);
                             } else {
                                 // ignore a note-off from a note that wasn't open
                                 continue; // skip timings
                             }
                             active_notes.remove(&(channel, key));
+                            // skip timings
+                            continue;
                         } else {
                             // actual note-on
                             stats.classes[1] += 1; // it's a new note
-                            if instrument.0 == 16 {
+                            if instrument_index.is_drum() {
                                 stats.channel[1] += 1; // drums
                             } else {
                                 stats.channel[0] += 1; // non-drums
                             };
-                            stats.instrument_group[instrument.0] += 1; // already accounts for drums' case
-                            stats.instrument_sub_index[instrument.1] += 1; // already accounts for drums' case
+
+                            let instr_stats = if channel == 9 {
+                                stats.drum_instr_stats.get_mut(&instrument_index).unwrap()
+                            } else {
+                                stats
+                                    .non_drum_instr_stats
+                                    .get_mut(&instrument_index)
+                                    .unwrap()
+                            };
+
                             stats.note.push(key.as_int() as f32);
                             stats.on_velocity.push(vel.as_int() as f32);
+                            instr_stats.note.push(key.as_int() as f32);
+                            instr_stats.on_velocity.push(vel.as_int() as f32);
 
                             active_notes.insert((channel, key), event_index);
-                            midi_data.push((
-                                MidiTickerData::from_note_on(
+                            if channel == 9 {
+                                assert!(
+                                    instrument_index.is_drum(),
+                                    "{instrument_index:?} should be a drum, channel 9"
+                                );
+                                midi_data.push(MidiTickerData::from_drum_note_on(
                                     metrical_timing,
                                     current_tempo,
                                     actual_delta,
+                                    current_tick,
                                     channel,
-                                    instrument.0,
-                                    instrument.1,
+                                    instrument_index,
                                     key,
                                     vel,
                                     &default_stats,
-                                ),
-                                current_tick,
-                                // get timings
-                            ));
+                                ));
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                instr_stats.tick.push(current_tick);
+                                continue;
+                            } else {
+                                midi_data.push(MidiTickerData::from_non_drum_note_on(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
+                                    current_tick,
+                                    channel,
+                                    instrument_index,
+                                    key,
+                                    vel,
+                                    &default_stats,
+                                ));
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                instr_stats.tick.push(current_tick);
+                                continue;
+                            }
                         }
                     }
                     midly::MidiMessage::Controller { controller, value } => {
@@ -436,72 +749,76 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                                 stats.classes[2] += 1; // effect
                                 stats.channel_effects[2] += 1;
                                 stats.cc1_vibrato.push(value.as_int() as f32);
-                                midi_data.push((
-                                    MidiTickerData::from_cc1_vibrato(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &default_stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc1_vibrato(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &default_stats,
                                 ));
-                                // get timings
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                continue;
                             }
                             // Channel volume
                             7 => {
                                 stats.classes[2] += 1; // effect
                                 stats.channel_effects[3] += 1;
                                 stats.cc7_channel_volume.push(value.as_int() as f32);
-                                midi_data.push((
-                                    MidiTickerData::from_cc7_channel_volume(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &default_stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc7_channel_volume(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &default_stats,
                                 ));
-                                // get timings
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                continue;
                             }
                             // Pan
                             10 => {
                                 stats.classes[2] += 1; // effect
                                 stats.channel_effects[4] += 1;
                                 stats.cc10_pan.push(value.as_int() as f32);
-                                midi_data.push((
-                                    MidiTickerData::from_cc10_pan(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &default_stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc10_pan(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &default_stats,
                                 ));
-                                // get timings
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                continue;
                             }
                             // Reverb (Effects 1 Depth)
                             91 => {
                                 stats.classes[2] += 1; // effect
                                 stats.channel_effects[5] += 1;
                                 stats.cc91_reverb.push(value.as_int() as f32);
-                                midi_data.push((
-                                    MidiTickerData::from_cc91_reverb(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &default_stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc91_reverb(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &default_stats,
                                 ));
-                                // get timings
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                continue;
                             }
                             // Chorus (Effects 3 Depth)
                             93 => {
@@ -509,18 +826,19 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                                 stats.delta.push(actual_delta.as_int() as f32);
                                 stats.channel_effects[6] += 1;
                                 stats.cc93_chorus.push(value.as_int() as f32);
-                                midi_data.push((
-                                    MidiTickerData::from_cc93_chorus(
-                                        metrical_timing,
-                                        current_tempo,
-                                        actual_delta,
-                                        channel,
-                                        value,
-                                        &default_stats,
-                                    ),
+                                midi_data.push(MidiTickerData::from_cc93_chorus(
+                                    metrical_timing,
+                                    current_tempo,
+                                    actual_delta,
                                     current_tick,
+                                    channel,
+                                    value,
+                                    &default_stats,
                                 ));
-                                // get timings
+                                stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                                stats.tempo.push(current_tempo.as_int() as f32);
+                                stats.delta.push(actual_delta.as_int() as f32);
+                                continue;
                             }
                             // ignore
                             _ => {
@@ -529,65 +847,57 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                         };
                     }
                     midly::MidiMessage::ProgramChange { program } => {
-                        let program = program.as_int() as usize;
-                        let instrument_group;
-                        let sub_index;
-                        // drums
-                        if channel == 9 {
-                            instrument_group = 16;
-                            if let Some((index, _val)) = crate::ticker_data::smf::DRUM_SETS
-                                .iter()
-                                .enumerate()
-                                .find(|(_i, val)| **val == program)
-                            {
-                                sub_index = index;
-                            } else {
-                                // missing program fallbacks sub_index to 0
-                                sub_index = 0;
-                            };
-                        }
-                        // non-drums
-                        else {
-                            instrument_group = program / 8;
-                            sub_index = program % 8;
-                        }
-                        channel_instruments[channel.as_int() as usize] =
-                            Some((instrument_group, sub_index));
+                        let instrument_index: InstrumentIndex = if channel == 9 {
+                            let instrument_index = InstrumentIndex::from_drum_program(program);
+                            stats
+                                .drum_instr_stats
+                                .insert(instrument_index.clone(), Default::default());
+                            instrument_index
+                        } else {
+                            let instrument_index = InstrumentIndex::from_non_drum_program(program);
+                            stats
+                                .non_drum_instr_stats
+                                .insert(instrument_index.clone(), Default::default());
+                            instrument_index
+                        };
+                        channel_instruments[channel.as_int() as usize] = Some(instrument_index);
                         continue; // skip timings
                     }
                     midly::MidiMessage::ChannelAftertouch { vel } => {
                         stats.classes[2] += 1; // effect
                         stats.channel_effects[0] += 1;
                         stats.channel_aftertouch.push(vel.as_int() as f32);
-                        midi_data.push((
-                            MidiTickerData::from_channel_aftertouch(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                channel,
-                                vel,
-                                &default_stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_channel_aftertouch(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            channel,
+                            vel,
+                            &default_stats,
                         ));
-                        // get timings
+                        stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                        stats.tempo.push(current_tempo.as_int() as f32);
+                        stats.delta.push(actual_delta.as_int() as f32);
+                        continue;
                     }
                     midly::MidiMessage::PitchBend { bend } => {
                         stats.classes[2] += 1; // effect
                         stats.channel_effects[1] += 1;
                         stats.pitch_bend.push(bend.0.as_int() as f32);
-                        midi_data.push((
-                            MidiTickerData::from_channel_pitch_bend(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                channel,
-                                bend.0,
-                                &default_stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_channel_pitch_bend(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            channel,
+                            bend.0,
+                            &default_stats,
                         ));
-                        // get timings
+                        stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                        stats.tempo.push(current_tempo.as_int() as f32);
+                        stats.delta.push(actual_delta.as_int() as f32);
+                        continue;
                     }
                     //
                     // non-existing message
@@ -602,17 +912,18 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                 midly::MetaMessage::EndOfTrack => {
                     stats.classes[0] += 1; // end-of-track
                     if e == last_event_index {
-                        midi_data.push((
-                            MidiTickerData::from_end_of_track(
-                                metrical_timing,
-                                current_tempo,
-                                actual_delta,
-                                &default_stats,
-                            ),
+                        midi_data.push(MidiTickerData::from_end_of_track(
+                            metrical_timing,
+                            current_tempo,
+                            actual_delta,
                             current_tick,
+                            &default_stats,
                         ));
                     }
-                    // get timings
+                    stats.metrical_timing.push(metrical_timing.as_int() as f32);
+                    stats.tempo.push(current_tempo.as_int() as f32);
+                    stats.delta.push(actual_delta.as_int() as f32);
+                    continue;
                 }
                 //
                 // ignored meta messages
@@ -645,9 +956,6 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
             midly::TrackEventKind::SysEx(_items) => unimplemented!(),
             midly::TrackEventKind::Escape(_items) => unimplemented!(),
         }
-        stats.metrical_timing.push(metrical_timing.as_int() as f32);
-        stats.tempo.push(current_tempo.as_int() as f32);
-        stats.delta.push(actual_delta.as_int() as f32);
     }
 
     Ok(stats)

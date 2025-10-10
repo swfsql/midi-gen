@@ -1,7 +1,8 @@
-use crate::MidiTickerData;
 use crate::model::ModelConfig;
+use crate::statistics::DRUM_PROGRAMS;
 use crate::ticker_data::Bipolar;
 use crate::ticker_data::stats::StatsConfig;
+use crate::{MidiTickerData, statistics::InstrumentIndex};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
 use burn_mamba::mamba2_block::Mamba2BlockCache;
@@ -93,13 +94,14 @@ pub fn generate<B: Backend>(
         let mut input = MidiTickerData::from_end_of_track(
             u15::new(stats.metrical_timing.mean as u16),
             u24::new(stats.tempo.mean as u32),
-            u28::new(stats.delta.mean as u32),
+            u28::new(0),
+            u28::new(0),
             &stats,
         );
 
         // (channel, note) => (starting_tick, duration, off_velocity)
         let mut active_notes: HashMap<(u4, u7), (u28, u28, u7)> = HashMap::new();
-        let mut channel_instruments: Vec<Option<(usize, usize)>> = vec![None; 16];
+        let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
         let mut current_tick = u28::new(0);
 
         let mut smf_header =
@@ -118,6 +120,7 @@ pub fn generate<B: Backend>(
                 pre_output,
                 config.model.pre_output_config.clone(),
                 &stats,
+                current_tick,
                 &mut rng,
             );
 
@@ -218,6 +221,7 @@ pub fn generate<B: Backend>(
                         metrical_timing,
                         last_tempo,
                         delta,
+                        current_tick + delta,
                         &stats,
                     );
                 };
@@ -230,43 +234,42 @@ pub fn generate<B: Backend>(
             let mut channel_u = channel.as_int() as usize;
             if midi_data.is_note {
                 // instrument
-                let mut instrument_group = midi_data.instrument_group;
-                let instrument_sub_index = midi_data.instrument_sub_index;
+                let mut instrument_index = midi_data.instrument_index;
 
-                // drums check/adaption
-                let program = if instrument_group == 16 {
-                    // drums
+                if instrument_index.is_drum() {
                     if channel != 9 {
                         log::warn!("drums on non-drums channel");
                         // force channel to be 9
                         channel = u4::new(9);
                         channel_u = channel.as_int() as usize;
                     }
-                    crate::ticker_data::smf::DRUM_SETS[instrument_sub_index]
                 } else {
-                    // non-drums
                     if channel == 9 {
                         log::warn!("drums-channel without drums");
                         // force instrument to be drums
-                        instrument_group = 16;
-                        crate::ticker_data::smf::DRUM_SETS[instrument_sub_index]
-                    } else {
-                        instrument_group * 8 + instrument_sub_index
+                        instrument_index =
+                            InstrumentIndex::from_drum_program(u7::new(DRUM_PROGRAMS[0]));
                     }
                 };
+
                 let instrument = channel_instruments.get_mut(channel_u).unwrap();
 
                 let is_replace_instrument = match instrument {
                     None => true,
-                    Some((group, index)) => {
-                        (*group, *index) == (instrument_group, instrument_sub_index)
+                    Some(previous_instrument_index) => {
+                        *previous_instrument_index != instrument_index
                     }
                 };
                 if is_replace_instrument {
                     // setup or change channel instrument
-                    *instrument = Some((instrument_group, instrument_sub_index));
+                    *instrument = Some(instrument_index.clone());
+                    // note: the program can be either assuming bank 0 (non-drum) or bank 128 (drums)
                     let program = MidiMessage::ProgramChange {
-                        program: u7::new(program as u8),
+                        program: if instrument_index.is_drum() {
+                            instrument_index.drum_program().unwrap() // assumes bank 128
+                        } else {
+                            instrument_index.non_drum_program().unwrap() // assumes bank 0
+                        },
                     };
                     let program = TrackEventKind::Midi {
                         channel: channel,
@@ -307,13 +310,13 @@ pub fn generate<B: Backend>(
                 let _old_active_note =
                     active_notes.insert((channel, note), (current_tick + delta, duration, off_vel));
                 smf.tracks[0].push(note_on);
-                next_input = MidiTickerData::from_note_on(
+                next_input = MidiTickerData::from_non_drum_note_on(
                     metrical_timing,
                     last_tempo,
                     delta,
+                    current_tick + delta,
                     channel,
-                    instrument_group,
-                    instrument_sub_index,
+                    instrument_index,
                     note,
                     on_vel,
                     &stats,
@@ -336,6 +339,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             vel,
                             &stats,
@@ -348,6 +352,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             bend,
                             &stats,
@@ -386,6 +391,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             value,
                             &stats,
@@ -400,6 +406,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             value,
                             &stats,
@@ -412,6 +419,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             value,
                             &stats,
@@ -424,6 +432,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             value,
                             &stats,
@@ -436,6 +445,7 @@ pub fn generate<B: Backend>(
                             metrical_timing,
                             last_tempo,
                             delta,
+                            current_tick + delta,
                             channel,
                             value,
                             &stats,

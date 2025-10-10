@@ -1,4 +1,5 @@
 use crate::model::regression_output2::{Loss, RegressionOutput2};
+use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
 use crate::ticker_data::INPUT_PROJECTION;
 use crate::ticker_data::stats::StatsConfig;
 use burn::module::Module;
@@ -154,10 +155,8 @@ impl PreOutputConfig {
             calc(self.delta),
             // channels
             16,
-            // instrument group
-            17,
-            // instrument sub index
-            8,
+            // instrument index
+            (NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()),
             calc(self.note),
             calc(self.duration),
             calc(self.on_velocity),
@@ -458,20 +457,19 @@ impl<B: Backend> Model<B> {
         let tempo = pre_output_vec[2].clone();
         let delta = pre_output_vec[3].clone();
         let channels = pre_output_vec[4].clone();
-        let instrument_group = pre_output_vec[5].clone();
-        let instrument_sub_index = pre_output_vec[6].clone();
-        let note = pre_output_vec[7].clone();
-        let duration = pre_output_vec[8].clone();
-        let on_velocity = pre_output_vec[9].clone();
-        let off_velocity = pre_output_vec[10].clone();
-        let channel_effects = pre_output_vec[11].clone();
-        let channel_aftertouch = pre_output_vec[12].clone();
-        let pitch_bend = pre_output_vec[13].clone();
-        let cc1 = pre_output_vec[14].clone();
-        let cc7 = pre_output_vec[15].clone();
-        let cc10 = pre_output_vec[16].clone();
-        let cc91 = pre_output_vec[17].clone();
-        let cc93 = pre_output_vec[18].clone();
+        let instrument_index = pre_output_vec[5].clone();
+        let note = pre_output_vec[6].clone();
+        let duration = pre_output_vec[7].clone();
+        let on_velocity = pre_output_vec[8].clone();
+        let off_velocity = pre_output_vec[9].clone();
+        let channel_effects = pre_output_vec[10].clone();
+        let channel_aftertouch = pre_output_vec[11].clone();
+        let pitch_bend = pre_output_vec[12].clone();
+        let cc1 = pre_output_vec[13].clone();
+        let cc7 = pre_output_vec[14].clone();
+        let cc10 = pre_output_vec[15].clone();
+        let cc91 = pre_output_vec[16].clone();
+        let cc93 = pre_output_vec[17].clone();
 
         // targets
         let target_vec = targets_narrow
@@ -482,20 +480,19 @@ impl<B: Backend> Model<B> {
         let t_tempo = target_vec[2].clone();
         let t_delta = target_vec[3].clone();
         let t_channels = target_vec[4].clone();
-        let t_instrument_group = target_vec[5].clone();
-        let t_instrument_sub_index = target_vec[6].clone();
-        let t_note = target_vec[7].clone();
-        let t_duration = target_vec[8].clone();
-        let t_on_velocity = target_vec[9].clone();
-        let t_off_velocity = target_vec[10].clone();
-        let t_channel_effects = target_vec[11].clone();
-        let t_channel_aftertouch = target_vec[12].clone();
-        let t_pitch_bend = target_vec[13].clone();
-        let t_cc1 = target_vec[14].clone();
-        let t_cc7 = target_vec[15].clone();
-        let t_cc10 = target_vec[16].clone();
-        let t_cc91 = target_vec[17].clone();
-        let t_cc93 = target_vec[18].clone();
+        let t_instrument_index = target_vec[5].clone();
+        let t_note = target_vec[6].clone();
+        let t_duration = target_vec[7].clone();
+        let t_on_velocity = target_vec[8].clone();
+        let t_off_velocity = target_vec[9].clone();
+        let t_channel_effects = target_vec[10].clone();
+        let t_channel_aftertouch = target_vec[11].clone();
+        let t_pitch_bend = target_vec[12].clone();
+        let t_cc1 = target_vec[13].clone();
+        let t_cc7 = target_vec[14].clone();
+        let t_cc10 = target_vec[15].clone();
+        let t_cc91 = target_vec[16].clone();
+        let t_cc93 = target_vec[17].clone();
 
         // loss masks
         let loss_mask_vec = loss_mask_narrow
@@ -506,20 +503,19 @@ impl<B: Backend> Model<B> {
         let lm_tempo = loss_mask_vec[2].clone();
         let lm_delta = loss_mask_vec[3].clone();
         let lm_channels = loss_mask_vec[4].clone();
-        let lm_instrument_group = loss_mask_vec[5].clone();
-        let lm_instrument_sub_index = loss_mask_vec[6].clone();
-        let lm_note = loss_mask_vec[7].clone();
-        let lm_duration = loss_mask_vec[8].clone();
-        let lm_on_velocity = loss_mask_vec[9].clone();
-        let lm_off_velocity = loss_mask_vec[10].clone();
-        let lm_channel_effects = loss_mask_vec[11].clone();
-        let lm_channel_aftertouch = loss_mask_vec[12].clone();
-        let lm_pitch_bend = loss_mask_vec[13].clone();
-        let lm_cc1 = loss_mask_vec[14].clone();
-        let lm_cc7 = loss_mask_vec[15].clone();
-        let lm_cc10 = loss_mask_vec[16].clone();
-        let lm_cc91 = loss_mask_vec[17].clone();
-        let lm_cc93 = loss_mask_vec[18].clone();
+        let lm_instrument_index = loss_mask_vec[5].clone();
+        let lm_note = loss_mask_vec[6].clone();
+        let lm_duration = loss_mask_vec[7].clone();
+        let lm_on_velocity = loss_mask_vec[8].clone();
+        let lm_off_velocity = loss_mask_vec[9].clone();
+        let lm_channel_effects = loss_mask_vec[10].clone();
+        let lm_channel_aftertouch = loss_mask_vec[11].clone();
+        let lm_pitch_bend = loss_mask_vec[12].clone();
+        let lm_cc1 = loss_mask_vec[13].clone();
+        let lm_cc7 = loss_mask_vec[14].clone();
+        let lm_cc10 = loss_mask_vec[15].clone();
+        let lm_cc91 = loss_mask_vec[16].clone();
+        let lm_cc93 = loss_mask_vec[17].clone();
 
         // nll losses
         let l_classes = categorical::nll_loss(classes, t_classes, lm_classes);
@@ -528,13 +524,8 @@ impl<B: Backend> Model<B> {
         let l_tempo = mdn::nll_loss(tempo, t_tempo, lm_tempo);
         let l_delta = mdn::nll_loss(delta, t_delta, lm_delta);
         let l_channels = categorical::nll_loss(channels, t_channels, lm_channels);
-        let l_instrument_group =
-            categorical::nll_loss(instrument_group, t_instrument_group, lm_instrument_group);
-        let l_instrument_sub_index = categorical::nll_loss(
-            instrument_sub_index,
-            t_instrument_sub_index,
-            lm_instrument_sub_index,
-        );
+        let l_instrument_index =
+            categorical::nll_loss(instrument_index, t_instrument_index, lm_instrument_index);
         let l_note = mdn::nll_loss(note, t_note, lm_note);
         let l_duration = mdn::nll_loss(duration, t_duration, lm_duration);
         let l_on_velocity = mdn::nll_loss(on_velocity, t_on_velocity, lm_on_velocity);
@@ -559,12 +550,7 @@ impl<B: Backend> Model<B> {
         let lf32_tempo = l_tempo.clone().detach().into_scalar().to_f32();
         let lf32_delta = l_delta.clone().detach().into_scalar().to_f32();
         let lf32_channels = l_channels.clone().detach().into_scalar().to_f32();
-        let lf32_instrument_group = l_instrument_group.clone().detach().into_scalar().to_f32();
-        let lf32_instrument_sub_index = l_instrument_sub_index
-            .clone()
-            .detach()
-            .into_scalar()
-            .to_f32();
+        let lf32_instrument_index = l_instrument_index.clone().detach().into_scalar().to_f32();
         let lf32_note = l_note.clone().detach().into_scalar().to_f32();
         let lf32_duration = l_duration.clone().detach().into_scalar().to_f32();
         let lf32_on_velocity = l_on_velocity.clone().detach().into_scalar().to_f32();
@@ -583,9 +569,7 @@ impl<B: Backend> Model<B> {
         let acc_tempo = mdn::acc(lf32_tempo);
         let acc_delta = mdn::acc(lf32_delta);
         let acc_channels = categorical::acc(lf32_channels, stats.channels);
-        let acc_instrument_group = categorical::acc(lf32_instrument_group, stats.instrument_group);
-        let acc_instrument_sub_index =
-            categorical::acc(lf32_instrument_sub_index, stats.instrument_sub_index);
+        let acc_instrument_index = categorical::acc(lf32_instrument_index, stats.instrument_index);
         let acc_note = mdn::acc(lf32_note);
         let acc_duration = mdn::acc(lf32_duration);
         let acc_on_velocity = mdn::acc(lf32_on_velocity);
@@ -604,8 +588,7 @@ impl<B: Backend> Model<B> {
             + l_tempo
             + l_delta
             + l_channels
-            + l_instrument_group
-            + l_instrument_sub_index
+            + l_instrument_index
             + l_note
             + l_duration
             + l_on_velocity
@@ -624,8 +607,7 @@ impl<B: Backend> Model<B> {
             + acc_tempo
             + acc_delta
             + acc_channels
-            + acc_instrument_group
-            + acc_instrument_sub_index
+            + acc_instrument_index
             + acc_note
             + acc_duration
             + acc_on_velocity
@@ -653,10 +635,8 @@ impl<B: Backend> Model<B> {
                     delta_acc: acc_delta,
                     channels_loss: lf32_channels,
                     channels_acc: acc_channels,
-                    instrument_group_loss: lf32_instrument_group,
-                    instrument_group_acc: acc_instrument_group,
-                    instrument_sub_index_loss: lf32_instrument_sub_index,
-                    instrument_sub_index_acc: acc_instrument_sub_index,
+                    instrument_index_loss: lf32_instrument_index,
+                    instrument_index_acc: acc_instrument_index,
                     note_loss: lf32_note,
                     note_acc: acc_note,
                     duration_loss: lf32_duration,

@@ -34,6 +34,10 @@ version = "1.47.1"
 default-features = false
 features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"]
 
+[dependencies.serde]
+version = "1.0.0"
+features = ["derive"]
+
 # MIDI format
 [dependencies.midly]
 version = "0.5.3"

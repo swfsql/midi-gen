@@ -326,20 +326,12 @@ pub async fn train<AutoB: AutodiffBackend>(
                     log_write.insert("channels_loss".into(), output.loss.channels_loss);
                     log_write.insert("channels_acc".into(), output.loss.channels_acc);
                     log_write.insert(
-                        "instrument_group_loss".into(),
-                        output.loss.instrument_group_loss,
+                        "instrument_index_loss".into(),
+                        output.loss.instrument_index_loss,
                     );
                     log_write.insert(
-                        "instrument_group_acc".into(),
-                        output.loss.instrument_group_acc,
-                    );
-                    log_write.insert(
-                        "instrument_sub_index_loss".into(),
-                        output.loss.instrument_sub_index_loss,
-                    );
-                    log_write.insert(
-                        "instrument_sub_index_acc".into(),
-                        output.loss.instrument_sub_index_acc,
+                        "instrument_index_acc".into(),
+                        output.loss.instrument_index_acc,
                     );
                     log_write.insert("note_loss".into(), output.loss.note_loss);
                     log_write.insert("note_acc".into(), output.loss.note_acc);

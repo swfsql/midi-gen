@@ -24,7 +24,8 @@ async fn main() -> anyhow::Result<()> {
     let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
     // mambascape::statistics::gen_sf2_statistics(&sf2)?;
-    // mambascape::statistics::gen_midi_statistics()?;
+
+    let () = tokio::task::block_in_place(|| mambascape::statistics::gen_midi_statistics())?;
 
     #[allow(dead_code)]
     #[cfg(feature = "ndarray")]
@@ -38,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
 
     let stats = mambascape::ticker_data::stats::gen_normalized_smf_stats()?;
     info!("{stats:#?}");
+    return Ok(());
 
     run_training::<burn::backend::Autodiff<MyBackend>>(&stats).await?;
     // run_generation::<MyBackend>(&sf2, &stats).await?;
