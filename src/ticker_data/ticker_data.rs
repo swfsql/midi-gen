@@ -208,7 +208,7 @@ impl MidiTickerData {
             channel,
             instrument_index,
             note: Bipolar::normalize(note.as_int() as f32, &stats.note),
-            duration: Bipolar::default(),
+            duration: Bipolar::normalize(1., &stats.duration), // single tick duration by default
             on_velocity: Bipolar::normalize(velocity.as_int() as f32, &stats.on_velocity),
             off_velocity: Bipolar::default(),
             ..Default::default()
@@ -241,7 +241,7 @@ impl MidiTickerData {
             channel,
             instrument_index,
             note: Bipolar::normalize(note.as_int() as f32, &stats.note),
-            duration: Bipolar::normalize(0., &stats.duration), // zero duration by default
+            duration: Bipolar::normalize(1., &stats.duration), // single tick duration by default
             on_velocity: Bipolar::normalize(velocity.as_int() as f32, &stats.on_velocity),
             off_velocity: Bipolar::normalize(0., &stats.off_velocity),
             ..Default::default()

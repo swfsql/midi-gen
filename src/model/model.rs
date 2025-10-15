@@ -11,14 +11,6 @@ use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 pub const N_LAYER: usize = 12;
 pub const D_MODEL: usize = 4;
 
-#[derive(Module, Debug)]
-pub struct Model<B: Backend> {
-    pub in_proj: Linear<B>,
-    pub layers: Vec<Mamba2Layer<B>>,
-    // pub norm_f: RmsNorm<B>,
-    pub pre_out_proj: Linear<B>,
-}
-
 #[derive(Config, Debug)]
 pub struct ModelConfig {
     #[config(default = "INPUT_PROJECTION")]
@@ -26,6 +18,14 @@ pub struct ModelConfig {
     pub pre_output_config: PreOutputConfig,
     pub n_layer: usize,
     pub mamba_block: Mamba2BlockConfig,
+}
+
+#[derive(Module, Debug)]
+pub struct Model<B: Backend> {
+    pub in_proj: Linear<B>,
+    pub layers: Vec<Mamba2Layer<B>>,
+    // pub norm_f: RmsNorm<B>,
+    pub pre_out_proj: Linear<B>,
 }
 
 impl ModelConfig {

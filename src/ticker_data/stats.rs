@@ -2,6 +2,9 @@ use crate::statistics::DRUM_PROGRAMS;
 use crate::statistics::InstrumentIndex;
 use crate::statistics::NON_DRUM_PROGRAMS;
 use crate::ticker_data::MidiTickerData;
+use crate::ticker_data::smf::merge_events;
+use crate::ticker_data::smf::reset_current_tempo;
+use crate::ticker_data::smf::update_current_tempo;
 use midly::Smf;
 use midly::num::*;
 use rand_distr::num_traits::Zero;
@@ -122,7 +125,7 @@ pub struct StatsConfig {
     pub instrument_index: f32,
     /// mean: 57.27597, stddev: 14.302738, min: 0.0, max: 122.0.
     pub note: ZScore,
-    /// mean: 368.18378, stddev: 979.77423, min: 0.0, max: 61279.0.
+    /// mean: 367.75125, stddev: 981.1722, min: 0.0, max: 61279.0.
     pub duration: ZScore,
     /// mean: 78.59086, stddev: 37.53874, min: 0.0, max: 127.0.
     pub on_velocity: ZScore,
@@ -448,6 +451,10 @@ pub fn gen_normalized_smf_stats() -> anyhow::Result<StatsConfig> {
         );
     }
 
+    let inverse_tempo: Vec<f32> = acc_stats.tempo.iter().map(|t| 60_000_000. / *t).collect();
+    let inverse_tempo = ZScore::from_values(&inverse_tempo);
+    log::info!("inverse_tempo stats (bpm): {inverse_tempo:?}");
+
     Ok(StatsConfig {
         classes: -entropy_from_count(&acc_stats.classes),
         metrical_timing: ZScore::from_values(&acc_stats.metrical_timing),
@@ -492,75 +499,9 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
         midly::Timing::Timecode(_fps, _) => unimplemented!(),
     };
 
-    // currently, all tempos are in track 0
-    let track0 = &smf.tracks[0];
-    let mut track0_tempos = vec![];
-    {
-        let mut track0_cum_delta = u28::new(0);
-        for track0event in track0 {
-            let delta = track0event.delta;
-            assert!(
-                track0_cum_delta.as_int() as usize + delta.as_int() as usize
-                    <= u28::max_value().as_int() as usize
-            );
-            track0_cum_delta += delta;
-            match track0event.kind {
-                midly::TrackEventKind::Meta(meta_message) => match meta_message {
-                    midly::MetaMessage::Tempo(tempo) => {
-                        track0_tempos.push((track0_cum_delta, tempo));
-                        stats.tempo.push(tempo.as_int() as f32);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            };
-        }
-    }
-
+    let (track0_tempos, merged_events) = merge_events(smf);
     let mut last_tempo_index = 0;
     let mut current_tempo = track0_tempos.get(last_tempo_index).unwrap().1;
-    let reset_current_tempo = |last_tempo_index: &mut usize, current_tempo: &mut u24| {
-        *last_tempo_index = 0;
-        *current_tempo = track0_tempos.get(*last_tempo_index).unwrap().1;
-    };
-    let update_current_tempo = |current_tick: u28,
-                                last_tempo_index: &mut usize,
-                                current_tempo: &mut u24| loop {
-        if let Some((next_tick, next_tempo)) = track0_tempos.iter().skip(*last_tempo_index).next() {
-            if current_tick >= *next_tick {
-                *last_tempo_index += 1;
-                *current_tempo = *next_tempo;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        };
-    };
-
-    let mut merged_events = vec![];
-    for (_t, track) in smf.tracks.iter().enumerate() {
-        // log::info!("track {t}");
-        reset_current_tempo(&mut last_tempo_index, &mut current_tempo);
-        let mut current_tick = u28::new(0);
-        update_current_tempo(current_tick, &mut last_tempo_index, &mut current_tempo);
-        // let mut events = vec![0];
-        for (_e, event) in track.iter().enumerate() {
-            let delta = event.delta;
-            assert!(
-                current_tick.as_int() as usize + delta.as_int() as usize
-                    <= u28::max_value().as_int() as usize
-            );
-            current_tick += delta;
-
-            let mut event_copy = event.clone();
-            event_copy.delta = current_tick;
-            merged_events.push(event_copy);
-
-            // tracks.push(events);
-        }
-    }
-    merged_events.sort_by(|a, b| a.delta.cmp(&b.delta));
 
     // note: information that gets normalized by this default stats are not really used for anything
     let default_stats = StatsConfig::default();
@@ -571,7 +512,7 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
 
     // vec of (instrument groups, instrument sub index)
     let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
-    reset_current_tempo(&mut last_tempo_index, &mut current_tempo);
+    reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
     let mut current_tick = u28::new(0);
     let mut prev_tick;
     assert!(merged_events.len() > 0);
@@ -581,11 +522,16 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
 
     for (e, event) in merged_events.iter().enumerate() {
         prev_tick = current_tick;
-        current_tick = event.delta;
+        current_tick = event.tick_after_delta;
         let actual_delta = current_tick - prev_tick;
-        update_current_tempo(current_tick, &mut last_tempo_index, &mut current_tempo);
+        update_current_tempo(
+            current_tick,
+            &mut last_tempo_index,
+            &mut current_tempo,
+            &track0_tempos,
+        );
 
-        match event.kind {
+        match event.inner.kind {
             midly::TrackEventKind::Midi { channel, message } => {
                 match message {
                     midly::MidiMessage::NoteOff { key, vel } => {
@@ -700,7 +646,28 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
                             instr_stats.note.push(key.as_int() as f32);
                             instr_stats.on_velocity.push(vel.as_int() as f32);
 
-                            active_notes.insert((channel, key), event_index);
+                            let previous_note_event_index: Option<usize> =
+                                active_notes.insert((channel, key), event_index);
+                            if let Some(previous_note_event_index) = previous_note_event_index {
+                                // only drums can have open-ended note-on
+                                if channel != 9 {
+                                    // the previous non-drum note should be closed before the start of the
+                                    // new note
+                                    let prev_note =
+                                        midi_data.get(previous_note_event_index).unwrap();
+                                    let prev_note_duration =
+                                        current_tick - prev_note.tick_after_delta;
+                                    stats.duration.push(prev_note_duration.as_int() as f32);
+                                    stats.off_velocity.push(0.);
+
+                                    // instr_stats is already correct (non-drum)
+                                    instr_stats
+                                        .duration
+                                        .push(prev_note_duration.as_int() as f32);
+                                    instr_stats.off_velocity.push(0.);
+                                }
+                            }
+
                             if channel == 9 {
                                 assert!(
                                     instrument_index.is_drum(),
@@ -956,6 +923,10 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
             midly::TrackEventKind::SysEx(_items) => unimplemented!(),
             midly::TrackEventKind::Escape(_items) => unimplemented!(),
         }
+    }
+    for ((ch, _k), _e) in active_notes {
+        // only drums can have non-ending note-on
+        assert_eq!(ch, u4::new(9));
     }
 
     Ok(stats)
