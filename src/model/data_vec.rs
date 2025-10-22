@@ -52,7 +52,7 @@ impl MidiFiles {
         pre_output_config: PreOutputConfig,
     ) -> crate::Result<Self> {
         let mut midis = vec![];
-        for entry in glob::glob("/shared/data/runescape/*.mid")? {
+        for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
             let pre_output_config = pre_output_config.clone();
 
             let path = entry?;

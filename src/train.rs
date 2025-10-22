@@ -4,7 +4,7 @@ use crate::model::data_vec::MidiFiles;
 use crate::ticker_data::INPUT_PROJECTION;
 use crate::ticker_data::stats::StatsConfig;
 use crate::{Error, MidiTickerData};
-use burn::optim::{AdamConfig, Optimizer};
+use burn::optim::{AdamConfig, AdamWConfig, Optimizer};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
 use burn::tensor::backend::AutodiffBackend;
@@ -19,7 +19,7 @@ use tensorboard_rs::summary_writer::SummaryWriter;
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
     pub model: ModelConfig,
-    pub optimizer: AdamConfig,
+    pub optimizer: AdamWConfig,
     #[config(default = 2)]
     pub num_epochs: usize,
     #[config(default = 32)]
@@ -62,7 +62,9 @@ pub async fn train<AutoB: AutodiffBackend>(
         loop {
             artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
             log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
-            if std::fs::exists(&artifact_sub_dir)? || std::fs::exists(&log_subdir)? {
+            if tokio::fs::try_exists(&artifact_sub_dir).await?
+                || tokio::fs::try_exists(&log_subdir).await?
+            {
                 dir_increment += 1;
                 subdir_ext = format!("--{dir_increment}");
                 continue;
@@ -86,19 +88,6 @@ pub async fn train<AutoB: AutodiffBackend>(
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     let pre_output_conf = config.model.pre_output_config.clone();
-
-    // TOOD: remove
-    // let mut model = config.model.init::<AutoB>(&train_device);
-    // if load_file {
-    //     model = model
-    //         .load_file(
-    //             artifact_sub_dir.join(&format!("model-init")),
-    //             &CompactRecorder::new(),
-    //             &train_device,
-    //         )
-    //         .expect("Model should be loaded successfully");
-    //     info!("model-init loaded");
-    // }
 
     let (midi_files_tx, mut midi_files_rx) = tokio::sync::mpsc::channel::<MidiFiles>(2);
     let local_pre_output_config = config.model.pre_output_config.clone();

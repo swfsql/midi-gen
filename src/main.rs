@@ -1,13 +1,41 @@
+use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
 use mambascape::ModelConfig;
 use mambascape::Precision;
 use mambascape::generation::GenerationConfig;
 use mambascape::ticker_data::stats::StatsConfig;
-use mambascape::train::TrainingConfig;
+use mambascape::vae::NoteSequenceConfig;
+use mambascape::vae::model::VaeConfig;
 use soundfont::SoundFont2;
 
 pub mod config;
+
+// fn main() -> anyhow::Result<()> {
+//     let () = pretty_env_logger::formatted_timed_builder()
+//         // .filter(Some("mambascape"), log::LevelFilter::Error)
+//         .filter(Some("mambascape"), log::LevelFilter::Info)
+//         // .filter(Some("mambascape"), log::LevelFilter::Debug)
+//         .init();
+//     info!("init");
+
+//     let mut songs = vec![];
+//     for entry in glob::glob(mambascape::MIDI_FILES_PATTERN)? {
+//         let path = entry?;
+//         let filename = path.file_name().unwrap().to_string_lossy();
+//         let bytes = std::fs::read(&path)?;
+//         let smf = midly::Smf::parse(&bytes)?;
+
+//         log::info!("starting note_sequence ({filename})");
+//         let note_sequence = mambascape::vae::notes_sequence(&smf, &NoteSequenceConfig::new());
+
+//         log::info!("note_sequence len: {} ({filename})", note_sequence[0].len());
+//         songs.push(note_sequence);
+//         break;
+//     }
+
+//     Ok(())
+// }
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
@@ -39,17 +67,49 @@ async fn main() -> anyhow::Result<()> {
 
     let stats = mambascape::ticker_data::stats::gen_normalized_smf_stats()?;
     info!("{stats:#?}");
-    return Ok(());
+    // return Ok(());
 
-    run_training::<burn::backend::Autodiff<MyBackend>>(&stats).await?;
+    run_training_vae::<burn::backend::Autodiff<MyBackend>>(&stats).await?;
+    // run_training::<burn::backend::Autodiff<MyBackend>>(&stats).await?;
     // run_generation::<MyBackend>(&sf2, &stats).await?;
 
     // gen_data("TODO")?;
     info!("finished (success)");
     Ok(())
 }
-
 pub const LOAD_FILE: bool = false;
+
+pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>(
+    stats: &StatsConfig,
+) -> mambascape::Result<()> {
+    log::info!("started run_training()");
+
+    let conf = config::vae::a::train::config_00();
+
+    let () = mambascape::vae::train::train::<AutoB>(
+        &conf.name,
+        mambascape::vae::train::TrainingConfig::new(
+            VaeConfig::new(conf.latent_dim, conf.seq_len, conf.embedding_dim),
+            burn::optim::AdamWConfig::new()
+                .with_cautious_weight_decay(true)
+                .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0))),
+            NoteSequenceConfig::new()
+                .with_normalized_tempo_bpm(Some(120.))
+                .with_normalized_metrical_timing(Some(960))
+                .with_quantization(192),
+        )
+        .with_num_epochs(conf.epochs)
+        .with_max_seq_len(conf.seq_len)
+        .with_max_mini_batch(500)
+        .with_learning_rate(1e-4),
+        stats,
+        LOAD_FILE,
+    )
+    .await?;
+
+    Ok(())
+}
+
 pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     stats: &StatsConfig,
 ) -> mambascape::Result<()> {
@@ -63,9 +123,11 @@ pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
 
     let () = mambascape::train::train::<AutoB>(
         &conf.name,
-        TrainingConfig::new(
+        mambascape::train::TrainingConfig::new(
             ModelConfig::new(conf.pre_output_config, conf.layers, conf.block_config),
-            burn::optim::AdamConfig::new(),
+            burn::optim::AdamWConfig::new()
+                .with_cautious_weight_decay(true)
+                .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0))),
         )
         .with_num_epochs(conf.epochs)
         .with_batch_size(conf.batch_size)

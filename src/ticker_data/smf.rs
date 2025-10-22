@@ -92,20 +92,9 @@ pub fn merge_events<'a>(smf: &Smf<'a>) -> (Vec<(u28, u24)>, Vec<TickedEvent<'a>>
         }
     }
 
-    let mut last_tempo_index = 0;
-    let mut current_tempo = track0_tempos.get(last_tempo_index).unwrap().1;
-
     let mut merged_events = vec![];
     for (_t, track) in smf.tracks.iter().enumerate() {
-        // log::info!("track {t}");
-        reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
         let mut current_tick = u28::new(0);
-        update_current_tempo(
-            current_tick,
-            &mut last_tempo_index,
-            &mut current_tempo,
-            &track0_tempos,
-        );
 
         for (_e, event) in track.iter().enumerate() {
             let delta = event.delta;
@@ -179,7 +168,7 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
         &stats,
     ));
     let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
-    reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
+    let () = reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
     let mut current_tick = u28::new(0);
     let mut prev_tick;
     assert!(merged_events.len() > 0);
@@ -190,7 +179,7 @@ pub fn smf_to_ticker_data<'a>(smf: &Smf<'a>, stats: &StatsConfig) -> Vec<MidiTic
         prev_tick = current_tick;
         current_tick = event.tick_after_delta;
         let actual_delta = current_tick - prev_tick;
-        update_current_tempo(
+        let () = update_current_tempo(
             current_tick,
             &mut last_tempo_index,
             &mut current_tempo,

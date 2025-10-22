@@ -5,12 +5,15 @@ pub mod statistics;
 pub mod ticker_data;
 pub mod train;
 pub mod utils;
+pub mod vae;
 pub use model::{Model, ModelConfig};
 pub use ticker_data::MidiTickerData;
 
 pub type Precision = f32;
 pub const PRECISION_D_TYPE: DType = DType::F32;
 pub type Result<E> = core::result::Result<E, Error>;
+
+pub const MIDI_FILES_PATTERN: &'static str = "/shared/data/runescape/*.mid";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

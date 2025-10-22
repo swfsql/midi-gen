@@ -249,7 +249,7 @@ impl<B: Backend> Model<B> {
         let pre_output_channels = pre_output_config.pre_output_channels();
         assert_eq!([1, pre_output_channels], pre_output.dims());
 
-        let pre_output = pre_output.squeeze(0);
+        let pre_output = pre_output.squeeze_dim(0);
 
         (pre_output, caches)
     }

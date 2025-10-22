@@ -512,7 +512,7 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
 
     // vec of (instrument groups, instrument sub index)
     let mut channel_instruments: Vec<Option<InstrumentIndex>> = vec![None; 16];
-    reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
+    let () = reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
     let mut current_tick = u28::new(0);
     let mut prev_tick;
     assert!(merged_events.len() > 0);
@@ -524,7 +524,7 @@ pub fn smf_stats<'a>(smf: &Smf<'a>) -> anyhow::Result<RawStats> {
         prev_tick = current_tick;
         current_tick = event.tick_after_delta;
         let actual_delta = current_tick - prev_tick;
-        update_current_tempo(
+        let () = update_current_tempo(
             current_tick,
             &mut last_tempo_index,
             &mut current_tempo,
