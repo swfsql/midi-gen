@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 use super::TrainingConfig;
 use crate::config::config::GenerationConfig;
+use crate::rmg2k::model::PreOutputConfig;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
-use mambascape::model::PreOutputConfig;
 
 /// With 8 layers, this results in a TODO MB model.
 pub fn block_config() -> Mamba2BlockConfig {
@@ -32,7 +32,7 @@ pub mod train {
     /// For testing.
     pub fn config_00() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-00".into(),
+            name: "rmg2k-B-00".into(),
             epochs: 9,
             layers: 1,
             batch_size: 1,
@@ -50,7 +50,7 @@ pub mod train {
     ///
     pub fn config_01() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-01".into(),
+            name: "rmg2k-B-01".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 8,
@@ -68,7 +68,7 @@ pub mod train {
     ///
     pub fn config_02() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-02".into(),
+            name: "rmg2k-B-02".into(),
             epochs: 20000,
             layers: 8,
             batch_size: 36,
@@ -86,7 +86,7 @@ pub mod train {
     ///
     pub fn config_03() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-03".into(),
+            name: "rmg2k-B-03".into(),
             epochs: 20000,
             layers: 8,
             batch_size: 16,
@@ -104,7 +104,7 @@ pub mod train {
     ///
     pub fn config_04() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-04".into(),
+            name: "rmg2k-B-04".into(),
             epochs: 20000,
             layers: 8,
             batch_size: 6,
@@ -122,7 +122,7 @@ pub mod train {
     ///
     pub fn config_05() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-B-05".into(),
+            name: "rmg2k-B-05".into(),
             epochs: 20000,
             layers: 8,
             batch_size: 1,
@@ -139,7 +139,7 @@ pub mod generation {
 
     pub fn config_01() -> GenerationConfig {
         GenerationConfig {
-            name: "mambascape-B-01".into(),
+            name: "rmg2k-B-01".into(),
             items: 10,
             layers: 16,
             block_config: block_config(),

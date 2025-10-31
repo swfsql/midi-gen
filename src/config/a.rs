@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 use super::TrainingConfig;
 use crate::config::config::GenerationConfig;
+use crate::rmg2k::model::PreOutputConfig;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
-use mambascape::model::PreOutputConfig;
 
 // note: note_acc stagnated at around 3% acc, given config_01@4k steps.
 //
@@ -27,7 +27,7 @@ pub mod train {
     /// For testing.
     pub fn config_00() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-00".into(),
+            name: "rmg2k-A-00".into(),
             epochs: 9,
             layers: 1,
             batch_size: 1,
@@ -46,7 +46,7 @@ pub mod train {
     /// Model 7.7 MB | ~5.3 GB VRAM.
     pub fn config_01() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-01".into(),
+            name: "rmg2k-A-01".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 64,
@@ -65,7 +65,7 @@ pub mod train {
     /// Model 7.7 MB | ~5.1 GB VRAM.
     pub fn config_02() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-02".into(),
+            name: "rmg2k-A-02".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 36,
@@ -84,7 +84,7 @@ pub mod train {
     /// Model 7.7 MB | ~5.0 GB VRAM.
     pub fn config_03() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-03".into(),
+            name: "rmg2k-A-03".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 16,
@@ -103,7 +103,7 @@ pub mod train {
     /// Model 7.7 MB | ~4.2 GB VRAM.
     pub fn config_04() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-04".into(),
+            name: "rmg2k-A-04".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 6,
@@ -122,7 +122,7 @@ pub mod train {
     /// Model 7.7 MB | <5 GB VRAM.
     pub fn config_05() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-A-05".into(),
+            name: "rmg2k-A-05".into(),
             epochs: 20000,
             layers: 16,
             batch_size: 1,
@@ -139,7 +139,7 @@ pub mod generation {
 
     pub fn config_01() -> GenerationConfig {
         GenerationConfig {
-            name: "mambascape-A-01".into(),
+            name: "rmg2k-A-01".into(),
             items: 10,
             layers: 16,
             block_config: block_config(),

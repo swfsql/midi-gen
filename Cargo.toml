@@ -1,12 +1,13 @@
 [package]
-name = "mambascape"
+name = "rune-music-genereitor-2000"
 version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["cuda"]
+default = ["vulkan"]
 ndarray = ["burn/ndarray"]
 wgpu = ["burn/wgpu", "dep:burn-wgpu"]
+vulkan = ["burn/vulkan", "dep:burn-wgpu"]
 cuda = ["burn/cuda", "dep:burn-cuda"]
 
 [dependencies]
@@ -17,6 +18,7 @@ pretty_env_logger = "0.5.0"
 rand = "0.9.2"
 rand_distr = "0.5.1"
 rand_chacha = "0.9.0"
+num-traits = "0.2.19"
 half = "2.7.1"
 glob = "0.3.2"
 derive-new = { version = "0.7.0", default-features = false }
@@ -48,36 +50,41 @@ version = "0.1.0"
 
 # machine learning framework
 [dependencies.burn]
-# version = "0.19.0"
-git = "https://github.com/tracel-ai/burn.git"
-# 2025-10-20 main
-rev = "d7e1b08cab5bcfad76923bed0262a76a96341aeb"
+path = "../burn/crates/burn"
+## version = "0.19.0"
+#git = "https://github.com/tracel-ai/burn.git"
+## 2025-10-24 main
+#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
 default-features = false
-features = ["train", "metrics"]
+#features = ["train", "metrics"]
+features = ["autodiff", "dataset", "autotune", "std"]
 
 [dependencies.burn-cuda]
-# version = "0.19.0"
-git = "https://github.com/tracel-ai/burn.git"
-# 2025-10-20 main
-rev = "d7e1b08cab5bcfad76923bed0262a76a96341aeb"
+path = "../burn/crates/burn-cuda"
+## version = "0.19.0"
+#git = "https://github.com/tracel-ai/burn.git"
+## 2025-10-24 main
+#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
 default-features = false
 features = ["std", "autotune"]
 optional = true
 
 [dependencies.burn-wgpu]
-# version = "0.19.0"
-git = "https://github.com/tracel-ai/burn.git"
-# 2025-10-20 main
-rev = "d7e1b08cab5bcfad76923bed0262a76a96341aeb"
+path = "../burn/crates/burn-wgpu"
+## version = "0.19.0"
+#git = "https://github.com/tracel-ai/burn.git"
+## 2025-10-24 main
+#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
 default-features = false
 features = ["std", "autotune"]
 optional = true
 
 # machine learning architecture
 [dependencies.burn-mamba]
-git = "https://github.com/swfsql/burn-mamba.git"
-# 2025-10-20 main (0.3.0)
-rev = "01ab28c76e8e4f183ddf1ee05faf75ac43812782"
+path = "../burn-mamba"
+#git = "https://github.com/swfsql/burn-mamba.git"
+## 2025-10-20 main (0.3.0)
+#rev = "01ab28c76e8e4f183ddf1ee05faf75ac43812782"
 default-features = false
 features = ["mamba2"]
 

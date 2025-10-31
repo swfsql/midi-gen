@@ -1,59 +1,33 @@
 use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
-use mambascape::ModelConfig;
-use mambascape::Precision;
-use mambascape::generation::GenerationConfig;
-use mambascape::ticker_data::stats::StatsConfig;
-use mambascape::vae::NoteSequenceConfig;
-use mambascape::vae::model::VaeConfig;
+use rmg2k::{
+    ModelConfig, Precision, generation::GenerationConfig, ticker_data::stats::StatsConfig,
+    vae::NoteSequenceConfig, vae::model::VaeConfig,
+};
+use rune_music_genereitor_2000 as rmg2k;
 use soundfont::SoundFont2;
 
 pub mod config;
-
-// fn main() -> anyhow::Result<()> {
-//     let () = pretty_env_logger::formatted_timed_builder()
-//         // .filter(Some("mambascape"), log::LevelFilter::Error)
-//         .filter(Some("mambascape"), log::LevelFilter::Info)
-//         // .filter(Some("mambascape"), log::LevelFilter::Debug)
-//         .init();
-//     info!("init");
-
-//     let mut songs = vec![];
-//     for entry in glob::glob(mambascape::MIDI_FILES_PATTERN)? {
-//         let path = entry?;
-//         let filename = path.file_name().unwrap().to_string_lossy();
-//         let bytes = std::fs::read(&path)?;
-//         let smf = midly::Smf::parse(&bytes)?;
-
-//         log::info!("starting note_sequence ({filename})");
-//         let note_sequence = mambascape::vae::notes_sequence(&smf, &NoteSequenceConfig::new());
-
-//         log::info!("note_sequence len: {} ({filename})", note_sequence[0].len());
-//         songs.push(note_sequence);
-//         break;
-//     }
-
-//     Ok(())
-// }
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
         // .filter(Some("mambascape"), log::LevelFilter::Error)
-        .filter(Some("mambascape"), log::LevelFilter::Info)
+        .filter(Some("rune_music_genereitor_2000"), log::LevelFilter::Info)
         // .filter(Some("mambascape"), log::LevelFilter::Debug)
         .init();
     info!("init");
+    info!("ma oee");
 
     let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
     let mut cursor = std::io::Cursor::new(sf);
     #[allow(unused_variables)]
     let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
-    // mambascape::statistics::gen_sf2_statistics(&sf2)?;
+    // rmg2k::statistics::gen_sf2_statistics(&sf2)?;
 
-    let () = tokio::task::block_in_place(|| mambascape::statistics::gen_midi_statistics())?;
+    let () = tokio::task::block_in_place(|| rmg2k::statistics::gen_midi_statistics())?;
 
     #[allow(dead_code)]
     #[cfg(feature = "ndarray")]
@@ -62,11 +36,14 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "wgpu")]
     type MyBackend = burn::backend::Wgpu<Precision, i32>;
     #[allow(dead_code)]
+    #[cfg(feature = "vulkan")]
+    type MyBackend = burn::backend::Vulkan<Precision, i32>;
+    #[allow(dead_code)]
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
-    let stats = mambascape::ticker_data::stats::gen_normalized_smf_stats()?;
-    info!("{stats:#?}");
+    let stats = rmg2k::ticker_data::stats::gen_normalized_smf_stats()?;
+    // info!("{stats:#?}");
     // return Ok(());
 
     run_training_vae::<burn::backend::Autodiff<MyBackend>>(&stats).await?;
@@ -81,14 +58,14 @@ pub const LOAD_FILE: bool = false;
 
 pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>(
     stats: &StatsConfig,
-) -> mambascape::Result<()> {
+) -> rmg2k::Result<()> {
     log::info!("started run_training()");
 
     let conf = config::vae::a::train::config_00();
 
-    let () = mambascape::vae::train::train::<AutoB>(
+    let () = rmg2k::vae::train::train::<AutoB>(
         &conf.name,
-        mambascape::vae::train::TrainingConfig::new(
+        rmg2k::vae::train::TrainingConfig::new(
             VaeConfig::new(conf.latent_dim, conf.seq_len, conf.embedding_dim),
             burn::optim::AdamWConfig::new()
                 .with_cautious_weight_decay(true)
@@ -112,7 +89,7 @@ pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>(
 
 pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     stats: &StatsConfig,
-) -> mambascape::Result<()> {
+) -> rmg2k::Result<()> {
     log::info!("started run_training()");
 
     // let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) = train_config_00();
@@ -121,9 +98,9 @@ pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     // let (sub_dir, num_epochs, layers, batch_size, seq_len, chunk_size, config) =
     //     config::a::train::config_01();
 
-    let () = mambascape::train::train::<AutoB>(
+    let () = rmg2k::model::train::train::<AutoB>(
         &conf.name,
-        mambascape::train::TrainingConfig::new(
+        rmg2k::model::train::TrainingConfig::new(
             ModelConfig::new(conf.pre_output_config, conf.layers, conf.block_config),
             burn::optim::AdamWConfig::new()
                 .with_cautious_weight_decay(true)
@@ -152,7 +129,7 @@ pub async fn run_generation<B: Backend>(
     let conf = config::b::generation::config_01();
 
     let () = tokio::task::block_in_place(|| {
-        mambascape::generation::generate::<B>(
+        rmg2k::generation::generate::<B>(
             &conf.name,
             GenerationConfig::new(ModelConfig::new(
                 conf.pre_output_config,

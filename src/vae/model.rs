@@ -175,6 +175,7 @@ impl<B: Backend> VaeEncoder<B> {
 
         // embedding
         x = self.embedding.forward(x);
+        assert_eq!([batch_size, sequence, embedding_len], x.dims());
         x = burn_mamba::silu::Silu::new().forward(x);
         // flat sequence
         let mut x = x.reshape([batch_size, sequence * embedding_len]);
@@ -183,6 +184,7 @@ impl<B: Backend> VaeEncoder<B> {
             x = linear.forward(x);
             x = burn_mamba::silu::Silu::new().forward(x);
         }
+        assert_eq!([batch_size, 16], x.dims());
 
         let mu = self.fc_mu.forward(x.clone());
         let logvar = self.fc_logvar.forward(x);
@@ -207,11 +209,13 @@ impl<B: Backend> VaeDecoder<B> {
 
         // unflatten sequence
         let [_batch_size, sequence_embedding_len] = z.dims();
-        assert_eq!(_batch_size, batch_size);
         let sequence_len = sequence_embedding_len / embedding_len;
+        assert_eq!(sequence_embedding_len, sequence_len * embedding_len);
+        assert_eq!(_batch_size, batch_size);
         let mut z = z.reshape([batch_size, sequence_len, embedding_len]);
         // de-embedding
         z = self.de_embedding.forward(z);
+        assert_eq!([batch_size, sequence_len, vae_io], z.dims());
 
         z
     }
@@ -232,17 +236,19 @@ impl<B: Backend> VaeModel<B> {
 
         assert!(sequence > 0);
         // let inputs = inputs.reshape([batch * sequence, VAE_IO]);
-        let targets = inputs.clone();
-        let tagets_split = targets.clone().split_with_sizes(vec![128, 128], 2);
-        let targets_notes_on = tagets_split[0].clone();
-        let targets_notes_off_after = tagets_split[1].clone();
+        let targets_detached = inputs.clone().detach();
+        let mut tagets_split = targets_detached.split_with_sizes(vec![128, 128], 2).into_iter();
+        let targets_notes_on = tagets_split.next().unwrap();
+        let targets_notes_off_after = tagets_split.next().unwrap();
+        assert!(tagets_split.next().is_none());
 
         let (prediction, mu, logvar) = self.forward(inputs);
         assert_eq!([batch, sequence, VAE_IO], prediction.dims());
         let [_batch, latent_dim] = mu.dims();
-        let split = prediction.split_with_sizes(vec![128, 128], 2);
-        let notes_on = split[0].clone();
-        let notes_off_after = split[1].clone();
+        let mut split = prediction.split_with_sizes(vec![128, 128], 2).into_iter();
+        let notes_on = split.next().unwrap();
+        let notes_off_after = split.next().unwrap();
+        assert!(split.next().is_none());
 
         // losses
         let kld_loss: Tensor<B, 1> =
@@ -257,7 +263,7 @@ impl<B: Backend> VaeModel<B> {
         loss = loss / (batch as f32);
         // TODO: get acc
 
-        RegressionOutputVae::new(loss, targets.detach())
+        RegressionOutputVae::new(loss)
     }
 }
 
@@ -267,6 +273,6 @@ pub struct RegressionOutputVae<B: Backend> {
     /// The loss.
     pub loss: Tensor<B, 1>,
 
-    /// The targets.
-    pub targets: Tensor<B, 3>,
+    // /// The targets.
+    // pub targets: Tensor<B, 3>,
 }

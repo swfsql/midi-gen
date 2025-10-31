@@ -8,9 +8,9 @@ pub mod train {
     /// For testing.
     pub fn config_00() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-vae-A-00".into(),
+            name: "rmg2k-vae-A-00".into(),
             epochs: 9,
-            batch_size: 1,
+            // batch_size: 1,
             seq_len: 4,
             latent_dim: 4,
             embedding_dim: 8,
@@ -20,12 +20,12 @@ pub mod train {
     /// For testing.
     pub fn config_01() -> TrainingConfig {
         TrainingConfig {
-            name: "mambascape-vae-A-01".into(),
-            epochs: 20,
-            batch_size: 2,
+            name: "rmg2k-vae-A-01".into(),
+            epochs: 415 * 40,
+            // batch_size: 1,
             seq_len: 32,
             latent_dim: 8,
-            embedding_dim: 8,
+            embedding_dim: 16,
         }
     }
 }

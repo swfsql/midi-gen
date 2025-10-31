@@ -347,10 +347,13 @@ pub mod mdn {
         let [batch_size, sequence, gaussians_3] = inputs.dims();
         assert_eq!(gaussians_3 % 3, 0);
         let gaussian_1 = gaussians_3 / 3;
-        let inputs = inputs.split_with_sizes(vec![gaussian_1, gaussian_1, gaussian_1], 2);
-        let pi_logits: Tensor<B, 3> = inputs[0].clone();
-        let mu: Tensor<B, 3> = inputs[1].clone();
-        let logsigma: Tensor<B, 3> = inputs[2].clone();
+        let mut inputs = inputs
+            .split_with_sizes(vec![gaussian_1, gaussian_1, gaussian_1], 2)
+            .into_iter();
+        let pi_logits: Tensor<B, 3> = inputs.next().unwrap();
+        let mu: Tensor<B, 3> = inputs.next().unwrap();
+        let logsigma: Tensor<B, 3> = inputs.next().unwrap();
+        assert!(inputs.next().is_none());
         assert_eq!([batch_size, sequence, gaussian_1], pi_logits.dims());
         assert_eq!([batch_size, sequence, gaussian_1], mu.dims());
         assert_eq!([batch_size, sequence, gaussian_1], logsigma.dims());
@@ -449,73 +452,79 @@ impl<B: Backend> Model<B> {
         );
 
         // pre-outputs
-        let pre_output_vec = pre_output
+        let mut pre_output_vec = pre_output
             .clone()
-            .split_with_sizes(pre_output_config.pre_output_lengths(), 2);
-        let classes = pre_output_vec[0].clone();
-        let metrical_timing = pre_output_vec[1].clone();
-        let tempo = pre_output_vec[2].clone();
-        let delta = pre_output_vec[3].clone();
-        let channels = pre_output_vec[4].clone();
-        let instrument_index = pre_output_vec[5].clone();
-        let note = pre_output_vec[6].clone();
-        let duration = pre_output_vec[7].clone();
-        let on_velocity = pre_output_vec[8].clone();
-        let off_velocity = pre_output_vec[9].clone();
-        let channel_effects = pre_output_vec[10].clone();
-        let channel_aftertouch = pre_output_vec[11].clone();
-        let pitch_bend = pre_output_vec[12].clone();
-        let cc1 = pre_output_vec[13].clone();
-        let cc7 = pre_output_vec[14].clone();
-        let cc10 = pre_output_vec[15].clone();
-        let cc91 = pre_output_vec[16].clone();
-        let cc93 = pre_output_vec[17].clone();
+            .split_with_sizes(pre_output_config.pre_output_lengths(), 2)
+            .into_iter();
+        let classes = pre_output_vec.next().unwrap();
+        let metrical_timing = pre_output_vec.next().unwrap();
+        let tempo = pre_output_vec.next().unwrap();
+        let delta = pre_output_vec.next().unwrap();
+        let channels = pre_output_vec.next().unwrap();
+        let instrument_index = pre_output_vec.next().unwrap();
+        let note = pre_output_vec.next().unwrap();
+        let duration = pre_output_vec.next().unwrap();
+        let on_velocity = pre_output_vec.next().unwrap();
+        let off_velocity = pre_output_vec.next().unwrap();
+        let channel_effects = pre_output_vec.next().unwrap();
+        let channel_aftertouch = pre_output_vec.next().unwrap();
+        let pitch_bend = pre_output_vec.next().unwrap();
+        let cc1 = pre_output_vec.next().unwrap();
+        let cc7 = pre_output_vec.next().unwrap();
+        let cc10 = pre_output_vec.next().unwrap();
+        let cc91 = pre_output_vec.next().unwrap();
+        let cc93 = pre_output_vec.next().unwrap();
+        assert!(pre_output_vec.next().is_none());
 
         // targets
-        let target_vec = targets_narrow
+        let mut target_vec = targets_narrow
             .clone()
-            .split_with_sizes(pre_output_config.io_lengths(), 2);
-        let t_classes = target_vec[0].clone();
-        let t_metrical_timing = target_vec[1].clone();
-        let t_tempo = target_vec[2].clone();
-        let t_delta = target_vec[3].clone();
-        let t_channels = target_vec[4].clone();
-        let t_instrument_index = target_vec[5].clone();
-        let t_note = target_vec[6].clone();
-        let t_duration = target_vec[7].clone();
-        let t_on_velocity = target_vec[8].clone();
-        let t_off_velocity = target_vec[9].clone();
-        let t_channel_effects = target_vec[10].clone();
-        let t_channel_aftertouch = target_vec[11].clone();
-        let t_pitch_bend = target_vec[12].clone();
-        let t_cc1 = target_vec[13].clone();
-        let t_cc7 = target_vec[14].clone();
-        let t_cc10 = target_vec[15].clone();
-        let t_cc91 = target_vec[16].clone();
-        let t_cc93 = target_vec[17].clone();
+            .split_with_sizes(pre_output_config.io_lengths(), 2)
+            .into_iter();
+        let t_classes = target_vec.next().unwrap();
+        let t_metrical_timing = target_vec.next().unwrap();
+        let t_tempo = target_vec.next().unwrap();
+        let t_delta = target_vec.next().unwrap();
+        let t_channels = target_vec.next().unwrap();
+        let t_instrument_index = target_vec.next().unwrap();
+        let t_note = target_vec.next().unwrap();
+        let t_duration = target_vec.next().unwrap();
+        let t_on_velocity = target_vec.next().unwrap();
+        let t_off_velocity = target_vec.next().unwrap();
+        let t_channel_effects = target_vec.next().unwrap();
+        let t_channel_aftertouch = target_vec.next().unwrap();
+        let t_pitch_bend = target_vec.next().unwrap();
+        let t_cc1 = target_vec.next().unwrap();
+        let t_cc7 = target_vec.next().unwrap();
+        let t_cc10 = target_vec.next().unwrap();
+        let t_cc91 = target_vec.next().unwrap();
+        let t_cc93 = target_vec.next().unwrap();
+        assert!(target_vec.next().is_none());
 
         // loss masks
-        let loss_mask_vec = loss_mask_narrow
+        let mut loss_mask_vec = loss_mask_narrow
             .clone()
-            .split_with_sizes(pre_output_config.io_lengths(), 2);
-        let lm_classes = loss_mask_vec[0].clone();
-        let lm_metrical_timing = loss_mask_vec[1].clone();
-        let lm_tempo = loss_mask_vec[2].clone();
-        let lm_delta = loss_mask_vec[3].clone();
-        let lm_channels = loss_mask_vec[4].clone();
-        let lm_instrument_index = loss_mask_vec[5].clone();
-        let lm_note = loss_mask_vec[6].clone();
-        let lm_duration = loss_mask_vec[7].clone();
-        let lm_on_velocity = loss_mask_vec[8].clone();
-        let lm_off_velocity = loss_mask_vec[9].clone();
-        let lm_channel_effects = loss_mask_vec[10].clone();
-        let lm_channel_aftertouch = loss_mask_vec[11].clone();
-        let lm_pitch_bend = loss_mask_vec[12].clone();
-        let lm_cc1 = loss_mask_vec[13].clone();
-        let lm_cc7 = loss_mask_vec[14].clone();
-        let lm_cc10 = loss_mask_vec[15].clone();
-        let lm_cc91 = loss_mask_vec[16].clone();
-        let lm_cc93 = loss_mask_vec[17].clone();
+            .split_with_sizes(pre_output_config.io_lengths(), 2)
+            .into_iter();
+        let lm_classes = loss_mask_vec.next().unwrap();
+        let lm_metrical_timing = loss_mask_vec.next().unwrap();
+        let lm_tempo = loss_mask_vec.next().unwrap();
+        let lm_delta = loss_mask_vec.next().unwrap();
+        let lm_channels = loss_mask_vec.next().unwrap();
+        let lm_instrument_index = loss_mask_vec.next().unwrap();
+        let lm_note = loss_mask_vec.next().unwrap();
+        let lm_duration = loss_mask_vec.next().unwrap();
+        let lm_on_velocity = loss_mask_vec.next().unwrap();
+        let lm_off_velocity = loss_mask_vec.next().unwrap();
+        let lm_channel_effects = loss_mask_vec.next().unwrap();
+        let lm_channel_aftertouch = loss_mask_vec.next().unwrap();
+        let lm_pitch_bend = loss_mask_vec.next().unwrap();
+        let lm_cc1 = loss_mask_vec.next().unwrap();
+        let lm_cc7 = loss_mask_vec.next().unwrap();
+        let lm_cc10 = loss_mask_vec.next().unwrap();
+        let lm_cc91 = loss_mask_vec.next().unwrap();
+        let lm_cc93 = loss_mask_vec.next().unwrap();
+        assert!(loss_mask_vec.next().is_none());
 
         // nll losses
         let l_classes = categorical::nll_loss(classes, t_classes, lm_classes);

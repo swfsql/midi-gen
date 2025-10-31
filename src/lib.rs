@@ -3,7 +3,6 @@ pub mod generation;
 pub mod model;
 pub mod statistics;
 pub mod ticker_data;
-pub mod train;
 pub mod utils;
 pub mod vae;
 pub use model::{Model, ModelConfig};

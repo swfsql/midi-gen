@@ -1,4 +1,4 @@
-use mambascape::model::PreOutputConfig;
+use crate::rmg2k::model::PreOutputConfig;
 
 pub struct TrainingConfig {
     pub name: String,
