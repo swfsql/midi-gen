@@ -1,14 +1,7 @@
-use crate::model::regression_output2::{Loss, RegressionOutput2};
-use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
-use crate::ticker_data::INPUT_PROJECTION;
 use crate::ticker_data::stats::StatsConfig;
 use burn::module::{Initializer, Module, Param};
-use burn::nn::loss::{BinaryCrossEntropyLoss, BinaryCrossEntropyLossConfig};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::Distribution;
-use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 
 // pub const N_LAYER: usize = 12;
 // pub const D_MODEL: usize = 4;
@@ -29,14 +22,10 @@ pub struct EncoderConfig {
     pub input_dim: usize,
     pub embedding_dim: usize,
     pub latent_dim: usize,
-    pub codebook_size: usize,
 }
 
 #[derive(Config, Debug)]
 pub struct CodebookConfig {
-    pub sequence_len: usize,
-    pub input_dim: usize,
-    pub embedding_dim: usize,
     pub latent_dim: usize,
     pub codebook_size: usize,
     #[config(
@@ -51,7 +40,6 @@ pub struct DecoderConfig {
     pub input_dim: usize,
     pub embedding_dim: usize,
     pub latent_dim: usize,
-    pub codebook_size: usize,
 }
 
 #[derive(Module, Debug)]
@@ -91,34 +79,16 @@ impl SoftVqVaeConfig {
             latent_dim,
             codebook_size,
         } = self.clone();
-        let encoder = EncoderConfig::new(
-
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-            codebook_size,
-
-           ).init(device);
-        let codebook = CodebookConfig::new(
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-            codebook_size,
-
-
-        ).init(device);
-        let decoder = DecoderConfig::new(
-
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-            codebook_size,
-
-           ).init(device);
-        SoftVqVaeModel { encoder, codebook, decoder }
+        let encoder =
+            EncoderConfig::new(sequence_len, input_dim, embedding_dim, latent_dim).init(device);
+        let codebook = CodebookConfig::new(latent_dim, codebook_size).init(device);
+        let decoder =
+            DecoderConfig::new(sequence_len, input_dim, embedding_dim, latent_dim).init(device);
+        SoftVqVaeModel {
+            encoder,
+            codebook,
+            decoder,
+        }
     }
 }
 
@@ -131,10 +101,7 @@ impl EncoderConfig {
         let latent = LinearConfig::new(self.embedding_dim * self.sequence_len, self.latent_dim)
             .with_bias(true)
             .init(device);
-        Encoder {
-            embedding,
-            latent,
-        }
+        Encoder { embedding, latent }
     }
 }
 
@@ -142,11 +109,16 @@ impl CodebookConfig {
     /// Returns the initialized model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> Codebook<B> {
         let shape = [self.codebook_size, self.latent_dim];
-        let codebook = self.initializer.init_with(shape, Some(self.codebook_size), Some(self.latent_dim), device);
+        let codebook = self.initializer.init_with(
+            shape,
+            Some(self.codebook_size),
+            Some(self.latent_dim),
+            device,
+        );
         let tau_logit = Param::from_tensor(Tensor::zeros([1], device));
         Codebook {
             codebook,
-            tau_logit: tau_logit
+            tau_logit: tau_logit,
         }
     }
 }
@@ -209,12 +181,10 @@ impl<B: Backend> Encoder<B> {
 
         // flat sequence
         let mut x = x.reshape([batch_size, sequence_len * embedding_dim]);
-
         // latent
         x = self.latent.forward(x);
         assert_eq!([batch_size, latent_dim], x.dims());
         x = burn_mamba::silu::Silu::new().forward(x);
-
         x
     }
 }
@@ -230,17 +200,25 @@ impl<B: Backend> Codebook<B> {
         assert_eq!(latent_dim, _latent_dim);
 
         // squared Euclidean distances
-        let z_hat = z_hat.unsqueeze_dim::<3>(1).expand([batch_size, codebook_size, latent_dim]);
+        let z_hat = z_hat
+            .unsqueeze_dim::<3>(1)
+            .expand([batch_size, codebook_size, latent_dim]);
         let codebook = self.codebook.val();
         assert_eq!([codebook_size, latent_dim], codebook.dims());
-        let codebook_ = codebook.clone().unsqueeze_dim::<3>(0).expand([batch_size, codebook_size, latent_dim]);
+        let codebook_ =
+            codebook
+                .clone()
+                .unsqueeze_dim::<3>(0)
+                .expand([batch_size, codebook_size, latent_dim]);
         let dist = (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2);
         assert_eq!([batch_size, codebook_size], dist.dims());
 
-        let mut tau_logit = self.tau_logit.val();
+        let tau_logit = self.tau_logit.val();
         assert_eq!([1], tau_logit.dims());
         let tau_inv = (-tau_logit).exp() + 1.; // == sigmoid(tau_logit).inv()
-        let tau_inv = tau_inv.unsqueeze_dim::<2>(0).expand([batch_size, codebook_size]);
+        let tau_inv = tau_inv
+            .unsqueeze_dim::<2>(0)
+            .expand([batch_size, codebook_size]);
         // soft assignments (softmax)
         let probs = (-dist * tau_inv).exp();
         let probs = probs.clone().div(probs.sum_dim(1));
@@ -275,7 +253,7 @@ impl<B: Backend> Decoder<B> {
 
         // de-embedding
         z = self.de_embedding.forward(z);
-        assert_eq!([batch_size, sequence_len, embedding_dim], z.dims());
+        assert_eq!([batch_size, sequence_len, input_dim], z.dims());
 
         z
     }
@@ -284,6 +262,8 @@ impl<B: Backend> Decoder<B> {
 impl<B: Backend> SoftVqVaeModel<B> {
     /// # Shapes
     ///   - inputs [batch_size * 16, sequence_len, input_dim]
+    ///
+    /// lambda_kl recommended = 0.01
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
@@ -299,7 +279,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         // let inputs = inputs.reshape([batch * sequence, VAE_IO]);
         let targets_detached = inputs.clone().detach();
-        let mut tagets_split = targets_detached.split_with_sizes(vec![128, 128], 2).into_iter();
+        let mut tagets_split = targets_detached
+            .split_with_sizes(vec![128, 128], 2)
+            .into_iter();
         let targets_notes_on = tagets_split.next().unwrap();
         let targets_notes_off_after = tagets_split.next().unwrap();
         assert!(tagets_split.next().is_none());
@@ -307,6 +289,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
         let (prediction, probs, z) = self.forward(inputs);
         assert_eq!([batch_size, sequence_len, input_dim], prediction.dims());
         let [_batch_size, latent_dim] = probs.dims();
+
         let mut split = prediction.split_with_sizes(vec![128, 128], 2).into_iter();
         let notes_on = split.next().unwrap();
         let notes_off_after = split.next().unwrap();
@@ -325,11 +308,13 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let notes_on_bce_loss = (targets_notes_on.neg() + 1.) * notes_on.clone()
             - burn::tensor::activation::log_sigmoid(notes_on);
+        let notes_on_bce_loss = notes_on_bce_loss.sum() / (input_dim as f32 * batch_size as f32);
         let notes_off_after_bce_loss = (targets_notes_off_after.neg() + 1.)
             * notes_off_after.clone()
             - burn::tensor::activation::log_sigmoid(notes_off_after);
-        let mut loss = (kl_loss * lambda_kl)
-            + (notes_on_bce_loss.sum() + notes_off_after_bce_loss.sum()) / (input_dim as f32 * batch_size as f32);
+        let notes_off_after_bce_loss =
+            notes_off_after_bce_loss.sum() / (input_dim as f32 * batch_size as f32);
+        let loss = (kl_loss * lambda_kl) + (notes_on_bce_loss + notes_off_after_bce_loss);
         // TODO: get acc
 
         RegressionOutputVae::new(loss)
@@ -341,7 +326,6 @@ impl<B: Backend> SoftVqVaeModel<B> {
 pub struct RegressionOutputVae<B: Backend> {
     /// The loss.
     pub loss: Tensor<B, 1>,
-
     // /// The targets.
     // pub targets: Tensor<B, 3>,
 }

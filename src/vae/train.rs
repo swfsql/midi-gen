@@ -3,9 +3,10 @@ use crate::model::data::SingleMidiFile;
 use crate::model::data_vec::MidiFiles;
 use crate::ticker_data::INPUT_PROJECTION;
 use crate::ticker_data::stats::StatsConfig;
-use crate::vae::Notes;
-use crate::vae::model::VaeConfig;
+use crate::vae::model_soft::SoftVqVaeConfig;
 use crate::vae::note_sequence::NoteSequenceConfig;
+// use crate::vae::model::VaeConfig;
+use crate::vae::Notes;
 use crate::{Error, MidiTickerData};
 use burn::optim::{AdamConfig, AdamWConfig, Optimizer};
 use burn::prelude::*;
@@ -23,7 +24,7 @@ use tokio::sync::mpsc::channel;
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
-    pub model: VaeConfig,
+    pub model: SoftVqVaeConfig,
     pub optimizer: AdamWConfig,
     #[config(default = 2)]
     pub num_epochs: usize,
@@ -66,7 +67,7 @@ pub async fn train<AutoB: AutodiffBackend>(
     let mut subdir_ext = String::new();
     let mut dir_increment = 0;
     let mut artifact_sub_dir;
-    let log_topdir = "/shared/logs/mambascape/vae";
+    let log_topdir = "/shared/logs/rune-music/vae";
     let mut log_subdir;
 
     if load_file {
@@ -101,7 +102,7 @@ pub async fn train<AutoB: AutodiffBackend>(
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
-    let (songs_tx, mut songs_rx) = 
+    let (songs_tx, mut songs_rx) =
         // note sequence channel
         channel::<[Vec<Notes>; 16]>(2);
     let local_stats = stats.clone();
@@ -190,10 +191,13 @@ pub async fn train<AutoB: AutodiffBackend>(
 
         let mut optim = config
             .optimizer
-            .init::<AutoB, crate::vae::model::VaeModel<AutoB>>();
+            .init::<AutoB, crate::vae::model_soft::SoftVqVaeModel<AutoB>>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
+        let mut checkpoint_timing = std::time::Instant::now();
+        let mut cleanup_timing = std::time::Instant::now();
+        let mut print_timing = std::time::Instant::now();
         while let Ok(lanes) =
             tokio::runtime::Handle::current().block_on(async { epoch_rx.clone().recv().await })
         {
@@ -210,7 +214,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 {
                     break;
                 }
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; creating VRAM notes data");
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; creating VRAM notes data");
                 let batch: Vec<Tensor<AutoB, 2>> = lanes
                     .iter()
                     .map(|super_chunks: &Vec<Vec<Notes>>| {
@@ -225,26 +229,32 @@ pub async fn train<AutoB: AutodiffBackend>(
                 let batch_input: Vec<Tensor<AutoB, 2>> = batch.into_iter().collect();
                 let batch_input: Tensor<AutoB, 3> = Tensor::stack(batch_input, 0);
                 assert_eq!([16, config.max_seq_len, 128 * 2], batch_input.dims());
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; VRAM notes data created");
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; VRAM notes data created");
 
                 // log::warn!("before the forward");
                 // let () = AutoB::sync(&train_device);
                 // let () = AutoB::memory_cleanup(&train_device);
 
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; forward regression");
-                let output = model.forward_regression(batch_input, &stats);
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; forward regression");
+                let output = model.forward_regression(batch_input, &stats, 0.01);
 
                 // log::warn!("after the forward");
                 // let () = AutoB::sync(&train_device);
                 // let () = AutoB::memory_cleanup(&train_device);
 
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
+                if f32_loss.is_nan() || f32_loss.is_infinite() {
+                    panic!(
+                        "e: {epoch}; it {}/{max_sub_chunk_index}: NAN or infinite loss",
+                        i + 1
+                    );
+                }
                 let loss: Tensor<AutoB, 1> = output.loss;
                 assert_eq!([1], loss.dims());
 
                 max_sub_chunk_index += 1;
 
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
                 let grads = loss.backward();
                 let grads = burn::optim::GradientsParams::from_grads(grads, &model);
                 let grads_len = grads.len();
@@ -261,23 +271,25 @@ pub async fn train<AutoB: AutodiffBackend>(
                     );
                 }
 
-                info!(
-                    "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {:.2}; grads: {grads_len};",
-                    i + 1,
-                    f32_loss,
-                );
+                if print_timing.elapsed() > std::time::Duration::from_secs(5) {
+                    print_timing = std::time::Instant::now();
+                    info!(
+                        "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {f32_loss:.2}; grads: {grads_len};",
+                        i + 1
+                    );
+                }
 
                 // Update the model using the optimizer.
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
                 model = optim.step(config.learning_rate, model, grads);
-                debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
-                
+                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
+
                 // let () = AutoB::sync(&train_device);
                 // let () = AutoB::memory_cleanup(&train_device);
-                
 
-                if total_batch_iterations != 0 && total_batch_iterations % 2000 == 0 {
-                    info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
+                if checkpoint_timing.elapsed() > std::time::Duration::from_mins(15) {
+                    checkpoint_timing = std::time::Instant::now();
+                    // info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
                     model
                         .clone()
                         .save_file(
@@ -287,19 +299,24 @@ pub async fn train<AutoB: AutodiffBackend>(
                             &CompactRecorder::new(),
                         )
                         .expect("Trained model should be saved successfully");
-                    info!("e: {epoch}; checkpoint saved");
+                    info!(
+                        "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {f32_loss:.2}; checkpoint saved;",
+                        i + 1
+                    );
                 }
                 total_batch_iterations += 1;
 
                 drop(loss);
-                // let () = AutoB::sync(&train_device);
-                // let () = AutoB::memory_cleanup(&train_device);
-                // return Ok(());
+
+                if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
+                    cleanup_timing = std::time::Instant::now();
+                    let () = AutoB::sync(&train_device);
+                    let () = AutoB::memory_cleanup(&train_device);
+                }
             }
             log_writer.flush();
             // drop(caches);
-            debug!("e: {epoch}; end of epoch");
-            ()
+            // debug!("e: {epoch}; end of epoch");
         }
         info!("finished training");
 

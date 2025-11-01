@@ -3,7 +3,7 @@ use burn::prelude::*;
 use log::info;
 use rmg2k::{
     ModelConfig, Precision, generation::GenerationConfig, ticker_data::stats::StatsConfig,
-    vae::NoteSequenceConfig, vae::model::VaeConfig,
+    vae::NoteSequenceConfig,
 };
 use rune_music_genereitor_2000 as rmg2k;
 use soundfont::SoundFont2;
@@ -13,9 +13,9 @@ pub mod config;
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
-        // .filter(Some("mambascape"), log::LevelFilter::Error)
+        // .filter(Some("rune_music_genereitor_2000"), log::LevelFilter::Error)
         .filter(Some("rune_music_genereitor_2000"), log::LevelFilter::Info)
-        // .filter(Some("mambascape"), log::LevelFilter::Debug)
+        // .filter(Some("rune_music_genereitor_2000"), log::LevelFilter::Debug)
         .init();
     info!("init");
     info!("ma oee");
@@ -66,7 +66,13 @@ pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>(
     let () = rmg2k::vae::train::train::<AutoB>(
         &conf.name,
         rmg2k::vae::train::TrainingConfig::new(
-            VaeConfig::new(conf.latent_dim, conf.seq_len, conf.embedding_dim),
+            rmg2k::vae::model_soft::SoftVqVaeConfig::new(
+                conf.seq_len,
+                256,
+                16,
+                conf.latent_dim,
+                64,
+            ),
             burn::optim::AdamWConfig::new()
                 .with_cautious_weight_decay(true)
                 .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0))),

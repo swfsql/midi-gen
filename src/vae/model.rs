@@ -237,7 +237,9 @@ impl<B: Backend> VaeModel<B> {
         assert!(sequence > 0);
         // let inputs = inputs.reshape([batch * sequence, VAE_IO]);
         let targets_detached = inputs.clone().detach();
-        let mut tagets_split = targets_detached.split_with_sizes(vec![128, 128], 2).into_iter();
+        let mut tagets_split = targets_detached
+            .split_with_sizes(vec![128, 128], 2)
+            .into_iter();
         let targets_notes_on = tagets_split.next().unwrap();
         let targets_notes_off_after = tagets_split.next().unwrap();
         assert!(tagets_split.next().is_none());
@@ -272,7 +274,6 @@ impl<B: Backend> VaeModel<B> {
 pub struct RegressionOutputVae<B: Backend> {
     /// The loss.
     pub loss: Tensor<B, 1>,
-
     // /// The targets.
     // pub targets: Tensor<B, 3>,
 }
