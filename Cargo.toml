@@ -29,12 +29,12 @@ tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 unicode-width = "=0.2.0"
 serde_json = "=1.0.145"
 # hardware-specific
-cudarc = {version = "0.17.3", features = ["cuda-12020"]}
+cudarc = { version = "0.17.3", features = ["cuda-12020"] }
 
 [dependencies.tokio]
 version = "1.47.1"
 default-features = false
-features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"]
+features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"]
 
 [dependencies.serde]
 version = "1.0.0"

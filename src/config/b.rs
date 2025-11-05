@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use super::TrainingConfig;
 use crate::config::config::GenerationConfig;
-use crate::rmg2k::model::PreOutputConfig;
+use crate::rmg2k::model::InnerConfig;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
 
 /// With 8 layers, this results in a TODO MB model.
@@ -15,15 +15,15 @@ pub fn block_config() -> Mamba2BlockConfig {
         .with_has_proj_bias(true)
 }
 
-pub fn pre_output_config() -> PreOutputConfig {
-    PreOutputConfig::new()
-        .with_channel_aftertouch(2)
-        .with_pitch_bend(2)
-        .with_cc1(2)
-        .with_cc7(2)
-        .with_cc10(2)
-        .with_cc91(2)
-        .with_cc93(2)
+pub fn pre_output_config() -> InnerConfig {
+    InnerConfig::new()
+    // .with_channel_aftertouch(2)
+    // .with_pitch_bend(2)
+    // .with_cc1(2)
+    // .with_cc7(2)
+    // .with_cc10(2)
+    // .with_cc91(2)
+    // .with_cc93(2)
 }
 
 pub mod train {

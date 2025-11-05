@@ -1,7 +1,5 @@
-use crate::model::regression_output2::{Loss, RegressionOutput2};
-use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
-use crate::ticker_data::INPUT_PROJECTION;
-use crate::ticker_data::stats::StatsConfig;
+use crate::model::regression_output2::RegressionOutput2;
+// use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
@@ -11,26 +9,161 @@ use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 pub const N_LAYER: usize = 12;
 pub const D_MODEL: usize = 4;
 
+/// Inner/Prediction Config.
+#[derive(Config, Debug, PartialEq)]
+pub struct InnerConfig {
+    /// Gaussians for each VAE latent value.
+    #[config(default = 1)]
+    pub gaussians_per_latent: usize,
+
+    /// How many VAE latent values are used per MIDI channel per inner timestep.
+    ///
+    /// Same as [`OuterConfig::latent_dim`].
+    #[config(default = 1)]
+    pub latents_per_channel: usize,
+}
+
 #[derive(Config, Debug)]
-pub struct ModelConfig {
-    #[config(default = "INPUT_PROJECTION")]
-    pub io_channels: usize,
-    pub pre_output_config: PreOutputConfig,
+pub struct AutoRegressiveConfig {
+    /// IO configuration.
+    pub io: InnerConfig,
+
+    // #[config(default = "INPUT_PROJECTION")]
+    // pub io_channels: usize,
+    // pub early_output_config: IoConfig,
+    /// Number of [`Mamba2Block`].
     pub n_layer: usize,
+
+    /// Configuration for each [`Mamba2Block`].
     pub mamba_block: Mamba2BlockConfig,
 }
 
 #[derive(Module, Debug)]
-pub struct Model<B: Backend> {
+pub struct AutoRegressive<B: Backend> {
     pub in_proj: Linear<B>,
     pub layers: Vec<Mamba2Layer<B>>,
-    // pub norm_f: RmsNorm<B>,
-    pub pre_out_proj: Linear<B>,
+    pub norm_f: burn::nn::RmsNorm<B>,
+    pub early_out_proj: Linear<B>,
 }
 
-impl ModelConfig {
+#[derive(Default)]
+pub struct IoChannels<B: Backend> {
+    /// Shape: `[16]`.
+    pub channels: [IoChannel<B>; 16],
+}
+
+#[derive(Default)]
+pub struct IoChannel<B: Backend> {
+    /// Shape: `[latents_per_channel]`.
+    pub latents: Vec<IoLatent<B>>,
+}
+
+pub struct IoLatent<B: Backend> {
+    /// Shape: `[batch_size, sequence, 1]`.
+    pub single_latent: Tensor<B, 3>,
+}
+
+impl<B: Backend> IoChannels<B> {
+    /// # Shapes
+    ///   - Input targets `[batch_size, sequence, io_dim]`
+    pub fn from_targets(targets: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
+        let mut targets_vec = targets
+            .split_with_sizes(io_config.io_lengths(), 2)
+            .into_iter();
+        let mut channels = IoChannels::default();
+        for ch in 0..16 {
+            let mut channel = IoChannel::default();
+            for _latent in 0..io_config.latents_per_channel {
+                let latent = targets_vec.next().unwrap();
+                channel.latents.push(IoLatent {
+                    single_latent: latent,
+                });
+            }
+            channels.channels[ch] = channel;
+        }
+        assert!(targets_vec.next().is_none());
+        channels
+    }
+}
+
+#[derive(Default)]
+pub struct EarlyOutputChannels<B: Backend> {
+    /// Shape: `[16]`.
+    pub channels: [EarlyOutputChannel<B>; 16],
+}
+
+#[derive(Default)]
+pub struct EarlyOutputChannel<B: Backend> {
+    /// Shape: `[latents_per_channel]`.
+    pub latents: Vec<EarlyOutputLatent<B>>,
+}
+
+pub struct EarlyOutputLatent<B: Backend> {
+    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    pub pi_logits: Tensor<B, 3>,
+    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    pub mu: Tensor<B, 3>,
+    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    pub logsigma: Tensor<B, 3>,
+}
+
+impl<B: Backend> EarlyOutputChannels<B> {
+    /// # Shapes
+    ///   - Input early_output `[batch_size, sequence, early_output_dim]`
+    pub fn from_early_output(early_output: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
+        let mut early_output_vec = early_output
+            .split_with_sizes(io_config.early_output_lengths(), 2)
+            .into_iter();
+        let mut channels = EarlyOutputChannels::default();
+        for ch in 0..16 {
+            let mut channel = EarlyOutputChannel::default();
+            for _latent in 0..io_config.latents_per_channel {
+                // each has io_config.gaussians_per_latent elements
+                let mut pi_logits = early_output_vec.next().unwrap();
+                let mut mu = early_output_vec.next().unwrap();
+                let mut logsigma = early_output_vec.next().unwrap();
+                channel.latents.push(EarlyOutputLatent {
+                    pi_logits,
+                    mu,
+                    logsigma,
+                });
+            }
+            channels.channels[ch] = channel;
+        }
+        assert!(early_output_vec.next().is_none());
+        channels
+    }
+
+    /// # Shapes
+    ///   - Output loss `[1]`
+    pub fn loss(self, targets: IoChannels<B>) -> Tensor<B, 1> {
+        assert!(targets.channels[0].latents.len() > 0);
+        let device = targets.channels[0].latents[0].single_latent.device();
+        let early_outputs = self.channels.into_iter();
+        let targets = targets.channels.into_iter();
+        let mut loss = Tensor::zeros([1], &device);
+        for (early_output_channel, target_channel) in early_outputs.zip(targets) {
+            let early_output_latents = early_output_channel.latents.into_iter();
+            let target_latents = target_channel.latents.into_iter();
+            for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
+                let loss_mask = Tensor::ones_like(&target_latent.single_latent);
+                loss = loss
+                    + crate::loss::mdn::nll_loss_masked(
+                        early_output_latents.pi_logits,
+                        early_output_latents.mu,
+                        early_output_latents.logsigma,
+                        target_latent.single_latent,
+                        loss_mask,
+                    );
+            }
+        }
+        loss
+    }
+}
+
+impl AutoRegressiveConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
+    pub fn init<B: Backend>(&self, device: &B::Device) -> AutoRegressive<B> {
         let mut layers = Vec::with_capacity(self.n_layer);
         for _ in 0..self.n_layer {
             let block_config = self.mamba_block.clone();
@@ -39,201 +172,122 @@ impl ModelConfig {
         }
         let d_model = self.mamba_block.d_model;
 
-        Model {
-            in_proj: LinearConfig::new(self.io_channels, d_model)
+        AutoRegressive {
+            in_proj: LinearConfig::new(self.io.io_dim(), d_model)
                 .with_bias(true)
                 .init(device),
             layers,
-            // norm_f: RmsNormConfig::new(d_model).init(device),
-            pre_out_proj: LinearConfig::new(d_model, self.pre_output_config.pre_output_channels())
+            norm_f: burn::nn::RmsNormConfig::new(d_model).init(device),
+            early_out_proj: LinearConfig::new(d_model, self.io.early_output_dim())
                 .with_bias(true)
                 .init(device),
         }
     }
 }
 
-#[derive(Config, Debug, PartialEq)]
-pub struct PreOutputConfig {
-    /// Gaussians for metrical timing.
-    #[config(default = 2)]
-    pub metrical_timing: usize,
-    /// Gaussians for tempo.
-    #[config(default = 2)]
-    pub tempo: usize,
-    /// Gaussians for delta.
-    #[config(default = 12)]
-    pub delta: usize,
-    /// Gaussians for note key.
-    #[config(default = 16)]
-    pub note: usize,
-    /// Gaussians for note velocity.
-    #[config(default = 12)]
-    pub duration: usize,
-    /// Gaussians for note velocity.
-    #[config(default = 3)]
-    pub on_velocity: usize,
-    /// Gaussians for note velocity.
-    #[config(default = 3)]
-    pub off_velocity: usize,
-    /// Gaussians for channel effect channel_aftertouch.
-    #[config(default = 3)]
-    pub channel_aftertouch: usize,
-    /// Gaussians for channel effect pitch_bend.
-    #[config(default = 3)]
-    pub pitch_bend: usize,
-    /// Gaussians for channel effect cc1.
-    #[config(default = 3)]
-    pub cc1: usize,
-    /// Gaussians for channel effect cc7.
-    #[config(default = 3)]
-    pub cc7: usize,
-    /// Gaussians for channel effect cc10.
-    #[config(default = 3)]
-    pub cc10: usize,
-    /// Gaussians for channel effect cc91.
-    #[config(default = 3)]
-    pub cc91: usize,
-    /// Gaussians for channel effect cc93.
-    #[config(default = 3)]
-    pub cc93: usize,
-}
-
-impl PreOutputConfig {
-    pub const fn bins_channels() -> usize {
-        // overall classes
-        3
-        // channels
-        + 16
-        // instrument group
-        + 17
-        // instrument sub index
-        + 8
-        // channel effects
-        + 7
+impl InnerConfig {
+    /// The input/output dimension, considering all MIDI channels.
+    ///
+    /// This does not contains the gaussian mixes, differently from [`Self::early_output_dim`].
+    pub fn io_dim(&self) -> usize {
+        self.io_lengths().into_iter().sum()
     }
 
-    pub const fn io_channels() -> usize {
-        Self::bins_channels()
-        // metrical timing, tempo, delta
-        + 3
-        // note key, duration, note-on velocity, note-off velocity
-        + 4
-        // channel effects
-        + 7
-    }
-    pub fn pre_output_channels(&self) -> usize {
-        self.pre_output_lengths().iter().sum()
-    }
-
+    /// The input/output ordered lengths, considering all MIDI channels.
+    ///
+    /// This does not contains the gaussian mixes, differently from [`Self::early_output_lengths`].
     pub fn io_lengths(&self) -> Vec<usize> {
-        vec![
-            3, // classes
-            1, 1, 1,  // metrical_timing, tempo, delta
-            16, // channels
-            17, // instrument group
-            8,  // instrument sub index
-            1, 1, 1, 1, // note, duration, on-velocity, off-velocity
-            7, // channel effects bins
-            1, 1, 1, 1, 1, 1, 1, // channel effects
+        vec![ // all channels
+              vec![ // single channel
+                    1 // single latent
+                    ; self.latents_per_channel
+              ]
+              ; 16
         ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
-    pub fn pre_output_lengths(&self) -> Vec<usize> {
-        let calc = |value: usize| -> usize {
-            if value == 1 {
-                // 2
-                unimplemented!("only a mixture of gaussians are allowed")
-            } else {
-                value * 3
-            }
-        };
-        vec![
-            // classes
-            3,
-            calc(self.metrical_timing),
-            calc(self.tempo),
-            calc(self.delta),
-            // channels
-            16,
-            // instrument index
-            (NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()),
-            calc(self.note),
-            calc(self.duration),
-            calc(self.on_velocity),
-            calc(self.off_velocity),
-            // channel effects
-            7,
-            calc(self.channel_aftertouch),
-            calc(self.pitch_bend),
-            calc(self.cc1),
-            calc(self.cc7),
-            calc(self.cc10),
-            calc(self.cc91),
-            calc(self.cc93),
+    /// The early output dimension, considering all MIDI channels.
+    ///
+    /// This contains the gaussian mixes, differently from [`Self::io_dim`].
+    ///
+    /// See [`Self::early_output_lengths`] for the ordering information.
+    pub fn early_output_dim(&self) -> usize {
+        self.early_output_lengths().iter().sum()
+    }
+
+    /// The early output ordered lengths, considering all MIDI channels.
+    ///
+    /// This contains the gaussian mixes, differently from [`Self::io_lengths`].
+    ///
+    /// Order:
+    /// - All channels: `[single channel * 16]` (flat).
+    /// - Single channel: `[single latent * `[`Self::latents_per_channel`]`]` (flat).
+    /// - Single latent: `[`
+    ///   `pi_logits * `[`Self::gaussians_per_latent`]`,`
+    ///   `mu * `[`Self::gaussians_per_latent`]`,`
+    ///   `logsigma * `[`Self::gaussians_per_latent`]`,`
+    /// `]` (flat).
+    pub fn early_output_lengths(&self) -> Vec<usize> {
+        vec![ // all channels
+              vec![ // single channel
+                    vec![ // single latent
+                          vec![self.gaussians_per_latent; 1], // pi_logits
+                          vec![self.gaussians_per_latent; 1], // mu
+                          vec![self.gaussians_per_latent; 1], // logsigma
+                    ]
+                    ;
+                    self.latents_per_channel
+              ];
+              16
         ]
+        .into_iter()
+        .flat_map(|v| v.into_iter().flatten())
+        .flatten()
+        .collect()
     }
 }
 
-impl<B: Backend> Model<B> {
+impl<B: Backend> AutoRegressive<B> {
+    /// `chunk_size` defaults to 256.
+    ///
     /// # Shapes
-    ///   - Input [batch_size, sequence, io_channels]
-    ///   - Output [batch_size, sequence, pre_output_channels]
+    ///   - Input x `[batch_size, sequence, io_dim]`
+    ///   - Output early_y `[batch_size, sequence, early_output_dim]`
     pub fn forward_with_caches(
         &self,
         x: Tensor<B, 3>,
         mut caches: Vec<Mamba2BlockCache<B>>,
         chunk_size: Option<usize>,
-        pre_output_config: PreOutputConfig,
     ) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
-        let [batch_size, sequence, _io_channels] = x.dims();
-
-        // panic!("batch_size: {batch_size}; sequence: {sequence}; d_model: {d_model}");
-        //let _batch_size = batch_size;
-        let _sequence = sequence;
+        let [batch_size, _sequence, _io_dim] = x.dims();
+        let chunk_size = chunk_size.unwrap_or(256);
 
         let mut x = self.in_proj.forward(x);
-
-        let chunk_size = chunk_size.unwrap_or(256);
-        // let chunk_size = chunk_size.unwrap_or(256);
 
         for (i, layer) in self.layers.iter().enumerate() {
             let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
             x = x_;
             caches[i] = cache_;
         }
+        x = self.norm_f.forward(x);
 
-        // x = self.norm_f.forward(x);
-
-        let pre_output = self.pre_out_proj.forward(x);
-        let pre_output_channels = pre_output_config.pre_output_channels();
-        assert_eq!(
-            [batch_size, sequence, pre_output_channels],
-            pre_output.dims()
-        );
-
-        (pre_output, caches)
-
-        // let mut x = self.proj.weight.val().unsqueeze().matmul(x.swap_dims(1, 2));
-        // x = nn::Sigmoid::new().forward(x);
-
-        // let x = x.swap_dims(1, 2);
-        // assert_eq!([batch_size, sequence, 1], x.dims());
-
-        // x
+        let early_output = self.early_out_proj.forward(x);
+        (early_output, caches)
     }
 
     /// # Shapes
-    ///   - Input x [INPUT_PROJECTION]
-    ///   - Output [pre_output_channels]
+    ///   - Input x `[batch_size, io_dim]`
+    ///   - Output early_y `[batch_size, early_output_dim]`
     pub fn step(
         &self,
-        x: Tensor<B, 1>,
+        x: Tensor<B, 2>,
         mut caches: Vec<Mamba2BlockCache<B>>,
-        pre_output_config: PreOutputConfig,
-    ) -> (Tensor<B, 1>, Vec<Mamba2BlockCache<B>>) {
-        let [_d_model_1] = x.dims();
+    ) -> (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) {
+        let [batch_size, _d_model_1] = x.dims();
         let x = x.unsqueeze();
-        debug_assert_eq!([1, INPUT_PROJECTION], x.dims());
 
         let mut x = self.in_proj.forward(x);
 
@@ -242,440 +296,53 @@ impl<B: Backend> Model<B> {
             x = x_;
             caches[i] = cache;
         }
-        // x = self.norm_f.forward(x);
-        // let x: Tensor<B, 1> = x.squeeze(0);
+        x = self.norm_f.forward(x);
 
-        let pre_output = self.pre_out_proj.forward(x);
-        let pre_output_channels = pre_output_config.pre_output_channels();
-        assert_eq!([1, pre_output_channels], pre_output.dims());
-
-        let pre_output = pre_output.squeeze_dim(0);
-
-        (pre_output, caches)
+        let early_output = self.early_out_proj.forward(x);
+        (early_output, caches)
     }
 }
 
-pub mod categorical {
-    use super::*;
-
-    /// Cross-entropy loss for classification (negative log-likelihood for multinomial).
-    ///
-    /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
-    ///
+impl<B: Backend> AutoRegressive<B> {
     /// # Shapes
-    ///   - logits [batch_size, sequence, classes]
-    ///   - targets [batch_size, sequence, classes]
-    ///   - loss_mask [batch_size, sequence, classes]
-    ///   - output [1]
-    pub fn nll_loss<B: Backend>(
-        logits: Tensor<B, 3>,
-        targets: Tensor<B, 3>,
-        loss_mask: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
-        let [batch_size, sequence, classes] = logits.dims();
-        assert_eq!([batch_size, sequence, classes], targets.dims());
-        assert_eq!([batch_size, sequence, classes], loss_mask.dims());
-
-        let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
-        let nll = -(targets * logs_probabilities * loss_mask.clone()).sum_dim(2);
-        assert_eq!([batch_size, sequence, 1], nll.dims());
-        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + 1e-8);
-        assert_eq!([1], nll.dims());
-
-        nll
-    }
-
-    /// The baseline entropy (or expected nll) from a random guess given an analyzed model.
-    pub fn rangom_guess_nll(neg_entropy: f32) -> f32 {
-        neg_entropy
-    }
-
-    /// The minimum entropy (or expected nll) from a perfect or best prediction of the target.
-    ///
-    /// In the nll loss, this is when the prediction is -∞ for the classes other than the correct one,
-    /// making the log_softmax result in 0.
-    pub const fn best_nll() -> f32 {
-        0.
-    }
-
-    /// Ad-hoc accuracy.
-    ///
-    /// This can be negative, but not >+100%.
-    ///
-    /// * +100% means it is the best possible prediction.
-    /// * 0% means it is equivalent to a good random guess over an IID data.
-    pub fn acc(nll: f32, neg_entropy: f32) -> f32 {
-        let best = best_nll();
-        let guess = rangom_guess_nll(neg_entropy);
-        1. - (nll - best) / (guess - best)
-    }
-}
-
-/// The minimum standard deviation allowed.
-pub const MIN_STDDEV: f32 = 0.001;
-pub mod mdn {
-    use super::*;
-
-    /// Computes log_probs.exp().sum().log() along the specified dimension.
-    /// Avoids overflow/underflow by subtracting max before exp and summing.
-    pub fn logsumexp_manual<B: Backend>(log_probs: Tensor<B, 3>, dim: usize) -> Tensor<B, 3> {
-        // note: max_dim finds the maximum value along the given dimension.
-        let max_log_probs: Tensor<B, 3> = log_probs.clone().max_dim(dim);
-        let stable_log_probs: Tensor<B, 3> = log_probs - max_log_probs.clone();
-        stable_log_probs.exp().sum_dim(dim).log() + max_log_probs
-    }
-
-    /// Minimum standard deviation allowed.
-
-    /// Negative Log-Likelihood Loss for Gaussian Mixture.
-    ///
-    /// The `logits` gets normalized by this function.
-    ///
-    /// # Shapes
-    ///   - inputs[0 * gaussian..1 * gaussian] as pi_logits [batch_size, sequence, gaussian]
-    ///   - inputs[1 * gaussian..2 * gaussian] as mu [batch_size, sequence, gaussian]
-    ///   - inputs[2 * gaussian..3 * gaussian] as logsigma [batch_size, sequence, gaussian]
-    ///   - targets [batch_size, sequence, 1]
-    ///   - loss_mask [batch_size, sequence, 1]
-    ///   - output [1]
-    pub fn nll_loss<B: Backend>(
-        inputs: Tensor<B, 3>,
-        targets: Tensor<B, 3>,
-        loss_mask: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
-        let device = inputs.device();
-        let [batch_size, sequence, gaussians_3] = inputs.dims();
-        assert_eq!(gaussians_3 % 3, 0);
-        let gaussian_1 = gaussians_3 / 3;
-        let mut inputs = inputs
-            .split_with_sizes(vec![gaussian_1, gaussian_1, gaussian_1], 2)
-            .into_iter();
-        let pi_logits: Tensor<B, 3> = inputs.next().unwrap();
-        let mu: Tensor<B, 3> = inputs.next().unwrap();
-        let logsigma: Tensor<B, 3> = inputs.next().unwrap();
-        assert!(inputs.next().is_none());
-        assert_eq!([batch_size, sequence, gaussian_1], pi_logits.dims());
-        assert_eq!([batch_size, sequence, gaussian_1], mu.dims());
-        assert_eq!([batch_size, sequence, gaussian_1], logsigma.dims());
-        assert_eq!([batch_size, sequence, 1], targets.dims());
-        assert_eq!([batch_size, sequence, 1], loss_mask.dims());
-
-        // regularization
-        let logsigma = logsigma.clamp_min(MIN_STDDEV.ln());
-
-        // log probabilities for mixture weights (stable softmax in log space)
-        let log_pi = burn::tensor::activation::log_softmax(pi_logits, 2);
-        assert_eq!([batch_size, sequence, gaussian_1], log_pi.dims());
-
-        // log Gaussian probabilities for each component
-        let log_2pi: Tensor<B, 1> =
-            Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
-        let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
-        let _2logsigma: Tensor<B, 3> = 2. * logsigma;
-        let sq_term = (targets - mu).powi_scalar(2) / _2logsigma.clone().exp();
-        let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
-
-        // log mixture probability using manual logsumexp
-        let log_prob: Tensor<B, 3> = logsumexp_manual(log_pi + log_gauss, 2);
-        assert_eq!([batch_size, sequence, 1], log_prob.dims());
-        assert_eq!([batch_size, sequence, 1], loss_mask.dims());
-
-        let log_prob = log_prob * loss_mask.clone();
-        let nll = -log_prob.sum() / (loss_mask.sum() + 1e-8);
-        nll
-    }
-
-    /// The baseline entropy (or expected nll) from a random guess given a single gaussian with (mu=0, sigma=1)
-    /// over a z-score normalized IID target data.
-    ///
-    /// This results in 1.4189.
-    pub fn rangom_guess_nll() -> f32 {
-        use core::f32::consts;
-        const SIGMA: f32 = 1.0;
-        0.5 * f32::ln(2. * consts::PI * consts::E * SIGMA * SIGMA)
-    }
-
-    /// The minimum entropy (or expected nll) from a perfect or best prediction of the target.
-    ///
-    /// For SIGMA=0.001, this results in -5.9888.
-    pub fn best_nll() -> f32 {
-        use core::f32::consts;
-        const SIGMA: f32 = MIN_STDDEV;
-        let log_probability = -0.5 * (f32::ln(2. * consts::PI) + 2. * f32::ln(SIGMA));
-        -log_probability
-    }
-
-    /// Ad-hoc accuracy.
-    ///
-    /// This can be negative, but not >+100%.
-    ///
-    /// * +100% means it is the best possible prediction.
-    /// * 0% means it is equivalent to a good random guess over an IID z-score normalized data.
-    pub fn acc(nll: f32) -> f32 {
-        let best = best_nll();
-        let guess = rangom_guess_nll();
-        1. - (nll - best) / (guess - best)
-    }
-}
-
-impl<B: Backend> Model<B> {
-    /// # Shapes
-    ///   - inputs [batch_size, sequence, io_channels]
-    ///   - loss_mask [batch_size, sequence, io_channels]
+    ///   - inputs `[batch_size, sequence, io_dim]`
+    ///   - loss_mask `[batch_size, sequence, io_dim]`
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
         caches: Vec<Mamba2BlockCache<B>>,
-        pre_output_config: PreOutputConfig,
-        loss_mask: Tensor<B, 3>,
-        stats: &StatsConfig,
+        io_config: InnerConfig,
+        // pre_output_config: IoConfig,
+        // loss_mask: Tensor<B, 3>,
+        // stats: &StatsConfig,
         chunk_size: Option<usize>,
     ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
         // let device = self.pre_out_proj.weight.device();
-        let [batch, sequence, _io_channels] = inputs.dims();
+        let [batch, sequence, _io_dim] = inputs.dims();
         // let [_io_channels, _d_model] = self.in_proj.weight.dims();
 
         assert!(sequence > 0);
         let sequence_narrow = sequence - 1;
         let inputs_narrow = inputs.clone().narrow(1, 0, sequence_narrow);
         let targets_narrow = inputs.clone().narrow(1, 1, sequence_narrow);
-        let loss_mask_narrow = loss_mask.clone().narrow(1, 1, sequence_narrow);
         drop(inputs);
-        drop(loss_mask);
 
-        let pre_output_channels = pre_output_config.pre_output_channels();
-        let (pre_output, caches) =
-            self.forward_with_caches(inputs_narrow, caches, chunk_size, pre_output_config.clone());
+        let early_output_dim = io_config.early_output_dim();
+        let (early_output, caches) = self.forward_with_caches(inputs_narrow, caches, chunk_size);
         assert_eq!(
-            [batch, sequence_narrow, pre_output_channels],
-            pre_output.dims()
+            [batch, sequence_narrow, early_output_dim],
+            early_output.dims()
         );
 
-        // pre-outputs
-        let mut pre_output_vec = pre_output
-            .clone()
-            .split_with_sizes(pre_output_config.pre_output_lengths(), 2)
-            .into_iter();
-        let classes = pre_output_vec.next().unwrap();
-        let metrical_timing = pre_output_vec.next().unwrap();
-        let tempo = pre_output_vec.next().unwrap();
-        let delta = pre_output_vec.next().unwrap();
-        let channels = pre_output_vec.next().unwrap();
-        let instrument_index = pre_output_vec.next().unwrap();
-        let note = pre_output_vec.next().unwrap();
-        let duration = pre_output_vec.next().unwrap();
-        let on_velocity = pre_output_vec.next().unwrap();
-        let off_velocity = pre_output_vec.next().unwrap();
-        let channel_effects = pre_output_vec.next().unwrap();
-        let channel_aftertouch = pre_output_vec.next().unwrap();
-        let pitch_bend = pre_output_vec.next().unwrap();
-        let cc1 = pre_output_vec.next().unwrap();
-        let cc7 = pre_output_vec.next().unwrap();
-        let cc10 = pre_output_vec.next().unwrap();
-        let cc91 = pre_output_vec.next().unwrap();
-        let cc93 = pre_output_vec.next().unwrap();
-        assert!(pre_output_vec.next().is_none());
-
-        // targets
-        let mut target_vec = targets_narrow
-            .clone()
-            .split_with_sizes(pre_output_config.io_lengths(), 2)
-            .into_iter();
-        let t_classes = target_vec.next().unwrap();
-        let t_metrical_timing = target_vec.next().unwrap();
-        let t_tempo = target_vec.next().unwrap();
-        let t_delta = target_vec.next().unwrap();
-        let t_channels = target_vec.next().unwrap();
-        let t_instrument_index = target_vec.next().unwrap();
-        let t_note = target_vec.next().unwrap();
-        let t_duration = target_vec.next().unwrap();
-        let t_on_velocity = target_vec.next().unwrap();
-        let t_off_velocity = target_vec.next().unwrap();
-        let t_channel_effects = target_vec.next().unwrap();
-        let t_channel_aftertouch = target_vec.next().unwrap();
-        let t_pitch_bend = target_vec.next().unwrap();
-        let t_cc1 = target_vec.next().unwrap();
-        let t_cc7 = target_vec.next().unwrap();
-        let t_cc10 = target_vec.next().unwrap();
-        let t_cc91 = target_vec.next().unwrap();
-        let t_cc93 = target_vec.next().unwrap();
-        assert!(target_vec.next().is_none());
-
-        // loss masks
-        let mut loss_mask_vec = loss_mask_narrow
-            .clone()
-            .split_with_sizes(pre_output_config.io_lengths(), 2)
-            .into_iter();
-        let lm_classes = loss_mask_vec.next().unwrap();
-        let lm_metrical_timing = loss_mask_vec.next().unwrap();
-        let lm_tempo = loss_mask_vec.next().unwrap();
-        let lm_delta = loss_mask_vec.next().unwrap();
-        let lm_channels = loss_mask_vec.next().unwrap();
-        let lm_instrument_index = loss_mask_vec.next().unwrap();
-        let lm_note = loss_mask_vec.next().unwrap();
-        let lm_duration = loss_mask_vec.next().unwrap();
-        let lm_on_velocity = loss_mask_vec.next().unwrap();
-        let lm_off_velocity = loss_mask_vec.next().unwrap();
-        let lm_channel_effects = loss_mask_vec.next().unwrap();
-        let lm_channel_aftertouch = loss_mask_vec.next().unwrap();
-        let lm_pitch_bend = loss_mask_vec.next().unwrap();
-        let lm_cc1 = loss_mask_vec.next().unwrap();
-        let lm_cc7 = loss_mask_vec.next().unwrap();
-        let lm_cc10 = loss_mask_vec.next().unwrap();
-        let lm_cc91 = loss_mask_vec.next().unwrap();
-        let lm_cc93 = loss_mask_vec.next().unwrap();
-        assert!(loss_mask_vec.next().is_none());
-
-        // nll losses
-        let l_classes = categorical::nll_loss(classes, t_classes, lm_classes);
-        let l_metrical_timing =
-            mdn::nll_loss(metrical_timing, t_metrical_timing, lm_metrical_timing);
-        let l_tempo = mdn::nll_loss(tempo, t_tempo, lm_tempo);
-        let l_delta = mdn::nll_loss(delta, t_delta, lm_delta);
-        let l_channels = categorical::nll_loss(channels, t_channels, lm_channels);
-        let l_instrument_index =
-            categorical::nll_loss(instrument_index, t_instrument_index, lm_instrument_index);
-        let l_note = mdn::nll_loss(note, t_note, lm_note);
-        let l_duration = mdn::nll_loss(duration, t_duration, lm_duration);
-        let l_on_velocity = mdn::nll_loss(on_velocity, t_on_velocity, lm_on_velocity);
-        let l_off_velocity = mdn::nll_loss(off_velocity, t_off_velocity, lm_off_velocity);
-        let l_channel_effects =
-            categorical::nll_loss(channel_effects, t_channel_effects, lm_channel_effects);
-        let l_channel_aftertouch = mdn::nll_loss(
-            channel_aftertouch,
-            t_channel_aftertouch,
-            lm_channel_aftertouch,
+        // early-outputs
+        let early_output_channels = crate::model::model::EarlyOutputChannels::from_early_output(
+            early_output.clone(),
+            &io_config,
         );
-        let l_pitch_bend = mdn::nll_loss(pitch_bend, t_pitch_bend, lm_pitch_bend);
-        let l_cc1 = mdn::nll_loss(cc1, t_cc1, lm_cc1);
-        let l_cc7 = mdn::nll_loss(cc7, t_cc7, lm_cc7);
-        let l_cc10 = mdn::nll_loss(cc10, t_cc10, lm_cc10);
-        let l_cc91 = mdn::nll_loss(cc91, t_cc91, lm_cc91);
-        let l_cc93 = mdn::nll_loss(cc93, t_cc93, lm_cc93);
+        let target_channels = IoChannels::from_targets(targets_narrow, &io_config);
 
-        // pseudo-accuracy for classification
-        let lf32_classes = l_classes.clone().detach().into_scalar().to_f32();
-        let lf32_metrical_timing = l_metrical_timing.clone().detach().into_scalar().to_f32();
-        let lf32_tempo = l_tempo.clone().detach().into_scalar().to_f32();
-        let lf32_delta = l_delta.clone().detach().into_scalar().to_f32();
-        let lf32_channels = l_channels.clone().detach().into_scalar().to_f32();
-        let lf32_instrument_index = l_instrument_index.clone().detach().into_scalar().to_f32();
-        let lf32_note = l_note.clone().detach().into_scalar().to_f32();
-        let lf32_duration = l_duration.clone().detach().into_scalar().to_f32();
-        let lf32_on_velocity = l_on_velocity.clone().detach().into_scalar().to_f32();
-        let lf32_off_velocity = l_off_velocity.clone().detach().into_scalar().to_f32();
-        let lf32_channel_effects = l_channel_effects.clone().detach().into_scalar().to_f32();
-        let lf32_channel_aftertouch = l_channel_aftertouch.clone().detach().into_scalar().to_f32();
-        let lf32_pitch_bend = l_pitch_bend.clone().detach().into_scalar().to_f32();
-        let lf32_cc1 = l_cc1.clone().detach().into_scalar().to_f32();
-        let lf32_cc7 = l_cc7.clone().detach().into_scalar().to_f32();
-        let lf32_cc10 = l_cc10.clone().detach().into_scalar().to_f32();
-        let lf32_cc91 = l_cc91.clone().detach().into_scalar().to_f32();
-        let lf32_cc93 = l_cc93.clone().detach().into_scalar().to_f32();
-        //
-        let acc_classes = categorical::acc(lf32_classes, stats.classes);
-        let acc_metrical_timing = mdn::acc(lf32_metrical_timing);
-        let acc_tempo = mdn::acc(lf32_tempo);
-        let acc_delta = mdn::acc(lf32_delta);
-        let acc_channels = categorical::acc(lf32_channels, stats.channels);
-        let acc_instrument_index = categorical::acc(lf32_instrument_index, stats.instrument_index);
-        let acc_note = mdn::acc(lf32_note);
-        let acc_duration = mdn::acc(lf32_duration);
-        let acc_on_velocity = mdn::acc(lf32_on_velocity);
-        let acc_off_velocity = mdn::acc(lf32_off_velocity);
-        let acc_channel_effects = mdn::acc(lf32_channel_effects);
-        let acc_channel_aftertouch = mdn::acc(lf32_channel_aftertouch);
-        let acc_pitch_bend = mdn::acc(lf32_pitch_bend);
-        let acc_cc1 = mdn::acc(lf32_cc1);
-        let acc_cc7 = mdn::acc(lf32_cc7);
-        let acc_cc10 = mdn::acc(lf32_cc10);
-        let acc_cc91 = mdn::acc(lf32_cc91);
-        let acc_cc93 = mdn::acc(lf32_cc93);
+        let loss = early_output_channels.loss(target_channels);
 
-        let loss: Tensor<B, 1> = l_classes
-            + l_metrical_timing
-            + l_tempo
-            + l_delta
-            + l_channels
-            + l_instrument_index
-            + l_note
-            + l_duration
-            + l_on_velocity
-            + l_off_velocity
-            + l_channel_effects
-            + l_channel_aftertouch
-            + l_pitch_bend
-            + l_cc1
-            + l_cc7
-            + l_cc10
-            + l_cc91
-            + l_cc93;
-
-        let acc = acc_classes
-            + acc_metrical_timing
-            + acc_tempo
-            + acc_delta
-            + acc_channels
-            + acc_instrument_index
-            + acc_note
-            + acc_duration
-            + acc_on_velocity
-            + acc_off_velocity
-            + acc_channel_effects
-            + acc_channel_aftertouch
-            + acc_pitch_bend
-            + acc_cc1
-            + acc_cc7
-            + acc_cc10
-            + acc_cc91
-            + acc_cc93;
-        (
-            RegressionOutput2::new(
-                Loss {
-                    loss,
-                    acc: acc / 19.,
-                    classes_loss: lf32_classes,
-                    classes_acc: acc_classes,
-                    metrical_timing_loss: lf32_metrical_timing,
-                    metrical_timing_acc: acc_metrical_timing,
-                    tempo_loss: lf32_tempo,
-                    tempo_acc: acc_tempo,
-                    delta_loss: lf32_delta,
-                    delta_acc: acc_delta,
-                    channels_loss: lf32_channels,
-                    channels_acc: acc_channels,
-                    instrument_index_loss: lf32_instrument_index,
-                    instrument_index_acc: acc_instrument_index,
-                    note_loss: lf32_note,
-                    note_acc: acc_note,
-                    duration_loss: lf32_duration,
-                    duration_acc: acc_duration,
-                    on_velocity_loss: lf32_on_velocity,
-                    on_velocity_acc: acc_on_velocity,
-                    off_velocity_loss: lf32_off_velocity,
-                    off_velocity_acc: acc_off_velocity,
-                    channel_effects_loss: lf32_channel_effects,
-                    channel_effects_acc: acc_channel_effects,
-                    channel_aftertouch_loss: lf32_channel_aftertouch,
-                    channel_aftertouch_acc: acc_channel_aftertouch,
-                    pitch_bend_loss: lf32_pitch_bend,
-                    pitch_bend_acc: acc_pitch_bend,
-                    cc1_loss: lf32_cc1,
-                    cc1_acc: acc_cc1,
-                    cc7_loss: lf32_cc7,
-                    cc7_acc: acc_cc7,
-                    cc10_loss: lf32_cc10,
-                    cc10_acc: acc_cc10,
-                    cc91_loss: lf32_cc91,
-                    cc91_acc: acc_cc91,
-                    cc93_loss: lf32_cc93,
-                    cc93_acc: acc_cc93,
-                },
-                pre_output,
-                targets_narrow,
-                loss_mask_narrow,
-            ),
-            caches,
-        )
+        (RegressionOutput2::new(loss), caches)
     }
 }

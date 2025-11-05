@@ -1,4 +1,4 @@
-use crate::rmg2k::model::PreOutputConfig;
+use crate::rmg2k::model::InnerConfig;
 
 pub struct TrainingConfig {
     pub name: String,
@@ -8,7 +8,7 @@ pub struct TrainingConfig {
     pub seq_len: usize,
     pub chunk_size: usize,
     pub block_config: burn_mamba::mamba2_block::Mamba2BlockConfig,
-    pub pre_output_config: PreOutputConfig,
+    pub pre_output_config: InnerConfig,
 }
 
 pub struct GenerationConfig {
@@ -17,5 +17,5 @@ pub struct GenerationConfig {
     pub items: usize,
     pub layers: usize,
     pub block_config: burn_mamba::mamba2_block::Mamba2BlockConfig,
-    pub pre_output_config: PreOutputConfig,
+    pub pre_output_config: InnerConfig,
 }

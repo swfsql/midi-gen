@@ -1,13 +1,14 @@
-use crate::model::ModelConfig;
-use crate::model::data::SingleMidiFile;
-use crate::model::data_vec::MidiFiles;
-use crate::ticker_data::INPUT_PROJECTION;
-use crate::ticker_data::stats::StatsConfig;
-use crate::vae::model_soft::SoftVqVaeConfig;
-use crate::vae::note_sequence::NoteSequenceConfig;
+use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 // use crate::vae::model::VaeConfig;
-use crate::vae::Notes;
-use crate::{Error, MidiTickerData};
+use crate::auto_encoder::note_sequence::Notes;
+// use crate::ticker_data::stats::StatsConfig;
+use crate::auto_encoder::SoftVqVaeConfig;
+// use crate::model::data::SingleMidiFile;
+// use crate::model::data_vec::MidiFiles;
+use crate::model::AutoRegressiveConfig;
+// use crate::{Error, MidiTickerData};
+use crate::Error;
 use burn::optim::{AdamConfig, AdamWConfig, Optimizer};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -25,9 +26,12 @@ use tokio::sync::mpsc::channel;
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
     pub model: SoftVqVaeConfig,
+    pub note_sequence_config: NoteSequenceConfig,
+    pub io_config: OuterConfig,
     pub optimizer: AdamWConfig,
     #[config(default = 2)]
     pub num_epochs: usize,
+
     // /// How many songs are processed in parallel, each song having 16 parallel streams.
     // /// - batch_size==1 -> 16 streams from a single song.
     // /// - batch_size==2 -> 32 streams from two songs.
@@ -39,20 +43,19 @@ pub struct TrainingConfig {
     // /// at most three consecutive songs.
     // #[config(default = 1)]
     // pub songs_sequence_per_batch: usize,
-    pub note_sequence_config: NoteSequenceConfig,
-    #[config(default = 128)]
-    pub max_seq_len: usize,
+    /// See [`OuterConfig::patch_dim`].
+    #[config(default = 32)]
+    pub patch_dim: usize,
+
     /// Maximum amount of mini-batches.
     ///
-    /// Each mini-batch sequencially follows from the previous one.
+    /// Each mini-batch sequentially follows from the previous one.
     #[config(default = 1)]
-    pub max_mini_batch: usize,
-    #[config(default = 32)]
-    pub chunk_size: usize,
-    #[config(default = 1)]
-    pub num_workers: usize,
+    pub max_consecutive_batch: usize,
+
     #[config(default = 0)]
     pub seed: u64,
+
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
 }
@@ -60,7 +63,7 @@ pub struct TrainingConfig {
 pub async fn train<AutoB: AutodiffBackend>(
     sub_dir: &str,
     config: TrainingConfig,
-    stats: &StatsConfig,
+    // stats: &StatsConfig,
     load_file: bool,
 ) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
@@ -105,11 +108,11 @@ pub async fn train<AutoB: AutodiffBackend>(
     let (songs_tx, mut songs_rx) =
         // note sequence channel
         channel::<[Vec<Notes>; 16]>(2);
-    let local_stats = stats.clone();
+    // let local_stats = stats.clone();
     let local_config = config.clone();
     let local_rng = rng.clone();
     let midi_reader_handle = tokio::spawn(async move {
-        let stats = local_stats.clone();
+        // let stats = local_stats.clone();
         let config = local_config.clone();
         let mut rng = local_rng;
         let mut songs = vec![];
@@ -128,8 +131,11 @@ pub async fn train<AutoB: AutodiffBackend>(
             // shuffle songs' order
             songs.shuffle(&mut rng);
             for song in songs.iter() {
-                let mut note_sequence =
-                    crate::vae::notes_sequence(&song, &config.note_sequence_config);
+                let mut note_sequence = crate::auto_encoder::note_sequence::notes_sequence(
+                    &song,
+                    &config.note_sequence_config,
+                    &config.io_config,
+                );
                 // shuffle channel positions
                 // note: not needed since each lane is independent
                 note_sequence.shuffle(&mut rng);
@@ -154,11 +160,11 @@ pub async fn train<AutoB: AutodiffBackend>(
             let mut level0_lanes: Lanes = vec![];
             // TODO: don't discard last chunk (but don't fill with zeroes)
             // note: this will be somewhat avoidable when we sequentialize songs
-            let chunk_qty = lanes[0].len() / config.max_seq_len;
+            let chunk_qty = lanes[0].len() / config.patch_dim;
             for lane in lanes {
                 let mut level1_lanes = vec![];
                 // note: lasting data beyond the last full chunk is discarded
-                let chunks = lane.chunks_exact(config.max_seq_len);
+                let chunks = lane.chunks_exact(config.patch_dim);
                 for chunk in chunks.take(chunk_qty) {
                     level1_lanes.push(chunk.to_vec());
                 }
@@ -191,13 +197,14 @@ pub async fn train<AutoB: AutodiffBackend>(
 
         let mut optim = config
             .optimizer
-            .init::<AutoB, crate::vae::model_soft::SoftVqVaeModel<AutoB>>();
+            .init::<AutoB, crate::auto_encoder::SoftVqVaeModel<AutoB>>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
-        let mut checkpoint_timing = std::time::Instant::now();
-        let mut cleanup_timing = std::time::Instant::now();
-        let mut print_timing = std::time::Instant::now();
+        let mut last_total_batch_iterations = 0;
+        let mut checkpoint_timing = tokio::time::Instant::now();
+        let mut cleanup_timing = tokio::time::Instant::now();
+        let mut print_timing = tokio::time::Instant::now();
         while let Ok(lanes) =
             tokio::runtime::Handle::current().block_on(async { epoch_rx.clone().recv().await })
         {
@@ -210,7 +217,7 @@ pub async fn train<AutoB: AutodiffBackend>(
             for i in 0.. {
                 if i + 1 > max_sub_chunk_index
                     || (i + 1) > max_shuper_chunks
-                    || i >= config.max_mini_batch
+                    || i >= config.max_consecutive_batch
                 {
                     break;
                 }
@@ -220,7 +227,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     .map(|super_chunks: &Vec<Vec<Notes>>| {
                         let input: Vec<Tensor<AutoB, 1>> = super_chunks[i]
                             .iter()
-                            .map(|tick| tick.to_tensor::<AutoB>(&train_device))
+                            .map(|tick| tick.to_tensor::<AutoB>(&train_device, &config.io_config))
                             .collect();
                         let input: Tensor<AutoB, 2> = Tensor::stack(input, 0);
                         input
@@ -228,19 +235,14 @@ pub async fn train<AutoB: AutodiffBackend>(
                     .collect();
                 let batch_input: Vec<Tensor<AutoB, 2>> = batch.into_iter().collect();
                 let batch_input: Tensor<AutoB, 3> = Tensor::stack(batch_input, 0);
-                assert_eq!([16, config.max_seq_len, 128 * 2], batch_input.dims());
+                assert_eq!(
+                    [16, config.patch_dim, config.io_config.io_dim()],
+                    batch_input.dims()
+                );
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; VRAM notes data created");
 
-                // log::warn!("before the forward");
-                // let () = AutoB::sync(&train_device);
-                // let () = AutoB::memory_cleanup(&train_device);
-
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; forward regression");
-                let output = model.forward_regression(batch_input, &stats, 0.01);
-
-                // log::warn!("after the forward");
-                // let () = AutoB::sync(&train_device);
-                // let () = AutoB::memory_cleanup(&train_device);
+                let output = model.forward_regression(batch_input, None, &config.io_config);
 
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
@@ -272,10 +274,11 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
 
                 if print_timing.elapsed() > std::time::Duration::from_secs(5) {
-                    print_timing = std::time::Instant::now();
+                    print_timing = tokio::time::Instant::now();
                     info!(
-                        "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {f32_loss:.2}; grads: {grads_len};",
-                        i + 1
+                        "e: {epoch}; it {}/{max_sub_chunk_index}; loss: {f32_loss:.4}; grads: {grads_len}; steps/min: {:.2}",
+                        i + 1,
+                        (total_batch_iterations - last_total_batch_iterations) as f32 * 60. / 5.
                     );
                 }
 
@@ -284,11 +287,10 @@ pub async fn train<AutoB: AutodiffBackend>(
                 model = optim.step(config.learning_rate, model, grads);
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
 
-                // let () = AutoB::sync(&train_device);
-                // let () = AutoB::memory_cleanup(&train_device);
-
-                if checkpoint_timing.elapsed() > std::time::Duration::from_mins(15) {
-                    checkpoint_timing = std::time::Instant::now();
+                if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(15)
+                    || total_batch_iterations == 0
+                {
+                    checkpoint_timing = tokio::time::Instant::now();
                     // info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
                     model
                         .clone()
@@ -300,21 +302,24 @@ pub async fn train<AutoB: AutodiffBackend>(
                         )
                         .expect("Trained model should be saved successfully");
                     info!(
-                        "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {f32_loss:.2}; checkpoint saved;",
+                        "e: {epoch}; it {}/{max_sub_chunk_index}; overall: {f32_loss:.2}; checkpoint saved",
                         i + 1
                     );
+                    last_total_batch_iterations = total_batch_iterations;
                 }
                 total_batch_iterations += 1;
 
                 drop(loss);
 
                 if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
-                    cleanup_timing = std::time::Instant::now();
+                    cleanup_timing = tokio::time::Instant::now();
                     let () = AutoB::sync(&train_device);
+                    let () = AutoB::graph_cleanup();
                     let () = AutoB::memory_cleanup(&train_device);
+                    log_writer.flush(); // ensure the log is sometimes flushed
                 }
             }
-            log_writer.flush();
+            // log_writer.flush();
             // drop(caches);
             // debug!("e: {epoch}; end of epoch");
         }

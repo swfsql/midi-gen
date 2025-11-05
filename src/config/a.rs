@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use super::TrainingConfig;
 use crate::config::config::GenerationConfig;
-use crate::rmg2k::model::PreOutputConfig;
+use crate::rmg2k::model::InnerConfig;
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
 
 // note: note_acc stagnated at around 3% acc, given config_01@4k steps.
@@ -17,8 +17,8 @@ pub fn block_config() -> Mamba2BlockConfig {
         .with_has_proj_bias(true)
 }
 
-pub fn pre_output_config() -> PreOutputConfig {
-    PreOutputConfig::new()
+pub fn early_output_config() -> InnerConfig {
+    InnerConfig::new()
 }
 
 pub mod train {
@@ -34,7 +34,7 @@ pub mod train {
             seq_len: 9,
             chunk_size: 1,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 
@@ -53,7 +53,7 @@ pub mod train {
             seq_len: 32,
             chunk_size: 16,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 
@@ -72,7 +72,7 @@ pub mod train {
             seq_len: 64,
             chunk_size: 16,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 
@@ -91,7 +91,7 @@ pub mod train {
             seq_len: 128,
             chunk_size: 32,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 
@@ -110,7 +110,7 @@ pub mod train {
             seq_len: 256,
             chunk_size: 32,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 
@@ -129,7 +129,7 @@ pub mod train {
             seq_len: 1280,
             chunk_size: 32,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 }
@@ -143,7 +143,7 @@ pub mod generation {
             items: 10,
             layers: 16,
             block_config: block_config(),
-            pre_output_config: pre_output_config(),
+            pre_output_config: early_output_config(),
         }
     }
 }

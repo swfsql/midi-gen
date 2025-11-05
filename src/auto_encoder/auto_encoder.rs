@@ -1,32 +1,51 @@
-use crate::ticker_data::stats::StatsConfig;
-use burn::module::{Initializer, Module, Param};
+use crate::auto_encoder::data::OuterConfig;
+use crate::loss;
+use burn::module::{AutodiffModule, Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-
-// pub const N_LAYER: usize = 12;
-// pub const D_MODEL: usize = 4;
-// pub const VAE_IO: usize = 128 /* note-on */ + 128 /* note-off after */;
+use burn::tensor::backend::AutodiffBackend;
 
 #[derive(Config, Debug)]
 pub struct SoftVqVaeConfig {
+    /// In ticks.
+    ///
+    /// See [`OuterConfig::patch_dim`].
     pub sequence_len: usize,
+    /// See [`OuterConfig::io_dim`].
     pub input_dim: usize,
+    /// Single tick embedding.
     pub embedding_dim: usize,
+    /// Dimension for `z` (used as input to the [`Decoder`]).
+    ///
+    /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
+    /// Number of entries in the codebook.
     pub codebook_size: usize,
 }
 
 #[derive(Config, Debug)]
 pub struct EncoderConfig {
+    /// In ticks.
+    ///
+    /// See [`OuterConfig::patch_dim`].
     pub sequence_len: usize,
+    /// See [`OuterConfig::io_dim`].
     pub input_dim: usize,
+    /// Single tick embedding.
     pub embedding_dim: usize,
+    /// Dimension for `z` (used as input to the [`Decoder`]).
+    ///
+    /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
 }
 
 #[derive(Config, Debug)]
 pub struct CodebookConfig {
+    /// Dimension for `z` (used as input to the [`Decoder`]).
+    ///
+    /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
+    /// Number of entries in the codebook.
     pub codebook_size: usize,
     #[config(
         default = "Initializer::KaimingUniform{gain:1.0/num_traits::Float::sqrt(3.0), fan_out_only:false}"
@@ -36,9 +55,17 @@ pub struct CodebookConfig {
 
 #[derive(Config, Debug)]
 pub struct DecoderConfig {
+    /// In ticks.
+    ///
+    /// See [`OuterConfig::patch_dim`].
     pub sequence_len: usize,
+    /// See [`OuterConfig::io_dim`].
     pub input_dim: usize,
+    /// Single tick embedding.
     pub embedding_dim: usize,
+    /// Dimension for `z` (used as input to the [`Decoder`]).
+    ///
+    /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
 }
 
@@ -57,9 +84,12 @@ pub struct Encoder<B: Backend> {
 
 #[derive(Module, Debug)]
 pub struct Codebook<B: Backend> {
-    /// Shape: [codebook_size, latent_dim]
+    /// Shape: `[codebook_size, latent_dim]`.
     pub codebook: Param<Tensor<B, 2>>,
-    /// Shape: [1]
+
+    /// Temperature parameter for softmax in soft quantization.
+    ///
+    /// Shape: `[1]`.
     pub tau_logit: Param<Tensor<B, 1>>,
 }
 
@@ -118,7 +148,7 @@ impl CodebookConfig {
         let tau_logit = Param::from_tensor(Tensor::zeros([1], device));
         Codebook {
             codebook,
-            tau_logit: tau_logit,
+            tau_logit,
         }
     }
 }
@@ -141,20 +171,25 @@ impl DecoderConfig {
 }
 
 impl<B: Backend> SoftVqVaeModel<B> {
+    /// Returns:
+    /// - reconstructed: Reconstructed input tensor.
+    /// - probs: Soft assignment probabilities.
+    /// - z: Quantized latent representation.
+    ///
     /// # Shapes
-    ///   - Input [batch_size, sequence, input_dim]
-    ///   - Output.0 reconstructed [batch_size, sequence, input_dim]
-    ///   - Output.1 probs [batch_size, latent_dim]
-    ///   - Output.2 z [batch_size, latent_dim]
+    ///   - Input `[batch_size, sequence, input_dim]`.
+    ///   - Output.0 reconstructed `[batch_size, sequence, input_dim]`.
+    ///   - Output.1 probs `[batch_size, latent_dim]`.
+    ///   - Output.2 z `[batch_size, latent_dim]`.
     pub fn forward(&self, x: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 2>, Tensor<B, 2>) {
-        let [batch_size, sequence_len, input_dim] = x.dims();
+        let [_batch_size, _sequence_len, _input_dim] = x.dims();
 
         // encode
         let z_hat = self.encoder.forward(x);
         let [_batch_size, latent_dim] = z_hat.dims();
 
         // codebook
-        let (z, probs) = self.codebook.forward(z_hat);
+        let (probs, z) = self.codebook.forward(z_hat);
 
         // decode
         let reconstructed = self.decoder.forward(z.clone());
@@ -164,9 +199,12 @@ impl<B: Backend> SoftVqVaeModel<B> {
 }
 
 impl<B: Backend> Encoder<B> {
+    /// Returns:
+    /// - ẑ: latent representation.
+    ///
     /// # Shapes
-    ///   - Input [batch_size, sequence_len, input_dim]
-    ///   - Output ẑ [batch_size, latent_dim]
+    ///   - Input `[batch_size, sequence_len, input_dim]`.
+    ///   - Output ẑ `[batch_size, latent_dim]`.
     pub fn forward(&self, mut x: Tensor<B, 3>) -> Tensor<B, 2> {
         let [batch_size, sequence_len, input_dim] = x.dims();
         let [_input_dim, embedding_dim] = self.embedding.weight.dims();
@@ -190,11 +228,15 @@ impl<B: Backend> Encoder<B> {
 }
 
 impl<B: Backend> Codebook<B> {
+    /// Returns:
+    /// - probs: Soft assignment probabilities.
+    /// - z: Quantized latent representation.
+    ///
     /// # Shapes
-    ///   - Input ẑ [batch_size, latent_dim]
-    ///   - Output.0 z [batch_size, latent_dim]
-    ///   - Output.0 probs [batch_size, latent_dim]
-    pub fn forward(&self, mut z_hat: Tensor<B, 2>) -> (Tensor<B, 2>, Tensor<B, 2>) {
+    ///   - Input ẑ `[batch_size, latent_dim]`.
+    ///   - Output.0 probs `[batch_size, latent_dim]`.
+    ///   - Output.1 z `[batch_size, latent_dim]`.
+    pub fn forward(&self, z_hat: Tensor<B, 2>) -> (Tensor<B, 2>, Tensor<B, 2>) {
         let [batch_size, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
         assert_eq!(latent_dim, _latent_dim);
@@ -228,14 +270,17 @@ impl<B: Backend> Codebook<B> {
         let z = probs.clone().matmul(codebook);
         assert_eq!([batch_size, latent_dim], z.dims());
 
-        (z, probs)
+        (probs, z)
     }
 }
 
 impl<B: Backend> Decoder<B> {
+    /// Returns:
+    /// - reconstructed: Reconstructed input tensor.
+    ///
     /// # Shapes
-    ///   - Input z [batch_size, latent_dim]
-    ///   - Output reconstructed [batch_size, sequence_len, input_dim]
+    ///   - Input z `[batch_size, latent_dim]`.
+    ///   - Output reconstructed `[batch_size, sequence_len, input_dim]`.
     pub fn forward(&self, mut z: Tensor<B, 2>) -> Tensor<B, 3> {
         let [batch_size, latent_dim] = z.dims();
         let [_latent_dim, sequence_embedding_dim] = self.de_latent.weight.dims();
@@ -260,40 +305,37 @@ impl<B: Backend> Decoder<B> {
 }
 
 impl<B: Backend> SoftVqVaeModel<B> {
-    /// # Shapes
-    ///   - inputs [batch_size * 16, sequence_len, input_dim]
+    /// lambda_kl defaults to 0.01.
     ///
-    /// lambda_kl recommended = 0.01
+    /// # Shapes
+    ///   - inputs `[batch_size * 16, sequence_len, input_dim]`
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
-        stats: &StatsConfig,
-        lambda_kl: f32,
+        lambda_kl: Option<f32>,
+        config: &OuterConfig,
     ) -> RegressionOutputVae<B> {
+        let lambda_kl = lambda_kl.unwrap_or(0.01);
         // let device = self.pre_out_proj.weight.device();
         let [batch_size, sequence_len, input_dim] = inputs.dims();
         let [codebook_size, latent_dim] = self.codebook.codebook.dims();
         // let [_io_channels, _d_model] = self.in_proj.weight.dims();
-        assert_eq!(input_dim, 256);
+        assert_eq!(config.io_dim(), input_dim);
+        assert_eq!(config.latent_dim, latent_dim);
         assert!(sequence_len > 0);
 
-        // let inputs = inputs.reshape([batch * sequence, VAE_IO]);
         let targets_detached = inputs.clone().detach();
-        let mut tagets_split = targets_detached
-            .split_with_sizes(vec![128, 128], 2)
-            .into_iter();
-        let targets_notes_on = tagets_split.next().unwrap();
-        let targets_notes_off_after = tagets_split.next().unwrap();
-        assert!(tagets_split.next().is_none());
+        let [
+            targets_notes_on,
+            targets_notes_off_after,
+            targets_instruments,
+        ] = config.split(targets_detached);
 
-        let (prediction, probs, z) = self.forward(inputs);
+        let (prediction, probs, _z) = self.forward(inputs);
         assert_eq!([batch_size, sequence_len, input_dim], prediction.dims());
-        let [_batch_size, latent_dim] = probs.dims();
+        assert_eq!([batch_size, latent_dim], probs.dims());
 
-        let mut split = prediction.split_with_sizes(vec![128, 128], 2).into_iter();
-        let notes_on = split.next().unwrap();
-        let notes_off_after = split.next().unwrap();
-        assert!(split.next().is_none());
+        let [notes_on, notes_off_after, instruments] = config.split(prediction);
 
         // losses
         // kl term
@@ -305,17 +347,22 @@ impl<B: Backend> SoftVqVaeModel<B> {
             let log_k = (codebook_size as f32).ln();
             mean_entropy - log_k
         };
-
-        let notes_on_bce_loss = (targets_notes_on.neg() + 1.) * notes_on.clone()
-            - burn::tensor::activation::log_sigmoid(notes_on);
-        let notes_on_bce_loss = notes_on_bce_loss.sum() / (input_dim as f32 * batch_size as f32);
-        let notes_off_after_bce_loss = (targets_notes_off_after.neg() + 1.)
-            * notes_off_after.clone()
-            - burn::tensor::activation::log_sigmoid(notes_off_after);
+        // binary cross-entropy losses
+        let notes_on_bce_loss = loss::binary_cross_entropy::bce_loss(notes_on, targets_notes_on);
         let notes_off_after_bce_loss =
-            notes_off_after_bce_loss.sum() / (input_dim as f32 * batch_size as f32);
-        let loss = (kl_loss * lambda_kl) + (notes_on_bce_loss + notes_off_after_bce_loss);
+            loss::binary_cross_entropy::bce_loss(notes_off_after, targets_notes_off_after);
+        // nll loss
+        let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
         // TODO: get acc
+        // log::info!("losses: notes-on: {}, notes-off: {}, instr: {}",
+        //     notes_on_bce_loss.clone().into_scalar().to_f32(),
+        //     notes_off_after_bce_loss.clone().into_scalar().to_f32(),
+        //     instrument_loss.clone().into_scalar().to_f32(),
+        // );
+
+        // total loss
+        let loss =
+            notes_on_bce_loss + notes_off_after_bce_loss + instrument_loss + (kl_loss * lambda_kl);
 
         RegressionOutputVae::new(loss)
     }
