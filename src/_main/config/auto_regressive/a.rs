@@ -2,7 +2,7 @@ use crate::rmg2k;
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::mamba2_block::Mamba2BlockConfig;
 use rmg2k::auto_encoder::data::OuterConfig;
-use rmg2k::auto_regressive::{data::InnerConfig, train::TrainingConfig, AutoRegressiveConfig};
+use rmg2k::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
@@ -36,12 +36,12 @@ pub mod train {
                 vae_filename_path.into(),
                 vae.note_sequence_config,
                 vae.outer_io,
-                adam_w()
+                adam_w(),
             )
-                .with_num_epochs(20_000)
-                .with_max_consecutive_inner_patches(500)
-                .with_chunk_size(32)
-                .with_inner_patch_dim(8)
+            .with_num_epochs(20_000)
+            .with_max_consecutive_inner_patches(500)
+            .with_chunk_size(32)
+            .with_inner_patch_dim(8),
         )
     }
 }

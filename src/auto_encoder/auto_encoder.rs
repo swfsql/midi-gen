@@ -99,13 +99,15 @@ pub struct Decoder<B: Backend> {
 }
 
 impl From<SoftVqVaeConfig> for EncoderConfig {
-    fn from(SoftVqVaeConfig {
-                sequence_len,
-                input_dim,
-                embedding_dim,
-                latent_dim,
-                codebook_size: _codebook_size,
-            }: SoftVqVaeConfig) -> Self {
+    fn from(
+        SoftVqVaeConfig {
+            sequence_len,
+            input_dim,
+            embedding_dim,
+            latent_dim,
+            codebook_size: _codebook_size,
+        }: SoftVqVaeConfig,
+    ) -> Self {
         Self {
             sequence_len,
             input_dim,
@@ -115,27 +117,30 @@ impl From<SoftVqVaeConfig> for EncoderConfig {
     }
 }
 
-
 impl From<SoftVqVaeConfig> for CodebookConfig {
-    fn from(SoftVqVaeConfig {
-                sequence_len: _sequence_len,
-                input_dim: _input_dim,
-                embedding_dim: _embedding_dim,
-                latent_dim,
-                codebook_size,
-            }: SoftVqVaeConfig) -> Self {
+    fn from(
+        SoftVqVaeConfig {
+            sequence_len: _sequence_len,
+            input_dim: _input_dim,
+            embedding_dim: _embedding_dim,
+            latent_dim,
+            codebook_size,
+        }: SoftVqVaeConfig,
+    ) -> Self {
         Self::new(latent_dim, codebook_size)
     }
 }
 
 impl From<SoftVqVaeConfig> for DecoderConfig {
-    fn from(SoftVqVaeConfig {
-                sequence_len,
-                input_dim,
-                embedding_dim,
-                latent_dim,
-                codebook_size: _codebook_size,
-            }: SoftVqVaeConfig) -> Self {
+    fn from(
+        SoftVqVaeConfig {
+            sequence_len,
+            input_dim,
+            embedding_dim,
+            latent_dim,
+            codebook_size: _codebook_size,
+        }: SoftVqVaeConfig,
+    ) -> Self {
         Self {
             sequence_len,
             input_dim,
@@ -150,8 +155,7 @@ impl SoftVqVaeConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> SoftVqVaeModel<B> {
         let encoder = EncoderConfig::from(self.clone()).init(device);
         let codebook = CodebookConfig::from(self.clone()).init(device);
-        let decoder =
-            DecoderConfig::from(self.clone()).init(device);
+        let decoder = DecoderConfig::from(self.clone()).init(device);
         SoftVqVaeModel {
             encoder,
             codebook,
@@ -364,9 +368,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().detach();
         let [
-        targets_notes_on,
-        targets_notes_off_after,
-        targets_instruments,
+            targets_notes_on,
+            targets_notes_off_after,
+            targets_instruments,
         ] = config.split(targets_detached);
 
         let (prediction, probs, _z) = self.forward(inputs);

@@ -1,6 +1,8 @@
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig};
-use crate::auto_encoder::train::{midi_reader, mini_epoch_builder, prepare_patch, MiniEpoch, SingleSong};
+use crate::auto_encoder::note_sequence::NoteSequenceConfig;
+use crate::auto_encoder::train::{
+    MiniEpoch, SingleSong, midi_reader, mini_epoch_builder, prepare_patch,
+};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
 use burn::optim::AdamWConfig;
@@ -13,7 +15,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -68,7 +70,6 @@ pub struct TrainingConfig {
     pub learning_rate: f64,
 }
 
-
 pub async fn train<AutoB: AutodiffBackend>(
     sub_dir: &str,
     config: TrainingConfig,
@@ -80,7 +81,6 @@ pub async fn train<AutoB: AutodiffBackend>(
     let mut artifact_sub_dir;
     let log_topdir = "/shared/logs";
     let mut log_subdir;
-
 
     if load_auto_regression_file {
         artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
@@ -118,25 +118,45 @@ pub async fn train<AutoB: AutodiffBackend>(
 
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (Sender<SingleSong>, Receiver<SingleSong>) = channel::<SingleSong>(2);
-    let midi_reader_handle = tokio::spawn(midi_reader(config.note_sequence_config.clone(), config.outer_io.clone(), rng.clone(), songs_tx));
+    let midi_reader_handle = tokio::spawn(midi_reader(
+        config.note_sequence_config.clone(),
+        config.outer_io.clone(),
+        rng.clone(),
+        songs_tx,
+    ));
 
     // a channel for each mini-epoch (a single or a couple of songs)
-    let (mini_epoch_tx, mini_epoch_rx): (async_channel::Sender<MiniEpoch>, async_channel::Receiver<MiniEpoch>) = async_channel::bounded::<MiniEpoch>(2);
-    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder(config.outer_io.clone(), songs_rx, mini_epoch_tx));
-
+    let (mini_epoch_tx, mini_epoch_rx): (
+        async_channel::Sender<MiniEpoch>,
+        async_channel::Receiver<MiniEpoch>,
+    ) = async_channel::bounded::<MiniEpoch>(2);
+    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder(
+        config.outer_io.clone(),
+        songs_rx,
+        mini_epoch_tx,
+    ));
 
     let () = tokio::task::block_in_place(move || {
         let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
-        let (encoder_model, codebook_model): (Encoder<AutoB::InnerBackend>, Codebook<AutoB::InnerBackend>) = {
-            let mut auto_encoder_model:  SoftVqVaeModel<AutoB::InnerBackend> = config.auto_encoder_model.init(&inference_device);
-            auto_encoder_model = auto_encoder_model.load_file(
-                config.outer_auto_encoder_filename_path,
-                &CompactRecorder::new(),
-                &inference_device,
-            )
+        let (encoder_model, codebook_model): (
+            Encoder<AutoB::InnerBackend>,
+            Codebook<AutoB::InnerBackend>,
+        ) = {
+            let mut auto_encoder_model: SoftVqVaeModel<AutoB::InnerBackend> =
+                config.auto_encoder_model.init(&inference_device);
+            auto_encoder_model = auto_encoder_model
+                .load_file(
+                    config.outer_auto_encoder_filename_path,
+                    &CompactRecorder::new(),
+                    &inference_device,
+                )
                 .expect("Model should be loaded successfully");
-            let SoftVqVaeModel{encoder, codebook, decoder} = auto_encoder_model;
+            let SoftVqVaeModel {
+                encoder,
+                codebook,
+                decoder,
+            } = auto_encoder_model;
             drop(decoder);
             (encoder, codebook)
         };
@@ -153,7 +173,9 @@ pub async fn train<AutoB: AutodiffBackend>(
             log::info!("model-init loaded");
         }
 
-        let mut optim = config.optimizer.init::<AutoB, crate::auto_regressive::AutoRegressive<AutoB>>();
+        let mut optim = config
+            .optimizer
+            .init::<AutoB, crate::auto_regressive::AutoRegressive<AutoB>>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
@@ -202,25 +224,42 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // those tensors don't yet require grads, but they are still done on the non-autodiff device
                 let mut inner_patch_latents = vec![];
                 for j in 0..config.inner_patch_dim {
-                    let channels_ipatch: Tensor<AutoB::InnerBackend, 3> = prepare_patch(&lanes, i * config.inner_patch_dim + j, &config.outer_io, &train_device);
+                    let channels_ipatch: Tensor<AutoB::InnerBackend, 3> = prepare_patch(
+                        &lanes,
+                        i * config.inner_patch_dim + j,
+                        &config.outer_io,
+                        &train_device,
+                    );
                     assert_eq!(
                         [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                         channels_ipatch.dims()
                     );
 
-                    let z_hat: Tensor<AutoB::InnerBackend, 2> = encoder_model.forward(channels_ipatch);
-                    let (_probs, z): (_, Tensor<AutoB::InnerBackend, 2>) = codebook_model.forward(z_hat);
+                    let z_hat: Tensor<AutoB::InnerBackend, 2> =
+                        encoder_model.forward(channels_ipatch);
+                    let (_probs, z): (_, Tensor<AutoB::InnerBackend, 2>) =
+                        codebook_model.forward(z_hat);
                     assert_eq!([16, config.outer_io.latent_dim], z.dims());
 
                     inner_patch_latents.push(z);
                 }
-                let inner_patch_latents: Tensor<AutoB::InnerBackend, 3> = Tensor::stack(inner_patch_latents, 1);
-                assert_eq!([16, config.inner_patch_dim, config.outer_io.latent_dim], inner_patch_latents.dims());
+                let inner_patch_latents: Tensor<AutoB::InnerBackend, 3> =
+                    Tensor::stack(inner_patch_latents, 1);
+                assert_eq!(
+                    [16, config.inner_patch_dim, config.outer_io.latent_dim],
+                    inner_patch_latents.dims()
+                );
 
                 // transfer over to the autodiff device
-                let patch_latents: Tensor<AutoB, 3> = Tensor::from_data(inner_patch_latents.into_data(), &train_device);
+                let patch_latents: Tensor<AutoB, 3> =
+                    Tensor::from_data(inner_patch_latents.into_data(), &train_device);
 
-                let (output, caches_) = model.forward_regression(patch_latents, caches, config.model.inner_io.clone(), Some(config.chunk_size));
+                let (output, caches_) = model.forward_regression(
+                    patch_latents,
+                    caches,
+                    config.model.inner_io.clone(),
+                    Some(config.chunk_size),
+                );
                 // detach caches (and unset require_grad)
                 // ie. caches should be the same as inputs (not params)
                 let mut detached_cache = vec![];
@@ -269,18 +308,18 @@ pub async fn train<AutoB: AutodiffBackend>(
                     );
                 }
 
-
                 // Update the model using the optimizer.
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
                 use burn::optim::Optimizer;
                 model = optim.step(config.learning_rate, model, grads);
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
 
-
                 if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(15)
                     || total_batch_iterations == 0
                 {
-                    log::info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
+                    log::info!(
+                        "e: {epoch}; saving checkpoint (total it: {total_batch_iterations})"
+                    );
                     model
                         .clone()
                         .save_file(

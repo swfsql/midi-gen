@@ -1,7 +1,7 @@
 use crate::rmg2k;
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use rmg2k::auto_encoder::{
-    data::OuterConfig, note_sequence::NoteSequenceConfig, train::TrainingConfig, SoftVqVaeConfig,
+    SoftVqVaeConfig, data::OuterConfig, note_sequence::NoteSequenceConfig, train::TrainingConfig,
 };
 
 pub fn adam_w() -> AdamWConfig {
@@ -24,8 +24,8 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-                .with_num_epochs(20_000)
-                .with_max_consecutive_patches(500)
+            .with_num_epochs(20_000)
+            .with_max_consecutive_patches(500),
         )
     }
 
@@ -39,8 +39,8 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-                .with_num_epochs(20_000)
-                .with_max_consecutive_patches(500)
+            .with_num_epochs(20_000)
+            .with_max_consecutive_patches(500),
         )
     }
 }

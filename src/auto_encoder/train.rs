@@ -1,9 +1,9 @@
+use crate::Error;
+use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::Notes;
-use crate::auto_encoder::SoftVqVaeConfig;
-use crate::Error;
-use burn::optim::{AdamWConfig};
+use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
 use burn::tensor::backend::AutodiffBackend;
@@ -13,8 +13,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
-
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -50,7 +49,6 @@ pub struct TrainingConfig {
     pub learning_rate: f64,
 }
 
-
 /// Represents a single song, with it's 16 channels in parallel.
 #[derive(Default, Clone, derive_new::new)]
 pub struct SingleSong {
@@ -63,7 +61,12 @@ pub struct SingleSong {
 /// Emits [`SingleSong`]s.
 ///
 /// MIDI channel positions are shuffled, except for the drums channel.
-pub async fn midi_reader(note_sequence_config: NoteSequenceConfig, io_config: OuterConfig, mut rng: ChaCha8Rng, songs_tx: Sender<SingleSong>) -> Result<(), Error> {
+pub async fn midi_reader(
+    note_sequence_config: NoteSequenceConfig,
+    io_config: OuterConfig,
+    mut rng: ChaCha8Rng,
+    songs_tx: Sender<SingleSong>,
+) -> Result<(), Error> {
     let mut songs = vec![];
     for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
         let path = entry?;
@@ -123,7 +126,11 @@ pub struct NotesPatch {
 }
 
 /// Reads [`SingleSong`]s, emits [`MiniEpoch`]s.
-pub async fn mini_epoch_builder(io_config: OuterConfig, mut songs_rx: Receiver<SingleSong>, mini_epoch_tx: async_channel::Sender<MiniEpoch>) -> Result::<(), Error> {
+pub async fn mini_epoch_builder(
+    io_config: OuterConfig,
+    mut songs_rx: Receiver<SingleSong>,
+    mini_epoch_tx: async_channel::Sender<MiniEpoch>,
+) -> Result<(), Error> {
     while let Some(song) = songs_rx.recv().await {
         let lanes = song;
 
@@ -175,11 +182,18 @@ pub async fn mini_epoch_builder(io_config: OuterConfig, mut songs_rx: Receiver<S
 // TODO: this will be different when patches are read sequentially
 /// # Shapes
 ///   - Output channels_ipatch `[16, `[`OuterConfig::patch_dim`],` `[`OuterConfig::io_dim`]`]`.
-pub fn prepare_patch<B: Backend>(lanes: &MiniEpoch, ith_patch: usize, outer_io: &OuterConfig, device: &B::Device) -> Tensor<B, 3> {
-    let channels_ipatch: Vec<Tensor<B, 2>> = lanes.channels
+pub fn prepare_patch<B: Backend>(
+    lanes: &MiniEpoch,
+    ith_patch: usize,
+    outer_io: &OuterConfig,
+    device: &B::Device,
+) -> Tensor<B, 3> {
+    let channels_ipatch: Vec<Tensor<B, 2>> = lanes
+        .channels
         .iter()
         .map(|patches: &Vec<NotesPatch>| {
-            let ipatch_ticks: Vec<Tensor<B, 1>> = patches[ith_patch].patch
+            let ipatch_ticks: Vec<Tensor<B, 1>> = patches[ith_patch]
+                .patch
                 .iter()
                 .map(|tick| tick.to_tensor::<B>(&device, &outer_io))
                 .collect();
@@ -240,11 +254,23 @@ pub async fn train<AutoB: AutodiffBackend>(
 
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (Sender<SingleSong>, Receiver<SingleSong>) = channel::<SingleSong>(2);
-    let midi_reader_handle = tokio::spawn(midi_reader(config.note_sequence_config.clone(), config.outer_io.clone(), rng.clone(), songs_tx));
+    let midi_reader_handle = tokio::spawn(midi_reader(
+        config.note_sequence_config.clone(),
+        config.outer_io.clone(),
+        rng.clone(),
+        songs_tx,
+    ));
 
     // a channel for each mini-epoch (a single or a couple of songs)
-    let (mini_epoch_tx, mini_epoch_rx): (async_channel::Sender<MiniEpoch>, async_channel::Receiver<MiniEpoch>) = async_channel::bounded::<MiniEpoch>(2);
-    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder(config.outer_io.clone(), songs_rx, mini_epoch_tx));
+    let (mini_epoch_tx, mini_epoch_rx): (
+        async_channel::Sender<MiniEpoch>,
+        async_channel::Receiver<MiniEpoch>,
+    ) = async_channel::bounded::<MiniEpoch>(2);
+    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder(
+        config.outer_io.clone(),
+        songs_rx,
+        mini_epoch_tx,
+    ));
 
     // actual training code
     let () = tokio::task::block_in_place(move || {

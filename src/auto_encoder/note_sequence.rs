@@ -2,8 +2,8 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use burn::config::Config;
 use burn::prelude::*;
-use midly::num::*;
 use midly::Smf;
+use midly::num::*;
 use rand_distr::num_traits::Zero;
 use std::collections::HashMap;
 

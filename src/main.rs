@@ -2,8 +2,8 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
 use rmg2k::{
-    auto_encoder::{self, note_sequence::NoteSequenceConfig},
     Precision,
+    auto_encoder::{self, note_sequence::NoteSequenceConfig},
 };
 use rune_music_genereitor_2000 as rmg2k;
 use soundfont::SoundFont2;
@@ -41,7 +41,10 @@ async fn main() -> anyhow::Result<()> {
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
     run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
-    run_training::<burn::backend::Autodiff<MyBackend>>("/shared/artifacts/rmg2k-vae-A-00--4/model-vae-epoch-1-tit-0").await?;
+    run_training::<burn::backend::Autodiff<MyBackend>>(
+        "/shared/artifacts/rmg2k-vae-A-00--4/model-vae-epoch-1-tit-0",
+    )
+    .await?;
 
     info!("finished (success)");
     Ok(())
@@ -57,7 +60,9 @@ pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>() -
     Ok(())
 }
 
-pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(vae_filename_path: &str) -> rmg2k::Result<()> {
+pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
+    vae_filename_path: &str,
+) -> rmg2k::Result<()> {
     log::info!("started run_training()");
     let (name, conf) = config::auto_regressive::a::train::config_00(vae_filename_path);
     let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;

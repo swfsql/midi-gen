@@ -131,11 +131,11 @@ impl<B: Backend> EarlyOutputChannels<B> {
             for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
                 loss = loss
                     + crate::loss::mdn::nll_loss(
-                    early_output_latents.pi_logits,
-                    early_output_latents.mu,
-                    early_output_latents.logsigma,
-                    target_latent.single_latent,
-                );
+                        early_output_latents.pi_logits,
+                        early_output_latents.mu,
+                        early_output_latents.logsigma,
+                        target_latent.single_latent,
+                    );
             }
         }
         loss
@@ -247,10 +247,8 @@ impl<B: Backend> AutoRegressive<B> {
         );
 
         // early-outputs
-        let early_output_channels = EarlyOutputChannels::from_early_output(
-            early_output.clone(),
-            &io_config,
-        );
+        let early_output_channels =
+            EarlyOutputChannels::from_early_output(early_output.clone(), &io_config);
         let target_channels = IoChannels::from_targets(targets_narrow, &io_config);
 
         let loss = early_output_channels.loss(target_channels);
