@@ -1,4 +1,3 @@
-// use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
 use burn::module::Module;
 use burn::prelude::*;
 
@@ -22,7 +21,6 @@ pub mod binary_cross_entropy {
             (targets.neg() + 1.) * logits.clone() - burn::tensor::activation::log_sigmoid(logits);
         let bce_loss = (bce_loss).sum() / (batch_size * sequence * instances) as f32;
         assert_eq!([1], bce_loss.dims());
-
         bce_loss
     }
 

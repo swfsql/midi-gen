@@ -1,5 +1,7 @@
 use burn::prelude::*;
 
+// TODO: add accuracy metrics
+
 /// Simple regression output adapted for multiple metrics.
 #[derive(derive_new::new)]
 pub struct RegressionOutput2<B: Backend> {

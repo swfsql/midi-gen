@@ -1,32 +1,15 @@
-use crate::model::regression_output2::RegressionOutput2;
-// use crate::statistics::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
+use crate::auto_regressive::data::InnerConfig;
+use crate::auto_regressive::regression_output2::RegressionOutput2;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
 use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 
-pub const N_LAYER: usize = 12;
-pub const D_MODEL: usize = 4;
-
-/// Inner/Prediction Config.
-#[derive(Config, Debug, PartialEq)]
-pub struct InnerConfig {
-    /// Gaussians for each VAE latent value.
-    #[config(default = 1)]
-    pub gaussians_per_latent: usize,
-
-    /// How many VAE latent values are used per MIDI channel per inner timestep.
-    ///
-    /// Same as [`OuterConfig::latent_dim`].
-    #[config(default = 1)]
-    pub latents_per_channel: usize,
-}
-
 #[derive(Config, Debug)]
 pub struct AutoRegressiveConfig {
     /// IO configuration.
-    pub io: InnerConfig,
+    pub inner_io: InnerConfig,
 
     // #[config(default = "INPUT_PROJECTION")]
     // pub io_channels: usize,
@@ -54,7 +37,7 @@ pub struct IoChannels<B: Backend> {
 
 #[derive(Default)]
 pub struct IoChannel<B: Backend> {
-    /// Shape: `[latents_per_channel]`.
+    /// Shape: `[`[`InnerConfig::latents_per_channel`]`]`.
     pub latents: Vec<IoLatent<B>>,
 }
 
@@ -65,7 +48,7 @@ pub struct IoLatent<B: Backend> {
 
 impl<B: Backend> IoChannels<B> {
     /// # Shapes
-    ///   - Input targets `[batch_size, sequence, io_dim]`
+    ///   - Input targets `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
     pub fn from_targets(targets: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
         let mut targets_vec = targets
             .split_with_sizes(io_config.io_lengths(), 2)
@@ -94,22 +77,22 @@ pub struct EarlyOutputChannels<B: Backend> {
 
 #[derive(Default)]
 pub struct EarlyOutputChannel<B: Backend> {
-    /// Shape: `[latents_per_channel]`.
+    /// Shape: `[`[`InnerConfig::latents_per_channel`]`]`.
     pub latents: Vec<EarlyOutputLatent<B>>,
 }
 
 pub struct EarlyOutputLatent<B: Backend> {
-    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
     pub pi_logits: Tensor<B, 3>,
-    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
     pub mu: Tensor<B, 3>,
-    /// Shape: `[batch_size, sequence, gaussians_per_latent]`.
+    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
     pub logsigma: Tensor<B, 3>,
 }
 
 impl<B: Backend> EarlyOutputChannels<B> {
     /// # Shapes
-    ///   - Input early_output `[batch_size, sequence, early_output_dim]`
+    ///   - Input early_output `[batch_size, sequence, `[`InnerConfig::early_output_dim`]`]`
     pub fn from_early_output(early_output: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
         let mut early_output_vec = early_output
             .split_with_sizes(io_config.early_output_lengths(), 2)
@@ -146,15 +129,13 @@ impl<B: Backend> EarlyOutputChannels<B> {
             let early_output_latents = early_output_channel.latents.into_iter();
             let target_latents = target_channel.latents.into_iter();
             for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
-                let loss_mask = Tensor::ones_like(&target_latent.single_latent);
                 loss = loss
-                    + crate::loss::mdn::nll_loss_masked(
-                        early_output_latents.pi_logits,
-                        early_output_latents.mu,
-                        early_output_latents.logsigma,
-                        target_latent.single_latent,
-                        loss_mask,
-                    );
+                    + crate::loss::mdn::nll_loss(
+                    early_output_latents.pi_logits,
+                    early_output_latents.mu,
+                    early_output_latents.logsigma,
+                    target_latent.single_latent,
+                );
             }
         }
         loss
@@ -173,80 +154,15 @@ impl AutoRegressiveConfig {
         let d_model = self.mamba_block.d_model;
 
         AutoRegressive {
-            in_proj: LinearConfig::new(self.io.io_dim(), d_model)
+            in_proj: LinearConfig::new(self.inner_io.io_dim(), d_model)
                 .with_bias(true)
                 .init(device),
             layers,
             norm_f: burn::nn::RmsNormConfig::new(d_model).init(device),
-            early_out_proj: LinearConfig::new(d_model, self.io.early_output_dim())
+            early_out_proj: LinearConfig::new(d_model, self.inner_io.early_output_dim())
                 .with_bias(true)
                 .init(device),
         }
-    }
-}
-
-impl InnerConfig {
-    /// The input/output dimension, considering all MIDI channels.
-    ///
-    /// This does not contains the gaussian mixes, differently from [`Self::early_output_dim`].
-    pub fn io_dim(&self) -> usize {
-        self.io_lengths().into_iter().sum()
-    }
-
-    /// The input/output ordered lengths, considering all MIDI channels.
-    ///
-    /// This does not contains the gaussian mixes, differently from [`Self::early_output_lengths`].
-    pub fn io_lengths(&self) -> Vec<usize> {
-        vec![ // all channels
-              vec![ // single channel
-                    1 // single latent
-                    ; self.latents_per_channel
-              ]
-              ; 16
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    /// The early output dimension, considering all MIDI channels.
-    ///
-    /// This contains the gaussian mixes, differently from [`Self::io_dim`].
-    ///
-    /// See [`Self::early_output_lengths`] for the ordering information.
-    pub fn early_output_dim(&self) -> usize {
-        self.early_output_lengths().iter().sum()
-    }
-
-    /// The early output ordered lengths, considering all MIDI channels.
-    ///
-    /// This contains the gaussian mixes, differently from [`Self::io_lengths`].
-    ///
-    /// Order:
-    /// - All channels: `[single channel * 16]` (flat).
-    /// - Single channel: `[single latent * `[`Self::latents_per_channel`]`]` (flat).
-    /// - Single latent: `[`
-    ///   `pi_logits * `[`Self::gaussians_per_latent`]`,`
-    ///   `mu * `[`Self::gaussians_per_latent`]`,`
-    ///   `logsigma * `[`Self::gaussians_per_latent`]`,`
-    /// `]` (flat).
-    pub fn early_output_lengths(&self) -> Vec<usize> {
-        vec![ // all channels
-              vec![ // single channel
-                    vec![ // single latent
-                          vec![self.gaussians_per_latent; 1], // pi_logits
-                          vec![self.gaussians_per_latent; 1], // mu
-                          vec![self.gaussians_per_latent; 1], // logsigma
-                    ]
-                    ;
-                    self.latents_per_channel
-              ];
-              16
-        ]
-        .into_iter()
-        .flat_map(|v| v.into_iter().flatten())
-        .flatten()
-        .collect()
     }
 }
 
@@ -254,8 +170,8 @@ impl<B: Backend> AutoRegressive<B> {
     /// `chunk_size` defaults to 256.
     ///
     /// # Shapes
-    ///   - Input x `[batch_size, sequence, io_dim]`
-    ///   - Output early_y `[batch_size, sequence, early_output_dim]`
+    ///   - Input x `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
+    ///   - Output.0 early_y `[batch_size, sequence, `[`InnerConfig::early_output_dim`]`]`
     pub fn forward_with_caches(
         &self,
         x: Tensor<B, 3>,
@@ -279,8 +195,8 @@ impl<B: Backend> AutoRegressive<B> {
     }
 
     /// # Shapes
-    ///   - Input x `[batch_size, io_dim]`
     ///   - Output early_y `[batch_size, early_output_dim]`
+    ///   - Output.0 early_y `[batch_size, `[`InnerConfig::early_output_dim`]`]`
     pub fn step(
         &self,
         x: Tensor<B, 2>,
@@ -305,16 +221,12 @@ impl<B: Backend> AutoRegressive<B> {
 
 impl<B: Backend> AutoRegressive<B> {
     /// # Shapes
-    ///   - inputs `[batch_size, sequence, io_dim]`
-    ///   - loss_mask `[batch_size, sequence, io_dim]`
+    ///   - Input inputs `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
         caches: Vec<Mamba2BlockCache<B>>,
         io_config: InnerConfig,
-        // pre_output_config: IoConfig,
-        // loss_mask: Tensor<B, 3>,
-        // stats: &StatsConfig,
         chunk_size: Option<usize>,
     ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
         // let device = self.pre_out_proj.weight.device();
@@ -335,7 +247,7 @@ impl<B: Backend> AutoRegressive<B> {
         );
 
         // early-outputs
-        let early_output_channels = crate::model::model::EarlyOutputChannels::from_early_output(
+        let early_output_channels = EarlyOutputChannels::from_early_output(
             early_output.clone(),
             &io_config,
         );

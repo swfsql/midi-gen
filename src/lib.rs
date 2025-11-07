@@ -1,16 +1,8 @@
 use burn::tensor::DType;
 pub mod auto_encoder;
-pub mod auto_regression;
-pub mod generation;
+pub mod auto_regressive;
 pub mod loss;
-pub mod model;
-pub mod statistics;
-pub mod ticker_data;
 pub mod utils;
-
-pub use model::{AutoRegressive, AutoRegressiveConfig};
-
-// pub use ticker_data::MidiTickerData;
 
 pub type Precision = f32;
 pub const PRECISION_D_TYPE: DType = DType::F32;

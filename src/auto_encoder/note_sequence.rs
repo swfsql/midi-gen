@@ -1,15 +1,11 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::ticker_data::smf::reset_current_tempo;
-use crate::ticker_data::smf::update_current_tempo;
-use crate::ticker_data::smf::{TickedEvent, merge_events};
 use burn::config::Config;
 use burn::prelude::*;
-use midly::Smf;
 use midly::num::*;
+use midly::Smf;
 use rand_distr::num_traits::Zero;
 use std::collections::HashMap;
-// use crate::vae::model::VAE_IO;
 
 /// Overall note information of a single quantized tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +93,13 @@ impl Notes {
         } else {
             Some(InstrumentIndex(idx - 1))
         }
+    }
+
+    /// Fill [`Self::note_on`] and [`Self::note_off_after`] with zeros.
+    pub fn clear_notes(mut self) -> Self {
+        self.note_on.fill(0.);
+        self.note_off_after.fill(0.);
+        self
     }
 
     /// Whether no key is set (neither "on" nor "off") and the "no-instrument" is set.
@@ -439,4 +442,110 @@ pub fn notes_sequence<'a>(
     }
 
     notes
+}
+
+pub struct TickedEvent<'a> {
+    pub inner: midly::TrackEvent<'a>,
+    /// The absolute tick (after delta).
+    pub tick_after_delta: u28,
+}
+
+/// Returns (`track0event`, merged events).
+pub fn merge_events<'a>(smf: &Smf<'a>) -> (Vec<(u28, u24)>, Vec<TickedEvent<'a>>) {
+    // currently, all tempos are in track 0
+    let track0 = &smf.tracks[0];
+    let mut track0_tempos = vec![];
+    {
+        let mut track0_cum_delta = u28::new(0);
+        for track0event in track0 {
+            let delta = track0event.delta;
+            assert!(
+                track0_cum_delta.as_int() as usize + delta.as_int() as usize
+                    <= u28::max_value().as_int() as usize
+            );
+            track0_cum_delta += delta;
+            match track0event.kind {
+                midly::TrackEventKind::Meta(meta_message) => match meta_message {
+                    midly::MetaMessage::Tempo(tempo) => {
+                        track0_tempos.push((track0_cum_delta, tempo));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            };
+        }
+    }
+
+    let mut track0_tempos = vec![];
+    {
+        let mut track0_cum_delta = u28::new(0);
+        for track0event in track0 {
+            let delta = track0event.delta;
+            assert!(
+                track0_cum_delta.as_int() as usize + delta.as_int() as usize
+                    <= u28::max_value().as_int() as usize
+            );
+            track0_cum_delta += delta;
+            match track0event.kind {
+                midly::TrackEventKind::Meta(meta_message) => match meta_message {
+                    midly::MetaMessage::Tempo(tempo) => {
+                        track0_tempos.push((track0_cum_delta, tempo));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            };
+        }
+    }
+
+    let mut merged_events = vec![];
+    for (_t, track) in smf.tracks.iter().enumerate() {
+        let mut current_tick = u28::new(0);
+
+        for (_e, event) in track.iter().enumerate() {
+            let delta = event.delta;
+            assert!(
+                current_tick.as_int() as usize + delta.as_int() as usize
+                    <= u28::max_value().as_int() as usize
+            );
+            current_tick += delta;
+
+            let ticked_event = TickedEvent {
+                inner: event.clone(),
+                tick_after_delta: current_tick,
+            };
+            merged_events.push(ticked_event);
+        }
+    }
+    merged_events.sort_by(|a, b| a.tick_after_delta.cmp(&b.tick_after_delta));
+    (track0_tempos, merged_events)
+}
+
+pub fn reset_current_tempo(
+    last_tempo_index: &mut usize,
+    current_tempo: &mut u24,
+    track0_tempos: &Vec<(u28, u24)>,
+) {
+    *last_tempo_index = 0;
+    *current_tempo = track0_tempos.get(*last_tempo_index).unwrap().1;
+}
+
+pub fn update_current_tempo(
+    current_tick: u28,
+    last_tempo_index: &mut usize,
+    current_tempo: &mut u24,
+    track0_tempos: &Vec<(u28, u24)>,
+) {
+    loop {
+        if let Some((next_tick, next_tempo)) = track0_tempos.iter().skip(*last_tempo_index).next() {
+            if current_tick >= *next_tick {
+                *last_tempo_index += 1;
+                *current_tempo = *next_tempo;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+    }
 }
