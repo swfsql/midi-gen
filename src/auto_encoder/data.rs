@@ -25,7 +25,7 @@ pub struct OuterConfig {
     /// - 1 No-instrument.
     /// - 114 Non-drum instruments.
     /// - 7 Drum instruments.
-    #[config(default = "DRUM_PROGRAMS.len() + NON_DRUM_PROGRAMS.len() + 1")]
+    #[config(default = "1 + NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()")]
     pub instrument_bins: usize,
 
     /// Latent dimension.

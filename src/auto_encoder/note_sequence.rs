@@ -2,17 +2,17 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use burn::config::Config;
 use burn::prelude::*;
-use midly::Smf;
 use midly::num::*;
+use midly::Smf;
 use rand_distr::num_traits::Zero;
 use std::collections::HashMap;
 
 /// Overall note information of a single quantized tick.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Notes {
+pub struct SingleTickNotes {
     /// Either 0. or 1.
     ///
-    /// Shape: `[`[`OuterConfig::note_on_bins`]`]`.
+    /// Shape: [ [`OuterConfig::note_on_bins`] ].
     pub note_on: Vec<f32>,
 
     /// Either 0. or 1.
@@ -22,7 +22,7 @@ pub struct Notes {
     /// then the `note_off_after` closes a previously opened `note_on` (from time=T-1 and earlier),
     /// and the current `note_on` opens a new note.
     ///
-    /// Shape: `[`[`OuterConfig::note_off_bins`]`]`.
+    /// Shape: [ [`OuterConfig::note_off_bins`] ].
     pub note_off_after: Vec<f32>,
 
     /// Either 0. or 1.
@@ -31,11 +31,11 @@ pub struct Notes {
     /// This is similar to [`InstrumentIndex`], but in here the first index,
     /// when set, is reserved to represent a "no-instrument" class.
     ///
-    /// Shape: `[`[`OuterConfig::instrument_bins`]`]`.
+    /// Shape: [ [`OuterConfig::instrument_bins`] ].
     pub instrument: Vec<f32>,
 }
 
-impl Notes {
+impl SingleTickNotes {
     /// Creates a new empty note information.
     ///
     /// - No notes are on nor off.
@@ -58,6 +58,14 @@ impl Notes {
         self.note_on[key] = 1.0;
     }
 
+    /// Unsets an "on" note key.
+    ///
+    /// See [`Self::note_on`] for more info.
+    pub fn unset_on(&mut self, key: u7) {
+        let key = key.as_int() as usize;
+        self.note_on[key] = 0.;
+    }
+
     /// Sets an "off" note key.
     ///
     /// See [`Self::note_off_after`] for more info.
@@ -66,7 +74,17 @@ impl Notes {
         self.note_off_after[key] = 1.0;
     }
 
+    /// Unsets an "off" note key.
+    ///
+    /// See [`Self::note_off_after`] for more info.
+    pub fn unset_off(&mut self, key: u7) {
+        let key = key.as_int() as usize;
+        self.note_off_after[key] = 0.;
+    }
+
     /// Sets or replaces the selected instrument.
+    ///
+    /// Use `None` to "unset" the instrument, i.e. set to the "no-instrument" value.
     ///
     /// See [`Self::instrument`] for more info.
     pub fn set_instrument(&mut self, instrument: Option<InstrumentIndex>) {
@@ -121,7 +139,7 @@ impl Notes {
         assert_eq!(self.instrument.len(), config.instrument_bins);
     }
 
-    /// Returns a `[`[`OuterConfig::io_dim`]`]` representation of this single tick note.
+    /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
     pub fn to_tensor<B: Backend>(
         &self,
         device: &<B as Backend>::Device,
@@ -143,10 +161,10 @@ impl Notes {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NoteSequence {
-    /// A sequence of [`Notes`] made of quantized ticks.
+    /// A sequence of [`SingleTickNotes`] made of quantized ticks.
     ///
     /// A fully silent `Notes` is represented by `None`.
-    pub notes: Vec<Notes>,
+    pub notes: Vec<SingleTickNotes>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,28 +199,48 @@ pub struct NoteEvent {
 ///   - quantization==29 -> 10.06 ms/tick 5964 ticks/min.
 ///   - quantization==3 -> 1.04 ms/tick 57692 ticks/min.
 ///   - quantization==1 -> 0.35 ms/tick 171429 ticks/min.
+///
+/// See also [`Self::ticks_per_minute`] and [`Self::duration_per_tick`].
 #[derive(Config, Debug, PartialEq)]
 pub struct NoteSequenceConfig {
     /// Tick quantization.
     ///
     /// Converted to a `u28` value.
     #[config(default = 192)]
-    quantization: usize,
+    pub quantization: usize,
 
     /// Measured in Ticks Per Quarter Note.
     ///
     /// Converted to a `u15` value.
     #[config(default = "Some(960)")]
-    normalized_metrical_timing: Option<usize>,
+    pub normalized_metrical_timing: Option<usize>,
 
     /// Measured in Quarter Notes per minute.
     ///
     /// The tempo_bpm is 60_000_000 / tempo.
     #[config(default = "Some(120.)")]
-    normalized_tempo_bpm: Option<f64>,
+    pub normalized_tempo_bpm: Option<f64>,
 }
 
-/// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`Notes`].
+impl NoteSequenceConfig {
+    /// See also [`Self::duration_per_tick`].
+    pub fn ticks_per_minute(&self) -> f64 {
+        // ticks per quarter note
+        let metrical_timing = self.normalized_metrical_timing.expect("missing the metrical timing");
+        // quarter notes per minute
+        let tempo_bpm = self.normalized_tempo_bpm.expect("missing the tempo (bpm)");
+
+        metrical_timing as f64 * tempo_bpm as f64 / self.quantization as f64
+    }
+
+    /// See also [`Self::ticks_per_minute`].
+    pub fn duration_per_tick(&self) -> core::time::Duration {
+        let tpm = self.ticks_per_minute();
+        core::time::Duration::from_micros((60_000_000. / tpm).round() as u64)
+    }
+}
+
+/// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`SingleTickNotes`].
 ///
 /// - `quantization`: How many ticks each sequence step has. `1` means no quantization.
 /// - `sequence`: How many quantized steps to consider for each `NoteList`.
@@ -217,7 +255,7 @@ pub fn notes_sequence<'a>(
     smf: &Smf<'a>,
     sequence_config: &NoteSequenceConfig,
     io_config: &OuterConfig,
-) -> [Vec<Notes>; 16] {
+) -> [Vec<SingleTickNotes>; 16] {
     let quantization = u28::new(sequence_config.quantization as u32).as_int();
     let normalized_metrical_timing = sequence_config
         .normalized_metrical_timing
@@ -387,8 +425,8 @@ pub fn notes_sequence<'a>(
 
     log::info!("last quantized tick: {last_quantized_tick}");
 
-    let mut notes: [Vec<Notes>; 16] =
-        std::array::from_fn(|_i| vec![Notes::new(io_config); last_quantized_tick as usize]);
+    let mut notes: [Vec<SingleTickNotes>; 16] =
+        std::array::from_fn(|_i| vec![SingleTickNotes::new(io_config); last_quantized_tick as usize]);
     let mut first_instrument_ticks: [Option<(InstrumentIndex, usize)>; 16] = [None; 16];
     for note in note_messages {
         let duration = if note.channel == 9 {
@@ -414,7 +452,7 @@ pub fn notes_sequence<'a>(
         // instrument
         assert_ne!(
             note.instrument, None,
-            "a note event should have a no-instrument in here"
+            "A note event should have a no-instrument in here"
         );
         let channel_idx = note.channel.as_int() as usize;
         if first_instrument_ticks[channel_idx].is_none() {

@@ -32,9 +32,9 @@ impl InnerConfig {
               ]
               ; 16
         ]
-        .into_iter()
-        .flatten()
-        .collect()
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// The early output dimension, considering all MIDI channels.
@@ -52,11 +52,11 @@ impl InnerConfig {
     ///
     /// Order:
     /// - All channels: `[single channel * 16]` (flat).
-    /// - Single channel: `[single latent * `[`Self::latents_per_channel`]`]` (flat).
+    /// - Single channel: `[single latent *`  [`Self::latents_per_channel`] ] (flat).
     /// - Single latent: `[`
-    ///   `pi_logits * `[`Self::gaussians_per_latent`]`,`
-    ///   `mu * `[`Self::gaussians_per_latent`]`,`
-    ///   `logsigma * `[`Self::gaussians_per_latent`]`,`
+    ///   `pi_logits *`  [`Self::gaussians_per_latent`] ,
+    ///   `mu *`  [`Self::gaussians_per_latent`] ,
+    ///   `logsigma *`  [`Self::gaussians_per_latent`] ,
     /// `]` (flat).
     pub fn early_output_lengths(&self) -> Vec<usize> {
         vec![ // all channels
@@ -71,9 +71,9 @@ impl InnerConfig {
               ];
               16
         ]
-        .into_iter()
-        .flat_map(|v| v.into_iter().flatten())
-        .flatten()
-        .collect()
+            .into_iter()
+            .flat_map(|v| v.into_iter().flatten())
+            .flatten()
+            .collect()
     }
 }

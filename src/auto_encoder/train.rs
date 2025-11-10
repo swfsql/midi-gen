@@ -1,8 +1,8 @@
-use crate::Error;
-use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::note_sequence::Notes;
+use crate::auto_encoder::note_sequence::SingleTickNotes;
+use crate::auto_encoder::SoftVqVaeConfig;
+use crate::Error;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -13,7 +13,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -55,13 +55,13 @@ pub struct SingleSong {
     /// Each channel is divided in sequential quantized ticks.
     ///
     /// All channels have the same length of notes.
-    pub channels: [Vec<Notes>; 16],
+    pub channels: [Vec<SingleTickNotes>; 16],
 }
 
 /// Emits [`SingleSong`]s.
 ///
 /// MIDI channel positions are shuffled, except for the drums channel.
-pub async fn midi_reader(
+pub async fn midi_reader_worker(
     note_sequence_config: NoteSequenceConfig,
     io_config: OuterConfig,
     mut rng: ChaCha8Rng,
@@ -91,7 +91,7 @@ pub async fn midi_reader(
             let () = note_sequence_.shuffle(&mut rng);
             let drum_index = note_sequence_.iter().find(|(i, _note)| *i == 9).unwrap().0;
             note_sequence_.swap(drum_index, 9);
-            let mut note_sequence: [Vec<Notes>; 16] = core::array::from_fn(|_i| Vec::new());
+            let mut note_sequence: [Vec<SingleTickNotes>; 16] = core::array::from_fn(|_i| Vec::new());
             for i in 0..16 {
                 core::mem::swap(&mut note_sequence[i], &mut note_sequence_[i].1);
             }
@@ -118,20 +118,19 @@ pub struct MiniEpoch {
     pub channels: [Vec<NotesPatch>; 16],
 }
 
-/// Represents a fixed-length sequence of notes.
-#[derive(Default, Clone, derive_new::new)]
-pub struct NotesPatch {
-    /// Each patch contains [`OuterConfig::patch_dim`] sequential quantized ticks.
-    pub patch: Vec<Notes>,
-}
+impl MiniEpoch {
+    /// Replicates a single notes_patch to all 16 MIDI channels,
+    /// each as a single starting chunk.
+    pub fn from_single_notes_patch(notes_patch: NotesPatch) -> Self {
+        Self {
+            channels: core::array::from_fn(|_i| vec![notes_patch.clone()]),
+        }
+    }
 
-/// Reads [`SingleSong`]s, emits [`MiniEpoch`]s.
-pub async fn mini_epoch_builder(
-    io_config: OuterConfig,
-    mut songs_rx: Receiver<SingleSong>,
-    mini_epoch_tx: async_channel::Sender<MiniEpoch>,
-) -> Result<(), Error> {
-    while let Some(song) = songs_rx.recv().await {
+    pub fn from_single_song(
+        song: &SingleSong,
+        io_config: &OuterConfig,
+    ) -> Self {
         let lanes = song;
 
         // split each lane into sub-batches: lane > sub-lane > chunks of exact patch_dim.
@@ -142,8 +141,9 @@ pub async fn mini_epoch_builder(
 
             // null chunk, without any notes nor any instruments.
             // this is useful as a common/null/standard starting point during generation.
-            let null_chunk = vec![Notes::new(&io_config); io_config.patch_dim];
+            let null_chunk = vec![SingleTickNotes::new(&io_config); io_config.patch_dim];
             level1_lane.push(NotesPatch::new(null_chunk));
+            // TODO: add another null chunk in-between separate songs
 
             // instrument chunk, without any notes but (possibly) just instruments,
             // according to the first available tick.
@@ -153,9 +153,11 @@ pub async fn mini_epoch_builder(
             let first_note = lanes.channels[i][0].clone().clear_notes();
             let instrument_chunk = vec![first_note; io_config.patch_dim];
             level1_lane.push(NotesPatch::new(instrument_chunk));
+            // TODO: add another instrument chunk in-between separate songs
         }
 
-        // TODO: don't discard last chunk (but don't fill with zeroes)
+        // TODO: don't discard last chunk
+        // filling with zreroes may be the best approach
         // note: this will be somewhat avoidable when we sequentialize songs
         let chunk_qty = lanes.channels[0].len() / io_config.patch_dim;
         for i in 0..16 {
@@ -168,45 +170,82 @@ pub async fn mini_epoch_builder(
             }
         }
 
-        // TODO: don't send the whole lanes per await point, just a single exact chunk
-        if let Err(_err) = mini_epoch_tx.send(level0_lanes).await {
-            break;
+        level0_lanes
+    }
+
+    // TODO: consider doing the tensor preparation in another device
+    // https://burn.dev/books/burn/performance/good-practices/asynchronous-execution.html#using-different-backends-for-different-tasks
+    // TODO: this will be different when patches are read sequentially
+    /// All 16 MIDI channels for a single patch.
+    ///
+    /// # Shapes
+    ///   - Output channels_ipatch `[16, `[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
+    pub fn single_patch_to_tensor<B: Backend>(
+        &self,
+        ith_patch: usize,
+        outer_io: &OuterConfig,
+        device: &B::Device,
+    ) -> Tensor<B, 3> {
+        let channels_ipatch: Vec<Tensor<B, 2>> = self
+            .channels
+            .iter()
+            .map(|patches: &Vec<NotesPatch>| {
+                let ipatch = &patches[ith_patch];
+                let single_channel_ipatch: Tensor<B, 2> = ipatch.to_tensor(outer_io, device);
+                single_channel_ipatch
+            })
+            .collect();
+        let channels_ipatch: Tensor<B, 3> = Tensor::stack(channels_ipatch, 0);
+        assert_eq!(
+            [16, outer_io.patch_dim, outer_io.io_dim()],
+            channels_ipatch.dims()
+        );
+        channels_ipatch
+    }
+}
+
+/// Represents a fixed-length sequence of notes.
+#[derive(Default, Clone, derive_new::new)]
+pub struct NotesPatch {
+    /// Each patch contains [`OuterConfig::patch_dim`] sequential quantized ticks.
+    pub patch: Vec<SingleTickNotes>,
+}
+
+impl NotesPatch {
+    pub fn from_single_tick_notes(notes: SingleTickNotes, outer_io: &OuterConfig) -> Self {
+        Self {
+            patch: vec![notes.clone(); outer_io.patch_dim],
         }
     }
 
-    Result::<(), Error>::Ok(())
+    /// Tensor representation of a fixed chunk (patch), for a single MIDI channel.
+    ///
+    /// # Shapes
+    ///   - Output single_channel_ipatch `[`[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
+    pub fn to_tensor<B: Backend>(&self, outer_io: &OuterConfig, device: &B::Device) -> Tensor<B, 2> {
+        let ipatch_ticks: Vec<Tensor<B, 1>> = self.patch
+            .iter()
+            .map(|tick| tick.to_tensor::<B>(&device, &outer_io))
+            .collect();
+        let single_channel_ipatch: Tensor<B, 2> = Tensor::stack(ipatch_ticks, 0);
+        single_channel_ipatch
+    }
 }
 
-// TODO: consider doing the tensor preparation in another device
-// https://burn.dev/books/burn/performance/good-practices/asynchronous-execution.html#using-different-backends-for-different-tasks
-// TODO: this will be different when patches are read sequentially
-/// # Shapes
-///   - Output channels_ipatch `[16, `[`OuterConfig::patch_dim`],` `[`OuterConfig::io_dim`]`]`.
-pub fn prepare_patch<B: Backend>(
-    lanes: &MiniEpoch,
-    ith_patch: usize,
-    outer_io: &OuterConfig,
-    device: &B::Device,
-) -> Tensor<B, 3> {
-    let channels_ipatch: Vec<Tensor<B, 2>> = lanes
-        .channels
-        .iter()
-        .map(|patches: &Vec<NotesPatch>| {
-            let ipatch_ticks: Vec<Tensor<B, 1>> = patches[ith_patch]
-                .patch
-                .iter()
-                .map(|tick| tick.to_tensor::<B>(&device, &outer_io))
-                .collect();
-            let single_channel_ipatch: Tensor<B, 2> = Tensor::stack(ipatch_ticks, 0);
-            single_channel_ipatch
-        })
-        .collect();
-    let channels_ipatch: Tensor<B, 3> = Tensor::stack(channels_ipatch, 0);
-    assert_eq!(
-        [16, outer_io.patch_dim, outer_io.io_dim()],
-        channels_ipatch.dims()
-    );
-    channels_ipatch
+/// Reads [`SingleSong`]s, emits [`MiniEpoch`]s.
+pub async fn mini_epoch_builder_worker(
+    io_config: OuterConfig,
+    mut songs_rx: Receiver<SingleSong>,
+    mini_epoch_tx: async_channel::Sender<MiniEpoch>,
+) -> Result<(), Error> {
+    while let Some(song) = songs_rx.recv().await {
+        let mini_epoch = MiniEpoch::from_single_song(&song, &io_config);
+        // TODO: don't send the whole lanes per await point, just a single exact chunk
+        if let Err(_err) = mini_epoch_tx.send(mini_epoch).await {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub async fn train<AutoB: AutodiffBackend>(
@@ -245,7 +284,7 @@ pub async fn train<AutoB: AutodiffBackend>(
         let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
     }
     let () = config
-        .save(artifact_sub_dir.join("vae-config.json"))
+        .save(artifact_sub_dir.join("auto-encoder-config.json"))
         .expect("Config should be saved successfully");
 
     let train_device: <AutoB as Backend>::Device = Default::default();
@@ -254,7 +293,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (Sender<SingleSong>, Receiver<SingleSong>) = channel::<SingleSong>(2);
-    let midi_reader_handle = tokio::spawn(midi_reader(
+    let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
         config.outer_io.clone(),
         rng.clone(),
@@ -266,7 +305,7 @@ pub async fn train<AutoB: AutodiffBackend>(
         async_channel::Sender<MiniEpoch>,
         async_channel::Receiver<MiniEpoch>,
     ) = async_channel::bounded::<MiniEpoch>(2);
-    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder(
+    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder_worker(
         config.outer_io.clone(),
         songs_rx,
         mini_epoch_tx,
@@ -298,14 +337,14 @@ pub async fn train<AutoB: AutodiffBackend>(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut print_timing = tokio::time::Instant::now();
-        while let Ok(lanes) =
+        while let Ok(mini_epoch) =
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
             epoch += 1;
 
             log::debug!("e: {epoch}; midi notes data created");
 
-            let patches_maxlen = lanes.channels[0].len();
+            let patches_maxlen = mini_epoch.channels[0].len();
             let mut max_patch_index = 1;
             for i in 0.. {
                 // `i` represents patch advancement
@@ -317,7 +356,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
                 // debug!("e: {epoch}; it {i}/{max_patch_index}; creating VRAM notes data");
 
-                let channels_ipatch = prepare_patch(&lanes, i, &config.outer_io, &train_device);
+                let channels_ipatch = mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device);
                 assert_eq!(
                     [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                     channels_ipatch.dims()

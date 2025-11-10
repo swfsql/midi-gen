@@ -321,8 +321,8 @@ impl<B: Backend> Decoder<B> {
     /// - reconstructed: Reconstructed input tensor.
     ///
     /// # Shapes
-    ///   - Input z `[batch_size, latent_dim]`.
-    ///   - Output reconstructed `[batch_size, sequence_len, input_dim]`.
+    ///   - Input z `[batch_size,`  [`DecoderConfig::latent_dim`] ].
+    ///   - Output reconstructed `[batch_size,` [`DecoderConfig::sequence_len`], [`DecoderConfig::input_dim`] `]`.
     pub fn forward(&self, mut z: Tensor<B, 2>) -> Tensor<B, 3> {
         let [batch_size, latent_dim] = z.dims();
         let [_latent_dim, sequence_embedding_dim] = self.de_latent.weight.dims();
@@ -368,9 +368,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().detach();
         let [
-            targets_notes_on,
-            targets_notes_off_after,
-            targets_instruments,
+        targets_notes_on,
+        targets_notes_off_after,
+        targets_instruments,
         ] = config.split(targets_detached);
 
         let (prediction, probs, _z) = self.forward(inputs);

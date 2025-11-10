@@ -37,7 +37,7 @@ pub struct IoChannels<B: Backend> {
 
 #[derive(Default)]
 pub struct IoChannel<B: Backend> {
-    /// Shape: `[`[`InnerConfig::latents_per_channel`]`]`.
+    /// Shape: [ [`InnerConfig::latents_per_channel`] ].
     pub latents: Vec<IoLatent<B>>,
 }
 
@@ -48,7 +48,7 @@ pub struct IoLatent<B: Backend> {
 
 impl<B: Backend> IoChannels<B> {
     /// # Shapes
-    ///   - Input targets `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
+    ///   - Input targets `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
     pub fn from_targets(targets: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
         let mut targets_vec = targets
             .split_with_sizes(io_config.io_lengths(), 2)
@@ -77,22 +77,22 @@ pub struct EarlyOutputChannels<B: Backend> {
 
 #[derive(Default)]
 pub struct EarlyOutputChannel<B: Backend> {
-    /// Shape: `[`[`InnerConfig::latents_per_channel`]`]`.
+    /// Shape: [ [`InnerConfig::latents_per_channel`] ].
     pub latents: Vec<EarlyOutputLatent<B>>,
 }
 
 pub struct EarlyOutputLatent<B: Backend> {
-    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
+    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
     pub pi_logits: Tensor<B, 3>,
-    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
+    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
     pub mu: Tensor<B, 3>,
-    /// Shape: `[batch_size, sequence, `[`InnerConfig::gaussians_per_latent`]`]`.
+    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
     pub logsigma: Tensor<B, 3>,
 }
 
 impl<B: Backend> EarlyOutputChannels<B> {
     /// # Shapes
-    ///   - Input early_output `[batch_size, sequence, `[`InnerConfig::early_output_dim`]`]`
+    ///   - Input early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
     pub fn from_early_output(early_output: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
         let mut early_output_vec = early_output
             .split_with_sizes(io_config.early_output_lengths(), 2)
@@ -131,11 +131,11 @@ impl<B: Backend> EarlyOutputChannels<B> {
             for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
                 loss = loss
                     + crate::loss::mdn::nll_loss(
-                        early_output_latents.pi_logits,
-                        early_output_latents.mu,
-                        early_output_latents.logsigma,
-                        target_latent.single_latent,
-                    );
+                    early_output_latents.pi_logits,
+                    early_output_latents.mu,
+                    early_output_latents.logsigma,
+                    target_latent.single_latent,
+                );
             }
         }
         loss
@@ -170,8 +170,8 @@ impl<B: Backend> AutoRegressive<B> {
     /// `chunk_size` defaults to 256.
     ///
     /// # Shapes
-    ///   - Input x `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
-    ///   - Output.0 early_y `[batch_size, sequence, `[`InnerConfig::early_output_dim`]`]`
+    ///   - Input x `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
+    ///   - Output.0 early_y `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
     pub fn forward_with_caches(
         &self,
         x: Tensor<B, 3>,
@@ -195,8 +195,7 @@ impl<B: Backend> AutoRegressive<B> {
     }
 
     /// # Shapes
-    ///   - Output early_y `[batch_size, early_output_dim]`
-    ///   - Output.0 early_y `[batch_size, `[`InnerConfig::early_output_dim`]`]`
+    ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
     pub fn step(
         &self,
         x: Tensor<B, 2>,
@@ -221,7 +220,7 @@ impl<B: Backend> AutoRegressive<B> {
 
 impl<B: Backend> AutoRegressive<B> {
     /// # Shapes
-    ///   - Input inputs `[batch_size, sequence, `[`InnerConfig::io_dim`]`]`
+    ///   - Input inputs `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
     pub fn forward_regression(
         &self,
         inputs: Tensor<B, 3>,
