@@ -1,6 +1,8 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::train::{midi_reader_worker, mini_epoch_builder_worker, MiniEpoch, SingleSong};
+use crate::auto_encoder::train::{
+    MiniEpoch, SingleSong, midi_reader_worker, mini_epoch_builder_worker,
+};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
 use burn::optim::AdamWConfig;
@@ -13,7 +15,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -189,7 +191,11 @@ pub async fn train<AutoB: AutodiffBackend>(
             // prepare cache (once per epoch)
             let mut caches: Vec<Mamba2BlockCache<AutoB>> = Vec::with_capacity(config.model.n_layer);
             for _ in 0..config.model.n_layer {
-                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(config.batch_size, config.model.mamba_block.clone()).init(&train_device);
+                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+                    config.batch_size,
+                    config.model.mamba_block.clone(),
+                )
+                .init(&train_device);
                 caches.push(cache);
             }
             // debug!("e: {epoch}; RAM MIDI data created");
@@ -208,11 +214,12 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // those tensors don't yet require grads, but they are still done on the non-autodiff device
                 let mut inner_patch_latents = vec![];
                 for j in 0..config.inner_patch_dim {
-                    let channels_ipatch: Tensor<AutoB::InnerBackend, 3> = mini_epoch.single_patch_to_tensor(
-                        i * config.inner_patch_dim + j,
-                        &config.outer_io,
-                        &train_device,
-                    );
+                    let channels_ipatch: Tensor<AutoB::InnerBackend, 3> = mini_epoch
+                        .single_patch_to_tensor(
+                            i * config.inner_patch_dim + j,
+                            &config.outer_io,
+                            &train_device,
+                        );
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                     assert_eq!(
                         [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
@@ -235,7 +242,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                     [config.inner_patch_dim, 16, config.outer_io.latent_dim],
                     inner_patch_latents.dims()
                 );
-                let inner_patch_latents = inner_patch_latents.reshape([config.inner_patch_dim, 16 * config.outer_io.latent_dim]);
+                let inner_patch_latents = inner_patch_latents
+                    .reshape([config.inner_patch_dim, 16 * config.outer_io.latent_dim]);
                 let inner_patch_latents = inner_patch_latents.unsqueeze_dim(0);
                 // TODO: only batch_size=1 available for now
                 // for batching: do this in loop and stack vectors into dim0 (before unsqueeze)
@@ -248,7 +256,10 @@ pub async fn train<AutoB: AutodiffBackend>(
                     [1, config.inner_patch_dim, 16 * config.outer_io.latent_dim],
                     inner_patch_latents.dims()
                 );
-                assert_eq!(16 * config.outer_io.latent_dim, config.model.inner_io.io_dim());
+                assert_eq!(
+                    16 * config.outer_io.latent_dim,
+                    config.model.inner_io.io_dim()
+                );
 
                 // transfer over to the autodiff device
                 let patch_latents: Tensor<AutoB, 3> =

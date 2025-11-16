@@ -32,9 +32,9 @@ impl InnerConfig {
               ]
               ; 16
         ]
-            .into_iter()
-            .flatten()
-            .collect()
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// The early output dimension, considering all MIDI channels.
@@ -71,9 +71,9 @@ impl InnerConfig {
               ];
               16
         ]
-            .into_iter()
-            .flat_map(|v| v.into_iter().flatten())
-            .flatten()
-            .collect()
+        .into_iter()
+        .flat_map(|v| v.into_iter().flatten())
+        .flatten()
+        .collect()
     }
 }

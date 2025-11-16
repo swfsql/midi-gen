@@ -368,9 +368,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().detach();
         let [
-        targets_notes_on,
-        targets_notes_off_after,
-        targets_instruments,
+            targets_notes_on,
+            targets_notes_off_after,
+            targets_instruments,
         ] = config.split(targets_detached);
 
         let (prediction, probs, _z) = self.forward(inputs);

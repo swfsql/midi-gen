@@ -2,8 +2,8 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use burn::config::Config;
 use burn::prelude::*;
-use midly::num::*;
 use midly::Smf;
+use midly::num::*;
 use rand_distr::num_traits::Zero;
 use std::collections::HashMap;
 
@@ -226,7 +226,9 @@ impl NoteSequenceConfig {
     /// See also [`Self::duration_per_tick`].
     pub fn ticks_per_minute(&self) -> f64 {
         // ticks per quarter note
-        let metrical_timing = self.normalized_metrical_timing.expect("missing the metrical timing");
+        let metrical_timing = self
+            .normalized_metrical_timing
+            .expect("missing the metrical timing");
         // quarter notes per minute
         let tempo_bpm = self.normalized_tempo_bpm.expect("missing the tempo (bpm)");
 
@@ -425,8 +427,9 @@ pub fn notes_sequence<'a>(
 
     log::info!("last quantized tick: {last_quantized_tick}");
 
-    let mut notes: [Vec<SingleTickNotes>; 16] =
-        std::array::from_fn(|_i| vec![SingleTickNotes::new(io_config); last_quantized_tick as usize]);
+    let mut notes: [Vec<SingleTickNotes>; 16] = std::array::from_fn(|_i| {
+        vec![SingleTickNotes::new(io_config); last_quantized_tick as usize]
+    });
     let mut first_instrument_ticks: [Option<(InstrumentIndex, usize)>; 16] = [None; 16];
     for note in note_messages {
         let duration = if note.channel == 9 {

@@ -11,9 +11,16 @@ pub mod binary_classification {
     /// # Shapes
     ///   - Input tensor `[batch_size]`.
     ///   - Output `[batch_size]`.
-    pub fn binary_class_batch<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, rng: &mut R) -> Vec<bool> {
+    pub fn binary_class_batch<B: Backend, R: Rng + ?Sized>(
+        tensor: Tensor<B, 1>,
+        rng: &mut R,
+    ) -> Vec<bool> {
         let [batch_size] = tensor.dims();
-        tensor.chunk(batch_size, 0).into_iter().map(|p| binary_class(p, rng)).collect()
+        tensor
+            .chunk(batch_size, 0)
+            .into_iter()
+            .map(|p| binary_class(p, rng))
+            .collect()
     }
 
     /// Binary classification.
@@ -40,9 +47,17 @@ pub mod categorical {
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
     ///   - Output `[batch_size]`.
-    pub fn multinomial_class_batch<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 2>, rng: &mut R) -> Vec<usize> {
+    pub fn multinomial_class_batch<B: Backend, R: Rng + ?Sized>(
+        tensor: Tensor<B, 2>,
+        rng: &mut R,
+    ) -> Vec<usize> {
         let [batch_size, num_classes] = tensor.dims();
-        tensor.reshape([batch_size * num_classes]).chunk(batch_size, 0).into_iter().map(|classes_probabilities| multinomial_class(classes_probabilities, rng)).collect()
+        tensor
+            .reshape([batch_size * num_classes])
+            .chunk(batch_size, 0)
+            .into_iter()
+            .map(|classes_probabilities| multinomial_class(classes_probabilities, rng))
+            .collect()
     }
 
     /// Multinominal classification.
@@ -51,7 +66,10 @@ pub mod categorical {
     ///
     /// # Shapes
     ///   - Input tensor `[num_classes]`.
-    pub fn multinomial_class<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, rng: &mut R) -> usize {
+    pub fn multinomial_class<B: Backend, R: Rng + ?Sized>(
+        tensor: Tensor<B, 1>,
+        rng: &mut R,
+    ) -> usize {
         let [num_classes] = tensor.dims();
         let probabilities = burn::tensor::activation::softmax(tensor, 0);
         let probabilities = probabilities.into_data().to_vec::<B::FloatElem>().unwrap();
@@ -83,13 +101,24 @@ pub mod mdn {
         assert_eq!(pi_logits.dims(), mu.dims());
         assert_eq!(pi_logits.dims(), logsigma.dims());
 
-        let mut pi_logits = pi_logits.reshape([batch_size * gaussians_per_latent]).chunk(batch_size, 0).into_iter();
-        let mut mu = mu.reshape([batch_size * gaussians_per_latent]).chunk(batch_size, 0).into_iter();
-        let mut logsigma = logsigma.reshape([batch_size * gaussians_per_latent]).chunk(batch_size, 0).into_iter();
+        let mut pi_logits = pi_logits
+            .reshape([batch_size * gaussians_per_latent])
+            .chunk(batch_size, 0)
+            .into_iter();
+        let mut mu = mu
+            .reshape([batch_size * gaussians_per_latent])
+            .chunk(batch_size, 0)
+            .into_iter();
+        let mut logsigma = logsigma
+            .reshape([batch_size * gaussians_per_latent])
+            .chunk(batch_size, 0)
+            .into_iter();
 
-        pi_logits.zip(mu).zip(logsigma).map(|((pi_logits, mu), logsigma)|
-            mdn(pi_logits, mu, logsigma, rng)
-        ).collect()
+        pi_logits
+            .zip(mu)
+            .zip(logsigma)
+            .map(|((pi_logits, mu), logsigma)| mdn(pi_logits, mu, logsigma, rng))
+            .collect()
     }
 
     /// Gaussian Mixture.
@@ -144,6 +173,3 @@ pub mod mdn {
         acc
     }
 }
-
-
-

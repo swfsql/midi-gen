@@ -131,11 +131,11 @@ impl<B: Backend> EarlyOutputChannels<B> {
             for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
                 loss = loss
                     + crate::loss::mdn::nll_loss(
-                    early_output_latents.pi_logits,
-                    early_output_latents.mu,
-                    early_output_latents.logsigma,
-                    target_latent.single_latent,
-                );
+                        early_output_latents.pi_logits,
+                        early_output_latents.mu,
+                        early_output_latents.logsigma,
+                        target_latent.single_latent,
+                    );
             }
         }
         loss

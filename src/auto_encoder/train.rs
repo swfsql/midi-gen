@@ -1,8 +1,8 @@
+use crate::Error;
+use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
-use crate::auto_encoder::SoftVqVaeConfig;
-use crate::Error;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -13,7 +13,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -91,7 +91,8 @@ pub async fn midi_reader_worker(
             let () = note_sequence_.shuffle(&mut rng);
             let drum_index = note_sequence_.iter().find(|(i, _note)| *i == 9).unwrap().0;
             note_sequence_.swap(drum_index, 9);
-            let mut note_sequence: [Vec<SingleTickNotes>; 16] = core::array::from_fn(|_i| Vec::new());
+            let mut note_sequence: [Vec<SingleTickNotes>; 16] =
+                core::array::from_fn(|_i| Vec::new());
             for i in 0..16 {
                 core::mem::swap(&mut note_sequence[i], &mut note_sequence_[i].1);
             }
@@ -127,10 +128,7 @@ impl MiniEpoch {
         }
     }
 
-    pub fn from_single_song(
-        song: &SingleSong,
-        io_config: &OuterConfig,
-    ) -> Self {
+    pub fn from_single_song(song: &SingleSong, io_config: &OuterConfig) -> Self {
         let lanes = song;
 
         // split each lane into sub-batches: lane > sub-lane > chunks of exact patch_dim.
@@ -222,8 +220,13 @@ impl NotesPatch {
     ///
     /// # Shapes
     ///   - Output single_channel_ipatch `[`[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
-    pub fn to_tensor<B: Backend>(&self, outer_io: &OuterConfig, device: &B::Device) -> Tensor<B, 2> {
-        let ipatch_ticks: Vec<Tensor<B, 1>> = self.patch
+    pub fn to_tensor<B: Backend>(
+        &self,
+        outer_io: &OuterConfig,
+        device: &B::Device,
+    ) -> Tensor<B, 2> {
+        let ipatch_ticks: Vec<Tensor<B, 1>> = self
+            .patch
             .iter()
             .map(|tick| tick.to_tensor::<B>(&device, &outer_io))
             .collect();
@@ -356,7 +359,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
                 // debug!("e: {epoch}; it {i}/{max_patch_index}; creating VRAM notes data");
 
-                let channels_ipatch = mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device);
+                let channels_ipatch =
+                    mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device);
                 assert_eq!(
                     [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                     channels_ipatch.dims()
