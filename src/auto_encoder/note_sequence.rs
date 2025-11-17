@@ -285,7 +285,6 @@ pub fn notes_sequence<'a>(
     };
 
     let last_raw_tick = last_tick(&merged_events);
-    log::info!("last raw tick: {last_raw_tick}");
 
     // either 1.0 or 2.0, assuming normalized_metrical_timing==960
     let metrical_timing_factor = {
@@ -297,8 +296,6 @@ pub fn notes_sequence<'a>(
             .map(|t| t.as_int() as f64 / current_metrical_timing.as_int() as f64)
             .unwrap_or(1.0)
     };
-
-    log::info!("metrical_timing_factor: {metrical_timing_factor}");
 
     // normalize and quantisize events
     // note: the events are just shifted according to the quantization, but they are not scaled by it.
@@ -341,7 +338,6 @@ pub fn notes_sequence<'a>(
     }
 
     let last_non_quant_tick = last_tick(&merged_events);
-    log::info!("last non-quant tick: {last_non_quant_tick}");
 
     // filter for notes only, and get their duration
     let mut active_notes: HashMap<(u4, u7), usize> = HashMap::new();
@@ -424,8 +420,9 @@ pub fn notes_sequence<'a>(
         .as_int()
         / quantization
         + 2;
-
-    log::info!("last quantized tick: {last_quantized_tick}");
+    log::info!(
+        "tick raw/non-quant/quantized: {last_raw_tick}/{last_non_quant_tick}/{last_quantized_tick}"
+    );
 
     let mut notes: [Vec<SingleTickNotes>; 16] = std::array::from_fn(|_i| {
         vec![SingleTickNotes::new(io_config); last_quantized_tick as usize]

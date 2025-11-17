@@ -12,6 +12,7 @@ pub mod _main;
 use _main::config;
 use rune_music_genereitor_2000::auto_regressive;
 
+// note: worker threads must be higher than 1.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
@@ -20,12 +21,11 @@ async fn main() -> anyhow::Result<()> {
         // .filter(Some("rune_music_genereitor_2000"), log::LevelFilter::Debug)
         .init();
     info!("init");
-    info!("ma oee");
 
-    let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
-    let mut cursor = std::io::Cursor::new(sf);
-    #[allow(unused_variables)]
-    let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
+    // let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
+    // let mut cursor = std::io::Cursor::new(sf);
+    // #[allow(unused_variables)]
+    // let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
     #[allow(dead_code)]
     #[cfg(feature = "ndarray")]
@@ -40,11 +40,12 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
-    run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
+    // run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
     run_training::<burn::backend::Autodiff<MyBackend>>(
-        "/shared/artifacts/rmg2k-vae-A-00--4/model-vae-epoch-1-tit-0",
+        "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
     )
     .await?;
+    // run_generation::<MyBackend>().await?;
 
     info!("finished (success)");
     Ok(())
@@ -61,10 +62,21 @@ pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>() -
 }
 
 pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
-    vae_filename_path: &str,
+    auto_encoder_filename_path: &str,
 ) -> rmg2k::Result<()> {
     log::info!("started run_training()");
-    let (name, conf) = config::auto_regressive::a::train::config_00(vae_filename_path);
+    let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
+    let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
+    log::info!("finished run_training()");
+    Ok(())
+}
+
+pub async fn run_generation<AutoB: burn::tensor::backend::AutodiffBackend>(
+    auto_encoder_filename_path: &str,
+    auto_regressive_filename_path: &str,
+) -> rmg2k::Result<()> {
+    log::info!("started run_training()");
+    let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
     let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
     log::info!("finished run_training()");
     Ok(())

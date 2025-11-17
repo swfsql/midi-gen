@@ -401,13 +401,21 @@ pub async fn train<AutoB: AutodiffBackend>(
                     // note: tensorboard flush may be delayed
                 }
 
+                let print_loss =
+                    |i: usize,
+                     total_batch_iterations: usize,
+                     last_total_batch_iterations: &mut usize| {
+                        log::info!(
+                            "e: {epoch}; it {}/{max_patch_index}; loss: {f32_loss:.4}; grads: {grads_len}; steps/min: {:.2}",
+                            i + 1,
+                            (total_batch_iterations - *last_total_batch_iterations) as f32 * 60.
+                                / 5.
+                        );
+                        *last_total_batch_iterations = total_batch_iterations;
+                    };
                 if print_timing.elapsed() > std::time::Duration::from_secs(5) {
                     print_timing = tokio::time::Instant::now();
-                    log::info!(
-                        "e: {epoch}; it {}/{max_patch_index}; loss: {f32_loss:.4}; grads: {grads_len}; steps/min: {:.2}",
-                        i + 1,
-                        (total_batch_iterations - last_total_batch_iterations) as f32 * 60. / 5.
-                    );
+                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
                 }
 
                 // Update the model using the optimizer.
@@ -416,11 +424,10 @@ pub async fn train<AutoB: AutodiffBackend>(
                 model = optim.step(config.learning_rate, model, grads);
                 // debug!("e: {epoch}; it {i}/{max_patch_index}; model updated");
 
-                if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(15)
+                if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(5)
                     || total_batch_iterations == 0
                 {
                     checkpoint_timing = tokio::time::Instant::now();
-                    // info!("e: {epoch}; saving checkpoint (total it: {total_batch_iterations})");
                     model
                         .clone()
                         .save_file(
@@ -430,11 +437,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                             &CompactRecorder::new(),
                         )
                         .expect("Trained model should be saved successfully");
-                    log::info!(
-                        "e: {epoch}; it {}/{max_patch_index}; overall: {f32_loss:.2}; checkpoint saved",
-                        i + 1
-                    );
-                    last_total_batch_iterations = total_batch_iterations;
+                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
                 }
                 total_batch_iterations += 1;
 
@@ -443,8 +446,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
                     cleanup_timing = tokio::time::Instant::now();
                     let () = AutoB::graph_cleanup();
-                    let () = AutoB::sync(&train_device);
-                    let () = AutoB::memory_cleanup(&train_device);
+                    // let () = AutoB::sync(&train_device);
+                    // let () = AutoB::memory_cleanup(&train_device);
                     log_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
             }

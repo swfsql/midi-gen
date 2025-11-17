@@ -117,10 +117,14 @@ impl<B: Backend> EarlyOutputChannels<B> {
         channels
     }
 
+    /// The loss is normalized by the amount of latents and channels.
+    ///
     /// # Shapes
     ///   - Output loss `[1]`
     pub fn loss(self, targets: IoChannels<B>) -> Tensor<B, 1> {
-        assert!(targets.channels[0].latents.len() > 0);
+        let channels_len = self.channels.len();
+        let latents_len = targets.channels[0].latents.len();
+        assert!(latents_len > 0);
         let device = targets.channels[0].latents[0].single_latent.device();
         let early_outputs = self.channels.into_iter();
         let targets = targets.channels.into_iter();
@@ -138,7 +142,7 @@ impl<B: Backend> EarlyOutputChannels<B> {
                     );
             }
         }
-        loss
+        loss / (channels_len * latents_len) as f32
     }
 }
 

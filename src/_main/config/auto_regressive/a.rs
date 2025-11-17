@@ -31,7 +31,13 @@ pub mod train {
         (
             "rmg2k-A-00".into(),
             TrainingConfig::new(
-                AutoRegressiveConfig::new(InnerConfig::new(), 2, block_config()),
+                AutoRegressiveConfig::new(
+                    InnerConfig::new()
+                        .with_gaussians_per_latent(1)
+                        .with_latents_per_channel(outer.latent_dim),
+                    2,
+                    block_config(),
+                ),
                 vae.model,
                 vae_filename_path.into(),
                 vae.note_sequence_config,

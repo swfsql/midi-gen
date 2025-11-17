@@ -180,6 +180,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
+        let mut last_total_batch_iterations = 0;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut print_timing = tokio::time::Instant::now();
@@ -204,7 +205,8 @@ pub async fn train<AutoB: AutodiffBackend>(
             let mut max_patch_index = 1;
             for i in 0.. {
                 if i + 1 > max_patch_index
-                    || i > patches_maxlen
+                    // TODO: check if tail patches are missed?
+                    || (i + 1) * config.inner_patch_dim > patches_maxlen
                     || i >= config.max_consecutive_inner_patches
                 {
                     break;
@@ -218,7 +220,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                         .single_patch_to_tensor(
                             i * config.inner_patch_dim + j,
                             &config.outer_io,
-                            &train_device,
+                            &inference_device,
                         );
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                     assert_eq!(
@@ -256,6 +258,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     [1, config.inner_patch_dim, 16 * config.outer_io.latent_dim],
                     inner_patch_latents.dims()
                 );
+                // log::info!("{:?}", config.model.inner_io);
                 assert_eq!(
                     16 * config.outer_io.latent_dim,
                     config.model.inner_io.io_dim()
@@ -288,8 +291,23 @@ pub async fn train<AutoB: AutodiffBackend>(
                 let loss: Tensor<AutoB, 1> = output.loss;
                 assert_eq!([1], loss.dims());
 
-                // TODO: have an accuracy measure? Or an actual loss decision
-                if f32_loss <= 8_000. {
+                // note: ad-hoc accuracy, assuming 0% is a random-guess at an iid z-score normalized latent data
+                let acc = crate::loss::mdn::acc(f32_loss);
+                let acc_perc = acc * 100.;
+                let mini_epoch_progress =
+                    (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;
+                let mini_epoch_progress_perc = mini_epoch_progress * 100.;
+                // required_acc_perc grows from ~0% to ~80%.
+                let required_acc_perc = f32::sqrt(256. * mini_epoch_progress_perc) * 0.5;
+                // mini_epoch@1% requires acc@8%
+                // mini_epoch@2% requires acc@11%
+                // mini_epoch@5% requires acc@18%
+                // mini_epoch@10% requires acc@25%
+                // mini_epoch@25% requires acc@40%
+                // mini_epoch@50% requires acc@56%
+                // mini_epoch@75% requires acc@69% nice
+                // mini_epoch@100% requires acc@80%
+                if acc_perc >= required_acc_perc.clamp(0., 80.) {
                     max_patch_index += 1;
                 }
 
@@ -302,6 +320,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 {
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
+                    log_write.insert("acc".into(), acc_perc);
                     log_writer.add_scalars(
                         &log_subdir.to_string_lossy().to_string(),
                         &log_write,
@@ -310,13 +329,22 @@ pub async fn train<AutoB: AutodiffBackend>(
                     // note: tensorboard flush may be delayed
                 }
 
+                let print_loss =
+                    |i: usize,
+                     total_batch_iterations: usize,
+                     last_total_batch_iterations: &mut usize| {
+                        log::info!(
+                            "e: {epoch}; it {}/{max_patch_index}; loss/acc: {f32_loss:.4}/{:.1}; grads: {grads_len}; steps/min: {:.2}",
+                            i + 1,
+                            acc_perc,
+                            (total_batch_iterations - *last_total_batch_iterations) as f32 * 60.
+                                / 5.
+                        );
+                        *last_total_batch_iterations = total_batch_iterations;
+                    };
                 if print_timing.elapsed() > std::time::Duration::from_secs(5) {
                     print_timing = tokio::time::Instant::now();
-                    log::info!(
-                        "e: {epoch}; it {}/{max_patch_index}; loss: {:.4}; grads: {grads_len};",
-                        i + 1,
-                        loss.clone().detach().into_scalar(),
-                    );
+                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
                 }
 
                 // Update the model using the optimizer.
@@ -328,9 +356,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(15)
                     || total_batch_iterations == 0
                 {
-                    log::info!(
-                        "e: {epoch}; saving checkpoint (total it: {total_batch_iterations})"
-                    );
+                    checkpoint_timing = tokio::time::Instant::now();
                     model
                         .clone()
                         .save_file(
@@ -339,6 +365,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                             &CompactRecorder::new(),
                         )
                         .expect("Trained model should be saved successfully");
+                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
                     log::info!("e: {epoch}; checkpoint saved");
                 }
                 total_batch_iterations += 1;
@@ -348,8 +375,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
                     cleanup_timing = tokio::time::Instant::now();
                     let () = AutoB::graph_cleanup();
-                    let () = AutoB::sync(&train_device);
-                    let () = AutoB::memory_cleanup(&train_device);
+                    // let () = AutoB::sync(&train_device);
+                    // let () = AutoB::memory_cleanup(&train_device);
                     log_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
             }
