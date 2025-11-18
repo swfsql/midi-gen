@@ -41,11 +41,15 @@ async fn main() -> anyhow::Result<()> {
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
     // run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
-    run_training::<burn::backend::Autodiff<MyBackend>>(
+    // run_training::<burn::backend::Autodiff<MyBackend>>(
+    //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
+    // )
+    // .await?;
+    run_generation::<MyBackend>(
         "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
+        "/shared/artifacts/rmg2k-A-00--13/model-epoch-11882-tit-11881",
     )
     .await?;
-    // run_generation::<MyBackend>().await?;
 
     info!("finished (success)");
     Ok(())
@@ -71,13 +75,16 @@ pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
     Ok(())
 }
 
-pub async fn run_generation<AutoB: burn::tensor::backend::AutodiffBackend>(
+pub async fn run_generation<B: Backend>(
     auto_encoder_filename_path: &str,
     auto_regressive_filename_path: &str,
 ) -> rmg2k::Result<()> {
-    log::info!("started run_training()");
-    let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
-    let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
-    log::info!("finished run_training()");
+    log::info!("started run_generation()");
+    let (name, conf) = config::generation::a::generation::config_00(
+        auto_encoder_filename_path,
+        auto_regressive_filename_path,
+    );
+    let () = auto_regressive::generation::generate::<B>(&name, conf).await?;
+    log::info!("finished run_generation()");
     Ok(())
 }

@@ -26,15 +26,15 @@ pub struct GenerationConfig {
     /// Configuration needed by the AutoEncoder.
     pub auto_encoder_model: crate::auto_encoder::SoftVqVaeConfig,
 
-    /// The filename path for the auto-regressive model.
-    ///
-    /// e.g. `/some/path/auto-regressive-model` (without extension).
-    pub inner_auto_regressive_filename_path: String,
-
     /// The filename path for the auto-encoder model.
     ///
     /// e.g. `/some/path/auto-encoder-model` (without extension).
     pub outer_auto_encoder_filename_path: String,
+
+    /// The filename path for the auto-regressive model.
+    ///
+    /// e.g. `/some/path/auto-regressive-model` (without extension).
+    pub inner_auto_regressive_filename_path: String,
 
     /// Mostly about how ticks are normalized in time and quantized.
     ///
@@ -106,6 +106,8 @@ impl<'a> SmfState<'a> {
             midly::Timing::Metrical(u15::new(metrical_timing as u16)),
         );
         let tempo = (60_000_000. / tempo_bpm as f64).round() as u32;
+        // log::warn!("metrical timing: {metrical_timing}");
+        // log::warn!("tempo: {tempo}");
         let tempo = midly::MetaMessage::Tempo(u24::new(tempo));
         let tempo = TrackEventKind::Meta(tempo);
         let tempo = TrackEvent {
@@ -180,6 +182,9 @@ impl<'a> SmfState<'a> {
                 [config.batch_size * 16, 1, config.outer_io.io_dim()],
                 decoded_tick.dims()
             );
+            for ibatch in 0..config.batch_size {
+                let () = self.inc_delta(ibatch);
+            }
 
             // loop over the batch sequence
             let batch_decoded_tick = decoded_tick.chunk(config.batch_size, 0);
@@ -188,7 +193,6 @@ impl<'a> SmfState<'a> {
                     [16, 1, config.outer_io.io_dim()],
                     single_batch_decoded_tick.dims()
                 );
-                let () = self.inc_delta(ibatch);
                 // let smf = &mut smfs.smfs[ibatch];
                 let [
                     channels_notes_on,
@@ -234,7 +238,7 @@ impl<'a> SmfState<'a> {
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
                     // loop over the note-off keys
-                    for (key, note_off_after) in notes_off_after
+                    for (key, _note_off_after) in notes_off_after
                         .into_iter()
                         .enumerate()
                         .filter(|(_key, off)| **off)
@@ -285,11 +289,13 @@ impl<'a> SmfState<'a> {
                         (Some(true), true) => {} // ok (drum on ch 9)
                         (Some(false), true) => {
                             // not ok (non-drum on ch 9)
+                            log::warn!("non-drum on ch 9");
                             // placeholder: disable channel
                             instr = None;
                         }
                         (Some(true), false) => {
                             // not ok (drum on non-ch 9)
+                            log::warn!("drum on non-ch 9");
                             // placeholder: disable channel
                             instr = None;
                         }
@@ -299,7 +305,7 @@ impl<'a> SmfState<'a> {
                     let previous = self
                         .active_instruments
                         .insert(instr_key, instr.clone())
-                        .unwrap();
+                        .flatten();
                     if previous != instr {
                         // instrument has changed
                         note_clean.set_instrument(instr);
@@ -707,6 +713,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
             caches = caches_;
 
             for j in 1..config.max_steps {
+                // log::info!("i: {i}/{}; j: {j}/{}", config.items, config.max_steps);
                 let (prediction_, caches_) = generation_step(
                     prediction,
                     caches,
@@ -721,6 +728,13 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                 );
                 prediction = prediction_;
                 caches = caches_;
+
+                for (s, smf) in smfs.smfs.iter().enumerate() {
+                    let event_len = &smf.tracks[0].len();
+                    log::info!("s: {s}; events: {}", event_len);
+                    smf.save(artifact_sub_dir.join(&format!("generation-pre-{i}-{j}.mid")))
+                        .unwrap();
+                }
             }
 
             log::info!("saving songs {i}-{}", i + config.batch_size);

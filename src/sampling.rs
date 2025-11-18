@@ -138,7 +138,7 @@ pub mod mdn {
         use rand_distr::{Distribution, Normal};
         let [gaussians_per_latent] = pi_logits.dims();
 
-        let pi_probs = burn::tensor::activation::softmax(pi_logits, 1);
+        let pi_probs = burn::tensor::activation::softmax(pi_logits, 0);
         let pi_prob: Vec<f32> = pi_probs
             .into_data()
             .to_vec::<B::FloatElem>()
