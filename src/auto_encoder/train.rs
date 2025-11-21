@@ -1,6 +1,8 @@
 use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::note_sequence::ChannelsNotes;
+use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
 use burn::optim::AdamWConfig;
@@ -49,14 +51,14 @@ pub struct TrainingConfig {
     pub learning_rate: f64,
 }
 
-/// Represents a single song, with it's 16 channels in parallel.
-#[derive(Default, Clone, derive_new::new)]
-pub struct SingleSong {
-    /// Each channel is divided in sequential quantized ticks.
-    ///
-    /// All channels have the same length of notes.
-    pub channels: [Vec<SingleTickNotes>; 16],
-}
+// /// Represents a single song, with it's 16 channels in parallel.
+// #[derive(Default, Clone, derive_new::new)]
+// pub struct SingleSong {
+//     /// Each channel is divided in sequential quantized ticks.
+//     ///
+//     /// All channels have the same length of notes.
+//     pub channels: [Vec<SingleTickNotes>; 16],
+// }
 
 /// Emits [`SingleSong`]s.
 ///
@@ -65,7 +67,9 @@ pub async fn midi_reader_worker(
     note_sequence_config: NoteSequenceConfig,
     io_config: OuterConfig,
     mut rng: ChaCha8Rng,
-    songs_tx: Sender<SingleSong>,
+    shuffle_songs: bool,
+    shuffle_channels: bool,
+    songs_tx: async_channel::Sender<ChannelsNotes>,
 ) -> Result<(), Error> {
     let mut songs = vec![];
     for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
@@ -73,32 +77,37 @@ pub async fn midi_reader_worker(
         let filename = path.file_name().unwrap().to_string_lossy();
         let bytes = tokio::fs::read(&path).await?;
         let smf = Smf::parse(&bytes)?;
-        songs.push(smf.make_static());
+        songs.push((filename.to_string(), smf.make_static()));
     }
 
     'outer: loop {
         // shuffle songs' order
-        songs.shuffle(&mut rng);
+        if shuffle_songs {
+            songs.shuffle(&mut rng);
+        }
         for song in songs.iter() {
+            log::info!("sending song {}", song.0);
             let mut note_sequence = crate::auto_encoder::note_sequence::notes_sequence(
-                &song,
+                song.1.clone(),
                 &note_sequence_config,
                 &io_config,
             );
 
-            // shuffle channel positions (except drums at channel 9)
-            let mut note_sequence_: Vec<_> = note_sequence.into_iter().enumerate().collect();
-            let () = note_sequence_.shuffle(&mut rng);
-            let drum_index = note_sequence_.iter().find(|(i, _note)| *i == 9).unwrap().0;
-            note_sequence_.swap(drum_index, 9);
-            let mut note_sequence: [Vec<SingleTickNotes>; 16] =
-                core::array::from_fn(|_i| Vec::new());
-            for i in 0..16 {
-                core::mem::swap(&mut note_sequence[i], &mut note_sequence_[i].1);
+            let mut note_sequence_: Vec<_> =
+                note_sequence.channels.into_iter().enumerate().collect();
+            if shuffle_channels {
+                // shuffle channel positions (except drums at channel 9)
+                let () = note_sequence_.shuffle(&mut rng);
+                let drum_index = note_sequence_.iter().find(|(i, _note)| *i == 9).unwrap().0;
+                note_sequence_.swap(drum_index, 9);
             }
-            drop(note_sequence_);
 
-            if let Err(_err) = songs_tx.send(SingleSong::new(note_sequence)).await {
+            let mut channels = core::array::from_fn(|_| NoteSequence::default());
+            for i in 0..16 {
+                let notes = core::mem::take(&mut note_sequence_[i].1);
+                core::mem::replace(&mut channels[i], notes);
+            }
+            if let Err(_err) = songs_tx.send(ChannelsNotes { channels }).await {
                 break 'outer;
             }
         }
@@ -128,7 +137,7 @@ impl MiniEpoch {
         }
     }
 
-    pub fn from_single_song(song: &SingleSong, io_config: &OuterConfig) -> Self {
+    pub fn from_single_song(song: &ChannelsNotes, io_config: &OuterConfig) -> Self {
         let lanes = song;
 
         // split each lane into sub-batches: lane > sub-lane > chunks of exact patch_dim.
@@ -147,8 +156,8 @@ impl MiniEpoch {
             // according to the first available tick.
             // this is useful to allow manual instrument configuration during generation.
             assert!(lanes.channels.len() > i);
-            assert!(lanes.channels[i].len() > 0);
-            let first_note = lanes.channels[i][0].clone().clear_notes();
+            assert!(lanes.channels[i].notes.len() > 0);
+            let first_note = lanes.channels[i].notes[0].clone().clear_notes();
             let instrument_chunk = vec![first_note; io_config.patch_dim];
             level1_lane.push(NotesPatch::new(instrument_chunk));
             // TODO: add another instrument chunk in-between separate songs
@@ -157,12 +166,12 @@ impl MiniEpoch {
         // TODO: don't discard last chunk
         // filling with zreroes may be the best approach
         // note: this will be somewhat avoidable when we sequentialize songs
-        let chunk_qty = lanes.channels[0].len() / io_config.patch_dim;
+        let chunk_qty = lanes.channels[0].notes.len() / io_config.patch_dim;
         for i in 0..16 {
             let lane = &lanes.channels[i];
             let level1_lane = &mut level0_lanes.channels[i];
             // note: lasting data beyond the last full chunk is discarded
-            let chunks = lane.chunks_exact(io_config.patch_dim);
+            let chunks = lane.notes.chunks_exact(io_config.patch_dim);
             for chunk in chunks.take(chunk_qty) {
                 level1_lane.push(NotesPatch::new(chunk.to_vec()));
             }
@@ -235,13 +244,13 @@ impl NotesPatch {
     }
 }
 
-/// Reads [`SingleSong`]s, emits [`MiniEpoch`]s.
+/// Reads [`ChannelsNotes`]s, emits [`MiniEpoch`]s.
 pub async fn mini_epoch_builder_worker(
     io_config: OuterConfig,
-    mut songs_rx: Receiver<SingleSong>,
+    mut songs_rx: async_channel::Receiver<ChannelsNotes>,
     mini_epoch_tx: async_channel::Sender<MiniEpoch>,
 ) -> Result<(), Error> {
-    while let Some(song) = songs_rx.recv().await {
+    while let Ok(song) = songs_rx.recv().await {
         let mini_epoch = MiniEpoch::from_single_song(&song, &io_config);
         // TODO: don't send the whole lanes per await point, just a single exact chunk
         if let Err(_err) = mini_epoch_tx.send(mini_epoch).await {
@@ -295,11 +304,16 @@ pub async fn train<AutoB: AutodiffBackend>(
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
-    let (songs_tx, songs_rx): (Sender<SingleSong>, Receiver<SingleSong>) = channel::<SingleSong>(2);
+    let (songs_tx, songs_rx): (
+        async_channel::Sender<ChannelsNotes>,
+        async_channel::Receiver<ChannelsNotes>,
+    ) = async_channel::bounded::<ChannelsNotes>(2);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
         config.outer_io.clone(),
         rng.clone(),
+        true,
+        true,
         songs_tx,
     ));
 

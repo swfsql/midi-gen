@@ -1,7 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes};
-use crate::auto_encoder::train::{MiniEpoch, NotesPatch, SingleSong, midi_reader_worker};
+use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
 use burn::optim::AdamWConfig;
@@ -100,12 +100,14 @@ impl<'a> SmfState<'a> {
     // TODO: call the following correctly
     // let smf_header = midly::Header::new(midly::Format::SingleTrack, midly::Timing::Metrical(u15::new(config.note_sequence_config.normalized_metrical_timing.unwrap() as u16)));
     // let tempo = (60_000_000. / config.note_sequence_config.normalized_tempo_bpm.unwrap() as f64).round() as u32;
-    pub fn new(batch_size: usize, metrical_timing: usize, tempo_bpm: f64) -> Self {
+    pub fn new(batch_size: usize, config: &NoteSequenceConfig) -> Self {
         let smf_header = midly::Header::new(
             midly::Format::SingleTrack,
-            midly::Timing::Metrical(u15::new(metrical_timing as u16)),
+            midly::Timing::Metrical(u15::new(config.normalized_metrical_timing.unwrap() as u16)),
         );
-        let tempo = (60_000_000. / tempo_bpm as f64).round() as u32;
+        log::info!("saved header: {smf_header:?}");
+        let tempo = (60_000_000. / config.normalized_tempo_bpm.unwrap() as f64).round() as u32;
+        log::info!("saved tempo: {tempo}");
         // log::warn!("metrical timing: {metrical_timing}");
         // log::warn!("tempo: {tempo}");
         let tempo = midly::MetaMessage::Tempo(u24::new(tempo));
@@ -128,8 +130,8 @@ impl<'a> SmfState<'a> {
             delta_acc: vec![0; batch_size],
         }
     }
-    pub fn inc_delta(&mut self, i: usize) {
-        self.delta_acc[i] += 1;
+    pub fn inc_delta(&mut self, i: usize, amount: f64) {
+        self.delta_acc[i] += amount.round() as usize;
     }
 
     pub fn get_and_reset_delta(&mut self, i: usize) -> u28 {
@@ -183,7 +185,7 @@ impl<'a> SmfState<'a> {
                 decoded_tick.dims()
             );
             for ibatch in 0..config.batch_size {
-                let () = self.inc_delta(ibatch);
+                let () = self.inc_delta(ibatch, 1.);
             }
 
             // loop over the batch sequence
@@ -656,14 +658,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
             }
 
             // prepare smfs (once per song batch)
-            let mut smfs = SmfState::new(
-                config.batch_size,
-                config
-                    .note_sequence_config
-                    .normalized_metrical_timing
-                    .unwrap(),
-                config.note_sequence_config.normalized_tempo_bpm.unwrap(),
-            );
+            let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
 
             // null initial chunk, without any notes nor any instruments.
             // this is useful as a common/null/standard starting point during generation.

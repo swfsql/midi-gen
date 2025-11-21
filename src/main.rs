@@ -40,21 +40,35 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
+    // sanity checks
+    {
+        run_quantization().await?;
+    }
+
     // run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
     // run_training::<burn::backend::Autodiff<MyBackend>>(
     //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
     // )
     // .await?;
-    run_generation::<MyBackend>(
-        "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
-        "/shared/artifacts/rmg2k-A-00--13/model-epoch-11882-tit-11881",
-    )
-    .await?;
+    // run_generation::<MyBackend>(
+    //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
+    //     "/shared/artifacts/rmg2k-A-00--13/model-epoch-11882-tit-11881",
+    // )
+    // .await?;
 
     info!("finished (success)");
     Ok(())
 }
 pub const LOAD_FILE: bool = false;
+
+pub async fn run_quantization() -> rmg2k::Result<()> {
+    log::info!("started run_quantization()");
+    let (mut name, mut conf) = config::auto_encoder::a::train::config_00();
+    name = "rmg2k-quant-A-00".into();
+    let () = rmg2k::utils::quantization::quantization(&name, conf).await?;
+    log::info!("finished run_quantization()");
+    Ok(())
+}
 
 pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>() -> rmg2k::Result<()>
 {

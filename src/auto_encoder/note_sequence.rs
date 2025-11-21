@@ -1,11 +1,18 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
+use crate::auto_regressive::generation::{Batch, Channel, GenerationConfig, Key, SmfState};
+use crate::utils::quantization::quantization;
 use burn::config::Config;
 use burn::prelude::*;
-use midly::Smf;
 use midly::num::*;
+use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use rand_distr::num_traits::Zero;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelsNotes {
+    pub channels: [NoteSequence; 16],
+}
 
 /// Overall note information of a single quantized tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +40,244 @@ pub struct SingleTickNotes {
     ///
     /// Shape: [ [`OuterConfig::instrument_bins`] ].
     pub instrument: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteSequence {
+    /// A sequence of [`SingleTickNotes`] made of quantized ticks.
+    ///
+    /// A fully silent `Notes` is represented by `None`.
+    pub notes: Vec<SingleTickNotes>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteEvent {
+    pub channel: u4,
+    pub key: u7,
+    /// The default should be 1.
+    pub duration: u28,
+    pub abs_tick_after_delta: u28,
+
+    /// The instrument this is being played on.
+    pub instrument: Option<InstrumentIndex>,
+}
+
+/// Configuration examples:
+///
+/// - All examples assume timing==960TPQN.
+/// - For tempo==120bpm -> 500msPQN:
+///   - quantization==256 -> 133.33 ms/tick, 450 ticks/min.
+///   - quantization==192 -> 100.00 ms/tick, 600 ticks/min (default).
+///   - quantization==64 -> 33.33 ms/tick, 1800 ticks/min.
+///   - quantization==32 -> 16.17 ms/tick, 3711 ticks/min.
+///   - quantization==19 -> 9.90 ms/tick, 6061 ticks/min.
+///   - quantization==2 -> 1.04 ms/tick, 57692 ticks/min.
+///   - quantization==1 -> 0.52 ms/tick, 115385 ticks/min.
+/// - For tempo==180bpm -> 333msPQN:
+///   - quantization==256 -> 177.6 ms/tick, 338 ticks/min.
+///   - quantization==288 -> 99.9 ms/tick 601 ticks/min.
+///   - quantization==256 -> 88.8 ms/tick 676 ticks/min.
+///   - quantization==64 -> 22.2 ms/tick 2703 ticks/min.
+///   - quantization==32 -> 11.1 ms/tick 5405 ticks/min.
+///   - quantization==29 -> 10.06 ms/tick 5964 ticks/min.
+///   - quantization==3 -> 1.04 ms/tick 57692 ticks/min.
+///   - quantization==1 -> 0.35 ms/tick 171429 ticks/min.
+///
+/// See also [`Self::ticks_per_minute`] and [`Self::duration_per_tick`].
+#[derive(Config, Debug, PartialEq)]
+pub struct NoteSequenceConfig {
+    /// Tick quantization. `1` means no quantization.
+    ///
+    /// Converted to a `u28` value.
+    #[config(default = 192)]
+    pub quantization: usize,
+
+    /// Measured in Ticks Per Quarter Note.
+    ///
+    /// Converted to a `u15` value.
+    #[config(default = "Some(960)")]
+    pub normalized_metrical_timing: Option<usize>,
+
+    /// Measured in Quarter Notes per minute.
+    ///
+    /// The tempo_bpm is 60_000_000 / tempo.
+    #[config(default = "Some(120.)")]
+    pub normalized_tempo_bpm: Option<f64>,
+}
+
+impl ChannelsNotes {
+    pub fn to_smf(&self, config: &NoteSequenceConfig) -> Smf {
+        let ibatch = 0;
+        let mut state = SmfState::new(ibatch + 1, config);
+
+        let notes_len = self.channels[0].notes.len();
+        for itick in 0..notes_len {
+            assert_eq!(ibatch, 0);
+            // let () = state.inc_delta(ibatch, 1.);
+            for ichannel in 0..16 {
+                // TODO: consider optimizing the layout to [itick][ichannel]
+                let channel = &self.channels[ichannel];
+                let tick_notes = &channel.notes[itick];
+
+                // loop over the note-off keys
+                for (key, _note_off_after) in tick_notes
+                    .note_off_after
+                    .iter()
+                    .enumerate()
+                    .filter(|(_key, off)| **off == 1.)
+                {
+                    let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
+                    if state.active_notes.contains(&set_key) {
+                        // log::info!("tick: {itick}; key: {key}; note-off (1)");
+                        state.active_notes.remove(&set_key);
+                        let event = MidiMessage::NoteOff {
+                            key: u7::new(key as u8),
+                            vel: u7::new(64),
+                        };
+                        let event = TrackEventKind::Midi {
+                            channel: u4::new(ichannel as u8),
+                            message: event,
+                        };
+                        let event = TrackEvent {
+                            delta: state.get_and_reset_delta(ibatch),
+                            kind: event,
+                        };
+                        state.smfs[ibatch].tracks[0].push(event);
+                    } else {
+                        // log::info!("tick: {itick}; key: {key}; ignored note-off (1)");
+                        // ignore this note-off as the key's note-on wasn't active
+                    }
+                } // note-off loop
+
+                // instrument
+                let mut instr = tick_notes.get_instrument();
+                let instr_key = (ibatch, u4::new(ichannel as u8));
+                match (instr.map(|instr| instr.is_drum()), ichannel == 9) {
+                    (Some(true), true) => {} // ok (drum on ch 9)
+                    (Some(false), true) => {
+                        // not ok (non-drum on ch 9)
+                        // assume to be a drum instrument
+                        instr = Some(InstrumentIndex::from_drum_program(u7::new(
+                            instr.unwrap().0 as u8,
+                        )));
+                        // log::warn!("non-drum on ch 9; instr: {instr:?}; ichannel: {ichannel}");
+                        // placeholder: disable channel
+                        // instr = None;
+                    }
+                    (Some(true), false) => {
+                        // not ok (drum on non-ch 9)
+                        // log::warn!("drum on non-ch 9");
+                        // placeholder: disable channel
+                        instr = None;
+                    }
+                    (Some(false), false) => {} // ok (non-drum on non-ch 9)
+                    (None, _) => {}            // ok (no-instrument on any channel)
+                };
+                let previous = state
+                    .active_instruments
+                    .insert(instr_key, instr.clone())
+                    .flatten();
+                if previous != instr {
+                    // instrument has changed
+                    if let Some(instr) = instr {
+                        // log::info!("instrument set");
+                        let event = MidiMessage::ProgramChange {
+                            program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
+                        };
+                        let event = TrackEventKind::Midi {
+                            channel: u4::new(ichannel as u8),
+                            message: event,
+                        };
+                        let event = TrackEvent {
+                            delta: state.get_and_reset_delta(ibatch),
+                            kind: event,
+                        };
+                        state.smfs[ibatch].tracks[0].push(event);
+                    } else {
+                        // log::info!("instrument unset");
+                        // if no-instrument is selected, we don't need to emit a program change.
+                    }
+                } // instrument
+                // TODO: if this is the first iteration, maybe have a constant set of activated
+                // instruments is better.
+
+                // TODO: should some heuristic be taken for unset instruments?
+                // placeholder: only allow note-on events for channels that has some instrument
+                //
+                // note: disallow note-ons for the prediction of the first iteration.
+                if instr.is_some() {
+                    // loop over the note-on keys
+                    for (key, note_on) in tick_notes.note_on.iter().enumerate() {
+                        let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
+                        match (state.active_notes.contains(&set_key), *note_on) {
+                            (false, 0.) => {} // keep non note-on
+                            (false, 1.) => {
+                                // new note-on
+                                // log::error!("tick: {itick}; key: {key}; new note-on");
+                                state.active_notes.insert(set_key);
+                                let event = MidiMessage::NoteOn {
+                                    key: u7::new(key as u8),
+                                    vel: u7::new(64),
+                                };
+                                let event = TrackEventKind::Midi {
+                                    channel: u4::new(ichannel as u8),
+                                    message: event,
+                                };
+                                let event = TrackEvent {
+                                    delta: state.get_and_reset_delta(ibatch),
+                                    kind: event,
+                                };
+                                state.smfs[ibatch].tracks[0].push(event);
+                            }
+                            (true, 0.) => {
+                                // log::info!("tick: {itick}; key: {key}; note-off (2)");
+                                // new (implicit) note-off
+                                // the note-on is no longer active, so it's the same as a note-off
+                                state.active_notes.remove(&set_key);
+                                let event = MidiMessage::NoteOff {
+                                    key: u7::new(key as u8),
+                                    vel: u7::new(64),
+                                };
+                                let event = TrackEventKind::Midi {
+                                    channel: u4::new(ichannel as u8),
+                                    message: event,
+                                };
+                                let event = TrackEvent {
+                                    delta: state.get_and_reset_delta(ibatch),
+                                    kind: event,
+                                };
+                                state.smfs[ibatch].tracks[0].push(event);
+                            }
+                            (true, 1.) => {
+                                // log::info!("tick: {itick}; key: {key}; keep note-on");
+                                // keep note-on
+                                // note: no need to emit any new MIDI event
+                            }
+                            other => panic!("invalid note_on: {other:?}"),
+                        }
+                    }
+                }
+                // note-on loop
+                else if ichannel == 0 {
+                    log::warn!("no instrument set!");
+                }
+            }
+            let () = state.inc_delta(ibatch, config.quantization as f64);
+        }
+
+        // end of track
+        {
+            let event = MetaMessage::EndOfTrack;
+            let event = TrackEventKind::Meta(event);
+            let event = TrackEvent {
+                delta: state.get_and_reset_delta(ibatch),
+                kind: event,
+            };
+            state.smfs[ibatch].tracks[0].push(event);
+        }
+
+        state.smfs.pop().unwrap()
+    }
 }
 
 impl SingleTickNotes {
@@ -159,69 +404,6 @@ impl SingleTickNotes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct NoteSequence {
-    /// A sequence of [`SingleTickNotes`] made of quantized ticks.
-    ///
-    /// A fully silent `Notes` is represented by `None`.
-    pub notes: Vec<SingleTickNotes>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct NoteEvent {
-    pub channel: u4,
-    pub key: u7,
-    /// The default should be 1.
-    pub duration: u28,
-    pub tick_after_delta: u28,
-
-    /// The instrument this is being played on.
-    pub instrument: Option<InstrumentIndex>,
-}
-
-/// Configuration examples:
-///
-/// - All examples assume timing==960TPQN.
-/// - For tempo==120bpm -> 500msPQN:
-///   - quantization==256 -> 133.33 ms/tick, 450 ticks/min.
-///   - quantization==192 -> 100.00 ms/tick, 600 ticks/min (default).
-///   - quantization==64 -> 33.33 ms/tick, 1800 ticks/min.
-///   - quantization==32 -> 16.17 ms/tick, 3711 ticks/min.
-///   - quantization==19 -> 9.90 ms/tick, 6061 ticks/min.
-///   - quantization==2 -> 1.04 ms/tick, 57692 ticks/min.
-///   - quantization==1 -> 0.52 ms/tick, 115385 ticks/min.
-/// - For tempo==180bpm -> 333msPQN:
-///   - quantization==256 -> 177.6 ms/tick, 338 ticks/min.
-///   - quantization==288 -> 99.9 ms/tick 601 ticks/min.
-///   - quantization==256 -> 88.8 ms/tick 676 ticks/min.
-///   - quantization==64 -> 22.2 ms/tick 2703 ticks/min.
-///   - quantization==32 -> 11.1 ms/tick 5405 ticks/min.
-///   - quantization==29 -> 10.06 ms/tick 5964 ticks/min.
-///   - quantization==3 -> 1.04 ms/tick 57692 ticks/min.
-///   - quantization==1 -> 0.35 ms/tick 171429 ticks/min.
-///
-/// See also [`Self::ticks_per_minute`] and [`Self::duration_per_tick`].
-#[derive(Config, Debug, PartialEq)]
-pub struct NoteSequenceConfig {
-    /// Tick quantization.
-    ///
-    /// Converted to a `u28` value.
-    #[config(default = 192)]
-    pub quantization: usize,
-
-    /// Measured in Ticks Per Quarter Note.
-    ///
-    /// Converted to a `u15` value.
-    #[config(default = "Some(960)")]
-    pub normalized_metrical_timing: Option<usize>,
-
-    /// Measured in Quarter Notes per minute.
-    ///
-    /// The tempo_bpm is 60_000_000 / tempo.
-    #[config(default = "Some(120.)")]
-    pub normalized_tempo_bpm: Option<f64>,
-}
-
 impl NoteSequenceConfig {
     /// See also [`Self::duration_per_tick`].
     pub fn ticks_per_minute(&self) -> f64 {
@@ -244,9 +426,6 @@ impl NoteSequenceConfig {
 
 /// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`SingleTickNotes`].
 ///
-/// - `quantization`: How many ticks each sequence step has. `1` means no quantization.
-/// - `sequence`: How many quantized steps to consider for each `NoteList`.
-///
 /// E.g.:
 /// - A full 2/2 measure (4 quarter notes) in 960 TPQN at no quantization requires 960*4 = 3840 ticks (sequence).
 /// - A half 2/2 measure (2 quarter notes) in 960 TPQN at quantization=4 requires 960*2/4 = 480 quantized ticks (sequence).
@@ -254,110 +433,84 @@ impl NoteSequenceConfig {
 ///
 /// The tracks are merged and then each channel is considered separately.
 pub fn notes_sequence<'a>(
-    smf: &Smf<'a>,
+    mut smf: Smf<'a>,
     sequence_config: &NoteSequenceConfig,
     io_config: &OuterConfig,
-) -> [Vec<SingleTickNotes>; 16] {
-    let quantization = u28::new(sequence_config.quantization as u32).as_int();
-    let normalized_metrical_timing = sequence_config
-        .normalized_metrical_timing
-        .map(|t| u15::new(t as u16));
-    let normalized_tempo_bpm = sequence_config.normalized_tempo_bpm;
+) -> ChannelsNotes {
+    let normalized_tempo = 60_000_000f64 / sequence_config.normalized_tempo_bpm.unwrap();
+    let mut normalized_us_per_tick: f64 =
+        normalized_tempo / sequence_config.normalized_metrical_timing.unwrap() as f64;
+    let mut quantized_us_per_tick: f64 =
+        normalized_us_per_tick * sequence_config.quantization as f64;
+    log::info!("norm tempo: {normalized_tempo}us/qn (config)");
+    log::info!("quantized_us_per_tick: {quantized_us_per_tick} (config)");
 
-    let (track0_tempos, mut merged_events) = merge_events(smf);
-    let mut last_tempo_index = 0;
-    let mut current_tempo = track0_tempos.get(last_tempo_index).unwrap().1;
+    let mut merged_events = merge_events(smf);
+    let mut last_abs_tick = merged_events.last().unwrap().abs_tick_after_delta;
+    let mut last_abs_us = merged_events.last().unwrap().abs_us_after_delta;
 
-    let last_tick = |events: &[TickedEvent]| {
-        events
-            .iter()
-            .filter_map(|e| match e.inner.kind {
-                midly::TrackEventKind::Midi { channel, message } => match message {
-                    midly::MidiMessage::NoteOn { key, vel } => Some(e.tick_after_delta),
-                    midly::MidiMessage::NoteOff { key, vel } => Some(e.tick_after_delta),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .max()
-            .unwrap()
-            .as_int()
-    };
+    let expected_duration = core::time::Duration::from_micros(last_abs_us as u64);
+    log::info!(
+        "expected duration after merge: {:.3}s",
+        expected_duration.as_secs_f64()
+    );
 
-    let last_raw_tick = last_tick(&merged_events);
-
-    // either 1.0 or 2.0, assuming normalized_metrical_timing==960
-    let metrical_timing_factor = {
-        let current_metrical_timing: u15 = match smf.header.timing {
-            midly::Timing::Metrical(metrical) => metrical,
-            midly::Timing::Timecode(_fps, _) => unimplemented!(),
-        };
-        normalized_metrical_timing
-            .map(|t| t.as_int() as f64 / current_metrical_timing.as_int() as f64)
-            .unwrap_or(1.0)
-    };
-
-    // normalize and quantisize events
-    // note: the events are just shifted according to the quantization, but they are not scaled by it.
-    let () = reset_current_tempo(&mut last_tempo_index, &mut current_tempo, &track0_tempos);
-    let mut last_normalized_tick = 0f64;
+    // quantize events
+    //
+    // TODO: maybe this is wrong because some note-off can get collapsed into
+    // a note-on, and this may mess up the system if it was a "impulse" note-off
+    // (continuous note-ons with a impulse note-off in-between).
+    // TODO: to deal with this, maybe notes need to be able to be re-arranged while being
+    // quantized
+    let mut last_quantized_abs_tick = u28::new(0);
     for event in merged_events.iter_mut() {
-        let tick_after_delta = event.tick_after_delta;
-        let () = update_current_tempo(
-            tick_after_delta,
-            &mut last_tempo_index,
-            &mut current_tempo,
-            &track0_tempos,
-        );
-        let tempo_bpm_factor = normalized_tempo_bpm
-            .map(|nt_bpm| {
-                let current_bpm = 60_000_000. / current_tempo.as_int() as f64;
-                nt_bpm / current_bpm
-            })
-            .unwrap_or(1.);
-        let normalized_delta =
-            event.inner.delta.as_int() as f64 * tempo_bpm_factor * metrical_timing_factor;
-        let normalized_tick_after_delta = last_normalized_tick + normalized_delta;
-        last_normalized_tick = normalized_tick_after_delta;
-        event.inner.delta = u28::new(normalized_delta as u32);
-
-        // TODO: also normalize note velocities, etc (if needed)
-
-        let remainder = event.inner.delta.as_int() % quantization;
-        if remainder != 0 {
-            let diff = quantization - remainder;
-            if diff <= quantization / 2 {
-                // make event happen earlier
-                event.inner.delta -= u28::new(remainder);
-            } else {
-                // make event happen later
-                event.inner.delta += u28::new(diff);
-            }
-            // note: events ordering are not changed
-        }
+        let quantized_abs_ticks = (event.abs_us_after_delta / quantized_us_per_tick).round();
+        assert!(quantized_abs_ticks <= u32::MAX as f64);
+        event.abs_us_after_delta = quantized_abs_ticks * quantized_us_per_tick;
+        let quantized_abs_tick = u28::new(quantized_abs_ticks as u32);
+        event.abs_tick_after_delta = quantized_abs_tick;
+        event.inner.delta = quantized_abs_tick - last_quantized_abs_tick;
+        last_quantized_abs_tick = quantized_abs_tick;
     }
+    let expected_duration = core::time::Duration::from_micros(
+        (last_quantized_abs_tick.as_int() as f64 * quantized_us_per_tick) as u64,
+    );
 
-    let last_non_quant_tick = last_tick(&merged_events);
+    log::info!(
+        "ticks raw/quantized: {last_abs_tick}/{last_quantized_abs_tick}; expected quantized duration: {:.3}s",
+        expected_duration.as_secs_f64()
+    );
 
     // filter for notes only, and get their duration
     let mut active_notes: HashMap<(u4, u7), usize> = HashMap::new();
     let mut note_messages: Vec<NoteEvent> = vec![];
     let mut active_instruments: [Option<InstrumentIndex>; 16] = [None; 16]; // starts each as "no instrument"
-    for event in merged_events.iter() {
+    // let mut last_quantized_abs_tick = u28::new(0);
+    for event in merged_events.iter_mut() {
         match event.inner.kind {
             midly::TrackEventKind::Midi { channel, message } => match message {
                 midly::MidiMessage::NoteOff { key, vel: _vel } => {
                     if let Some(note_on) = active_notes.remove(&(channel, key)) {
-                        note_messages[note_on].duration =
-                            event.tick_after_delta - note_messages[note_on].tick_after_delta;
+                        let duration = note_messages[note_on].duration;
+                        note_messages[note_on].duration = u28::new(u32::max(
+                            (event.abs_tick_after_delta
+                                - note_messages[note_on].abs_tick_after_delta)
+                                .as_int(),
+                            duration.as_int(),
+                        ));
                     }
                 }
                 midly::MidiMessage::NoteOn { key, vel } => {
                     if channel != 9 && vel == 0 {
                         // treat non-drum vel==0 as a note-off
                         if let Some(note_on) = active_notes.remove(&(channel, key)) {
-                            note_messages[note_on].duration =
-                                event.tick_after_delta - note_messages[note_on].tick_after_delta;
+                            let duration = note_messages[note_on].duration;
+                            note_messages[note_on].duration = u28::new(u32::max(
+                                (event.abs_tick_after_delta
+                                    - note_messages[note_on].abs_tick_after_delta)
+                                    .as_int(),
+                                duration.as_int(),
+                            ));
                         }
                     } else {
                         let previous_note_event_index: Option<usize> =
@@ -369,23 +522,32 @@ pub fn notes_sequence<'a>(
                                 // new note
                                 let prev_note =
                                     note_messages.get_mut(previous_note_event_index).unwrap();
-                                prev_note.duration =
-                                    event.tick_after_delta - prev_note.tick_after_delta;
+                                let prev_note_duration = prev_note.duration;
+                                prev_note.duration = u28::new(u32::max(
+                                    (event.abs_tick_after_delta - prev_note.abs_tick_after_delta)
+                                        .as_int(),
+                                    prev_note_duration.as_int(),
+                                ));
                             }
                         }
                         let channel_idx = channel.as_int() as usize;
                         if active_instruments[channel_idx].is_none() {
                             // note on a previously unset instrument
-                            // sets to the first non-drum instrument
-                            active_instruments[channel_idx] =
-                                Some(InstrumentIndex::from_non_drum_program(u7::new(0)));
+                            // sets to the first drum/non-drum instrument
+                            if channel_idx == 9 {
+                                active_instruments[channel_idx] =
+                                    Some(InstrumentIndex::from_drum_program(u7::new(0)));
+                            } else {
+                                active_instruments[channel_idx] =
+                                    Some(InstrumentIndex::from_non_drum_program(u7::new(0)));
+                            }
                         }
 
                         note_messages.push(NoteEvent {
                             channel,
                             key,
                             duration: u28::new(1),
-                            tick_after_delta: event.tick_after_delta,
+                            abs_tick_after_delta: event.abs_tick_after_delta,
                             instrument: active_instruments[channel_idx],
                         });
                     }
@@ -412,20 +574,8 @@ pub fn notes_sequence<'a>(
         assert_eq!(ch, u4::new(9));
     }
 
-    let last_quantized_tick = note_messages
-        .iter()
-        .map(|note| note.tick_after_delta + note.duration)
-        .max()
-        .unwrap()
-        .as_int()
-        / quantization
-        + 2;
-    log::info!(
-        "tick raw/non-quant/quantized: {last_raw_tick}/{last_non_quant_tick}/{last_quantized_tick}"
-    );
-
-    let mut notes: [Vec<SingleTickNotes>; 16] = std::array::from_fn(|_i| {
-        vec![SingleTickNotes::new(io_config); last_quantized_tick as usize]
+    let mut channels_notes: [Vec<SingleTickNotes>; 16] = std::array::from_fn(|_i| {
+        vec![SingleTickNotes::new(io_config); last_quantized_abs_tick.as_int() as usize + 2]
     });
     let mut first_instrument_ticks: [Option<(InstrumentIndex, usize)>; 16] = [None; 16];
     for note in note_messages {
@@ -435,14 +585,15 @@ pub fn notes_sequence<'a>(
         } else {
             if note.duration == 0 {
                 // ignore melodic notes with zero duration
-                continue;
+                // continue;
+                panic!("melodic note with zero duration");
             } else {
                 note.duration.as_int() as usize
             }
         };
-        let quantized_duration = (duration / quantization as usize).max(1);
-        let quantized_tick = (note.tick_after_delta.as_int() / quantization) as usize;
-        let notes = &mut notes[note.channel.as_int() as usize];
+        let quantized_duration = (duration).max(1);
+        let quantized_tick = (note.abs_tick_after_delta.as_int()) as usize;
+        let notes = &mut channels_notes[note.channel.as_int() as usize];
         let notes_on = &mut notes[quantized_tick..=quantized_tick + quantized_duration - 1];
         for note_on in notes_on.iter_mut() {
             note_on.set_on(note.key);
@@ -479,111 +630,166 @@ pub fn notes_sequence<'a>(
         }
     }
 
-    notes
+    let mut channels = core::array::from_fn(|_| NoteSequence::default());
+    for i in 0..16 {
+        let notes = core::mem::take(&mut channels_notes[i]);
+        core::mem::replace(&mut channels[i], NoteSequence { notes });
+    }
+    ChannelsNotes { channels }
 }
 
+#[derive(Debug)]
 pub struct TickedEvent<'a> {
     pub inner: midly::TrackEvent<'a>,
-    /// The absolute tick (after delta).
-    pub tick_after_delta: u28,
+    /// Absolute tick.
+    ///
+    /// This may be a quantization-scaled value or not.
+    pub abs_tick_after_delta: u28,
+    /// The delta in micro-seconds.
+    pub delta_us: f64,
+    /// The absolute micro-seconds (after delta).
+    ///
+    /// This may be a quantization-scaled value or not.
+    pub abs_us_after_delta: f64,
+}
+
+fn next_event<'a>(
+    track_indexes: &mut Vec<usize>,
+    smf: &mut Smf<'a>,
+) -> Option<(usize, TrackEvent<'a>)> {
+    // get all tracks' next event
+    let mut next_events: Vec<(usize, &TrackEvent)> = track_indexes
+        .iter()
+        .enumerate()
+        .filter_map(|(itrack, event_index)| {
+            smf.tracks[itrack].get(*event_index).map(|e| (itrack, e))
+        })
+        .collect();
+
+    // sort by delta, where the earliest track is first
+    next_events.sort_by(|a, b| a.1.delta.cmp(&b.1.delta));
+    let next = next_events.first().map(|(a, b)| (*a, **b));
+    drop(next_events);
+
+    // subtract the earliest delta from every other track,
+    // this makes the global tick advance in sync to all tracks
+    if let Some((itrack, next_event)) = next {
+        // advance the current track for the next iteration of this function
+        track_indexes[itrack] += 1;
+
+        let next_delta = next_event.delta;
+        if next_delta == 0 {
+            // no advances needed for the next events of other tracks
+            return (next);
+        }
+
+        for jtrack in 0..track_indexes.len() {
+            // the itrack doesn't need any changes
+            if jtrack == itrack {
+                continue;
+            };
+
+            let jdelta = smf
+                .tracks
+                .get_mut(jtrack)
+                .unwrap()
+                .get_mut(track_indexes[jtrack])
+                .map(|e| &mut e.delta);
+            if let Some(jdelta) = jdelta {
+                // for the delta of the first event of all other tracks,
+                // subtract the ticks amount that the global tick will later advance
+                assert!(next_delta <= *jdelta);
+                *jdelta -= next_delta;
+            }
+        }
+    }
+    // returns the next track with the earliest delta,
+    // which will also be used to advance the global tick
+    next
 }
 
 /// Returns (`track0event`, merged events).
-pub fn merge_events<'a>(smf: &Smf<'a>) -> (Vec<(u28, u24)>, Vec<TickedEvent<'a>>) {
-    // currently, all tempos are in track 0
-    let track0 = &smf.tracks[0];
-    let mut track0_tempos = vec![];
-    {
-        let mut track0_cum_delta = u28::new(0);
-        for track0event in track0 {
-            let delta = track0event.delta;
-            assert!(
-                track0_cum_delta.as_int() as usize + delta.as_int() as usize
-                    <= u28::max_value().as_int() as usize
+pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
+    let mut current_tempo = u24::new(500_000); // assume starting with 120bpm, us/qn
+    // note: the first events from track0 correctly re-sets the tempo, before any other events,
+    // and this happens at a delta of zero
+    let mut track_indexes = vec![0usize; smf.tracks.len()];
+
+    let metrical_timing: f64 = match smf.header.timing {
+        // ticks/qn
+        midly::Timing::Metrical(metrical) => metrical.as_int() as f64, // 960
+        midly::Timing::Timecode(_fps, _) => unimplemented!(),
+    };
+    log::info!("metrical timing: {metrical_timing}");
+    let mut current_us_per_tick: f64 = current_tempo.as_int() as f64 / metrical_timing;
+    log::info!("current_us_per_tick: {current_us_per_tick}"); // 520.8333333333334
+
+    let mut global_tick = u28::new(0); // global tick
+    let mut global_us = 0f64; // global tick (micro-seconds)
+    let mut res = vec![]; // mapped values
+    let mut i = 0;
+    let mut ended_tracks = HashSet::new();
+    while let Some((itrack, event)) = next_event(&mut track_indexes, &mut smf) {
+        i += 1;
+        let delta = event.delta; // delta away from global tick
+        let delta_us = delta.as_int() as f64 * current_us_per_tick;
+        global_tick += delta; // global tick advances
+        global_us += delta_us; // global microsecond accumulation advances
+
+        if ended_tracks.contains(&itrack) {
+            panic!(
+                "event after track ended; i: {i}; global_tick: {global_tick}; global_us: {global_us}"
             );
-            track0_cum_delta += delta;
-            match track0event.kind {
-                midly::TrackEventKind::Meta(meta_message) => match meta_message {
-                    midly::MetaMessage::Tempo(tempo) => {
-                        track0_tempos.push((track0_cum_delta, tempo));
-                    }
-                    _ => {}
-                },
+        }
+
+        match event.kind {
+            midly::TrackEventKind::Meta(meta_message) => match meta_message {
+                midly::MetaMessage::Tempo(tempo) => {
+                    current_tempo = tempo;
+                    current_us_per_tick = current_tempo.as_int() as f64 / metrical_timing;
+                    log::warn!("changed tempo to {current_tempo}");
+                    log::info!("current_us_per_tick: {current_us_per_tick}");
+                }
                 _ => {}
-            };
-        }
-    }
-
-    let mut track0_tempos = vec![];
-    {
-        let mut track0_cum_delta = u28::new(0);
-        for track0event in track0 {
-            let delta = track0event.delta;
-            assert!(
-                track0_cum_delta.as_int() as usize + delta.as_int() as usize
-                    <= u28::max_value().as_int() as usize
-            );
-            track0_cum_delta += delta;
-            match track0event.kind {
-                midly::TrackEventKind::Meta(meta_message) => match meta_message {
-                    midly::MetaMessage::Tempo(tempo) => {
-                        track0_tempos.push((track0_cum_delta, tempo));
-                    }
-                    _ => {}
-                },
-                _ => {}
-            };
-        }
-    }
-
-    let mut merged_events = vec![];
-    for (_t, track) in smf.tracks.iter().enumerate() {
-        let mut current_tick = u28::new(0);
-
-        for (_e, event) in track.iter().enumerate() {
-            let delta = event.delta;
-            assert!(
-                current_tick.as_int() as usize + delta.as_int() as usize
-                    <= u28::max_value().as_int() as usize
-            );
-            current_tick += delta;
-
-            let ticked_event = TickedEvent {
-                inner: event.clone(),
-                tick_after_delta: current_tick,
-            };
-            merged_events.push(ticked_event);
-        }
-    }
-    merged_events.sort_by(|a, b| a.tick_after_delta.cmp(&b.tick_after_delta));
-    (track0_tempos, merged_events)
-}
-
-pub fn reset_current_tempo(
-    last_tempo_index: &mut usize,
-    current_tempo: &mut u24,
-    track0_tempos: &Vec<(u28, u24)>,
-) {
-    *last_tempo_index = 0;
-    *current_tempo = track0_tempos.get(*last_tempo_index).unwrap().1;
-}
-
-pub fn update_current_tempo(
-    current_tick: u28,
-    last_tempo_index: &mut usize,
-    current_tempo: &mut u24,
-    track0_tempos: &Vec<(u28, u24)>,
-) {
-    loop {
-        if let Some((next_tick, next_tempo)) = track0_tempos.iter().skip(*last_tempo_index).next() {
-            if current_tick >= *next_tick {
-                *last_tempo_index += 1;
-                *current_tempo = *next_tempo;
-            } else {
-                break;
-            }
-        } else {
-            break;
+            },
+            _ => {}
         };
+
+        match event.kind {
+            TrackEventKind::Midi { channel, message } => {
+                match message {
+                    MidiMessage::NoteOff { key, vel } => {
+                        // log::info!("tick {global_tick}; note-off key: {key}");
+                    }
+                    MidiMessage::NoteOn { key, vel } => {
+                        // log::info!("tick {global_tick}; note-on key: {key}");
+                    }
+                    MidiMessage::ProgramChange { .. } => {}
+                    _ => continue,
+                }
+            }
+            TrackEventKind::Meta(meta_message) => match meta_message {
+                MetaMessage::Tempo(_) => {}
+                MetaMessage::EndOfTrack => {
+                    ended_tracks.insert(itrack);
+                    continue;
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+
+        res.push(TickedEvent {
+            inner: event,
+            abs_tick_after_delta: global_tick,
+            delta_us,
+            abs_us_after_delta: global_us,
+        });
     }
+    let last_valid_event_global_tick = res.last().unwrap().abs_tick_after_delta;
+    log::info!("last_valid_event_global_tick: {last_valid_event_global_tick}");
+    let last_valid_event_tick_abs_us = res.last().unwrap().abs_us_after_delta;
+    log::info!("last_valid_event_tick_abs_us: {last_valid_event_tick_abs_us}");
+
+    res
 }

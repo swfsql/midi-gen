@@ -1,3 +1,5 @@
+pub mod quantization;
+
 use log::info;
 use std::path::{Path, PathBuf};
 

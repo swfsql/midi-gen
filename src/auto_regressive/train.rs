@@ -1,8 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::train::{
-    MiniEpoch, SingleSong, midi_reader_worker, mini_epoch_builder_worker,
-};
+use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
 use burn::optim::AdamWConfig;
@@ -118,11 +117,16 @@ pub async fn train<AutoB: AutodiffBackend>(
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
-    let (songs_tx, songs_rx): (Sender<SingleSong>, Receiver<SingleSong>) = channel::<SingleSong>(2);
+    let (songs_tx, songs_rx): (
+        async_channel::Sender<ChannelsNotes>,
+        async_channel::Receiver<ChannelsNotes>,
+    ) = async_channel::bounded::<ChannelsNotes>(2);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
         config.outer_io.clone(),
         rng.clone(),
+        true,
+        true,
         songs_tx,
     ));
 
