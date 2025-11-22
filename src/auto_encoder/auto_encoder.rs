@@ -10,8 +10,8 @@ use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 pub struct CommonConfig {
     /// See [`OuterConfig::io_dim`].
     pub input_dim: usize,
-    /// Single tick embedding.
-    pub embedding_dim: usize,
+    // /// Single tick embedding.
+    // pub embedding_dim: usize,
     /// Dimension for `z` (used as input to the [`Decoder`]).
     ///
     /// See [`OuterConfig::latent_dim`].
@@ -379,7 +379,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
         assert_eq!(config.latent_dim, latent_dim);
         assert!(sequence_len > 0);
 
-        let targets_detached = inputs.clone().detach();
+        let targets_detached = inputs.clone().set_require_grad(false).detach();
         let [
         targets_notes_on,
         targets_notes_off_after,
@@ -394,6 +394,11 @@ impl<B: Backend> SoftVqVaeModel<B> {
         assert_eq!([batch_size, latent_dim], output.probabilities.dims());
 
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
+        
+        // acc
+        let notes_on_acc = loss::binary_cross_entropy::acc_target(notes_on.clone().set_require_grad(false).detach(), targets_notes_on.clone().set_require_grad(false).detach());
+        let notes_off_acc = loss::binary_cross_entropy::acc_target(notes_off_after.clone().set_require_grad(false).detach(), targets_notes_off_after.clone().set_require_grad(false).detach());
+        let instruments_acc = loss::categorical::acc_target(instruments.clone().set_require_grad(false).detach(), targets_instruments.clone().set_require_grad(false).detach());
 
         // losses
         // kl term
@@ -424,7 +429,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
             notes_on_bce_loss + notes_off_after_bce_loss + instrument_loss + (kl_loss * lambda_kl);
 
         (
-            RegressionOutputVae { loss },
+            RegressionOutputVae { loss, notes_on_acc, notes_off_acc, instruments_acc },
             output.encoder_caches,
             output.decoder_caches,
         )
@@ -436,6 +441,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 pub struct RegressionOutputVae<B: Backend> {
     /// The loss.
     pub loss: Tensor<B, 1>,
+    pub notes_on_acc: Tensor<B, 1>,
+    pub notes_off_acc: Tensor<B, 1>,
+    pub instruments_acc: Tensor<B, 1>,
     // /// The targets.
     // pub targets: Tensor<B, 3>,
 }

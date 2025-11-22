@@ -74,6 +74,29 @@ pub mod binary_cross_entropy {
         let guess = rangom_guess_bce(neg_entropy);
         1. - (bce - best) / (guess - best)
     }
+    
+    /// Binary cross-entropy accuracy for classification.
+    ///
+    /// The `logits` get sigmoid-mapped by this function. The `targets` must be already either 0 or 1.
+    /// All dimensions are assumed to be batches.
+    /// 
+    /// The result can be in between 0 and 100%.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, instances]`
+    ///   - targets `[batch_size, sequence, instances]`
+    ///   - output `[1]`
+    pub fn acc_target<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+        let [batch_size, sequence, instances] = logits.dims();
+        assert_eq!([batch_size, sequence, instances], targets.dims());
+        
+        let prediction = burn::tensor::activation::log_sigmoid(logits).exp();
+        
+        let bce_acc = (prediction.clone() * targets.clone()) + (prediction.neg() + 1.) * (targets.neg() + 1.);
+        let bce_acc = bce_acc.sum() / (batch_size * sequence * instances) as f32;
+        assert_eq!([1], bce_acc.dims());
+        bce_acc
+    }
 }
 
 pub mod categorical {
@@ -149,6 +172,29 @@ pub mod categorical {
         let best = best_nll();
         let guess = rangom_guess_nll(neg_entropy);
         1. - (nll - best) / (guess - best)
+    }
+    
+    /// Cross-entropy accuracy for classification.
+    ///
+    /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
+    /// 
+    /// The result can be in between 0 and 100%.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, classes]`
+    ///   - targets `[batch_size, sequence, classes]`
+    ///   - output `[1]`
+    pub fn acc_target<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+        let [batch_size, sequence, classes] = logits.dims();
+        assert_eq!([batch_size, sequence, classes], targets.dims());
+
+        let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
+        let acc = (targets * logs_probabilities.exp()).sum_dim(2);
+        assert_eq!([batch_size, sequence, 1], acc.dims());
+        let acc = acc.sum() * classes as f32 / (batch_size * sequence * classes) as f32;
+        assert_eq!([1], acc.dims());
+
+        acc
     }
 }
 

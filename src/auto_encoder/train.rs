@@ -394,7 +394,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 {
                     break;
                 }
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; creating VRAM notes data");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; creating VRAM notes data");
 
                 let channels_ipatch =
                     mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device);
@@ -402,9 +402,9 @@ pub async fn train<AutoB: AutodiffBackend>(
                     [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                     channels_ipatch.dims()
                 );
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; VRAM notes data created");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; VRAM notes data created");
 
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; forward regression");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
                     channels_ipatch,
                     None,
@@ -416,10 +416,14 @@ pub async fn train<AutoB: AutodiffBackend>(
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 decoder_caches = unset_grad_and_detach(decoder_caches_);
 
+                // TODO: make a transaction
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
+                let f32_acc_note_on = output.notes_on_acc.into_scalar().to_f32();
+                let f32_acc_note_off = output.notes_off_acc.into_scalar().to_f32();
+                let f32_acc_instr = output.instruments_acc.into_scalar().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
                     panic!(
-                        "e: {epoch}; it {}/{max_patch_index}: NAN or infinite loss",
+                        "e: {epoch}; it {}/{patches_maxlen}: NAN or infinite loss",
                         i + 1
                     );
                 }
@@ -427,9 +431,19 @@ pub async fn train<AutoB: AutodiffBackend>(
                 assert_eq!([1], loss.dims());
 
                 // TODO: this will be different when patches are read sequentially
-                max_patch_index += 1;
+                let avg_acc = (f32_acc_note_on + f32_acc_note_off + f32_acc_instr) / 3.;
+                let avg_acc_perc = avg_acc * 100.;
+                let mini_epoch_progress =
+                    i as f32 / patches_maxlen as f32;
+                let mini_epoch_progress_perc = mini_epoch_progress * 100.;
+                // required_acc_perc grows from ~60% to ~100%.
+                let required_acc_perc = f32::sqrt(256. * (2. * mini_epoch_progress_perc + 20.)) * 0.245 + 42.;
+                if avg_acc_perc >= required_acc_perc.clamp(60., 100.) {
+                    max_patch_index += 1;
+                    max_patch_index = max_patch_index.min(4 + epoch / 341);
+                }
 
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; calculating gradients");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; calculating gradients");
                 let grads = loss.backward();
                 let grads = burn::optim::GradientsParams::from_grads(grads, &model);
                 let grads_len = grads.len();
@@ -438,6 +452,10 @@ pub async fn train<AutoB: AutodiffBackend>(
                 {
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
+                    log_write.insert("acc_avg".into(), avg_acc_perc);
+                    log_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
+                    log_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
+                    log_write.insert("acc_instr".into(), f32_acc_instr * 100.);
 
                     log_writer.add_scalars(
                         &log_subdir.to_string_lossy().to_string(),
@@ -452,7 +470,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                      total_batch_iterations: usize,
                      last_total_batch_iterations: &mut usize| {
                         log::info!(
-                            "e: {epoch}; it {}/{max_patch_index}; loss: {f32_loss:.4}; grads: {grads_len}; steps/min: {:.2}",
+                            "e: {epoch}; it {}/{patches_maxlen}; loss/acc: {f32_loss:.4}/{avg_acc_perc:.2}%; grads: {grads_len}; steps/min: {:.2}",
                             i + 1,
                             (total_batch_iterations - *last_total_batch_iterations) as f32 * 60.
                                 / 5.
@@ -465,10 +483,10 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
 
                 // Update the model using the optimizer.
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; updating model");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; updating model");
                 use burn::optim::Optimizer;
                 model = optim.step(config.learning_rate, model, grads);
-                // debug!("e: {epoch}; it {i}/{max_patch_index}; model updated");
+                // debug!("e: {epoch}; it {i}/{patches_maxlen}; model updated");
 
                 if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(5)
                     || total_batch_iterations == 0

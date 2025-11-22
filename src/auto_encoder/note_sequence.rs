@@ -442,18 +442,18 @@ pub fn notes_sequence<'a>(
         normalized_tempo / sequence_config.normalized_metrical_timing.unwrap() as f64;
     let mut quantized_us_per_tick: f64 =
         normalized_us_per_tick * sequence_config.quantization as f64;
-    log::info!("norm tempo: {normalized_tempo}us/qn (config)");
-    log::info!("quantized_us_per_tick: {quantized_us_per_tick} (config)");
+    // log::info!("norm tempo: {normalized_tempo}us/qn (config)");
+    // log::info!("quantized_us_per_tick: {quantized_us_per_tick} (config)");
 
     let mut merged_events = merge_events(smf);
     let mut last_abs_tick = merged_events.last().unwrap().abs_tick_after_delta;
     let mut last_abs_us = merged_events.last().unwrap().abs_us_after_delta;
 
     let expected_duration = core::time::Duration::from_micros(last_abs_us as u64);
-    log::info!(
-        "expected duration after merge: {:.3}s",
-        expected_duration.as_secs_f64()
-    );
+    // log::info!(
+    //     "expected duration after merge: {:.3}s",
+    //     expected_duration.as_secs_f64()
+    // );
 
     // quantize events
     //
@@ -720,9 +720,9 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         midly::Timing::Metrical(metrical) => metrical.as_int() as f64, // 960
         midly::Timing::Timecode(_fps, _) => unimplemented!(),
     };
-    log::info!("metrical timing: {metrical_timing}");
+    // log::info!("metrical timing: {metrical_timing}");
     let mut current_us_per_tick: f64 = current_tempo.as_int() as f64 / metrical_timing;
-    log::info!("current_us_per_tick: {current_us_per_tick}"); // 520.8333333333334
+    // log::info!("current_us_per_tick: {current_us_per_tick}"); // 520.8333333333334
 
     let mut global_tick = u28::new(0); // global tick
     let mut global_us = 0f64; // global tick (micro-seconds)
@@ -736,19 +736,19 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         global_tick += delta; // global tick advances
         global_us += delta_us; // global microsecond accumulation advances
 
-        if ended_tracks.contains(&itrack) {
-            panic!(
-                "event after track ended; i: {i}; global_tick: {global_tick}; global_us: {global_us}"
-            );
-        }
+        // if ended_tracks.contains(&itrack) {
+        //     panic!(
+        //         "event after track ended; i: {i}; global_tick: {global_tick}; global_us: {global_us}"
+        //     );
+        // }
 
         match event.kind {
             midly::TrackEventKind::Meta(meta_message) => match meta_message {
                 midly::MetaMessage::Tempo(tempo) => {
                     current_tempo = tempo;
                     current_us_per_tick = current_tempo.as_int() as f64 / metrical_timing;
-                    log::warn!("changed tempo to {current_tempo}");
-                    log::info!("current_us_per_tick: {current_us_per_tick}");
+                    // log::warn!("changed tempo to {current_tempo}");
+                    // log::info!("current_us_per_tick: {current_us_per_tick}");
                 }
                 _ => {}
             },
@@ -787,9 +787,9 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         });
     }
     let last_valid_event_global_tick = res.last().unwrap().abs_tick_after_delta;
-    log::info!("last_valid_event_global_tick: {last_valid_event_global_tick}");
+    // log::info!("last_valid_event_global_tick: {last_valid_event_global_tick}");
     let last_valid_event_tick_abs_us = res.last().unwrap().abs_us_after_delta;
-    log::info!("last_valid_event_tick_abs_us: {last_valid_event_tick_abs_us}");
+    // log::info!("last_valid_event_tick_abs_us: {last_valid_event_tick_abs_us}");
 
     res
 }

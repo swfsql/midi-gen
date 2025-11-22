@@ -40,12 +40,12 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
-    // sanity checks
-    {
-        run_quantization().await?;
-    }
+    // // sanity checks
+    // {
+    //     run_quantization().await?;
+    // }
 
-    // run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
+    run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
     // run_training::<burn::backend::Autodiff<MyBackend>>(
     //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
     // )
@@ -73,7 +73,8 @@ pub async fn run_quantization() -> rmg2k::Result<()> {
 pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>() -> rmg2k::Result<()>
 {
     log::info!("started run_training_vae()");
-    let (name, conf) = config::auto_encoder::a::train::config_00();
+    // let (name, conf) = config::auto_encoder::a::train::config_00();
+    let (name, conf) = config::auto_encoder::a::train::config_01();
     let () = auto_encoder::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
     log::info!("finished run_training_vae()");
     Ok(())
