@@ -57,8 +57,6 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
             let song = tokio::runtime::Handle::current()
                 .block_on(async { songs_rx.clone().recv().await })
                 .unwrap();
-            // if i < 149 { continue; };
-            // if i > 151 { panic!() };
 
             std::thread::sleep(core::time::Duration::from_millis(3000));
 

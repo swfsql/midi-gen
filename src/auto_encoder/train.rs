@@ -5,10 +5,12 @@ use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
+use crate::utils::unset_grad_and_detach;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
 use burn::tensor::backend::AutodiffBackend;
+use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockCacheConfig};
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -32,6 +34,9 @@ pub struct TrainingConfig {
     pub note_sequence_config: NoteSequenceConfig,
 
     pub outer_io: OuterConfig,
+
+    #[config(default = 32)]
+    pub chunk_size: usize,
 
     pub optimizer: AdamWConfig,
 
@@ -361,6 +366,24 @@ pub async fn train<AutoB: AutodiffBackend>(
 
             log::debug!("e: {epoch}; midi notes data created");
 
+            // prepare caches (once per epoch)
+            let mut encoder_caches: Vec<Mamba2BlockCache<AutoB>> =
+                Vec::with_capacity(config.model.encoder.n_layer);
+            for _ in 0..config.model.encoder.n_layer {
+                let cache: Mamba2BlockCache<AutoB> =
+                    Mamba2BlockCacheConfig::new(16, config.model.encoder.mamba_block.clone())
+                        .init(&train_device);
+                encoder_caches.push(cache);
+            }
+            let mut decoder_caches: Vec<Mamba2BlockCache<AutoB>> =
+                Vec::with_capacity(config.model.decoder.n_layer);
+            for _ in 0..config.model.decoder.n_layer {
+                let cache: Mamba2BlockCache<AutoB> =
+                    Mamba2BlockCacheConfig::new(16, config.model.decoder.mamba_block.clone())
+                        .init(&train_device);
+                decoder_caches.push(cache);
+            }
+
             let patches_maxlen = mini_epoch.channels[0].len();
             let mut max_patch_index = 1;
             for i in 0.. {
@@ -382,7 +405,16 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // debug!("e: {epoch}; it {i}/{max_patch_index}; VRAM notes data created");
 
                 // debug!("e: {epoch}; it {i}/{max_patch_index}; forward regression");
-                let output = model.forward_regression(channels_ipatch, None, &config.outer_io);
+                let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
+                    channels_ipatch,
+                    None,
+                    encoder_caches,
+                    decoder_caches,
+                    Some(config.chunk_size),
+                    &config.outer_io,
+                );
+                encoder_caches = unset_grad_and_detach(encoder_caches_);
+                decoder_caches = unset_grad_and_detach(decoder_caches_);
 
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {

@@ -4,6 +4,7 @@ use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
+use crate::utils::unset_grad_and_detach;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -203,6 +204,16 @@ pub async fn train<AutoB: AutodiffBackend>(
                 .init(&train_device);
                 caches.push(cache);
             }
+            let mut encoder_caches: Vec<Mamba2BlockCache<AutoB::InnerBackend>> =
+                Vec::with_capacity(config.auto_encoder_model.encoder.n_layer);
+            for _ in 0..config.auto_encoder_model.encoder.n_layer {
+                let cache: Mamba2BlockCache<AutoB::InnerBackend> = Mamba2BlockCacheConfig::new(
+                    16,
+                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&inference_device);
+                encoder_caches.push(cache);
+            }
             // debug!("e: {epoch}; RAM MIDI data created");
 
             let patches_maxlen = mini_epoch.channels[0].len();
@@ -232,8 +243,11 @@ pub async fn train<AutoB: AutodiffBackend>(
                         channels_ipatch.dims()
                     );
 
-                    let z_hat: Tensor<AutoB::InnerBackend, 2> =
-                        encoder_model.forward(channels_ipatch);
+                    let (z_hat, encoder_caches_): (
+                        Tensor<AutoB::InnerBackend, 2>,
+                        Vec<Mamba2BlockCache<AutoB::InnerBackend>>,
+                    ) = encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
+                    encoder_caches = unset_grad_and_detach(encoder_caches_);
                     let (_probs, z): (_, Tensor<AutoB::InnerBackend, 2>) =
                         codebook_model.forward(z_hat);
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
@@ -278,18 +292,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     config.model.inner_io.clone(),
                     Some(config.chunk_size),
                 );
-                // detach caches (and unset require_grad)
-                // ie. caches should be the same as inputs (not params)
-                let mut detached_cache = vec![];
-                for cache in caches_ {
-                    detached_cache.push(Mamba2BlockCache {
-                        // 3.. 2.. 1.. detach!
-                        // TODO: detach after require_grad unset may be redundant
-                        conv: cache.conv.set_require_grad(false).detach(),
-                        ssm: cache.ssm.set_require_grad(false).detach(),
-                    });
-                }
-                caches = detached_cache;
+                caches = unset_grad_and_detach(caches_);
 
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
                 let loss: Tensor<AutoB, 1> = output.loss;

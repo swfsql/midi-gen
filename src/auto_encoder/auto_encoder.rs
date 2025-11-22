@@ -3,13 +3,11 @@ use crate::loss;
 use burn::module::{AutodiffModule, Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
+use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
+use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
 
 #[derive(Config, Debug)]
-pub struct SoftVqVaeConfig {
-    /// In ticks.
-    ///
-    /// See [`OuterConfig::patch_dim`].
-    pub sequence_len: usize,
+pub struct CommonConfig {
     /// See [`OuterConfig::io_dim`].
     pub input_dim: usize,
     /// Single tick embedding.
@@ -18,32 +16,28 @@ pub struct SoftVqVaeConfig {
     ///
     /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
-    /// Number of entries in the codebook.
-    pub codebook_size: usize,
+}
+
+#[derive(Config, Debug)]
+pub struct SoftVqVaeConfig {
+    pub common: CommonConfig,
+    pub encoder: EncoderConfig,
+    pub codebook: CodebookConfig,
+    pub decoder: DecoderConfig,
 }
 
 #[derive(Config, Debug)]
 pub struct EncoderConfig {
-    /// In ticks.
-    ///
-    /// See [`OuterConfig::patch_dim`].
-    pub sequence_len: usize,
-    /// See [`OuterConfig::io_dim`].
-    pub input_dim: usize,
-    /// Single tick embedding.
-    pub embedding_dim: usize,
-    /// Dimension for `z` (used as input to the [`Decoder`]).
-    ///
-    /// See [`OuterConfig::latent_dim`].
-    pub latent_dim: usize,
+    pub common: CommonConfig,
+    /// Number of [`Mamba2Block`].
+    pub n_layer: usize,
+    /// Configuration for each [`Mamba2Block`].
+    pub mamba_block: Mamba2BlockConfig,
 }
 
 #[derive(Config, Debug)]
 pub struct CodebookConfig {
-    /// Dimension for `z` (used as input to the [`Decoder`]).
-    ///
-    /// See [`OuterConfig::latent_dim`].
-    pub latent_dim: usize,
+    pub common: CommonConfig,
     /// Number of entries in the codebook.
     pub codebook_size: usize,
     #[config(
@@ -54,18 +48,11 @@ pub struct CodebookConfig {
 
 #[derive(Config, Debug)]
 pub struct DecoderConfig {
-    /// In ticks.
-    ///
-    /// See [`OuterConfig::patch_dim`].
-    pub sequence_len: usize,
-    /// See [`OuterConfig::io_dim`].
-    pub input_dim: usize,
-    /// Single tick embedding.
-    pub embedding_dim: usize,
-    /// Dimension for `z` (used as input to the [`Decoder`]).
-    ///
-    /// See [`OuterConfig::latent_dim`].
-    pub latent_dim: usize,
+    pub common: CommonConfig,
+    /// Number of [`Mamba2Block`].
+    pub n_layer: usize,
+    /// Configuration for each [`Mamba2Block`].
+    pub mamba_block: Mamba2BlockConfig,
 }
 
 #[derive(Module, Debug)]
@@ -77,7 +64,8 @@ pub struct SoftVqVaeModel<B: Backend> {
 
 #[derive(Module, Debug)]
 pub struct Encoder<B: Backend> {
-    pub embedding: Linear<B>,
+    pub in_proj: Linear<B>,
+    pub layers: Vec<Mamba2Layer<B>>,
     pub latent: Linear<B>,
 }
 
@@ -94,68 +82,17 @@ pub struct Codebook<B: Backend> {
 
 #[derive(Module, Debug)]
 pub struct Decoder<B: Backend> {
-    pub de_latent: Linear<B>,
-    pub de_embedding: Linear<B>,
-}
-
-impl From<SoftVqVaeConfig> for EncoderConfig {
-    fn from(
-        SoftVqVaeConfig {
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-            codebook_size: _codebook_size,
-        }: SoftVqVaeConfig,
-    ) -> Self {
-        Self {
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-        }
-    }
-}
-
-impl From<SoftVqVaeConfig> for CodebookConfig {
-    fn from(
-        SoftVqVaeConfig {
-            sequence_len: _sequence_len,
-            input_dim: _input_dim,
-            embedding_dim: _embedding_dim,
-            latent_dim,
-            codebook_size,
-        }: SoftVqVaeConfig,
-    ) -> Self {
-        Self::new(latent_dim, codebook_size)
-    }
-}
-
-impl From<SoftVqVaeConfig> for DecoderConfig {
-    fn from(
-        SoftVqVaeConfig {
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-            codebook_size: _codebook_size,
-        }: SoftVqVaeConfig,
-    ) -> Self {
-        Self {
-            sequence_len,
-            input_dim,
-            embedding_dim,
-            latent_dim,
-        }
-    }
+    pub in_proj: Linear<B>,
+    pub layers: Vec<Mamba2Layer<B>>,
+    pub out_proj: Linear<B>,
 }
 
 impl SoftVqVaeConfig {
     /// Returns the initialized model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> SoftVqVaeModel<B> {
-        let encoder = EncoderConfig::from(self.clone()).init(device);
-        let codebook = CodebookConfig::from(self.clone()).init(device);
-        let decoder = DecoderConfig::from(self.clone()).init(device);
+        let encoder = self.encoder.init(device);
+        let codebook = self.codebook.init(device);
+        let decoder = self.decoder.init(device);
         SoftVqVaeModel {
             encoder,
             codebook,
@@ -167,24 +104,38 @@ impl SoftVqVaeConfig {
 impl EncoderConfig {
     /// Returns the initialized model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> Encoder<B> {
-        let embedding = LinearConfig::new(self.input_dim, self.embedding_dim)
+        // let embedding = LinearConfig::new(self.common.input_dim, self.common.embedding_dim)
+        //     .with_bias(true)
+        //     .init(device);
+        let d_model = self.mamba_block.d_model;
+        let in_proj = LinearConfig::new(self.common.input_dim, d_model)
             .with_bias(true)
             .init(device);
-        let latent = LinearConfig::new(self.embedding_dim * self.sequence_len, self.latent_dim)
+        let mut layers = Vec::with_capacity(self.n_layer);
+        for _ in 0..self.n_layer {
+            let block_config = self.mamba_block.clone();
+            let layer = Mamba2LayerConfig::new(block_config).init(device);
+            layers.push(layer);
+        }
+        let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
-        Encoder { embedding, latent }
+        Encoder {
+            in_proj,
+            layers,
+            latent,
+        }
     }
 }
 
 impl CodebookConfig {
     /// Returns the initialized model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> Codebook<B> {
-        let shape = [self.codebook_size, self.latent_dim];
+        let shape = [self.codebook_size, self.common.latent_dim];
         let codebook = self.initializer.init_with(
             shape,
             Some(self.codebook_size),
-            Some(self.latent_dim),
+            Some(self.common.latent_dim),
             device,
         );
         let tau_logit = Param::from_tensor(Tensor::zeros([1], device));
@@ -198,45 +149,75 @@ impl CodebookConfig {
 impl DecoderConfig {
     /// Returns the initialized model.
     pub fn init<B: Backend>(&self, device: &B::Device) -> Decoder<B> {
-        let de_latent = LinearConfig::new(self.latent_dim, self.embedding_dim * self.sequence_len)
+        let d_model = self.mamba_block.d_model;
+        let in_proj = LinearConfig::new(self.common.latent_dim, d_model)
             .with_bias(true)
             .init(device);
-        let de_embedding = LinearConfig::new(self.embedding_dim, self.input_dim)
+        let mut layers = Vec::with_capacity(self.n_layer);
+        for _ in 0..self.n_layer {
+            let block_config = self.mamba_block.clone();
+            let layer = Mamba2LayerConfig::new(block_config).init(device);
+            layers.push(layer);
+        }
+        let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
-
         Decoder {
-            de_latent,
-            de_embedding,
+            in_proj,
+            layers,
+            out_proj,
         }
     }
 }
 
-impl<B: Backend> SoftVqVaeModel<B> {
-    /// Returns:
-    /// - reconstructed: Reconstructed input tensor.
-    /// - probs: Soft assignment probabilities.
-    /// - z: Quantized latent representation.
+pub struct Output<B: Backend> {
+    /// Reconstructed input tensor.
     ///
-    /// # Shapes
-    ///   - Input `[batch_size, sequence, input_dim]`.
-    ///   - Output.0 reconstructed `[batch_size, sequence, input_dim]`.
-    ///   - Output.1 probs `[batch_size, latent_dim]`.
-    ///   - Output.2 z `[batch_size, latent_dim]`.
-    pub fn forward(&self, x: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 2>, Tensor<B, 2>) {
-        let [_batch_size, _sequence_len, _input_dim] = x.dims();
+    /// Shape: `[batch_size, sequence, input_dim]`.
+    pub reconstructed: Tensor<B, 3>,
+    /// Soft assignment probabilities.
+    ///
+    /// Shape: `[batch_size, latent_dim]`.
+    pub probabilities: Tensor<B, 2>,
+    /// Quantized latent representation.
+    ///
+    /// Shape: `[batch_size, latent_dim]`.
+    pub z: Tensor<B, 2>,
+    pub encoder_caches: Vec<Mamba2BlockCache<B>>,
+    pub decoder_caches: Vec<Mamba2BlockCache<B>>,
+}
+
+impl<B: Backend> SoftVqVaeModel<B> {
+    pub fn forward_with_caches(
+        &self,
+        x: Tensor<B, 3>,
+        encoder_caches: Vec<Mamba2BlockCache<B>>,
+        decoder_caches: Vec<Mamba2BlockCache<B>>,
+        chunk_size: Option<usize>,
+    ) -> Output<B> {
+        let [_batch_size, sequence_len, _input_dim] = x.dims();
 
         // encode
-        let z_hat = self.encoder.forward(x);
+        let (z_hat, encoder_caches) =
+            self.encoder
+                .forward_with_caches(x, encoder_caches, chunk_size.clone());
         let [_batch_size, latent_dim] = z_hat.dims();
 
         // codebook
-        let (probs, z) = self.codebook.forward(z_hat);
+        let (probabilities, z) = self.codebook.forward(z_hat);
 
         // decode
-        let reconstructed = self.decoder.forward(z.clone());
+        let (reconstructed, decoder_caches) =
+            self.decoder
+                .forward_with_caches(z.clone(), sequence_len, decoder_caches, chunk_size);
 
-        (reconstructed, probs, z)
+        Output {
+            reconstructed,
+            probabilities,
+            z,
+            encoder_caches,
+            decoder_caches,
+        }
     }
 }
 
@@ -247,25 +228,38 @@ impl<B: Backend> Encoder<B> {
     /// # Shapes
     ///   - Input `[batch_size, sequence_len, input_dim]`.
     ///   - Output ẑ `[batch_size, latent_dim]`.
-    pub fn forward(&self, mut x: Tensor<B, 3>) -> Tensor<B, 2> {
+    pub fn forward_with_caches(
+        &self,
+        mut x: Tensor<B, 3>,
+        mut caches: Vec<Mamba2BlockCache<B>>,
+        chunk_size: Option<usize>,
+    ) -> (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) {
         let [batch_size, sequence_len, input_dim] = x.dims();
-        let [_input_dim, embedding_dim] = self.embedding.weight.dims();
-        let [sequence_embedding_dim, latent_dim] = self.latent.weight.dims();
-        assert_eq!(input_dim, _input_dim);
-        assert_eq!(sequence_embedding_dim, sequence_len * embedding_dim);
+        let [_input_dim, d_model] = self.in_proj.weight.dims();
+        let [_d_model, latent_dim] = self.latent.weight.dims();
+        let chunk_size = chunk_size.unwrap_or(256);
 
-        // embedding
-        x = self.embedding.forward(x);
-        assert_eq!([batch_size, sequence_len, embedding_dim], x.dims());
+        let mut x = self.in_proj.forward(x);
+        assert_eq!([batch_size, sequence_len, d_model], x.dims());
         x = burn_mamba::silu::Silu::new().forward(x);
 
-        // flat sequence
-        let mut x = x.reshape([batch_size, sequence_len * embedding_dim]);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
+            x = x_;
+            caches[i] = cache_;
+        }
+        x = burn_mamba::silu::Silu::new().forward(x);
+
+        // compress info to the last output of the last layer
+        let pre_z_hat = x.narrow(1, sequence_len - 1, 1);
+        let pre_z_hat = pre_z_hat.squeeze_dim(1);
+        assert_eq!([batch_size, d_model], pre_z_hat.dims());
+
         // latent
-        x = self.latent.forward(x);
-        assert_eq!([batch_size, latent_dim], x.dims());
-        x = burn_mamba::silu::Silu::new().forward(x);
-        x
+        let mut z_hat = self.latent.forward(pre_z_hat);
+        assert_eq!([batch_size, latent_dim], z_hat.dims());
+        z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
+        (z_hat, caches)
     }
 }
 
@@ -323,26 +317,38 @@ impl<B: Backend> Decoder<B> {
     /// # Shapes
     ///   - Input z `[batch_size,`  [`DecoderConfig::latent_dim`] ].
     ///   - Output reconstructed `[batch_size,` [`DecoderConfig::sequence_len`], [`DecoderConfig::input_dim`] `]`.
-    pub fn forward(&self, mut z: Tensor<B, 2>) -> Tensor<B, 3> {
+    pub fn forward_with_caches(
+        &self,
+        mut z: Tensor<B, 2>,
+        sequence_len: usize,
+        mut caches: Vec<Mamba2BlockCache<B>>,
+        chunk_size: Option<usize>,
+    ) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
         let [batch_size, latent_dim] = z.dims();
-        let [_latent_dim, sequence_embedding_dim] = self.de_latent.weight.dims();
-        let [embedding_dim, input_dim] = self.de_embedding.weight.dims();
-        let sequence_len = sequence_embedding_dim / embedding_dim;
-        assert_eq!(sequence_len * embedding_dim, sequence_embedding_dim);
+        let [_latent_dim, d_model] = self.in_proj.weight.dims();
+        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        let chunk_size = chunk_size.unwrap_or(256);
 
         // de-latent
-        z = self.de_latent.forward(z);
-        assert_eq!([batch_size, sequence_embedding_dim], z.dims());
+        z = self.in_proj.forward(z);
+        assert_eq!([batch_size, d_model], z.dims());
+        z = burn_mamba::silu::Silu::new().forward(z);
+        let mut z = z
+            .unsqueeze_dim::<3>(1)
+            .expand([batch_size, sequence_len, d_model]);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (z_, cache_) = layer.forward_with_cache(z, caches[i].clone(), chunk_size);
+            z = z_;
+            caches[i] = cache_;
+        }
         z = burn_mamba::silu::Silu::new().forward(z);
 
-        // unflat sequence
-        let mut z = z.reshape([batch_size, sequence_len, embedding_dim]);
-
         // de-embedding
-        z = self.de_embedding.forward(z);
+        z = self.out_proj.forward(z);
         assert_eq!([batch_size, sequence_len, input_dim], z.dims());
 
-        z
+        (z, caches)
     }
 }
 
@@ -355,8 +361,15 @@ impl<B: Backend> SoftVqVaeModel<B> {
         &self,
         inputs: Tensor<B, 3>,
         lambda_kl: Option<f32>,
+        encoder_caches: Vec<Mamba2BlockCache<B>>,
+        decoder_caches: Vec<Mamba2BlockCache<B>>,
+        chunk_size: Option<usize>,
         config: &OuterConfig,
-    ) -> RegressionOutputVae<B> {
+    ) -> (
+        RegressionOutputVae<B>,
+        Vec<Mamba2BlockCache<B>>,
+        Vec<Mamba2BlockCache<B>>,
+    ) {
         let lambda_kl = lambda_kl.unwrap_or(0.01);
         // let device = self.pre_out_proj.weight.device();
         let [batch_size, sequence_len, input_dim] = inputs.dims();
@@ -368,22 +381,25 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().detach();
         let [
-            targets_notes_on,
-            targets_notes_off_after,
-            targets_instruments,
+        targets_notes_on,
+        targets_notes_off_after,
+        targets_instruments,
         ] = config.split(targets_detached);
 
-        let (prediction, probs, _z) = self.forward(inputs);
-        assert_eq!([batch_size, sequence_len, input_dim], prediction.dims());
-        assert_eq!([batch_size, latent_dim], probs.dims());
+        let output = self.forward_with_caches(inputs, encoder_caches, decoder_caches, chunk_size);
+        assert_eq!(
+            [batch_size, sequence_len, input_dim],
+            output.reconstructed.dims()
+        );
+        assert_eq!([batch_size, latent_dim], output.probabilities.dims());
 
-        let [notes_on, notes_off_after, instruments] = config.split(prediction);
+        let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
 
         // losses
         // kl term
         let kl_loss = {
-            let log_probs = (probs.clone() + 1e-10).log();
-            let entropies = -(probs * log_probs).sum_dim(1);
+            let log_probs = (output.probabilities.clone() + 1e-10).log();
+            let entropies = -(output.probabilities * log_probs).sum_dim(1);
             let mean_entropy = entropies.mean();
             // cross-entropy (uniform prior)
             let log_k = (codebook_size as f32).ln();
@@ -404,10 +420,14 @@ impl<B: Backend> SoftVqVaeModel<B> {
         // );
 
         // total loss
-        let loss =
+        let loss: Tensor<B, 1> =
             notes_on_bce_loss + notes_off_after_bce_loss + instrument_loss + (kl_loss * lambda_kl);
 
-        RegressionOutputVae::new(loss)
+        (
+            RegressionOutputVae { loss },
+            output.encoder_caches,
+            output.decoder_caches,
+        )
     }
 }
 

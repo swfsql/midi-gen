@@ -1,7 +1,8 @@
 use crate::rmg2k;
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use rmg2k::auto_encoder::{
-    SoftVqVaeConfig, data::OuterConfig, note_sequence::NoteSequenceConfig, train::TrainingConfig,
+    self, SoftVqVaeConfig, data::OuterConfig, note_sequence::NoteSequenceConfig,
+    train::TrainingConfig,
 };
 
 pub fn adam_w() -> AdamWConfig {
@@ -12,29 +13,27 @@ pub fn adam_w() -> AdamWConfig {
 
 pub mod train {
     use super::*;
+    use burn_mamba::mamba2_block::Mamba2BlockConfig;
+    use rune_music_genereitor_2000::auto_encoder::{CodebookConfig, DecoderConfig, EncoderConfig};
 
     /// For testing.
     pub fn config_00() -> (String, TrainingConfig) {
         let outer = OuterConfig::new().with_latent_dim(2).with_patch_dim(2);
+        let mamba_block = Mamba2BlockConfig::new(192) // d_model
+            .with_d_state(32)
+            .with_d_conv(4)
+            .with_expand(2)
+            .with_headdim(8)
+            .with_ngroups(1)
+            .with_has_proj_bias(true);
+        let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), 2, outer.latent_dim);
+        let encoder = EncoderConfig::new(ae_common.clone(), 2, mamba_block.clone());
+        let codebook = CodebookConfig::new(ae_common.clone(), 16);
+        let decoder = DecoderConfig::new(ae_common.clone(), 2, mamba_block.clone());
         (
             "rmg2k-vae-A-00".into(),
             TrainingConfig::new(
-                SoftVqVaeConfig::new(outer.patch_dim, outer.io_dim(), 2, outer.latent_dim, 2),
-                NoteSequenceConfig::new(), // 100ms/tick
-                outer.clone(),
-                adam_w(),
-            )
-            .with_num_epochs(20_000)
-            .with_max_consecutive_patches(500),
-        )
-    }
-
-    pub fn config_01() -> (String, TrainingConfig) {
-        let outer = OuterConfig::new().with_latent_dim(8).with_patch_dim(32);
-        (
-            "rmg2k-vae-A-01".into(),
-            TrainingConfig::new(
-                SoftVqVaeConfig::new(outer.patch_dim, outer.io_dim(), 8, outer.latent_dim, 256),
+                SoftVqVaeConfig::new(ae_common.clone(), encoder, codebook, decoder),
                 NoteSequenceConfig::new(), // 100ms/tick
                 outer.clone(),
                 adam_w(),

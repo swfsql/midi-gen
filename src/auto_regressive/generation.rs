@@ -453,6 +453,8 @@ impl<'a> SmfState<'a> {
 pub fn generation_step<B: Backend>(
     input_patch: Tensor<B, 3>,
     mut caches: Vec<Mamba2BlockCache<B>>,
+    mut encoder_caches: Vec<Mamba2BlockCache<B>>,
+    mut decoder_caches: Vec<Mamba2BlockCache<B>>,
     iteration: usize,
     encoder_model: &Encoder<B>,
     codebook_model: &Codebook<B>,
@@ -461,11 +463,17 @@ pub fn generation_step<B: Backend>(
     smfs: &mut SmfState,
     config: &GenerationConfig,
     rng: &mut ChaCha8Rng,
-) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
+) -> (
+    Tensor<B, 3>,
+    Vec<Mamba2BlockCache<B>>,
+    Vec<Mamba2BlockCache<B>>,
+    Vec<Mamba2BlockCache<B>>,
+) {
     let device = input_patch.device();
 
     // 1. Encodes the `inputₜ₋₁` with the `encoder_model` to `ẑₜ₋₁`.
-    let z_hat: Tensor<B, 2> = encoder_model.forward(input_patch);
+    let (z_hat, encoder_caches_): (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) =
+        encoder_model.forward_with_caches(input_patch, encoder_caches, None);
     // 2. Encodes `ẑₜ₋₁` with the `codebook_model` to `zₜ₋₁` (latents).
     let (_probs, z): (_, Tensor<B, 2>) = codebook_model.forward(z_hat);
     assert_eq!(
@@ -556,7 +564,12 @@ pub fn generation_step<B: Backend>(
         channels_latents.reshape([config.batch_size * 16, config.outer_io.latent_dim]);
 
     // 6. Decode the sampled next-step `zₜ` values with the `decoder_model` to a patch of quantized tick notes.
-    let decoded = decoder_model.forward(channels_latents);
+    let (decoded, decoder_caches_) = decoder_model.forward_with_caches(
+        channels_latents,
+        config.outer_io.patch_dim,
+        decoder_caches,
+        None,
+    );
     assert_eq!(
         [
             config.batch_size * 16,
@@ -568,7 +581,7 @@ pub fn generation_step<B: Backend>(
 
     // 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
     let decoded_clean = smfs.clean_decoded_latents(decoded, iteration, &config, rng);
-    (decoded_clean, caches)
+    (decoded_clean, caches, encoder_caches_, decoder_caches_)
 }
 
 pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> crate::Result<()> {
@@ -656,6 +669,26 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                 .init(&device);
                 caches.push(cache);
             }
+            let mut encoder_caches: Vec<Mamba2BlockCache<B>> =
+                Vec::with_capacity(config.auto_encoder_model.encoder.n_layer);
+            for _ in 0..config.auto_encoder_model.encoder.n_layer {
+                let cache: Mamba2BlockCache<B> = Mamba2BlockCacheConfig::new(
+                    16,
+                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&device);
+                encoder_caches.push(cache);
+            }
+            let mut decoder_caches: Vec<Mamba2BlockCache<B>> =
+                Vec::with_capacity(config.auto_encoder_model.decoder.n_layer);
+            for _ in 0..config.auto_encoder_model.decoder.n_layer {
+                let cache: Mamba2BlockCache<B> = Mamba2BlockCacheConfig::new(
+                    16,
+                    config.auto_encoder_model.decoder.mamba_block.clone(),
+                )
+                .init(&device);
+                decoder_caches.push(cache);
+            }
 
             // prepare smfs (once per song batch)
             let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
@@ -693,9 +726,11 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                     config.outer_io.io_dim(),
                 ]);
 
-            let (mut prediction, caches_) = generation_step(
+            let (mut prediction, caches_, encoder_caches_, decoder_caches_) = generation_step(
                 null_patch,
                 caches,
+                encoder_caches,
+                decoder_caches,
                 0,
                 &encoder_model,
                 &codebook_model,
@@ -706,12 +741,16 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                 &mut rng,
             );
             caches = caches_;
+            encoder_caches = encoder_caches_;
+            decoder_caches = decoder_caches_;
 
             for j in 1..config.max_steps {
                 // log::info!("i: {i}/{}; j: {j}/{}", config.items, config.max_steps);
-                let (prediction_, caches_) = generation_step(
+                let (mut prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
                     prediction,
                     caches,
+                    encoder_caches,
+                    decoder_caches,
                     j,
                     &encoder_model,
                     &codebook_model,
@@ -723,6 +762,8 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                 );
                 prediction = prediction_;
                 caches = caches_;
+                encoder_caches = encoder_caches_;
+                decoder_caches = decoder_caches_;
 
                 for (s, smf) in smfs.smfs.iter().enumerate() {
                     let event_len = &smf.tracks[0].len();
