@@ -38,6 +38,9 @@ pub struct TrainingConfig {
     #[config(default = 32)]
     pub chunk_size: usize,
 
+    #[config(default = 1)]
+    pub batch_size: usize,
+
     pub optimizer: AdamWConfig,
 
     #[config(default = 2)]
@@ -312,7 +315,7 @@ pub async fn train<AutoB: AutodiffBackend>(
     let (songs_tx, songs_rx): (
         async_channel::Sender<ChannelsNotes>,
         async_channel::Receiver<ChannelsNotes>,
-    ) = async_channel::bounded::<ChannelsNotes>(2);
+    ) = async_channel::bounded::<ChannelsNotes>(2 + config.batch_size);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
         config.outer_io.clone(),
@@ -326,7 +329,7 @@ pub async fn train<AutoB: AutodiffBackend>(
     let (mini_epoch_tx, mini_epoch_rx): (
         async_channel::Sender<MiniEpoch>,
         async_channel::Receiver<MiniEpoch>,
-    ) = async_channel::bounded::<MiniEpoch>(2);
+    ) = async_channel::bounded::<MiniEpoch>(2 + config.batch_size);
     let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder_worker(
         config.outer_io.clone(),
         songs_rx,
@@ -359,32 +362,53 @@ pub async fn train<AutoB: AutodiffBackend>(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut print_timing = tokio::time::Instant::now();
-        while let Ok(mini_epoch) =
-            tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
-        {
+
+        'outer: loop {
             epoch += 1;
 
-            log::debug!("e: {epoch}; midi notes data created");
+            let mut mini_epochs = Vec::with_capacity(config.batch_size);
+            for b in 0..config.batch_size {
+                match tokio::runtime::Handle::current()
+                    .block_on(async { mini_epoch_rx.clone().recv().await })
+                {
+                    Ok(mini_epoch) => {
+                        mini_epochs.push(mini_epoch);
+                    }
+                    Err(e) => {
+                        break 'outer;
+                    }
+                }
+            }
+
+            // log::debug!("e: {epoch}; midi notes data created");
 
             // prepare caches (once per epoch)
             let mut encoder_caches: Vec<Mamba2BlockCache<AutoB>> =
                 Vec::with_capacity(config.model.encoder.n_layer);
             for _ in 0..config.model.encoder.n_layer {
-                let cache: Mamba2BlockCache<AutoB> =
-                    Mamba2BlockCacheConfig::new(16, config.model.encoder.mamba_block.clone())
-                        .init(&train_device);
+                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+                    16 * config.batch_size,
+                    config.model.encoder.mamba_block.clone(),
+                )
+                .init(&train_device);
                 encoder_caches.push(cache);
             }
             let mut decoder_caches: Vec<Mamba2BlockCache<AutoB>> =
                 Vec::with_capacity(config.model.decoder.n_layer);
             for _ in 0..config.model.decoder.n_layer {
-                let cache: Mamba2BlockCache<AutoB> =
-                    Mamba2BlockCacheConfig::new(16, config.model.decoder.mamba_block.clone())
-                        .init(&train_device);
+                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+                    16 * config.batch_size,
+                    config.model.decoder.mamba_block.clone(),
+                )
+                .init(&train_device);
                 decoder_caches.push(cache);
             }
 
-            let patches_maxlen = mini_epoch.channels[0].len();
+            let patches_maxlen: usize = mini_epochs
+                .iter()
+                .map(|mini_epoch| mini_epoch.channels[0].len())
+                .min()
+                .unwrap();
             let mut max_patch_index = 1;
             for i in 0.. {
                 // `i` represents patch advancement
@@ -396,18 +420,36 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; creating VRAM notes data");
 
-                let channels_ipatch =
-                    mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device);
+                let channels_ipatch: Vec<_> = mini_epochs
+                    .iter()
+                    .map(|mini_epoch| {
+                        mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device)
+                    })
+                    .collect();
+                let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
-                    [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
+                    [
+                        config.batch_size,
+                        16,
+                        config.outer_io.patch_dim,
+                        config.outer_io.io_dim()
+                    ],
                     channels_ipatch.dims()
                 );
+                let channels_ipatch = channels_ipatch.reshape([
+                    config.batch_size * 16,
+                    config.outer_io.patch_dim,
+                    config.outer_io.io_dim(),
+                ]);
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; VRAM notes data created");
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
                     channels_ipatch,
+                    // Some(0.00003),
+                    // Some(0.003),
                     None,
+                    false,
                     encoder_caches,
                     decoder_caches,
                     Some(config.chunk_size),
@@ -433,14 +475,15 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // TODO: this will be different when patches are read sequentially
                 let avg_acc = (f32_acc_note_on + f32_acc_note_off + f32_acc_instr) / 3.;
                 let avg_acc_perc = avg_acc * 100.;
-                let mini_epoch_progress =
-                    i as f32 / patches_maxlen as f32;
+                let mini_epoch_progress = i as f32 / patches_maxlen as f32;
                 let mini_epoch_progress_perc = mini_epoch_progress * 100.;
                 // required_acc_perc grows from ~60% to ~100%.
-                let required_acc_perc = f32::sqrt(256. * (2. * mini_epoch_progress_perc + 20.)) * 0.245 + 42.;
+                let required_acc_perc =
+                    f32::sqrt(256. * (2. * mini_epoch_progress_perc + 20.)) * 0.245 + 42.;
                 if avg_acc_perc >= required_acc_perc.clamp(60., 100.) {
                     max_patch_index += 1;
-                    max_patch_index = max_patch_index.min(4 + epoch / 341);
+                    max_patch_index =
+                        max_patch_index.min(4 + (epoch * config.batch_size * 20) / 341);
                 }
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; calculating gradients");

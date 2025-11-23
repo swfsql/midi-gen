@@ -25,8 +25,9 @@ pub mod train {
     use super::*;
 
     /// For testing.
-    pub fn config_00(vae_filename_path: &str) -> (String, TrainingConfig) {
-        let (_vae_name, vae) = crate::config::auto_encoder::a::train::config_00();
+    pub fn config_00(auto_encode_filename_path: &str) -> (String, TrainingConfig) {
+        let (_auto_encode_name, auto_encode_config) =
+            crate::config::auto_encoder::a::train::config_00();
         let outer = OuterConfig::new().with_latent_dim(2).with_patch_dim(2);
         (
             "rmg2k-A-00".into(),
@@ -38,10 +39,10 @@ pub mod train {
                     2,
                     block_config(),
                 ),
-                vae.model,
-                vae_filename_path.into(),
-                vae.note_sequence_config,
-                vae.outer_io,
+                auto_encode_config.model,
+                auto_encode_filename_path.into(),
+                auto_encode_config.note_sequence_config,
+                auto_encode_config.outer_io,
                 adam_w(),
             )
             .with_num_epochs(20_000)

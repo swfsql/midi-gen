@@ -40,6 +40,9 @@ pub struct CodebookConfig {
     pub common: CommonConfig,
     /// Number of entries in the codebook.
     pub codebook_size: usize,
+    #[config(default = false)]
+    pub is_unit_norm: bool,
+
     #[config(
         default = "Initializer::KaimingUniform{gain:1.0/num_traits::Float::sqrt(3.0), fan_out_only:false}"
     )]
@@ -78,6 +81,9 @@ pub struct Codebook<B: Backend> {
     ///
     /// Shape: `[1]`.
     pub tau_logit: Param<Tensor<B, 1>>,
+
+    /// Whether the ẑ and codebook are L2 normalized.
+    pub is_unit_norm: bool,
 }
 
 #[derive(Module, Debug)]
@@ -142,6 +148,7 @@ impl CodebookConfig {
         Codebook {
             codebook,
             tau_logit,
+            is_unit_norm: self.is_unit_norm,
         }
     }
 }
@@ -288,7 +295,18 @@ impl<B: Backend> Codebook<B> {
                 .clone()
                 .unsqueeze_dim::<3>(0)
                 .expand([batch_size, codebook_size, latent_dim]);
-        let dist = (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2);
+
+        let dist = if self.is_unit_norm {
+            // regularization to avoid numerical instability
+            let z_hat = burn::tensor::linalg::l2_norm(z_hat, 2);
+            let codebook_ = burn::tensor::linalg::l2_norm(codebook_, 2);
+            // ||a - b||² = 2 - 2 a·b  when ||a|| = ||b|| = 1
+            ((z_hat * codebook_).neg() * 2. + 2.)
+                .sum_dim(2)
+                .squeeze_dim(2)
+        } else {
+            (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2)
+        };
         assert_eq!([batch_size, codebook_size], dist.dims());
 
         let tau_logit = self.tau_logit.val();
@@ -361,6 +379,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
         &self,
         inputs: Tensor<B, 3>,
         lambda_kl: Option<f32>,
+        neg_kl: bool,
         encoder_caches: Vec<Mamba2BlockCache<B>>,
         decoder_caches: Vec<Mamba2BlockCache<B>>,
         chunk_size: Option<usize>,
@@ -381,9 +400,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().set_require_grad(false).detach();
         let [
-        targets_notes_on,
-        targets_notes_off_after,
-        targets_instruments,
+            targets_notes_on,
+            targets_notes_off_after,
+            targets_instruments,
         ] = config.split(targets_detached);
 
         let output = self.forward_with_caches(inputs, encoder_caches, decoder_caches, chunk_size);
@@ -391,18 +410,30 @@ impl<B: Backend> SoftVqVaeModel<B> {
             [batch_size, sequence_len, input_dim],
             output.reconstructed.dims()
         );
-        assert_eq!([batch_size, latent_dim], output.probabilities.dims());
+        assert_eq!([batch_size, codebook_size], output.probabilities.dims());
 
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
-        
+
         // acc
-        let notes_on_acc = loss::binary_cross_entropy::acc_target(notes_on.clone().set_require_grad(false).detach(), targets_notes_on.clone().set_require_grad(false).detach());
-        let notes_off_acc = loss::binary_cross_entropy::acc_target(notes_off_after.clone().set_require_grad(false).detach(), targets_notes_off_after.clone().set_require_grad(false).detach());
-        let instruments_acc = loss::categorical::acc_target(instruments.clone().set_require_grad(false).detach(), targets_instruments.clone().set_require_grad(false).detach());
+        let notes_on_acc = loss::binary_cross_entropy::acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+        );
+        let notes_off_acc = loss::binary_cross_entropy::acc_target(
+            notes_off_after.clone().set_require_grad(false).detach(),
+            targets_notes_off_after
+                .clone()
+                .set_require_grad(false)
+                .detach(),
+        );
+        let instruments_acc = loss::categorical::acc_target(
+            instruments.clone().set_require_grad(false).detach(),
+            targets_instruments.clone().set_require_grad(false).detach(),
+        );
 
         // losses
         // kl term
-        let kl_loss = {
+        let mut kl_loss = {
             let log_probs = (output.probabilities.clone() + 1e-10).log();
             let entropies = -(output.probabilities * log_probs).sum_dim(1);
             let mean_entropy = entropies.mean();
@@ -410,6 +441,12 @@ impl<B: Backend> SoftVqVaeModel<B> {
             let log_k = (codebook_size as f32).ln();
             mean_entropy - log_k
         };
+        if neg_kl {
+            // increase stability by making this positive,
+            // avoiding kl term dominance on high accuracy reconstruction,
+            // encouraging uniform usage.
+            kl_loss = kl_loss.neg();
+        }
         // binary cross-entropy losses
         let notes_on_bce_loss = loss::binary_cross_entropy::bce_loss(notes_on, targets_notes_on);
         let notes_off_after_bce_loss =
@@ -429,7 +466,12 @@ impl<B: Backend> SoftVqVaeModel<B> {
             notes_on_bce_loss + notes_off_after_bce_loss + instrument_loss + (kl_loss * lambda_kl);
 
         (
-            RegressionOutputVae { loss, notes_on_acc, notes_off_acc, instruments_acc },
+            RegressionOutputVae {
+                loss,
+                notes_on_acc,
+                notes_off_acc,
+                instruments_acc,
+            },
             output.encoder_caches,
             output.decoder_caches,
         )

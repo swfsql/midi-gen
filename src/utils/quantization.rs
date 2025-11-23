@@ -58,11 +58,12 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
                 .block_on(async { songs_rx.clone().recv().await })
                 .unwrap();
 
-            std::thread::sleep(core::time::Duration::from_millis(3000));
+            // sleep to visually separate the logs
+            // std::thread::sleep(core::time::Duration::from_millis(3000));
 
             let smf = song.to_smf(&config.note_sequence_config);
 
-            smf.save(artifact_sub_dir.join(&format!("quantization-{i}.mid")))
+            smf.save(artifact_sub_dir.join(&format!("sanity-quantization-{i}.mid")))
                 .unwrap();
         }
 

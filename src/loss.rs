@@ -74,12 +74,12 @@ pub mod binary_cross_entropy {
         let guess = rangom_guess_bce(neg_entropy);
         1. - (bce - best) / (guess - best)
     }
-    
+
     /// Binary cross-entropy accuracy for classification.
     ///
     /// The `logits` get sigmoid-mapped by this function. The `targets` must be already either 0 or 1.
     /// All dimensions are assumed to be batches.
-    /// 
+    ///
     /// The result can be in between 0 and 100%.
     ///
     /// # Shapes
@@ -89,10 +89,11 @@ pub mod binary_cross_entropy {
     pub fn acc_target<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
         let [batch_size, sequence, instances] = logits.dims();
         assert_eq!([batch_size, sequence, instances], targets.dims());
-        
+
         let prediction = burn::tensor::activation::log_sigmoid(logits).exp();
-        
-        let bce_acc = (prediction.clone() * targets.clone()) + (prediction.neg() + 1.) * (targets.neg() + 1.);
+
+        let bce_acc =
+            (prediction.clone() * targets.clone()) + (prediction.neg() + 1.) * (targets.neg() + 1.);
         let bce_acc = bce_acc.sum() / (batch_size * sequence * instances) as f32;
         assert_eq!([1], bce_acc.dims());
         bce_acc
@@ -173,11 +174,11 @@ pub mod categorical {
         let guess = rangom_guess_nll(neg_entropy);
         1. - (nll - best) / (guess - best)
     }
-    
+
     /// Cross-entropy accuracy for classification.
     ///
     /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
-    /// 
+    ///
     /// The result can be in between 0 and 100%.
     ///
     /// # Shapes
@@ -249,7 +250,8 @@ pub mod mdn {
             Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<B, 3> = 2. * logsigma;
-        let sq_term = (single_latent_target - mu).powi_scalar(2) / _2logsigma.clone().exp();
+        let sq_term =
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + 1e-8);
         let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
@@ -300,7 +302,8 @@ pub mod mdn {
             Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<B, 3> = 2. * logsigma;
-        let sq_term = (single_latent_target - mu).powi_scalar(2) / _2logsigma.clone().exp();
+        let sq_term =
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + 1e-8);
         let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp

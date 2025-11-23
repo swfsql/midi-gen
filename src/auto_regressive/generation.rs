@@ -1,9 +1,10 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes};
+use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
+use crate::utils::quantization::quantization;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -148,15 +149,13 @@ impl<'a> SmfState<'a> {
         &mut self,
         decoded_latents: Tensor<B, 3>,
         iteration: usize,
-        config: &GenerationConfig,
+        batch_size: usize,
+        outer_io: &OuterConfig,
+        quantization: usize,
         rng: &mut ChaCha8Rng,
     ) -> Tensor<B, 3> {
         assert_eq!(
-            [
-                config.batch_size * 16,
-                config.outer_io.patch_dim,
-                config.outer_io.io_dim()
-            ],
+            [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
             decoded_latents.dims()
         );
         let device = decoded_latents.device();
@@ -167,75 +166,64 @@ impl<'a> SmfState<'a> {
         // e.g. a note-off event for a key that wasn't active should be ignored.
         //
         // the clean version is later re-encoded to be used as the actual latent for the next prediction.
-        let mut decoded_clean =
-            vec![
-                MiniEpoch::from_single_notes_patch(NotesPatch::from_single_tick_notes(
-                    SingleTickNotes::new(&config.outer_io),
-                    &config.outer_io
-                ));
-                config.batch_size
-            ];
+        let mut decoded_clean = vec![
+            MiniEpoch::from_single_notes_patch(
+                NotesPatch::from_single_tick_notes(SingleTickNotes::new(outer_io), outer_io)
+            );
+            batch_size
+        ];
 
         // loop over the tick sequence
-        let decoded_ticks = decoded_latents.chunk(config.outer_io.patch_dim, 1);
+        let decoded_ticks = decoded_latents.chunk(outer_io.patch_dim, 1);
         for (itick, decoded_tick) in decoded_ticks.into_iter().enumerate() {
             // batch_size=1, sequence=1
-            assert_eq!(
-                [config.batch_size * 16, 1, config.outer_io.io_dim()],
-                decoded_tick.dims()
-            );
-            for ibatch in 0..config.batch_size {
-                let () = self.inc_delta(ibatch, 1.);
+            assert_eq!([batch_size * 16, 1, outer_io.io_dim()], decoded_tick.dims());
+            for ibatch in 0..batch_size {
+                let () = self.inc_delta(ibatch, quantization as f64);
             }
 
             // loop over the batch sequence
-            let batch_decoded_tick = decoded_tick.chunk(config.batch_size, 0);
+            let batch_decoded_tick = decoded_tick.chunk(batch_size, 0);
             for (ibatch, single_batch_decoded_tick) in batch_decoded_tick.into_iter().enumerate() {
-                assert_eq!(
-                    [16, 1, config.outer_io.io_dim()],
-                    single_batch_decoded_tick.dims()
-                );
+                assert_eq!([16, 1, outer_io.io_dim()], single_batch_decoded_tick.dims());
                 // let smf = &mut smfs.smfs[ibatch];
                 let [
                     channels_notes_on,
                     channels_notes_off_after,
                     channels_instruments,
-                ] = config.outer_io.split(single_batch_decoded_tick);
+                ] = outer_io.split(single_batch_decoded_tick);
+                assert_eq!([16, 1, outer_io.note_on_bins], channels_notes_on.dims());
                 assert_eq!(
-                    [16, 1, config.outer_io.note_on_bins],
-                    channels_notes_on.dims()
-                );
-                assert_eq!(
-                    [16, 1, config.outer_io.note_off_bins],
+                    [16, 1, outer_io.note_off_bins],
                     channels_notes_off_after.dims()
                 );
                 assert_eq!(
-                    [16, 1, config.outer_io.instrument_bins],
+                    [16, 1, outer_io.instrument_bins],
                     channels_instruments.dims()
                 );
                 let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
-                    channels_notes_on.reshape([16 * config.outer_io.note_on_bins]),
+                    channels_notes_on.reshape([16 * outer_io.note_on_bins]),
                     rng,
                 );
                 let channels_notes_off_after =
                     crate::sampling::binary_classification::binary_class_batch(
-                        channels_notes_off_after.reshape([16 * config.outer_io.note_off_bins]),
+                        channels_notes_off_after.reshape([16 * outer_io.note_off_bins]),
                         rng,
                     );
                 let channels_instr = crate::sampling::categorical::multinomial_class_batch(
-                    channels_instruments.reshape([16, config.outer_io.instrument_bins]),
+                    channels_instruments.reshape([16, outer_io.instrument_bins]),
                     rng,
                 );
 
                 // loop over the channel sequence
                 for (ichannel, ((notes_on, notes_off_after), instr)) in channels_notes_on
-                    .chunks_exact(config.outer_io.note_on_bins)
-                    .zip(channels_notes_off_after.chunks_exact(config.outer_io.note_off_bins))
+                    .chunks_exact(outer_io.note_on_bins)
+                    .zip(channels_notes_off_after.chunks_exact(outer_io.note_off_bins))
                     .zip(channels_instr.into_iter())
                     .enumerate()
                 {
-                    assert_eq!(config.outer_io.note_on_bins, notes_on.len());
-                    assert_eq!(config.outer_io.note_off_bins, notes_off_after.len());
+                    assert_eq!(outer_io.note_on_bins, notes_on.len());
+                    assert_eq!(outer_io.note_off_bins, notes_off_after.len());
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
@@ -329,7 +317,7 @@ impl<'a> SmfState<'a> {
                             //
                             // placeholder: unset all active notes note-on
                             // loop over all possible note-on keys
-                            for key in 0..config.outer_io.note_on_bins {
+                            for key in 0..outer_io.note_on_bins {
                                 self.active_notes.remove(&(
                                     ibatch,
                                     u4::new(ichannel as u8),
@@ -415,23 +403,15 @@ impl<'a> SmfState<'a> {
         // pre-encode chunk has the same shape as above
         let decoded_clean: Vec<Tensor<B, 3>> = decoded_clean
             .into_iter()
-            .map(|dc| dc.single_patch_to_tensor(0, &config.outer_io, &device))
+            .map(|dc| dc.single_patch_to_tensor(0, &outer_io, &device))
             .collect();
         let decoded_clean = Tensor::stack::<4>(decoded_clean, 0);
         assert_eq!(
-            [
-                config.batch_size,
-                16,
-                config.outer_io.patch_dim,
-                config.outer_io.io_dim()
-            ],
+            [batch_size, 16, outer_io.patch_dim, outer_io.io_dim()],
             decoded_clean.dims()
         );
-        let decoded_clean = decoded_clean.reshape([
-            config.batch_size * 16,
-            config.outer_io.patch_dim,
-            config.outer_io.io_dim(),
-        ]);
+        let decoded_clean =
+            decoded_clean.reshape([batch_size * 16, outer_io.patch_dim, outer_io.io_dim()]);
 
         decoded_clean
     }
@@ -483,10 +463,6 @@ pub fn generation_step<B: Backend>(
     //
     // 3. Reshapes the MIDI channel (considered a "batch" dimension for the auto-encoder, but not for the auto-regression).
     let chunk_latents = z.reshape([config.batch_size, 16 * config.outer_io.latent_dim]);
-    assert_eq!(
-        [config.batch_size, 16 * config.outer_io.latent_dim],
-        chunk_latents.dims()
-    );
     assert_eq!(
         config.batch_size * 16 * config.outer_io.latent_dim,
         config.auto_regressive_model.inner_io.io_dim()
@@ -580,7 +556,14 @@ pub fn generation_step<B: Backend>(
     );
 
     // 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
-    let decoded_clean = smfs.clean_decoded_latents(decoded, iteration, &config, rng);
+    let decoded_clean = smfs.clean_decoded_latents(
+        decoded,
+        iteration,
+        config.batch_size,
+        &config.outer_io,
+        config.note_sequence_config.quantization,
+        rng,
+    );
     (decoded_clean, caches, encoder_caches_, decoder_caches_)
 }
 

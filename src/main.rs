@@ -1,3 +1,5 @@
+#![allow(warnings)]
+
 use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
@@ -40,12 +42,13 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     type MyBackend = burn::backend::Cuda<Precision, i32>;
 
-    // // sanity checks
-    // {
-    //     run_quantization().await?;
-    // }
+    // sanity checks
+    {
+        // run_quantization().await?;
+        run_auto_encode::<MyBackend>().await?;
+    }
 
-    run_training_vae::<burn::backend::Autodiff<MyBackend>>().await?;
+    // run_training_auto_encoder::<burn::backend::Autodiff<MyBackend>>().await?;
     // run_training::<burn::backend::Autodiff<MyBackend>>(
     //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
     // )
@@ -61,32 +64,52 @@ async fn main() -> anyhow::Result<()> {
 }
 pub const LOAD_FILE: bool = false;
 
+pub async fn run_auto_encode<B: Backend>() -> rmg2k::Result<()> {
+    log::info!("started run_auto_encode()");
+    let (mut name, config) = config::auto_encoder::a::train::config_01();
+    name = "rmg2k-sanity-auto-encode-A-00".into();
+    // let auto_encoder_filepath = "/shared/artifacts/rmg2k-vae-A-01--6/model-vae-epoch-178-tit-2327";
+    let auto_encoder_filepath = "/shared/artifacts/rmg2k-vae-A-01--7/model-vae-epoch-106-tit-1139";
+    let () = rmg2k::utils::auto_encode::auto_encode::<B>(
+        &name,
+        &config.model,
+        auto_encoder_filepath,
+        &config.outer_io,
+        &config.note_sequence_config,
+        1,
+        config.seed,
+    )
+    .await?;
+    log::info!("finished run_auto_encode()");
+    Ok(())
+}
+
 pub async fn run_quantization() -> rmg2k::Result<()> {
     log::info!("started run_quantization()");
     let (mut name, mut conf) = config::auto_encoder::a::train::config_00();
-    name = "rmg2k-quant-A-00".into();
+    name = "rmg2k-sanity-quant-A-00".into();
     let () = rmg2k::utils::quantization::quantization(&name, conf).await?;
     log::info!("finished run_quantization()");
     Ok(())
 }
 
-pub async fn run_training_vae<AutoB: burn::tensor::backend::AutodiffBackend>() -> rmg2k::Result<()>
-{
-    log::info!("started run_training_vae()");
+pub async fn run_training_auto_encoder<AutoB: burn::tensor::backend::AutodiffBackend>()
+-> rmg2k::Result<()> {
+    log::info!("started run_training_auto_encoder()");
     // let (name, conf) = config::auto_encoder::a::train::config_00();
     let (name, conf) = config::auto_encoder::a::train::config_01();
     let () = auto_encoder::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
-    log::info!("finished run_training_vae()");
+    log::info!("finished run_training_auto_encoder()");
     Ok(())
 }
 
-pub async fn run_training<AutoB: burn::tensor::backend::AutodiffBackend>(
+pub async fn run_training_auto_regressive<AutoB: burn::tensor::backend::AutodiffBackend>(
     auto_encoder_filename_path: &str,
 ) -> rmg2k::Result<()> {
-    log::info!("started run_training()");
+    log::info!("started run_training_auto_regressive()");
     let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
     let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
-    log::info!("finished run_training()");
+    log::info!("finished run_training_auto_regressive()");
     Ok(())
 }
 

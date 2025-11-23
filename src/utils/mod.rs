@@ -1,3 +1,4 @@
+pub mod auto_encode;
 pub mod quantization;
 
 use burn::prelude::*;
