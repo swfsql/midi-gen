@@ -1,7 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
-use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
+use crate::auto_encoder::note_sequence::{notes_sequence, NoteSequenceConfig, SingleTickNotes};
+use crate::auto_encoder::train::{midi_reader_worker, MiniEpoch, NotesPatch};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
 use crate::utils::quantization::quantization;
@@ -18,7 +18,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 #[derive(Config, Debug)]
 pub struct GenerationConfig {
@@ -76,7 +76,7 @@ impl GenerationConfig {
     pub fn with_max_duration(mut self, max_duration: Duration) -> Self {
         let max_steps = max_duration.as_micros()
             / (self.note_sequence_config.duration_per_tick().as_micros()
-                * self.outer_io.patch_dim as u128);
+            * self.outer_io.patch_dim as u128);
         self.max_steps = max_steps as usize;
         self
     }
@@ -104,10 +104,10 @@ impl<'a> SmfState<'a> {
     pub fn new(batch_size: usize, config: &NoteSequenceConfig) -> Self {
         let smf_header = midly::Header::new(
             midly::Format::SingleTrack,
-            midly::Timing::Metrical(u15::new(config.normalized_metrical_timing.unwrap() as u16)),
+            midly::Timing::Metrical(u15::new(config.metrical_timing as u16)),
         );
         log::info!("saved header: {smf_header:?}");
-        let tempo = (60_000_000. / config.normalized_tempo_bpm.unwrap() as f64).round() as u32;
+        let tempo = (60_000_000. / config.tempo_bpm as f64).round() as u32;
         log::info!("saved tempo: {tempo}");
         // log::warn!("metrical timing: {metrical_timing}");
         // log::warn!("tempo: {tempo}");
@@ -148,6 +148,7 @@ impl<'a> SmfState<'a> {
     pub fn clean_decoded_latents<B: Backend>(
         &mut self,
         decoded_latents: Tensor<B, 3>,
+        apply_activations: bool,
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
@@ -188,9 +189,9 @@ impl<'a> SmfState<'a> {
                 assert_eq!([16, 1, outer_io.io_dim()], single_batch_decoded_tick.dims());
                 // let smf = &mut smfs.smfs[ibatch];
                 let [
-                    channels_notes_on,
-                    channels_notes_off_after,
-                    channels_instruments,
+                channels_notes_on,
+                channels_notes_off_after,
+                channels_instruments,
                 ] = outer_io.split(single_batch_decoded_tick);
                 assert_eq!([16, 1, outer_io.note_on_bins], channels_notes_on.dims());
                 assert_eq!(
@@ -201,17 +202,25 @@ impl<'a> SmfState<'a> {
                     [16, 1, outer_io.instrument_bins],
                     channels_instruments.dims()
                 );
+
+                let ons = channels_notes_on.clone().squeeze_dim::<2>(1).narrow(0, 1, 1).squeeze_dim::<1>(0);
+                let ons = ons.sum().into_scalar().to_f32();
+
+
                 let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
                     channels_notes_on.reshape([16 * outer_io.note_on_bins]),
+                    apply_activations,
                     rng,
                 );
                 let channels_notes_off_after =
                     crate::sampling::binary_classification::binary_class_batch(
                         channels_notes_off_after.reshape([16 * outer_io.note_off_bins]),
+                        apply_activations,
                         rng,
                     );
                 let channels_instr = crate::sampling::categorical::multinomial_class_batch(
                     channels_instruments.reshape([16, outer_io.instrument_bins]),
+                    apply_activations,
                     rng,
                 );
 
@@ -227,9 +236,14 @@ impl<'a> SmfState<'a> {
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
+                    let notes_off_sum = notes_off_after.iter().map(|b| if *b { 1.0 } else { 0. }).sum::<f32>();
+                    let notes_on_sum = notes_on.iter().map(|b| if *b { 1.0 } else { 0. }).sum::<f32>();
+                    let instr_cp = instr.clone();
+
                     // loop over the note-off keys
                     for (key, _note_off_after) in notes_off_after
                         .into_iter()
+                        .skip(1)
                         .enumerate()
                         .filter(|(_key, off)| **off)
                     {
@@ -336,7 +350,7 @@ impl<'a> SmfState<'a> {
                     // note: disallow note-ons for the prediction of the first iteration.
                     if instr.is_some() && iteration > 0 {
                         // loop over the note-on keys
-                        for (key, note_on) in notes_on.into_iter().enumerate() {
+                        for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
                             let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                             match (self.active_notes.contains(&set_key), *note_on) {
                                 (false, false) => {} // keep non note-on
@@ -556,8 +570,10 @@ pub fn generation_step<B: Backend>(
     );
 
     // 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
+    let apply_activations = true;
     let decoded_clean = smfs.clean_decoded_latents(
         decoded,
+        apply_activations,
         iteration,
         config.batch_size,
         &config.outer_io,
@@ -649,7 +665,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                     config.batch_size,
                     config.auto_regressive_model.mamba_block.clone(),
                 )
-                .init(&device);
+                    .init(&device);
                 caches.push(cache);
             }
             let mut encoder_caches: Vec<Mamba2BlockCache<B>> =
@@ -659,7 +675,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                     16,
                     config.auto_encoder_model.encoder.mamba_block.clone(),
                 )
-                .init(&device);
+                    .init(&device);
                 encoder_caches.push(cache);
             }
             let mut decoder_caches: Vec<Mamba2BlockCache<B>> =
@@ -669,7 +685,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
                     16,
                     config.auto_encoder_model.decoder.mamba_block.clone(),
                 )
-                .init(&device);
+                    .init(&device);
                 decoder_caches.push(cache);
             }
 

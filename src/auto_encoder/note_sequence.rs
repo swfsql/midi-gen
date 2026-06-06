@@ -95,14 +95,14 @@ pub struct NoteSequenceConfig {
     /// Measured in Ticks Per Quarter Note.
     ///
     /// Converted to a `u15` value.
-    #[config(default = "Some(960)")]
-    pub normalized_metrical_timing: Option<usize>,
+    #[config(default = 960)]
+    pub metrical_timing: usize,
 
     /// Measured in Quarter Notes per minute.
     ///
     /// The tempo_bpm is 60_000_000 / tempo.
-    #[config(default = "Some(120.)")]
-    pub normalized_tempo_bpm: Option<f64>,
+    #[config(default = 120.)]
+    pub tempo_bpm: f64,
 }
 
 impl ChannelsNotes {
@@ -291,6 +291,8 @@ impl SingleTickNotes {
             note_off_after: vec![0.; config.note_off_bins],
             instrument: vec![0.; config.instrument_bins],
         };
+        _self.note_on[0] = 1.;
+        _self.note_off_after[0] = 1.;
         _self.set_instrument(None);
         _self
     }
@@ -300,7 +302,8 @@ impl SingleTickNotes {
     /// See [`Self::note_on`] for more info.
     pub fn set_on(&mut self, key: u7) {
         let key = key.as_int() as usize;
-        self.note_on[key] = 1.0;
+        self.note_on[0] = 0.;
+        self.note_on[key + 1] = 1.0;
     }
 
     /// Unsets an "on" note key.
@@ -308,7 +311,10 @@ impl SingleTickNotes {
     /// See [`Self::note_on`] for more info.
     pub fn unset_on(&mut self, key: u7) {
         let key = key.as_int() as usize;
-        self.note_on[key] = 0.;
+        self.note_on[key + 1] = 0.;
+        if self.note_on.iter().sum::<f32>() == 0. {
+            self.note_on[0] = 1.;
+        }
     }
 
     /// Sets an "off" note key.
@@ -316,7 +322,8 @@ impl SingleTickNotes {
     /// See [`Self::note_off_after`] for more info.
     pub fn set_off(&mut self, key: u7) {
         let key = key.as_int() as usize;
-        self.note_off_after[key] = 1.0;
+        self.note_off_after[0] = 0.;
+        self.note_off_after[key + 1] = 1.0;
     }
 
     /// Unsets an "off" note key.
@@ -324,7 +331,10 @@ impl SingleTickNotes {
     /// See [`Self::note_off_after`] for more info.
     pub fn unset_off(&mut self, key: u7) {
         let key = key.as_int() as usize;
-        self.note_off_after[key] = 0.;
+        self.note_off_after[key + 1] = 0.;
+        if self.note_off_after.iter().sum::<f32>() == 0. {
+            self.note_off_after[0] = 1.;
+        }
     }
 
     /// Sets or replaces the selected instrument.
@@ -335,7 +345,7 @@ impl SingleTickNotes {
     pub fn set_instrument(&mut self, instrument: Option<InstrumentIndex>) {
         self.instrument = self.instrument.iter_mut().map(|_v| 0.).collect();
         if let Some(instrument) = instrument {
-            assert!(self.instrument.len() > instrument.0 + 1);
+            assert!(self.instrument.len() > instrument.0 + 1, "{} not grater than {}", self.instrument.len(), instrument.0 + 1);
             self.instrument[instrument.0 + 1] = 1.;
         } else {
             assert!(self.instrument.len() > 0);
@@ -362,19 +372,29 @@ impl SingleTickNotes {
     pub fn clear_notes(mut self) -> Self {
         self.note_on.fill(0.);
         self.note_off_after.fill(0.);
+        self.note_on[0] = 1.;
+        self.note_off_after[0] = 1.;
         self
     }
 
     /// Whether no key is set (neither "on" nor "off") and the "no-instrument" is set.
     pub fn is_empty(&self) -> bool {
-        // no key set to "on"
-        self.note_on.iter().all(|key| (*key).is_zero())
-            // no key set to "off
-            && self.note_off_after.iter().all(|key| (*key).is_zero())
-            // "no-instrument" is set
-            && *self.instrument.first().unwrap() == 1.
-            // no other instrument is set
-            && self.instrument.iter().skip(1).all(|instrument| (*instrument).is_zero())
+        let note_on_empty =
+            self.note_on.iter().skip(1).all(|key| (*key).is_zero());
+        let note_off_empty =
+            self.note_off_after.iter().skip(1).all(|key| (*key).is_zero());
+        let instrument_empty =
+            self.instrument.iter().skip(1).all(|instrument| (*instrument).is_zero());
+        if note_on_empty {
+            assert_eq!(self.note_on[0], 1.);
+        }
+        if note_off_empty {
+            assert_eq!(self.note_off_after[0], 1.);
+        }
+        if instrument_empty {
+            assert_eq!(self.instrument[0], 1.);
+        }
+        note_on_empty && note_off_empty && instrument_empty
     }
 
     /// Asserts the instance matches the config.
@@ -408,13 +428,11 @@ impl NoteSequenceConfig {
     /// See also [`Self::duration_per_tick`].
     pub fn ticks_per_minute(&self) -> f64 {
         // ticks per quarter note
-        let metrical_timing = self
-            .normalized_metrical_timing
-            .expect("missing the metrical timing");
-        // quarter notes per minute
-        let tempo_bpm = self.normalized_tempo_bpm.expect("missing the tempo (bpm)");
-
-        metrical_timing as f64 * tempo_bpm as f64 / self.quantization as f64
+        self.metrical_timing as f64
+            // quarter notes per minute
+            * self.tempo_bpm as f64
+            // quantization
+            / self.quantization as f64
     }
 
     /// See also [`Self::ticks_per_minute`].
@@ -437,9 +455,9 @@ pub fn notes_sequence<'a>(
     sequence_config: &NoteSequenceConfig,
     io_config: &OuterConfig,
 ) -> ChannelsNotes {
-    let normalized_tempo = 60_000_000f64 / sequence_config.normalized_tempo_bpm.unwrap();
+    let normalized_tempo = 60_000_000f64 / sequence_config.tempo_bpm;
     let mut normalized_us_per_tick: f64 =
-        normalized_tempo / sequence_config.normalized_metrical_timing.unwrap() as f64;
+        normalized_tempo / sequence_config.metrical_timing as f64;
     let mut quantized_us_per_tick: f64 =
         normalized_us_per_tick * sequence_config.quantization as f64;
     // log::info!("norm tempo: {normalized_tempo}us/qn (config)");
@@ -556,10 +574,17 @@ pub fn notes_sequence<'a>(
                     let channel_idx = channel.as_int() as usize;
                     let instrument = if channel != 9 {
                         // non-drum channel
-                        InstrumentIndex::from_non_drum_program(program)
+                        // TODO: restore the instrument setting
+                        // InstrumentIndex::from_non_drum_program(program)
+                        // temporarily enforcing all non-drum instruments to be piano
+                        InstrumentIndex::from_non_drum_program(u7::new(0))
                     } else {
                         // drum channel
-                        InstrumentIndex::from_drum_program(program)
+                        // TODO: restore the instrument setting
+                        // InstrumentIndex::from_drum_program(program)
+                        // InstrumentIndex::from_drum_program(u7::new(0))
+                        // temporarily disabling drum selection (but is later selected anyway)
+                        continue;
                     };
                     // skip 1 because index zero is reserved to "no-instrument".
                     active_instruments[channel_idx] = Some(instrument);
@@ -606,26 +631,29 @@ pub fn notes_sequence<'a>(
             "A note event should have a no-instrument in here"
         );
         let channel_idx = note.channel.as_int() as usize;
+        // TODO: use the actual instrument
+        // let instrument = note.instrument.unwrap();
+        let instrument = InstrumentIndex(0);
         if first_instrument_ticks[channel_idx].is_none() {
             // sets the first instrument information, if not yet set
-            first_instrument_ticks[channel_idx] = Some((note.instrument.unwrap(), quantized_tick));
+            first_instrument_ticks[channel_idx] = Some((instrument, quantized_tick));
             // all ticks for this channel preemptively get an instrument set
             for previous_note in notes[0..quantized_tick].iter_mut() {
                 // TODO: consider sometimes randomly delaying the early initialization of the instruments
                 // so the model better learns to change instruments on-the-fly;
                 // uniform delay between 0 and quantized_tick should work.
-                previous_note.set_instrument(note.instrument);
+                previous_note.set_instrument(Some(instrument));
             }
             for later_note in notes[quantized_tick..].iter_mut() {
-                later_note.set_instrument(note.instrument);
+                later_note.set_instrument(Some(instrument));
             }
         }
         let set_instrument = notes[quantized_tick].get_instrument();
-        if set_instrument != note.instrument {
+        if set_instrument != Some(instrument) {
             // marks all notes in this channel, to the end of the song, to this instrument
             // note: in case the instrument changes later, the remaining then is also replaced
             for later_note in notes[quantized_tick..].iter_mut() {
-                later_note.set_instrument(note.instrument);
+                later_note.set_instrument(Some(instrument));
             }
         }
     }

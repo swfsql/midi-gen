@@ -6,32 +6,33 @@ pub mod binary_classification {
 
     /// Binary classification.
     ///
-    /// The `tensor` gets sigmoid-activated by this function.
-    ///
     /// # Shapes
     ///   - Input tensor `[batch_size]`.
     ///   - Output `[batch_size]`.
     pub fn binary_class_batch<B: Backend, R: Rng + ?Sized>(
         tensor: Tensor<B, 1>,
+        apply_sigmoid: bool,
         rng: &mut R,
     ) -> Vec<bool> {
         let [batch_size] = tensor.dims();
         tensor
             .chunk(batch_size, 0)
             .into_iter()
-            .map(|p| binary_class(p, rng))
+            .map(|p| binary_class(p, apply_sigmoid, rng))
             .collect()
     }
 
     /// Binary classification.
     ///
-    /// The `tensor` gets sigmoid-activated by this function.
-    ///
     /// # Shapes
     ///   - Input tensor `[1]`.
-    pub fn binary_class<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, rng: &mut R) -> bool {
+    pub fn binary_class<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, apply_sigmoid: bool, rng: &mut R) -> bool {
         assert_eq!([1], tensor.dims());
-        let probability = burn::tensor::activation::sigmoid(tensor);
+        let probability = if apply_sigmoid {
+            burn::tensor::activation::sigmoid(tensor)
+        } else {
+            tensor
+        };
         let probability_f64 = probability.into_scalar().to_f64();
         rng.random_bool(probability_f64)
     }
@@ -42,13 +43,12 @@ pub mod categorical {
 
     /// Multinominal classification.
     ///
-    /// The `tensor` gets softmax-normalized by this function.
-    ///
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
     ///   - Output `[batch_size]`.
     pub fn multinomial_class_batch<B: Backend, R: Rng + ?Sized>(
         tensor: Tensor<B, 2>,
+        apply_softmax: bool,
         rng: &mut R,
     ) -> Vec<usize> {
         let [batch_size, num_classes] = tensor.dims();
@@ -56,22 +56,25 @@ pub mod categorical {
             .reshape([batch_size * num_classes])
             .chunk(batch_size, 0)
             .into_iter()
-            .map(|classes_probabilities| multinomial_class(classes_probabilities, rng))
+            .map(|classes_probabilities| multinomial_class(classes_probabilities, apply_softmax, rng))
             .collect()
     }
 
     /// Multinominal classification.
     ///
-    /// The `tensor` gets softmax-normalized by this function.
-    ///
     /// # Shapes
     ///   - Input tensor `[num_classes]`.
     pub fn multinomial_class<B: Backend, R: Rng + ?Sized>(
         tensor: Tensor<B, 1>,
+        apply_softmax: bool,
         rng: &mut R,
     ) -> usize {
         let [num_classes] = tensor.dims();
-        let probabilities = burn::tensor::activation::softmax(tensor, 0);
+        let probabilities = if apply_softmax {
+            burn::tensor::activation::softmax(tensor, 0)
+        } else {
+            tensor
+        };
         let probabilities = probabilities.into_data().to_vec::<B::FloatElem>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
         let class = rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();

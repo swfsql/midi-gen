@@ -1,7 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
+use crate::auto_encoder::train::{midi_reader_worker, mini_epoch_builder_worker, MiniEpoch};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
 use crate::utils::unset_grad_and_detach;
@@ -15,7 +15,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -76,8 +76,8 @@ pub async fn train<AutoB: AutodiffBackend>(
     load_auto_regressive_file: bool,
 ) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
-    let mut subdir_ext = String::new();
     let mut dir_increment = 0;
+    let mut subdir_ext = format!("--{dir_increment:03}");
     let mut artifact_sub_dir;
     let log_topdir = "/shared/logs";
     let mut log_subdir;
@@ -94,7 +94,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 || tokio::fs::try_exists(&log_subdir).await?
             {
                 dir_increment += 1;
-                subdir_ext = format!("--{dir_increment}");
+                subdir_ext = format!("--{dir_increment:03}");
                 continue;
             }
             break;
@@ -201,7 +201,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     config.batch_size,
                     config.model.mamba_block.clone(),
                 )
-                .init(&train_device);
+                    .init(&train_device);
                 caches.push(cache);
             }
             let mut encoder_caches: Vec<Mamba2BlockCache<AutoB::InnerBackend>> =
@@ -211,7 +211,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     16,
                     config.auto_encoder_model.encoder.mamba_block.clone(),
                 )
-                .init(&inference_device);
+                    .init(&inference_device);
                 encoder_caches.push(cache);
             }
             // debug!("e: {epoch}; RAM MIDI data created");
@@ -285,6 +285,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // transfer over to the autodiff device
                 let patch_latents: Tensor<AutoB, 3> =
                     Tensor::from_data(inner_patch_latents.into_data(), &train_device);
+                patch_latents.to_data().into_vec::<f32>();
 
                 let (output, caches_) = model.forward_regression(
                     patch_latents,

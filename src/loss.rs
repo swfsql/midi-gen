@@ -1,5 +1,6 @@
 use burn::module::Module;
 use burn::prelude::*;
+use burn_mamba::utils::div_eps;
 
 pub mod binary_cross_entropy {
     use super::*;
@@ -45,7 +46,7 @@ pub mod binary_cross_entropy {
 
         let bce_loss =
             (targets.neg() + 1.) * logits.clone() - burn::tensor::activation::log_sigmoid(logits);
-        let bce_loss = (bce_loss * loss_mask.clone()).sum() / (loss_mask.sum() + 1e-8);
+        let bce_loss = (bce_loss * loss_mask.clone()).sum() / (loss_mask.sum() + div_eps::<B>());
         assert_eq!([1], bce_loss.dims());
 
         bce_loss
@@ -115,6 +116,11 @@ pub mod categorical {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
 
+        let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
+        let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
+        log::info!("target_sum_avg: {}", target_sum.into_scalar().to_f32());
+        log::info!("logits_sum_avg sum avg: {}", logits_sum_avg.into_scalar().to_f32());
+
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities).sum_dim(2);
         assert_eq!([batch_size, sequence, 1], nll.dims());
@@ -144,7 +150,7 @@ pub mod categorical {
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities * loss_mask.clone()).sum_dim(2);
         assert_eq!([batch_size, sequence, 1], nll.dims());
-        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + 1e-8);
+        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + div_eps::<B>());
         assert_eq!([1], nll.dims());
 
         nll
@@ -251,7 +257,7 @@ pub mod mdn {
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<B, 3> = 2. * logsigma;
         let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + 1e-8);
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps::<B>());
         let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
@@ -303,7 +309,7 @@ pub mod mdn {
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<B, 3> = 2. * logsigma;
         let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + 1e-8);
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps::<B>());
         let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
@@ -312,7 +318,7 @@ pub mod mdn {
         assert_eq!([batch_size, sequence, 1], loss_mask.dims());
 
         let log_prob = log_prob * loss_mask.clone();
-        let nll = -log_prob.sum() / (loss_mask.sum() + 1e-8);
+        let nll = -log_prob.sum() / (loss_mask.sum() + div_eps::<B>());
         nll
     }
 

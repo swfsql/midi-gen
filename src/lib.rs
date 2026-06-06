@@ -8,7 +8,10 @@ pub mod sampling;
 pub mod utils;
 
 pub type Precision = f32;
+// pub type Precision = half::f16;
+
 pub const PRECISION_D_TYPE: DType = DType::F32;
+// pub const PRECISION_D_TYPE: DType = DType::F16;
 pub type Result<E> = core::result::Result<E, Error>;
 
 pub const MIDI_FILES_PATTERN: &'static str = "/shared/data/runescape/*.mid";

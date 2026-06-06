@@ -3,8 +3,10 @@ use crate::loss;
 use burn::module::{AutodiffModule, Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
+use burn::tensor::DType;
 use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
 use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
+use burn_mamba::utils::{div_eps, contains_nan_or_inf};
 
 #[derive(Config, Debug)]
 pub struct CommonConfig {
@@ -204,7 +206,6 @@ impl<B: Backend> SoftVqVaeModel<B> {
     ) -> Output<B> {
         let [_batch_size, sequence_len, _input_dim] = x.dims();
 
-        // encode
         let (z_hat, encoder_caches) =
             self.encoder
                 .forward_with_caches(x, encoder_caches, chunk_size.clone());
@@ -246,26 +247,57 @@ impl<B: Backend> Encoder<B> {
         let [_d_model, latent_dim] = self.latent.weight.dims();
         let chunk_size = chunk_size.unwrap_or(256);
 
+        if contains_nan_or_inf(&x) {
+            panic!();
+        }
+        
+        let in_proj = self.in_proj.weight.val().no_grad();
+        if contains_nan_or_inf(&in_proj) {
+            log::error!("{in_proj}");
+            panic!();
+        }
+
         let mut x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
-        x = burn_mamba::silu::Silu::new().forward(x);
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
-            x = x_;
-            caches[i] = cache_;
+        if contains_nan_or_inf(&x) {
+            panic!();
         }
-        x = burn_mamba::silu::Silu::new().forward(x);
+        // x = burn_mamba::silu::Silu::new().forward(x);
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        if contains_nan_or_inf(&x) {
+            panic!();
+        }
+
+        assert_eq!(sequence_len, 1);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mut x_ = x.squeeze_dim(1);
+            // let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
+            let (x_, cache_) = layer.step(x_, caches[i].clone());
+            x = x_.unsqueeze_dim(1);
+            caches[i] = cache_;
+            if contains_nan_or_inf(&x) {
+                panic!();
+            }
+        }
+        // x = burn_mamba::silu::Silu::new().forward(x);
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
 
         // compress info to the last output of the last layer
         let pre_z_hat = x.narrow(1, sequence_len - 1, 1);
         let pre_z_hat = pre_z_hat.squeeze_dim(1);
         assert_eq!([batch_size, d_model], pre_z_hat.dims());
+        if contains_nan_or_inf(&pre_z_hat) {
+            panic!();
+        }
 
         // latent
         let mut z_hat = self.latent.forward(pre_z_hat);
         assert_eq!([batch_size, latent_dim], z_hat.dims());
-        z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
+        // z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
+        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
+        if contains_nan_or_inf(&z_hat) {
+            panic!();
+        }
         (z_hat, caches)
     }
 }
@@ -295,6 +327,9 @@ impl<B: Backend> Codebook<B> {
                 .clone()
                 .unsqueeze_dim::<3>(0)
                 .expand([batch_size, codebook_size, latent_dim]);
+        if contains_nan_or_inf(&codebook) {
+            panic!();
+        }
 
         let dist = if self.is_unit_norm {
             // regularization to avoid numerical instability
@@ -308,6 +343,9 @@ impl<B: Backend> Codebook<B> {
             (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2)
         };
         assert_eq!([batch_size, codebook_size], dist.dims());
+        if contains_nan_or_inf(&dist) {
+            panic!();
+        }
 
         let tau_logit = self.tau_logit.val();
         assert_eq!([1], tau_logit.dims());
@@ -315,14 +353,26 @@ impl<B: Backend> Codebook<B> {
         let tau_inv = tau_inv
             .unsqueeze_dim::<2>(0)
             .expand([batch_size, codebook_size]);
+        if contains_nan_or_inf(&tau_inv) {
+            panic!();
+        }
         // soft assignments (softmax)
         let probs = (-dist * tau_inv).exp();
-        let probs = probs.clone().div(probs.sum_dim(1));
+        let probs = probs.clone().div(probs.sum_dim(1) + div_eps::<B>());
         assert_eq!([batch_size, codebook_size], probs.dims());
+        if contains_nan_or_inf(&probs) {
+            panic!();
+        }
 
         // softly quantized latent
         let z = probs.clone().matmul(codebook);
         assert_eq!([batch_size, latent_dim], z.dims());
+        if contains_nan_or_inf(&probs) {
+            panic!();
+        }
+        if contains_nan_or_inf(&z) {
+            panic!();
+        }
 
         (probs, z)
     }
@@ -350,21 +400,44 @@ impl<B: Backend> Decoder<B> {
         // de-latent
         z = self.in_proj.forward(z);
         assert_eq!([batch_size, d_model], z.dims());
-        z = burn_mamba::silu::Silu::new().forward(z);
+        if contains_nan_or_inf(&z) {
+            panic!();
+        }
+        // z = burn_mamba::silu::Silu::new().forward(z);
+        z = burn::tensor::activation::leaky_relu(z, -0.01);
         let mut z = z
             .unsqueeze_dim::<3>(1)
             .expand([batch_size, sequence_len, d_model]);
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (z_, cache_) = layer.forward_with_cache(z, caches[i].clone(), chunk_size);
-            z = z_;
-            caches[i] = cache_;
+        if contains_nan_or_inf(&z) {
+            panic!();
         }
-        z = burn_mamba::silu::Silu::new().forward(z);
+
+        assert_eq!(sequence_len, 1);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mut z_ = z.squeeze_dim(1);
+            if contains_nan_or_inf(&z_) {
+                panic!();
+            }
+            // let (z_, cache_) = layer.forward_with_cache(z, caches[i].clone(), chunk_size);
+            let (z_, cache_) = layer.step(z_, caches[i].clone());
+            z = z_.unsqueeze_dim(1);
+            caches[i] = cache_;
+            if contains_nan_or_inf(&z) {
+                panic!();
+            }
+        }
+        // z = burn_mamba::silu::Silu::new().forward(z);
+        z = burn::tensor::activation::leaky_relu(z, -0.01);
+        if contains_nan_or_inf(&z) {
+            panic!();
+        }
 
         // de-embedding
         z = self.out_proj.forward(z);
         assert_eq!([batch_size, sequence_len, input_dim], z.dims());
+        if contains_nan_or_inf(&z) {
+            panic!();
+        }
 
         (z, caches)
     }
@@ -400,9 +473,9 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         let targets_detached = inputs.clone().set_require_grad(false).detach();
         let [
-            targets_notes_on,
-            targets_notes_off_after,
-            targets_instruments,
+        targets_notes_on,
+        targets_notes_off_after,
+        targets_instruments,
         ] = config.split(targets_detached);
 
         let output = self.forward_with_caches(inputs, encoder_caches, decoder_caches, chunk_size);
@@ -415,11 +488,11 @@ impl<B: Backend> SoftVqVaeModel<B> {
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
 
         // acc
-        let notes_on_acc = loss::binary_cross_entropy::acc_target(
+        let notes_on_acc = loss::categorical::acc_target(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
         );
-        let notes_off_acc = loss::binary_cross_entropy::acc_target(
+        let notes_off_acc = loss::categorical::acc_target(
             notes_off_after.clone().set_require_grad(false).detach(),
             targets_notes_off_after
                 .clone()
@@ -434,7 +507,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
         // losses
         // kl term
         let mut kl_loss = {
-            let log_probs = (output.probabilities.clone() + 1e-10).log();
+            let log_probs = (output.probabilities.clone() + div_eps::<B>()).log();
             let entropies = -(output.probabilities * log_probs).sum_dim(1);
             let mean_entropy = entropies.mean();
             // cross-entropy (uniform prior)
@@ -447,13 +520,18 @@ impl<B: Backend> SoftVqVaeModel<B> {
             // encouraging uniform usage.
             kl_loss = kl_loss.neg();
         }
+        kl_loss = kl_loss * lambda_kl;
         // binary cross-entropy losses
-        let notes_on_bce_loss = loss::binary_cross_entropy::bce_loss(notes_on, targets_notes_on);
+        let notes_on_bce_loss = loss::categorical::nll_loss(notes_on, targets_notes_on);
+        log::info!("^notes_on loss: {}", notes_on_bce_loss.clone().into_scalar().to_f32());
         let notes_off_after_bce_loss =
-            loss::binary_cross_entropy::bce_loss(notes_off_after, targets_notes_off_after);
+            loss::categorical::nll_loss(notes_off_after, targets_notes_off_after);
+        log::info!("^notes_off loss: {}", notes_off_after_bce_loss.clone().into_scalar().to_f32());
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
+        let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
         let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
+        log::info!("^instr loss: {}; null target mean: {}", instrument_loss.clone().into_scalar().to_f32(), instr_target_null.into_scalar().to_f32());
         // TODO: get acc
         // log::info!("losses: notes-on: {}, notes-off: {}, instr: {}",
         //     notes_on_bce_loss.clone().into_scalar().to_f32(),
@@ -463,11 +541,15 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
         // total loss
         let loss: Tensor<B, 1> =
-            notes_on_bce_loss + notes_off_after_bce_loss + instrument_loss + (kl_loss * lambda_kl);
+            notes_on_bce_loss.clone() + notes_off_after_bce_loss.clone() + instrument_loss.clone() + (kl_loss.clone());
 
         (
             RegressionOutputVae {
                 loss,
+                kl_loss: kl_loss.set_require_grad(false).detach(),
+                notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
+                notes_off_loss: notes_off_after_bce_loss.set_require_grad(false).detach(),
+                instruments_loss: instrument_loss.set_require_grad(false).detach(),
                 notes_on_acc,
                 notes_off_acc,
                 instruments_acc,
@@ -483,6 +565,10 @@ impl<B: Backend> SoftVqVaeModel<B> {
 pub struct RegressionOutputVae<B: Backend> {
     /// The loss.
     pub loss: Tensor<B, 1>,
+    pub kl_loss: Tensor<B, 1>,
+    pub notes_on_loss: Tensor<B, 1>,
+    pub notes_off_loss: Tensor<B, 1>,
+    pub instruments_loss: Tensor<B, 1>,
     pub notes_on_acc: Tensor<B, 1>,
     pub notes_off_acc: Tensor<B, 1>,
     pub instruments_acc: Tensor<B, 1>,

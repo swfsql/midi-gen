@@ -12,11 +12,19 @@ use burn::prelude::*;
 #[derive(Config, Debug, PartialEq)]
 pub struct OuterConfig {
     /// How many notes can independently have the note-on status per outer tick.
-    #[config(default = 128)]
+    ///
+    /// Ordering:
+    /// - 1 No-note-on.
+    /// - 128 notes-on.
+    #[config(default = 129)]
     pub note_on_bins: usize,
 
     /// How many notes can independently have the note-off status per outer tick.
-    #[config(default = 128)]
+    ///
+    /// Ordering:
+    /// - 1 No-note-off.
+    /// - 128 notes-off.
+    #[config(default = 129)]
     pub note_off_bins: usize,
 
     /// Single channel instrument classification per outer tick.

@@ -9,8 +9,8 @@ use rand_chacha::ChaCha8Rng;
 /// This is useful to check how the quantization settings behave.
 pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
-    let mut subdir_ext = String::new();
     let mut dir_increment = 0;
+    let mut subdir_ext = format!("--{dir_increment:03}");
     let mut artifact_sub_dir;
 
     // always tries to create a new empty directory
@@ -18,7 +18,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
         artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
         if std::fs::exists(&artifact_sub_dir)? {
             dir_increment += 1;
-            subdir_ext = format!("--{dir_increment}");
+            subdir_ext = format!("--{dir_increment:03}");
             continue;
         }
         break;

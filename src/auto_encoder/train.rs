@@ -1,11 +1,11 @@
-use crate::Error;
-use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
+use crate::auto_encoder::SoftVqVaeConfig;
 use crate::utils::unset_grad_and_detach;
+use crate::Error;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
@@ -17,7 +17,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -274,8 +274,8 @@ pub async fn train<AutoB: AutodiffBackend>(
     load_file: bool,
 ) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
-    let mut subdir_ext = String::new();
     let mut dir_increment = 0;
+    let mut subdir_ext = format!("--{dir_increment:03}");
     let mut artifact_sub_dir;
     let log_topdir = "/shared/logs/rune-music/vae";
     let mut log_subdir;
@@ -290,7 +290,7 @@ pub async fn train<AutoB: AutodiffBackend>(
             log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
             if std::fs::exists(&artifact_sub_dir)? || std::fs::exists(&log_subdir)? {
                 dir_increment += 1;
-                subdir_ext = format!("--{dir_increment}");
+                subdir_ext = format!("--{dir_increment:03}");
                 continue;
             }
             break;
@@ -321,7 +321,7 @@ pub async fn train<AutoB: AutodiffBackend>(
         config.outer_io.clone(),
         rng.clone(),
         true,
-        true,
+        false,
         songs_tx,
     ));
 
@@ -390,7 +390,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     16 * config.batch_size,
                     config.model.encoder.mamba_block.clone(),
                 )
-                .init(&train_device);
+                    .init(&train_device);
                 encoder_caches.push(cache);
             }
             let mut decoder_caches: Vec<Mamba2BlockCache<AutoB>> =
@@ -400,7 +400,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                     16 * config.batch_size,
                     config.model.decoder.mamba_block.clone(),
                 )
-                .init(&train_device);
+                    .init(&train_device);
                 decoder_caches.push(cache);
             }
 
@@ -409,8 +409,9 @@ pub async fn train<AutoB: AutodiffBackend>(
                 .map(|mini_epoch| mini_epoch.channels[0].len())
                 .min()
                 .unwrap();
-            let mut max_patch_index = 1;
+            let mut max_patch_index = 4;
             for i in 0.. {
+                log::info!("i: {i}");
                 // `i` represents patch advancement
                 if i >= max_patch_index
                     || i >= patches_maxlen
@@ -443,6 +444,26 @@ pub async fn train<AutoB: AutodiffBackend>(
                 ]);
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; VRAM notes data created");
 
+                // // save quantized tensor
+                // use burn::module::Param;
+                // #[derive(Module, Debug)]
+                // pub struct Model<B: Backend> {
+                //     pub quantized: Param<Tensor<B, 3>>,
+                // }
+                // {
+                //     use burn_store::{ModuleSnapshot, SafetensorsStore};
+                //     log::info!("[{}, {}, {}]", config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim());
+                //     let model = Model {
+                //         quantized: Param::from_tensor(channels_ipatch.clone()),
+                //     };
+                //     let file_path = "/shared/data/harmony_quant";
+                //     let mut store = SafetensorsStore::from_file(&format!("{file_path}.safetensors"));
+                //     let () = model.save_into(&mut store).unwrap();
+                //     log::info!("model saved");
+                //     panic!();
+                // }
+                
+                
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
                     channels_ipatch,
@@ -457,9 +478,15 @@ pub async fn train<AutoB: AutodiffBackend>(
                 );
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 decoder_caches = unset_grad_and_detach(decoder_caches_);
+                // encoder_caches = encoder_caches_;
+                // decoder_caches = decoder_caches_;
 
                 // TODO: make a transaction
                 let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
+                let f32_kl_loss = output.kl_loss.into_scalar().to_f32();
+                let f32_notes_on_loss = output.notes_on_loss.into_scalar().to_f32();
+                let f32_notes_off_loss = output.notes_off_loss.into_scalar().to_f32();
+                let f32_instr_loss = output.instruments_loss.into_scalar().to_f32();
                 let f32_acc_note_on = output.notes_on_acc.into_scalar().to_f32();
                 let f32_acc_note_off = output.notes_off_acc.into_scalar().to_f32();
                 let f32_acc_instr = output.instruments_acc.into_scalar().to_f32();
@@ -487,14 +514,199 @@ pub async fn train<AutoB: AutodiffBackend>(
                 }
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; calculating gradients");
-                let grads = loss.backward();
-                let grads = burn::optim::GradientsParams::from_grads(grads, &model);
-                let grads_len = grads.len();
+                let mut grads = loss.backward();
+                
+                use burn::optim::GradientsParams;
+                let grads_params = GradientsParams::from_module(&mut grads, &model);
+                
+                
+                use burn_mamba::utils::contains_nan_or_inf;
+                let ei = model.encoder.in_proj.weight.id; // 2d
+                let eib = model.encoder.in_proj.bias.as_ref().unwrap().id; // 1d
+                let elayers: Vec<_> = model.decoder.layers.iter().map(|l| {
+                    let n = l.norm.gamma.id; // 1d
+                    let block = &l.mamba_block;
+                    let bi = block.in_proj.weight.id; // 2d
+                    let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
+                    let bc = block.conv1d.weight.id; // 2d
+                    let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
+                    let bdtb = block.dt_bias.id; // 1d
+                    let ba = block.a_log.id; // 1d
+                    let bd = block.d.id; // 1d
+                    let bn = block.norm.gamma.id; // 1d
+                    let bo = block.out_proj.weight.id; // 2d
+                    let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
+                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                }).collect();
+                let el = model.encoder.latent.weight.id; // 2d
+                let elb = model.encoder.latent.bias.as_ref().unwrap().id; // 1d
+                let cc = model.codebook.codebook.id; // 2d
+                let ct = model.codebook.tau_logit.id; // 1d
+                let di = model.decoder.in_proj.weight.id; // 2d
+                let dib = model.decoder.in_proj.bias.as_ref().unwrap().id; // 1d
+                let dlayers: Vec<_> = model.decoder.layers.iter().map(|l| {
+                    let n = l.norm.gamma.id; // 1d
+                    let block = &l.mamba_block;
+                    let bi = block.in_proj.weight.id; // 2d
+                    let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
+                    let bc = block.conv1d.weight.id; // 2d
+                    let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
+                    let bdtb = block.dt_bias.id; // 1d
+                    let ba = block.a_log.id; // 1d
+                    let bd = block.d.id; // 1d
+                    let bn = block.norm.gamma.id; // 1d
+                    let bo = block.out_proj.weight.id; // 2d
+                    let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
+                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                }).collect();
+                let do_ = model.decoder.out_proj.weight.id;
+                let dob = model.decoder.out_proj.bias.as_ref().unwrap().id;
+                
+                let gg1 = |id: burn::module::ParamId| {
+                    grads_params.get::<AutoB::InnerBackend, 1>(id).unwrap()
+                };
+                let gg2 = |id: burn::module::ParamId| {
+                    grads_params.get::<AutoB::InnerBackend, 2>(id).unwrap()
+                };
+                
+                let gei = gg2(ei);
+                let geib = gg1(eib);
+                let gelayers: Vec<_> = elayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
+                    let n = gg1(n);
+                    let bi = gg2(bi);
+                    let bib = gg1(bib);
+                    let bc = gg2(bc);
+                    let bcb = gg1(bcb);
+                    let bdtb = gg1(bdtb);
+                    let ba = gg1(ba);
+                    let bd = gg1(bd);
+                    let bn = gg1(bn);
+                    let bo = gg2(bo);
+                    let bob = gg1(bob);
+                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                }).collect();
+                let gel = gg2(el);
+                let gelb = gg1(elb);
+                let gcc = gg2(cc);
+                let gct = gg1(ct);
+                let gdi = gg2(di);
+                let gdib = gg1(dib);
+                let gdlayers: Vec<_> = dlayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
+                    let n = gg1(n);
+                    let bi = gg2(bi);
+                    let bib = gg1(bib);
+                    let bc = gg2(bc);
+                    let bcb = gg1(bcb);
+                    let bdtb = gg1(bdtb);
+                    let ba = gg1(ba);
+                    let bd = gg1(bd);
+                    let bn = gg1(bn);
+                    let bo = gg2(bo);
+                    let bob = gg1(bob);
+                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                }).collect();
+                let gdo = gg2(do_);
+                let gdob = gg1(dob);
+                
+                if contains_nan_or_inf(&gdob) {
+                    log::error!("{gdob}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gdo) {
+                    log::error!("{gdo}");
+                    panic!();
+                }
+                for (l, gdlayer) in gdlayers.into_iter().enumerate().rev() {
+                    let (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob) = gdlayer;
+                    if contains_nan_or_inf(&bob) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bo) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bn) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bd) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&ba) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bdtb) {
+                        panic!("{l}"); // NAN
+                    }
+                    if contains_nan_or_inf(&bcb) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bc) {
+                        panic!("{l}"); // SAFE
+                    }
+                    if contains_nan_or_inf(&bib) {
+                        panic!("{l}"); // NAN
+                    }
+                    if contains_nan_or_inf(&bi) {
+                        panic!("{l}"); // IDK
+                    }
+                    if contains_nan_or_inf(&n) {
+                        panic!("{l}"); // IDK
+                    }
+                    // --- repeated checks
+                    // if contains_nan_or_inf(&bdtb) {
+                    //     panic!("{l}");
+                    // }
+                }
+                if contains_nan_or_inf(&gdib) {
+                    log::error!("{gdib}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gdi) {
+                    log::error!("{gdi}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gct) {
+                    log::error!("{gct}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gcc) {
+                    log::error!("{gcc}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gelb) {
+                    log::error!("{gelb}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gel) {
+                    log::error!("{gel}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&geib) {
+                    log::error!("{geib}");
+                    panic!();
+                }
+                if contains_nan_or_inf(&gei) {
+                    log::error!("{gei}");
+                    panic!();
+                }
+                
+                
+                
+                // let grads_in_proj_w = grads_params.get::<AutoB::InnerBackend, 2>(model.encoder.in_proj.weight.id).unwrap();
+                // let grads_in_proj_b = grads_params.get::<AutoB::InnerBackend, 1>(model.encoder.in_proj.bias.as_ref().unwrap().id).unwrap();
+
+                
+                
+                // let grads = GradientsParams::from_grads(grads, &model);
+                // let grads_len = grads.len();
 
                 // tensorboard logging
                 {
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
+                    log_write.insert("loss_kl".into(), f32_kl_loss);
+                    log_write.insert("loss_notes_on".into(), f32_notes_on_loss);
+                    log_write.insert("loss_notes_ff".into(), f32_notes_off_loss);
+                    log_write.insert("loss_instr".into(), f32_instr_loss);
                     log_write.insert("acc_avg".into(), avg_acc_perc);
                     log_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
                     log_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
@@ -513,7 +725,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                      total_batch_iterations: usize,
                      last_total_batch_iterations: &mut usize| {
                         log::info!(
-                            "e: {epoch}; it {}/{patches_maxlen}; loss/acc: {f32_loss:.4}/{avg_acc_perc:.2}%; grads: {grads_len}; steps/min: {:.2}",
+                            "e: {epoch}; it {}/{patches_maxlen}; loss/acc: {f32_loss:.4}/{avg_acc_perc:.2}%; grads: {{grads_len}}; steps/min: {:.2}",
                             i + 1,
                             (total_batch_iterations - *last_total_batch_iterations) as f32 * 60.
                                 / 5.
@@ -527,8 +739,24 @@ pub async fn train<AutoB: AutodiffBackend>(
 
                 // Update the model using the optimizer.
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; updating model");
+                
+                // let ma_oee = AutoB::grad(&model.encoder.in_proj.weight.val().into_primitive(), &grads);
+                
                 use burn::optim::Optimizer;
-                model = optim.step(config.learning_rate, model, grads);
+                // model = optim.step(config.learning_rate, model, grads);
+                model = optim.step(config.learning_rate, model, grads_params);
+                
+                
+                {
+                    
+                    let in_proj = model.encoder.in_proj.weight.val().no_grad();
+                    if contains_nan_or_inf(&in_proj) {
+                        log::error!("{in_proj}");
+                        panic!();
+                    }
+                }
+                
+                
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; model updated");
 
                 if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(5)
@@ -552,7 +780,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
                 if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
                     cleanup_timing = tokio::time::Instant::now();
-                    let () = AutoB::graph_cleanup();
+                    // let () = AutoB::graph_cleanup();
                     // let () = AutoB::sync(&train_device);
                     // let () = AutoB::memory_cleanup(&train_device);
                     log_writer.flush(); // ensure the tensorboard log is sometimes flushed

@@ -1,14 +1,18 @@
 [package]
-name = "rune-music-genereitor-2000"
+name = "midi-gen"
 version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["vulkan"]
-ndarray = ["burn/ndarray"]
-wgpu = ["burn/wgpu", "dep:burn-wgpu"]
-vulkan = ["burn/vulkan", "dep:burn-wgpu"]
-cuda = ["burn/cuda", "dep:burn-cuda", "dep:cudarc"]
+default = ["burn-mamba/mamba3", "autodiff", "backend-flex"]
+backend-flex = ["burn/flex", "_dev-test"]
+backend-cuda = ["burn/cuda", "burn/std", "cubecl", "_dev-test"]
+autodiff = ["burn/autodiff", "burn-mamba/autodiff"]
+cubecl = ["burn/cubecl", "burn-mamba/cubecl"]
+fusion = ["burn/fusion", "burn-mamba/fusion"]
+dev-f16 = []
+dev-autotune = ["burn/autotune"]
+_dev-test = []
 
 [dependencies]
 anyhow = "1.0.0"
@@ -26,8 +30,8 @@ async-channel = "2.5.0"
 # caution
 tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 # conflicts
-unicode-width = "=0.2.0"
-serde_json = "=1.0.145"
+unicode-width = "0.2.0"
+serde_json = "1.0.145"
 # hardware-specific
 cudarc = { version = "0.17.3", features = ["cuda-12020"], optional = true }
 
@@ -50,43 +54,49 @@ version = "0.1.0"
 
 # machine learning framework
 [dependencies.burn]
-path = "../burn/crates/burn"
-## version = "0.19.0"
-#git = "https://github.com/tracel-ai/burn.git"
-## 2025-10-24 main
-#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
+## path = "../burn/crates/burn"
+## version = "0.22.0-pre.1"
+git = "https://github.com/tracel-ai/burn.git"
+rev = "ed4d313b16ac348093cfa0f979774b4312b17058"
 default-features = false
-#features = ["train", "metrics"]
-features = ["autodiff", "dataset", "autotune", "std"]
+features = ["autodiff", "dataset", "std"]
 
-[dependencies.burn-cuda]
-path = "../burn/crates/burn-cuda"
-## version = "0.19.0"
-#git = "https://github.com/tracel-ai/burn.git"
-## 2025-10-24 main
-#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
-default-features = false
-features = ["std", "autotune"]
-optional = true
+# [dependencies.burn-cuda]
+# path = "../burn/crates/burn-cuda"
+# ## version = "0.19.0"
+# #git = "https://github.com/tracel-ai/burn.git"
+# ## 2025-10-24 main
+# #rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
+# default-features = false
+# features = ["std"]
+# #features = ["std", "autotune"]
+# optional = true
 
-[dependencies.burn-wgpu]
-path = "../burn/crates/burn-wgpu"
-## version = "0.19.0"
-#git = "https://github.com/tracel-ai/burn.git"
-## 2025-10-24 main
-#rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
+# [dependencies.burn-wgpu]
+# path = "../burn/crates/burn-wgpu"
+# ## version = "0.19.0"
+# #git = "https://github.com/tracel-ai/burn.git"
+# ## 2025-10-24 main
+# #rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
+# default-features = false
+# features = ["std"]
+# #features = ["std", "autotune"]
+# optional = true
+
+[dependencies.burn-store]
+## path = "../burn/crates/burn-store"
+## version = "0.22.0-pre.1"
+git = "https://github.com/tracel-ai/burn.git"
+rev = "ed4d313b16ac348093cfa0f979774b4312b17058"
 default-features = false
-features = ["std", "autotune"]
-optional = true
+#features = ["autodiff", "dataset", "autotune", "std"]
+features = ["safetensors", "std"]
 
 # machine learning architecture
 [dependencies.burn-mamba]
 path = "../burn-mamba"
-#git = "https://github.com/swfsql/burn-mamba.git"
-## 2025-10-20 main (0.3.0)
-#rev = "01ab28c76e8e4f183ddf1ee05faf75ac43812782"
 default-features = false
-features = ["mamba2"]
+features = ["mamba3"]
 
 # temporary settings for testing
 [profile.release]

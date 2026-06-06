@@ -23,8 +23,8 @@ pub async fn auto_encode<B: Backend>(
     // let gen_config = GenerationConfig::new();
 
     // tries to check the base artifact dir is correct
-    let mut subdir_ext = String::new();
     let mut dir_increment = 0;
+    let mut subdir_ext = format!("--{dir_increment:03}");
     let mut artifact_sub_dir;
 
     // always tries to create a new empty directory
@@ -32,7 +32,7 @@ pub async fn auto_encode<B: Backend>(
         artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
         if std::fs::exists(&artifact_sub_dir)? {
             dir_increment += 1;
-            subdir_ext = format!("--{dir_increment}");
+            subdir_ext = format!("--{dir_increment:03}");
             continue;
         }
         break;
@@ -74,7 +74,6 @@ pub async fn auto_encode<B: Backend>(
             mini_epoch_tx,
         ));
 
-    // smf saving
     let () = tokio::task::block_in_place(move || {
         let device: B::Device = Default::default();
         let (encoder_model, codebook_model, decoder_model): (
@@ -121,7 +120,7 @@ pub async fn auto_encode<B: Backend>(
                     batch_size * 16,
                     auto_encoder_model.encoder.mamba_block.clone(),
                 )
-                .init(&device);
+                    .init(&device);
                 encoder_caches.push(cache);
             }
             let mut decoder_caches: Vec<Mamba2BlockCache<B>> =
@@ -131,7 +130,7 @@ pub async fn auto_encode<B: Backend>(
                     batch_size * 16,
                     auto_encoder_model.decoder.mamba_block.clone(),
                 )
-                .init(&device);
+                    .init(&device);
                 decoder_caches.push(cache);
             }
 
@@ -146,6 +145,26 @@ pub async fn auto_encode<B: Backend>(
                     [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
                     channels_ipatch.dims()
                 );
+                
+                
+                // // save quantized tensor
+                // use burn::module::Param;
+                // #[derive(Module, Debug)]
+                // pub struct Model<B: Backend> {
+                //     pub quantized: Param<Tensor<B, 3>>,
+                // }
+                // {
+                //     use burn_store::{ModuleSnapshot, SafetensorsStore};
+                //     log::info!("[{}, {}, {}]", batch_size * 16, outer_io.patch_dim, outer_io.io_dim());
+                //     let model = Model {
+                //         quantized: Param::from_tensor(channels_ipatch.clone()),
+                //     };
+                //     let file_path = "/shared/data/harmony_quant";
+                //     let mut store = SafetensorsStore::from_file(&format!("{file_path}.safetensors"));
+                //     let () = model.save_into(&mut store).unwrap();
+                //     log::info!("model saved");
+                //     panic!();
+                // }
 
                 let (z_hat, encoder_caches_): (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) =
                     encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
@@ -162,8 +181,10 @@ pub async fn auto_encode<B: Backend>(
 
                 // currently skipping i==0
                 // TODO: maybe it's always needed to be selected.
+                let apply_activations = true;
                 let _clean_latent = smfs.clean_decoded_latents(
                     reconstructed,
+                    apply_activations,
                     j,
                     batch_size,
                     &outer_io,
