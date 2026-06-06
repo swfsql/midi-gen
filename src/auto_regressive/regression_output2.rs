@@ -4,14 +4,14 @@ use burn::prelude::*;
 
 /// Simple regression output adapted for multiple metrics.
 #[derive(derive_new::new)]
-pub struct RegressionOutput2<B: Backend> {
+pub struct RegressionOutput2 {
     /// The loss.
-    pub loss: Tensor<B, 1>,
+    pub loss: Tensor<1>,
     // /// The pre-outputs.
-    // pub pre_output: Tensor<B, 3>,
+    // pub pre_output: Tensor<3>,
     //
     // /// The targets.
-    // pub targets: Tensor<B, 3>,
+    // pub targets: Tensor<3>,
     //
-    // pub targets_mask: Tensor<B, 3>,
+    // pub targets_mask: Tensor<3>,
 }

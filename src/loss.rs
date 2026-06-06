@@ -14,7 +14,7 @@ pub mod binary_cross_entropy {
     ///   - logits `[batch_size, sequence, instances]`
     ///   - targets `[batch_size, sequence, instances]`
     ///   - output `[1]`
-    pub fn bce_loss<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+    pub fn bce_loss(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<1> {
         let [batch_size, sequence, instances] = logits.dims();
         assert_eq!([batch_size, sequence, instances], targets.dims());
 
@@ -35,18 +35,19 @@ pub mod binary_cross_entropy {
     ///   - targets `[batch_size, sequence, instances]`
     ///   - loss_mask `[batch_size, sequence, instances]`
     ///   - output `[1]`
-    pub fn bce_loss_masked<B: Backend>(
-        logits: Tensor<B, 3>,
-        targets: Tensor<B, 3>,
-        loss_mask: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
+    pub fn bce_loss_masked(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        loss_mask: Tensor<3>,
+    ) -> Tensor<1> {
         let [batch_size, sequence, instances] = logits.dims();
         assert_eq!([batch_size, sequence, instances], targets.dims());
         assert_eq!([batch_size, sequence, instances], loss_mask.dims());
 
         let bce_loss =
             (targets.neg() + 1.) * logits.clone() - burn::tensor::activation::log_sigmoid(logits);
-        let bce_loss = (bce_loss * loss_mask.clone()).sum() / (loss_mask.sum() + div_eps::<B>());
+        let dtype = loss_mask.dtype();
+        let bce_loss = (bce_loss * loss_mask.clone()).sum() / (loss_mask.sum() + div_eps(dtype));
         assert_eq!([1], bce_loss.dims());
 
         bce_loss
@@ -87,7 +88,7 @@ pub mod binary_cross_entropy {
     ///   - logits `[batch_size, sequence, instances]`
     ///   - targets `[batch_size, sequence, instances]`
     ///   - output `[1]`
-    pub fn acc_target<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+    pub fn acc_target(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<1> {
         let [batch_size, sequence, instances] = logits.dims();
         assert_eq!([batch_size, sequence, instances], targets.dims());
 
@@ -112,14 +113,14 @@ pub mod categorical {
     ///   - logits `[batch_size, sequence, classes]`
     ///   - targets `[batch_size, sequence, classes]`
     ///   - output `[1]`
-    pub fn nll_loss<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+    pub fn nll_loss(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<1> {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
 
         let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
         let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
-        log::info!("target_sum_avg: {}", target_sum.into_scalar().to_f32());
-        log::info!("logits_sum_avg sum avg: {}", logits_sum_avg.into_scalar().to_f32());
+        log::info!("target_sum_avg: {}", target_sum.into_scalar::<f32>().to_f32());
+        log::info!("logits_sum_avg sum avg: {}", logits_sum_avg.into_scalar::<f32>().to_f32());
 
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities).sum_dim(2);
@@ -138,11 +139,11 @@ pub mod categorical {
     ///   - targets `[batch_size, sequence, classes]`
     ///   - loss_mask `[batch_size, sequence, classes]`
     ///   - output `[1]`
-    pub fn nll_loss_masked<B: Backend>(
-        logits: Tensor<B, 3>,
-        targets: Tensor<B, 3>,
-        loss_mask: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
+    pub fn nll_loss_masked(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        loss_mask: Tensor<3>,
+    ) -> Tensor<1> {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
         assert_eq!([batch_size, sequence, classes], loss_mask.dims());
@@ -150,7 +151,8 @@ pub mod categorical {
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities * loss_mask.clone()).sum_dim(2);
         assert_eq!([batch_size, sequence, 1], nll.dims());
-        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + div_eps::<B>());
+        let dtype = loss_mask.dtype();
+        let nll = nll.sum() * classes as f32 / (loss_mask.sum() + div_eps(dtype));
         assert_eq!([1], nll.dims());
 
         nll
@@ -191,7 +193,7 @@ pub mod categorical {
     ///   - logits `[batch_size, sequence, classes]`
     ///   - targets `[batch_size, sequence, classes]`
     ///   - output `[1]`
-    pub fn acc_target<B: Backend>(logits: Tensor<B, 3>, targets: Tensor<B, 3>) -> Tensor<B, 1> {
+    pub fn acc_target(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<1> {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
 
@@ -212,10 +214,10 @@ pub mod mdn {
 
     /// Computes log_probs.exp().sum().log() along the specified dimension.
     /// Avoids overflow/underflow by subtracting max before exp and summing.
-    pub fn logsumexp_manual<B: Backend>(log_probs: Tensor<B, 3>, dim: usize) -> Tensor<B, 3> {
+    pub fn logsumexp_manual(log_probs: Tensor<3>, dim: usize) -> Tensor<3> {
         // note: max_dim finds the maximum value along the given dimension.
-        let max_log_probs: Tensor<B, 3> = log_probs.clone().max_dim(dim);
-        let stable_log_probs: Tensor<B, 3> = log_probs - max_log_probs.clone();
+        let max_log_probs: Tensor<3> = log_probs.clone().max_dim(dim);
+        let stable_log_probs: Tensor<3> = log_probs - max_log_probs.clone();
         stable_log_probs.exp().sum_dim(dim).log() + max_log_probs
     }
 
@@ -229,12 +231,12 @@ pub mod mdn {
     ///   - Input logsigma `[batch_size, sequence, gaussians_per_latent]`
     ///   - Input single_latent_target `[batch_size, sequence, 1]`
     ///   - Output loss `[1]`.
-    pub fn nll_loss<B: Backend>(
-        pi_logits: Tensor<B, 3>,
-        mu: Tensor<B, 3>,
-        logsigma: Tensor<B, 3>,
-        single_latent_target: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
+    pub fn nll_loss(
+        pi_logits: Tensor<3>,
+        mu: Tensor<3>,
+        logsigma: Tensor<3>,
+        single_latent_target: Tensor<3>,
+    ) -> Tensor<1> {
         let device = single_latent_target.device();
         let [batch_size, sequence, gaussians_per_latent] = pi_logits.dims();
         assert_eq!([batch_size, sequence, gaussians_per_latent], mu.dims());
@@ -252,16 +254,17 @@ pub mod mdn {
         assert_eq!([batch_size, sequence, gaussians_per_latent], log_pi.dims());
 
         // log Gaussian probabilities for each component
-        let log_2pi: Tensor<B, 1> =
+        let log_2pi: Tensor<1> =
             Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
-        let _2logsigma: Tensor<B, 3> = 2. * logsigma;
+        let _2logsigma: Tensor<3> = 2. * logsigma;
+        let dtype = _2logsigma.dtype();
         let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps::<B>());
-        let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps(dtype));
+        let log_gauss: Tensor<3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
-        let log_prob: Tensor<B, 3> = logsumexp_manual(log_pi + log_gauss, 2);
+        let log_prob: Tensor<3> = logsumexp_manual(log_pi + log_gauss, 2);
         assert_eq!([batch_size, sequence, 1], log_prob.dims());
 
         let nll = -log_prob.sum() / (batch_size * sequence) as f32;
@@ -279,13 +282,13 @@ pub mod mdn {
     ///   - Input single_latent_target `[batch_size, sequence, 1]`
     ///   - Input loss_mask `[batch_size, sequence, 1]`
     ///   - Output loss `[1]`.
-    pub fn nll_loss_masked<B: Backend>(
-        pi_logits: Tensor<B, 3>,
-        mu: Tensor<B, 3>,
-        logsigma: Tensor<B, 3>,
-        single_latent_target: Tensor<B, 3>,
-        loss_mask: Tensor<B, 3>,
-    ) -> Tensor<B, 1> {
+    pub fn nll_loss_masked(
+        pi_logits: Tensor<3>,
+        mu: Tensor<3>,
+        logsigma: Tensor<3>,
+        single_latent_target: Tensor<3>,
+        loss_mask: Tensor<3>,
+    ) -> Tensor<1> {
         let device = single_latent_target.device();
         let [batch_size, sequence, gaussians_per_latent] = pi_logits.dims();
         assert_eq!([batch_size, sequence, gaussians_per_latent], mu.dims());
@@ -304,21 +307,23 @@ pub mod mdn {
         assert_eq!([batch_size, sequence, gaussians_per_latent], log_pi.dims());
 
         // log Gaussian probabilities for each component
-        let log_2pi: Tensor<B, 1> =
+        let log_2pi: Tensor<1> =
             Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
-        let _2logsigma: Tensor<B, 3> = 2. * logsigma;
+        let _2logsigma: Tensor<3> = 2. * logsigma;
+        let dtype = _2logsigma.dtype();
         let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps::<B>());
-        let log_gauss: Tensor<B, 3> = -0.5 * (log_2pi + _2logsigma + sq_term);
+            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps(dtype));
+        let log_gauss: Tensor<3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
-        let log_prob: Tensor<B, 3> = logsumexp_manual(log_pi + log_gauss, 2);
+        let log_prob: Tensor<3> = logsumexp_manual(log_pi + log_gauss, 2);
         assert_eq!([batch_size, sequence, 1], log_prob.dims());
         assert_eq!([batch_size, sequence, 1], loss_mask.dims());
 
         let log_prob = log_prob * loss_mask.clone();
-        let nll = -log_prob.sum() / (loss_mask.sum() + div_eps::<B>());
+        let dtype = loss_mask.dtype();
+        let nll = -log_prob.sum() / (loss_mask.sum() + div_eps(dtype));
         nll
     }
 

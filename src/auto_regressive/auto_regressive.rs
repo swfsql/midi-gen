@@ -3,8 +3,8 @@ use crate::auto_regressive::regression_output2::RegressionOutput2;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
+use burn_mamba::prelude::*;
+use burn_mamba::modules::LayersBuilder;
 
 #[derive(Config, Debug)]
 pub struct AutoRegressiveConfig {
@@ -18,38 +18,38 @@ pub struct AutoRegressiveConfig {
     pub n_layer: usize,
 
     /// Configuration for each [`Mamba2Block`].
-    pub mamba_block: Mamba2BlockConfig,
+    pub mamba_block: Mamba3Config,
 }
 
 #[derive(Module, Debug)]
-pub struct AutoRegressive<B: Backend> {
-    pub in_proj: Linear<B>,
-    pub layers: Vec<Mamba2Layer<B>>,
-    pub norm_f: burn::nn::RmsNorm<B>,
-    pub early_out_proj: Linear<B>,
+pub struct AutoRegressive {
+    pub in_proj: Linear,
+    pub layers: Layers<Mamba3>,
+    pub norm_f: burn::nn::RmsNorm,
+    pub early_out_proj: Linear,
 }
 
 #[derive(Default)]
-pub struct IoChannels<B: Backend> {
+pub struct IoChannels {
     /// Shape: `[16]`.
-    pub channels: [IoChannel<B>; 16],
+    pub channels: [IoChannel; 16],
 }
 
 #[derive(Default)]
-pub struct IoChannel<B: Backend> {
+pub struct IoChannel {
     /// Shape: [ [`InnerConfig::latents_per_channel`] ].
-    pub latents: Vec<IoLatent<B>>,
+    pub latents: Vec<IoLatent>,
 }
 
-pub struct IoLatent<B: Backend> {
+pub struct IoLatent {
     /// Shape: `[batch_size, sequence, 1]`.
-    pub single_latent: Tensor<B, 3>,
+    pub single_latent: Tensor<3>,
 }
 
-impl<B: Backend> IoChannels<B> {
+impl IoChannels {
     /// # Shapes
     ///   - Input targets `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
-    pub fn from_targets(targets: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
+    pub fn from_targets(targets: Tensor<3>, io_config: &InnerConfig) -> Self {
         let mut targets_vec = targets
             .split_with_sizes(io_config.io_lengths(), 2)
             .into_iter();
@@ -70,30 +70,30 @@ impl<B: Backend> IoChannels<B> {
 }
 
 #[derive(Default)]
-pub struct EarlyOutputChannels<B: Backend> {
+pub struct EarlyOutputChannels {
     /// Shape: `[16]`.
-    pub channels: [EarlyOutputChannel<B>; 16],
+    pub channels: [EarlyOutputChannel; 16],
 }
 
 #[derive(Default)]
-pub struct EarlyOutputChannel<B: Backend> {
+pub struct EarlyOutputChannel {
     /// Shape: [ [`InnerConfig::latents_per_channel`] ].
-    pub latents: Vec<EarlyOutputLatent<B>>,
+    pub latents: Vec<EarlyOutputLatent>,
 }
 
-pub struct EarlyOutputLatent<B: Backend> {
+pub struct EarlyOutputLatent {
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub pi_logits: Tensor<B, 3>,
+    pub pi_logits: Tensor<3>,
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub mu: Tensor<B, 3>,
+    pub mu: Tensor<3>,
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub logsigma: Tensor<B, 3>,
+    pub logsigma: Tensor<3>,
 }
 
-impl<B: Backend> EarlyOutputChannels<B> {
+impl EarlyOutputChannels {
     /// # Shapes
     ///   - Input early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
-    pub fn from_early_output(early_output: Tensor<B, 3>, io_config: &InnerConfig) -> Self {
+    pub fn from_early_output(early_output: Tensor<3>, io_config: &InnerConfig) -> Self {
         let mut early_output_vec = early_output
             .split_with_sizes(io_config.early_output_lengths(), 2)
             .into_iter();
@@ -121,7 +121,7 @@ impl<B: Backend> EarlyOutputChannels<B> {
     ///
     /// # Shapes
     ///   - Output loss `[1]`
-    pub fn loss(self, targets: IoChannels<B>) -> Tensor<B, 1> {
+    pub fn loss(self, targets: IoChannels) -> Tensor<1> {
         let channels_len = self.channels.len();
         let latents_len = targets.channels[0].latents.len();
         assert!(latents_len > 0);
@@ -148,13 +148,8 @@ impl<B: Backend> EarlyOutputChannels<B> {
 
 impl AutoRegressiveConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> AutoRegressive<B> {
-        let mut layers = Vec::with_capacity(self.n_layer);
-        for _ in 0..self.n_layer {
-            let block_config = self.mamba_block.clone();
-            let layer = Mamba2LayerConfig::new(block_config).init(device);
-            layers.push(layer);
-        }
+    pub fn init(&self, device: &Device) -> AutoRegressive {
+        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
         let d_model = self.mamba_block.d_model;
 
         AutoRegressive {
@@ -170,7 +165,7 @@ impl AutoRegressiveConfig {
     }
 }
 
-impl<B: Backend> AutoRegressive<B> {
+impl AutoRegressive {
     /// `chunk_size` defaults to 256.
     ///
     /// # Shapes
@@ -178,21 +173,17 @@ impl<B: Backend> AutoRegressive<B> {
     ///   - Output.0 early_y `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
     pub fn forward_with_caches(
         &self,
-        x: Tensor<B, 3>,
-        mut caches: Vec<Mamba2BlockCache<B>>,
+        x: Tensor<3>,
+        mut caches: Mamba3Caches,
         chunk_size: Option<usize>,
-    ) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
+    ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, _sequence, _io_dim] = x.dims();
         let chunk_size = chunk_size.unwrap_or(256);
 
         let mut x = self.in_proj.forward(x);
 
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
-            x = x_;
-            caches[i] = cache_;
-        }
-        x = self.norm_f.forward(x);
+        let (x, caches) = self.layers.forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+        let x = self.norm_f.forward(x);
 
         let early_output = self.early_out_proj.forward(x);
         (early_output, caches)
@@ -202,36 +193,32 @@ impl<B: Backend> AutoRegressive<B> {
     ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
     pub fn step(
         &self,
-        x: Tensor<B, 2>,
-        mut caches: Vec<Mamba2BlockCache<B>>,
-    ) -> (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) {
+        x: Tensor<2>,
+        mut caches: Mamba3Caches,
+    ) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, _d_model_1] = x.dims();
         let x = x.unsqueeze();
 
         let mut x = self.in_proj.forward(x);
 
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (x_, cache) = layer.step(x, caches[i].clone());
-            x = x_;
-            caches[i] = cache;
-        }
-        x = self.norm_f.forward(x);
+        let (x, caches) = self.layers.step(x, Some(caches), None, None);
+        let x = self.norm_f.forward(x);
 
         let early_output = self.early_out_proj.forward(x);
         (early_output, caches)
     }
 }
 
-impl<B: Backend> AutoRegressive<B> {
+impl AutoRegressive {
     /// # Shapes
     ///   - Input inputs `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
     pub fn forward_regression(
         &self,
-        inputs: Tensor<B, 3>,
-        caches: Vec<Mamba2BlockCache<B>>,
+        inputs: Tensor<3>,
+        caches: Mamba3Caches,
         io_config: InnerConfig,
         chunk_size: Option<usize>,
-    ) -> (RegressionOutput2<B>, Vec<Mamba2BlockCache<B>>) {
+    ) -> (RegressionOutput2, Mamba3Caches) {
         // let device = self.pre_out_proj.weight.device();
         let [batch, sequence, _io_dim] = inputs.dims();
         // let [_io_channels, _d_model] = self.in_proj.weight.dims();

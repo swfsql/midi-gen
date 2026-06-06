@@ -5,8 +5,8 @@ edition = "2024"
 
 [features]
 default = ["burn-mamba/mamba3", "autodiff", "backend-flex"]
-backend-flex = ["burn/flex", "_dev-test"]
-backend-cuda = ["burn/cuda", "burn/std", "cubecl", "_dev-test"]
+backend-flex = ["burn/flex", "burn-mamba/backend-flex", "_dev-test"]
+backend-cuda = ["burn/cuda", "burn-mamba/backend-cuda", "burn/std", "cubecl", "_dev-test"]
 autodiff = ["burn/autodiff", "burn-mamba/autodiff"]
 cubecl = ["burn/cubecl", "burn-mamba/cubecl"]
 fusion = ["burn/fusion", "burn-mamba/fusion"]
@@ -59,7 +59,7 @@ version = "0.1.0"
 git = "https://github.com/tracel-ai/burn.git"
 rev = "ed4d313b16ac348093cfa0f979774b4312b17058"
 default-features = false
-features = ["autodiff", "dataset", "std"]
+features = ["autodiff", "dataset", "std", "optim", "train"]
 
 # [dependencies.burn-cuda]
 # path = "../burn/crates/burn-cuda"

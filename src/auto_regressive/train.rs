@@ -4,18 +4,18 @@ use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{midi_reader_worker, mini_epoch_builder_worker, MiniEpoch};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
-use crate::utils::unset_grad_and_detach;
+use crate::utils::cache::unset_grad_and_detach;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
-use burn::tensor::backend::AutodiffBackend;
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockCacheConfig};
+use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use burn_mamba::mamba3::single_ssd::cache;
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -70,7 +70,7 @@ pub struct TrainingConfig {
     pub learning_rate: f64,
 }
 
-pub async fn train<AutoB: AutodiffBackend>(
+pub async fn train(
     sub_dir: &str,
     config: TrainingConfig,
     load_auto_regressive_file: bool,
@@ -111,10 +111,11 @@ pub async fn train<AutoB: AutodiffBackend>(
         .save(artifact_sub_dir.join("auto-regressive-config.json"))
         .expect("Config should be saved successfully");
 
-    let train_device: <AutoB as Backend>::Device = Default::default();
-    let inference_device: <AutoB::InnerBackend as Backend>::Device = Default::default();
-    let () = AutoB::seed(&train_device, config.seed);
-    let () = <AutoB::InnerBackend as Backend>::seed(&inference_device, config.seed);
+
+    let mut inference_device = Device::default();
+    crate::utils::device::configure_dtype(&mut inference_device);
+    inference_device.seed(config.seed);
+    let train_device = inference_device.clone().autodiff();
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
@@ -146,10 +147,10 @@ pub async fn train<AutoB: AutodiffBackend>(
         let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
         let (encoder_model, codebook_model): (
-            Encoder<AutoB::InnerBackend>,
-            Codebook<AutoB::InnerBackend>,
+            Encoder,
+            Codebook,
         ) = {
-            let mut auto_encoder_model: SoftVqVaeModel<AutoB::InnerBackend> =
+            let mut auto_encoder_model: SoftVqVaeModel =
                 config.auto_encoder_model.init(&inference_device);
             auto_encoder_model = auto_encoder_model
                 .load_file(
@@ -167,7 +168,7 @@ pub async fn train<AutoB: AutodiffBackend>(
             (encoder, codebook)
         };
 
-        let mut model = config.model.init::<AutoB>(&train_device);
+        let mut model = config.model.init(&train_device);
         if load_auto_regressive_file {
             model = model
                 .load_file(
@@ -181,7 +182,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
         let mut optim = config
             .optimizer
-            .init::<AutoB, crate::auto_regressive::AutoRegressive<AutoB>>();
+            .init::<crate::auto_regressive::AutoRegressive>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
@@ -195,25 +196,18 @@ pub async fn train<AutoB: AutodiffBackend>(
             epoch += 1;
 
             // prepare cache (once per epoch)
-            let mut caches: Vec<Mamba2BlockCache<AutoB>> = Vec::with_capacity(config.model.n_layer);
-            for _ in 0..config.model.n_layer {
-                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+            let mut caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.model.n_layer,
                     config.batch_size,
-                    config.model.mamba_block.clone(),
-                )
-                    .init(&train_device);
-                caches.push(cache);
-            }
-            let mut encoder_caches: Vec<Mamba2BlockCache<AutoB::InnerBackend>> =
-                Vec::with_capacity(config.auto_encoder_model.encoder.n_layer);
-            for _ in 0..config.auto_encoder_model.encoder.n_layer {
-                let cache: Mamba2BlockCache<AutoB::InnerBackend> = Mamba2BlockCacheConfig::new(
+                    config.model.mamba_block.clone()
+                ).init(&train_device).into();
+            let mut encoder_caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.auto_encoder_model.encoder.n_layer,
                     16,
-                    config.auto_encoder_model.encoder.mamba_block.clone(),
-                )
-                    .init(&inference_device);
-                encoder_caches.push(cache);
-            }
+                    config.auto_encoder_model.encoder.mamba_block.clone()
+                ).init(&inference_device).into();
             // debug!("e: {epoch}; RAM MIDI data created");
 
             let patches_maxlen = mini_epoch.channels[0].len();
@@ -231,7 +225,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // those tensors don't yet require grads, but they are still done on the non-autodiff device
                 let mut inner_patch_latents = vec![];
                 for j in 0..config.inner_patch_dim {
-                    let channels_ipatch: Tensor<AutoB::InnerBackend, 3> = mini_epoch
+                    let channels_ipatch: Tensor<3> = mini_epoch
                         .single_patch_to_tensor(
                             i * config.inner_patch_dim + j,
                             &config.outer_io,
@@ -244,18 +238,18 @@ pub async fn train<AutoB: AutodiffBackend>(
                     );
 
                     let (z_hat, encoder_caches_): (
-                        Tensor<AutoB::InnerBackend, 2>,
-                        Vec<Mamba2BlockCache<AutoB::InnerBackend>>,
+                        Tensor<2>,
+                        Mamba3Caches,
                     ) = encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
                     encoder_caches = unset_grad_and_detach(encoder_caches_);
-                    let (_probs, z): (_, Tensor<AutoB::InnerBackend, 2>) =
+                    let (_probs, z): (_, Tensor<2>) =
                         codebook_model.forward(z_hat);
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                     assert_eq!([16, config.outer_io.latent_dim], z.dims());
 
                     inner_patch_latents.push(z);
                 }
-                let inner_patch_latents: Tensor<AutoB::InnerBackend, 3> =
+                let inner_patch_latents: Tensor<3> =
                     Tensor::stack(inner_patch_latents, 0);
                 // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                 assert_eq!(
@@ -283,7 +277,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 );
 
                 // transfer over to the autodiff device
-                let patch_latents: Tensor<AutoB, 3> =
+                assert!(!inner_patch_latents.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+                let patch_latents: Tensor<3> =
                     Tensor::from_data(inner_patch_latents.into_data(), &train_device);
                 patch_latents.to_data().into_vec::<f32>();
 
@@ -295,8 +290,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 );
                 caches = unset_grad_and_detach(caches_);
 
-                let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
-                let loss: Tensor<AutoB, 1> = output.loss;
+                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                let loss: Tensor<1> = output.loss;
                 assert_eq!([1], loss.dims());
 
                 // note: ad-hoc accuracy, assuming 0% is a random-guess at an iid z-score normalized latent data
@@ -382,7 +377,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
                 if cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
                     cleanup_timing = tokio::time::Instant::now();
-                    let () = AutoB::graph_cleanup();
+                    // let () = AutoB::graph_cleanup();
                     // let () = AutoB::sync(&train_device);
                     // let () = AutoB::memory_cleanup(&train_device);
                     log_writer.flush(); // ensure the tensorboard log is sometimes flushed

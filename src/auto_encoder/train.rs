@@ -4,13 +4,19 @@ use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
 use crate::auto_encoder::SoftVqVaeConfig;
-use crate::utils::unset_grad_and_detach;
+use crate::utils::cache::unset_grad_and_detach;
 use crate::Error;
-use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
-use burn::tensor::backend::AutodiffBackend;
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockCacheConfig};
+use burn_mamba::prelude::*;
+use burn::{
+    data::dataloader::{DataLoader, DataLoaderBuilder, Progress},
+    module::AutodiffModule,
+    nn::loss::Reduction,
+    optim::{AdamW, AdamWConfig, Optimizer, adaptor::OptimizerAdaptor},
+    train::metric::{Adaptor, Metric, MetricMetadata, Numeric},
+    train::{InferenceStep, RegressionOutput, TrainOutput, TrainStep},
+};
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -18,6 +24,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use burn_mamba::mamba3::single_ssd::cache;
+use crate::utils::sanity::sanity as san;
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -195,22 +203,22 @@ impl MiniEpoch {
     ///
     /// # Shapes
     ///   - Output channels_ipatch `[16, `[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
-    pub fn single_patch_to_tensor<B: Backend>(
+    pub fn single_patch_to_tensor(
         &self,
         ith_patch: usize,
         outer_io: &OuterConfig,
-        device: &B::Device,
-    ) -> Tensor<B, 3> {
-        let channels_ipatch: Vec<Tensor<B, 2>> = self
+        device: &Device,
+    ) -> Tensor<3> {
+        let channels_ipatch: Vec<Tensor<2>> = self
             .channels
             .iter()
             .map(|patches: &Vec<NotesPatch>| {
                 let ipatch = &patches[ith_patch];
-                let single_channel_ipatch: Tensor<B, 2> = ipatch.to_tensor(outer_io, device);
+                let single_channel_ipatch: Tensor<2> = ipatch.to_tensor(outer_io, device);
                 single_channel_ipatch
             })
             .collect();
-        let channels_ipatch: Tensor<B, 3> = Tensor::stack(channels_ipatch, 0);
+        let channels_ipatch: Tensor<3> = Tensor::stack(channels_ipatch, 0);
         assert_eq!(
             [16, outer_io.patch_dim, outer_io.io_dim()],
             channels_ipatch.dims()
@@ -237,17 +245,17 @@ impl NotesPatch {
     ///
     /// # Shapes
     ///   - Output single_channel_ipatch `[`[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
-    pub fn to_tensor<B: Backend>(
+    pub fn to_tensor(
         &self,
         outer_io: &OuterConfig,
-        device: &B::Device,
-    ) -> Tensor<B, 2> {
-        let ipatch_ticks: Vec<Tensor<B, 1>> = self
+        device: &Device,
+    ) -> Tensor<2> {
+        let ipatch_ticks: Vec<Tensor<1>> = self
             .patch
             .iter()
-            .map(|tick| tick.to_tensor::<B>(&device, &outer_io))
+            .map(|tick| tick.to_tensor(&device, &outer_io))
             .collect();
-        let single_channel_ipatch: Tensor<B, 2> = Tensor::stack(ipatch_ticks, 0);
+        let single_channel_ipatch: Tensor<2> = Tensor::stack(ipatch_ticks, 0);
         single_channel_ipatch
     }
 }
@@ -268,7 +276,7 @@ pub async fn mini_epoch_builder_worker(
     Ok(())
 }
 
-pub async fn train<AutoB: AutodiffBackend>(
+pub async fn train(
     sub_dir: &str,
     config: TrainingConfig,
     load_file: bool,
@@ -307,8 +315,10 @@ pub async fn train<AutoB: AutodiffBackend>(
         .save(artifact_sub_dir.join("auto-encoder-config.json"))
         .expect("Config should be saved successfully");
 
-    let train_device: <AutoB as Backend>::Device = Default::default();
-    let () = AutoB::seed(&train_device, config.seed);
+    let mut device = Device::default();
+    crate::utils::device::configure_dtype(&mut device);
+    device.seed(config.seed);
+    let train_device = device.clone().autodiff();
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
@@ -340,7 +350,7 @@ pub async fn train<AutoB: AutodiffBackend>(
     let () = tokio::task::block_in_place(move || {
         let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
-        let mut model = config.model.init::<AutoB>(&train_device);
+        let mut model = config.model.init(&train_device);
         if load_file {
             model = model
                 .load_file(
@@ -354,7 +364,7 @@ pub async fn train<AutoB: AutodiffBackend>(
 
         let mut optim = config
             .optimizer
-            .init::<AutoB, crate::auto_encoder::SoftVqVaeModel<AutoB>>();
+            .init::<crate::auto_encoder::SoftVqVaeModel>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
@@ -383,26 +393,18 @@ pub async fn train<AutoB: AutodiffBackend>(
             // log::debug!("e: {epoch}; midi notes data created");
 
             // prepare caches (once per epoch)
-            let mut encoder_caches: Vec<Mamba2BlockCache<AutoB>> =
-                Vec::with_capacity(config.model.encoder.n_layer);
-            for _ in 0..config.model.encoder.n_layer {
-                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+            let mut encoder_caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.model.encoder.n_layer,
                     16 * config.batch_size,
-                    config.model.encoder.mamba_block.clone(),
-                )
-                    .init(&train_device);
-                encoder_caches.push(cache);
-            }
-            let mut decoder_caches: Vec<Mamba2BlockCache<AutoB>> =
-                Vec::with_capacity(config.model.decoder.n_layer);
-            for _ in 0..config.model.decoder.n_layer {
-                let cache: Mamba2BlockCache<AutoB> = Mamba2BlockCacheConfig::new(
+                    config.model.encoder.mamba_block.clone()
+                ).init(&train_device).into();
+            let mut decoder_caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.model.decoder.n_layer,
                     16 * config.batch_size,
-                    config.model.decoder.mamba_block.clone(),
-                )
-                    .init(&train_device);
-                decoder_caches.push(cache);
-            }
+                    config.model.decoder.mamba_block.clone()
+                ).init(&train_device).into();
 
             let patches_maxlen: usize = mini_epochs
                 .iter()
@@ -447,8 +449,8 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // // save quantized tensor
                 // use burn::module::Param;
                 // #[derive(Module, Debug)]
-                // pub struct Model<B: Backend> {
-                //     pub quantized: Param<Tensor<B, 3>>,
+                // pub struct Model {
+                //     pub quantized: Param<Tensor<3>>,
                 // }
                 // {
                 //     use burn_store::{ModuleSnapshot, SafetensorsStore};
@@ -482,21 +484,21 @@ pub async fn train<AutoB: AutodiffBackend>(
                 // decoder_caches = decoder_caches_;
 
                 // TODO: make a transaction
-                let f32_loss = output.loss.clone().detach().into_scalar().to_f32();
-                let f32_kl_loss = output.kl_loss.into_scalar().to_f32();
-                let f32_notes_on_loss = output.notes_on_loss.into_scalar().to_f32();
-                let f32_notes_off_loss = output.notes_off_loss.into_scalar().to_f32();
-                let f32_instr_loss = output.instruments_loss.into_scalar().to_f32();
-                let f32_acc_note_on = output.notes_on_acc.into_scalar().to_f32();
-                let f32_acc_note_off = output.notes_off_acc.into_scalar().to_f32();
-                let f32_acc_instr = output.instruments_acc.into_scalar().to_f32();
+                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                let f32_kl_loss = output.kl_loss.into_scalar::<f32>().to_f32();
+                let f32_notes_on_loss = output.notes_on_loss.into_scalar::<f32>().to_f32();
+                let f32_notes_off_loss = output.notes_off_loss.into_scalar::<f32>().to_f32();
+                let f32_instr_loss = output.instruments_loss.into_scalar::<f32>().to_f32();
+                let f32_acc_note_on = output.notes_on_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_note_off = output.notes_off_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_instr = output.instruments_acc.into_scalar::<f32>().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
                     panic!(
                         "e: {epoch}; it {}/{patches_maxlen}: NAN or infinite loss",
                         i + 1
                     );
                 }
-                let loss: Tensor<AutoB, 1> = output.loss;
+                let loss: Tensor<1> = output.loss;
                 assert_eq!([1], loss.dims());
 
                 // TODO: this will be different when patches are read sequentially
@@ -520,174 +522,119 @@ pub async fn train<AutoB: AutodiffBackend>(
                 let grads_params = GradientsParams::from_module(&mut grads, &model);
                 
                 
-                use burn_mamba::utils::contains_nan_or_inf;
-                let ei = model.encoder.in_proj.weight.id; // 2d
-                let eib = model.encoder.in_proj.bias.as_ref().unwrap().id; // 1d
-                let elayers: Vec<_> = model.decoder.layers.iter().map(|l| {
-                    let n = l.norm.gamma.id; // 1d
-                    let block = &l.mamba_block;
-                    let bi = block.in_proj.weight.id; // 2d
-                    let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
-                    let bc = block.conv1d.weight.id; // 2d
-                    let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
-                    let bdtb = block.dt_bias.id; // 1d
-                    let ba = block.a_log.id; // 1d
-                    let bd = block.d.id; // 1d
-                    let bn = block.norm.gamma.id; // 1d
-                    let bo = block.out_proj.weight.id; // 2d
-                    let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
-                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                }).collect();
-                let el = model.encoder.latent.weight.id; // 2d
-                let elb = model.encoder.latent.bias.as_ref().unwrap().id; // 1d
-                let cc = model.codebook.codebook.id; // 2d
-                let ct = model.codebook.tau_logit.id; // 1d
-                let di = model.decoder.in_proj.weight.id; // 2d
-                let dib = model.decoder.in_proj.bias.as_ref().unwrap().id; // 1d
-                let dlayers: Vec<_> = model.decoder.layers.iter().map(|l| {
-                    let n = l.norm.gamma.id; // 1d
-                    let block = &l.mamba_block;
-                    let bi = block.in_proj.weight.id; // 2d
-                    let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
-                    let bc = block.conv1d.weight.id; // 2d
-                    let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
-                    let bdtb = block.dt_bias.id; // 1d
-                    let ba = block.a_log.id; // 1d
-                    let bd = block.d.id; // 1d
-                    let bn = block.norm.gamma.id; // 1d
-                    let bo = block.out_proj.weight.id; // 2d
-                    let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
-                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                }).collect();
-                let do_ = model.decoder.out_proj.weight.id;
-                let dob = model.decoder.out_proj.bias.as_ref().unwrap().id;
+                // let ei = model.encoder.in_proj.weight.id; // 2d
+                // let eib = model.encoder.in_proj.bias.as_ref().unwrap().id; // 1d
+                // let elayers: Vec<_> = model.decoder.layers.iter().map(|l| {
+                //     let n = l.norm.gamma.id; // 1d
+                //     let block = &l.mamba_block;
+                //     let bi = block.in_proj.weight.id; // 2d
+                //     let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
+                //     let bc = block.conv1d.weight.id; // 2d
+                //     let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
+                //     let bdtb = block.dt_bias.id; // 1d
+                //     let ba = block.a_log.id; // 1d
+                //     let bd = block.d.id; // 1d
+                //     let bn = block.norm.gamma.id; // 1d
+                //     let bo = block.out_proj.weight.id; // 2d
+                //     let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
+                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                // }).collect();
+                // let el = model.encoder.latent.weight.id; // 2d
+                // let elb = model.encoder.latent.bias.as_ref().unwrap().id; // 1d
+                // let cc = model.codebook.codebook.id; // 2d
+                // let ct = model.codebook.tau_logit.id; // 1d
+                // let di = model.decoder.in_proj.weight.id; // 2d
+                // let dib = model.decoder.in_proj.bias.as_ref().unwrap().id; // 1d
+                // let dlayers: Vec<_> = model.decoder.layers.iter().map(|l| {
+                //     let n = l.norm.gamma.id; // 1d
+                //     let block = &l.mamba_block;
+                //     let bi = block.in_proj.weight.id; // 2d
+                //     let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
+                //     let bc = block.conv1d.weight.id; // 2d
+                //     let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
+                //     let bdtb = block.dt_bias.id; // 1d
+                //     let ba = block.a_log.id; // 1d
+                //     let bd = block.d.id; // 1d
+                //     let bn = block.norm.gamma.id; // 1d
+                //     let bo = block.out_proj.weight.id; // 2d
+                //     let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
+                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                // }).collect();
+                // let do_ = model.decoder.out_proj.weight.id;
+                // let dob = model.decoder.out_proj.bias.as_ref().unwrap().id;
                 
-                let gg1 = |id: burn::module::ParamId| {
-                    grads_params.get::<AutoB::InnerBackend, 1>(id).unwrap()
-                };
-                let gg2 = |id: burn::module::ParamId| {
-                    grads_params.get::<AutoB::InnerBackend, 2>(id).unwrap()
-                };
+                // let gg1 = |id: burn::module::ParamId| {
+                //     grads_params.get::<1>(id).unwrap()
+                // };
+                // let gg2 = |id: burn::module::ParamId| {
+                //     grads_params.get::<2>(id).unwrap()
+                // };
                 
-                let gei = gg2(ei);
-                let geib = gg1(eib);
-                let gelayers: Vec<_> = elayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
-                    let n = gg1(n);
-                    let bi = gg2(bi);
-                    let bib = gg1(bib);
-                    let bc = gg2(bc);
-                    let bcb = gg1(bcb);
-                    let bdtb = gg1(bdtb);
-                    let ba = gg1(ba);
-                    let bd = gg1(bd);
-                    let bn = gg1(bn);
-                    let bo = gg2(bo);
-                    let bob = gg1(bob);
-                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                }).collect();
-                let gel = gg2(el);
-                let gelb = gg1(elb);
-                let gcc = gg2(cc);
-                let gct = gg1(ct);
-                let gdi = gg2(di);
-                let gdib = gg1(dib);
-                let gdlayers: Vec<_> = dlayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
-                    let n = gg1(n);
-                    let bi = gg2(bi);
-                    let bib = gg1(bib);
-                    let bc = gg2(bc);
-                    let bcb = gg1(bcb);
-                    let bdtb = gg1(bdtb);
-                    let ba = gg1(ba);
-                    let bd = gg1(bd);
-                    let bn = gg1(bn);
-                    let bo = gg2(bo);
-                    let bob = gg1(bob);
-                    (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                }).collect();
-                let gdo = gg2(do_);
-                let gdob = gg1(dob);
+                // let gei = gg2(ei);
+                // let geib = gg1(eib);
+                // let gelayers: Vec<_> = elayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
+                //     let n = gg1(n);
+                //     let bi = gg2(bi);
+                //     let bib = gg1(bib);
+                //     let bc = gg2(bc);
+                //     let bcb = gg1(bcb);
+                //     let bdtb = gg1(bdtb);
+                //     let ba = gg1(ba);
+                //     let bd = gg1(bd);
+                //     let bn = gg1(bn);
+                //     let bo = gg2(bo);
+                //     let bob = gg1(bob);
+                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                // }).collect();
+                // let gel = gg2(el);
+                // let gelb = gg1(elb);
+                // let gcc = gg2(cc);
+                // let gct = gg1(ct);
+                // let gdi = gg2(di);
+                // let gdib = gg1(dib);
+                // let gdlayers: Vec<_> = dlayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
+                //     let n = gg1(n);
+                //     let bi = gg2(bi);
+                //     let bib = gg1(bib);
+                //     let bc = gg2(bc);
+                //     let bcb = gg1(bcb);
+                //     let bdtb = gg1(bdtb);
+                //     let ba = gg1(ba);
+                //     let bd = gg1(bd);
+                //     let bn = gg1(bn);
+                //     let bo = gg2(bo);
+                //     let bob = gg1(bob);
+                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
+                // }).collect();
+                // let gdo = gg2(do_);
+                // let gdob = gg1(dob);
                 
-                if contains_nan_or_inf(&gdob) {
-                    log::error!("{gdob}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gdo) {
-                    log::error!("{gdo}");
-                    panic!();
-                }
-                for (l, gdlayer) in gdlayers.into_iter().enumerate().rev() {
-                    let (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob) = gdlayer;
-                    if contains_nan_or_inf(&bob) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bo) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bn) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bd) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&ba) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bdtb) {
-                        panic!("{l}"); // NAN
-                    }
-                    if contains_nan_or_inf(&bcb) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bc) {
-                        panic!("{l}"); // SAFE
-                    }
-                    if contains_nan_or_inf(&bib) {
-                        panic!("{l}"); // NAN
-                    }
-                    if contains_nan_or_inf(&bi) {
-                        panic!("{l}"); // IDK
-                    }
-                    if contains_nan_or_inf(&n) {
-                        panic!("{l}"); // IDK
-                    }
-                    // --- repeated checks
-                    // if contains_nan_or_inf(&bdtb) {
-                    //     panic!("{l}");
-                    // }
-                }
-                if contains_nan_or_inf(&gdib) {
-                    log::error!("{gdib}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gdi) {
-                    log::error!("{gdi}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gct) {
-                    log::error!("{gct}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gcc) {
-                    log::error!("{gcc}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gelb) {
-                    log::error!("{gelb}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gel) {
-                    log::error!("{gel}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&geib) {
-                    log::error!("{geib}");
-                    panic!();
-                }
-                if contains_nan_or_inf(&gei) {
-                    log::error!("{gei}");
-                    panic!();
-                }
+                // san(&gdob);
+                // san(&gdo);
+                // for (l, gdlayer) in gdlayers.into_iter().enumerate().rev() {
+                //     let (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob) = gdlayer;
+                //     san(&bob);
+                //     san(&bo);
+                //     san(&bn);
+                //     san(&bd);
+                //     san(&ba);
+                //     san(&bdtb);
+                //     san(&bcb);
+                //     san(&bc);
+                //     san(&bib);
+                //     san(&bi);
+                //     san(&n);
+                //     // --- repeated checks
+                //     san(&bdtb);
+                // }
+                // san(&gdib);
+                // san(&gdi);
+                // san(&gct);
+                // san(&gcc);
+                // san(&gelb);
+                // san(&gel);
+                // san(&geib);
+                // san(&gei);
                 
                 
                 
@@ -750,10 +697,7 @@ pub async fn train<AutoB: AutodiffBackend>(
                 {
                     
                     let in_proj = model.encoder.in_proj.weight.val().no_grad();
-                    if contains_nan_or_inf(&in_proj) {
-                        log::error!("{in_proj}");
-                        panic!();
-                    }
+                    san(&in_proj);
                 }
                 
                 

@@ -3,11 +3,10 @@
 use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
-use rmg2k::{
+use midi_gen::{
     auto_encoder::{self, note_sequence::NoteSequenceConfig},
     Precision,
 };
-use midi_gen as rmg2k;
 use soundfont::SoundFont2;
 pub mod _main;
 
@@ -29,21 +28,6 @@ async fn main() -> anyhow::Result<()> {
     // #[allow(unused_variables)]
     // let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
 
-    #[allow(dead_code)]
-    #[cfg(all(feature = "ndarray", not(feature = "wgpu"), not(feature = "vulkan"), not(
-        feature = "cuda"
-    )))]
-    type MyBackend = burn::backend::NdArray<Precision, i32>;
-    #[allow(dead_code)]
-    #[cfg(feature = "wgpu")]
-    type MyBackend = burn::backend::Wgpu<Precision, i32>;
-    #[allow(dead_code)]
-    #[cfg(feature = "vulkan")]
-    type MyBackend = burn::backend::Vulkan<Precision, i32>;
-    #[allow(dead_code)]
-    #[cfg(feature = "cuda")]
-    type MyBackend = burn::backend::Cuda<Precision, i32>;
-
     // sanity checks
     {
         // run_quantization().await?;
@@ -51,14 +35,14 @@ async fn main() -> anyhow::Result<()> {
         // run_auto_encode::<MyBackend>().await?;
     }
 
-    run_training_auto_encoder::<burn::backend::Autodiff<MyBackend>>().await?;
-    // run_training::<burn::backend::Autodiff<MyBackend>>(
-    //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
+    run_training_auto_encoder().await?;
+    // run_training(
+    //     "/shared/artifacts/midi_gen-vae-A-00/model-vae-epoch-115-tit-51786",
     // )
     // .await?;
-    // run_generation::<MyBackend>(
-    //     "/shared/artifacts/rmg2k-vae-A-00/model-vae-epoch-115-tit-51786",
-    //     "/shared/artifacts/rmg2k-A-00--13/model-epoch-11882-tit-11881",
+    // run_generation(
+    //     "/shared/artifacts/midi_gen-vae-A-00/model-vae-epoch-115-tit-51786",
+    //     "/shared/artifacts/midi_gen-A-00--13/model-epoch-11882-tit-11881",
     // )
     // .await?;
 
@@ -67,21 +51,21 @@ async fn main() -> anyhow::Result<()> {
 }
 pub const LOAD_FILE: bool = false;
 
-pub async fn run_quantization() -> rmg2k::Result<()> {
+pub async fn run_quantization() -> midi_gen::Result<()> {
     log::info!("started run_quantization()");
     let (mut name, mut conf) = config::auto_encoder::a::train::config_00();
-    name = "rmg2k-sanity-quant-A-00".into();
-    let () = rmg2k::utils::quantization::quantization(&name, conf).await?;
+    name = "midi_gen-sanity-quant-A-00".into();
+    let () = midi_gen::utils::quantization::quantization(&name, conf).await?;
     log::info!("finished run_quantization()");
     Ok(())
 }
 
-pub async fn run_note_sequence<B: Backend>() -> rmg2k::Result<()> {
+pub async fn run_note_sequence() -> midi_gen::Result<()> {
     log::info!("started run_note_sequence()");
     let (mut name, mut config) = config::auto_encoder::a::train::config_01();
     config.outer_io.patch_dim = 2195;
-    name = "rmg2k-sanity-note-sequence-A-01".into();
-    let () = rmg2k::utils::note_sequence::note_sequence::<B>(
+    name = "midi_gen-sanity-note-sequence-A-01".into();
+    let () = midi_gen::utils::note_sequence::note_sequence(
         &name,
         &config.outer_io,
         &config.note_sequence_config,
@@ -93,13 +77,13 @@ pub async fn run_note_sequence<B: Backend>() -> rmg2k::Result<()> {
     Ok(())
 }
 
-pub async fn run_auto_encode<B: Backend>() -> rmg2k::Result<()> {
+pub async fn run_auto_encode() -> midi_gen::Result<()> {
     log::info!("started run_auto_encode()");
     let (mut name, config) = config::auto_encoder::a::train::config_01();
-    name = "rmg2k-sanity-auto-encode-A-01".into();
-    // let auto_encoder_filepath = "/shared/artifacts/rmg2k-vae-A-01--6/model-vae-epoch-178-tit-2327";
-    let auto_encoder_filepath = "/shared/artifacts/rmg2k-vae-A-01--7/model-vae-epoch-106-tit-1139";
-    let () = rmg2k::utils::auto_encode::auto_encode::<B>(
+    name = "midi_gen-sanity-auto-encode-A-01".into();
+    // let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--6/model-vae-epoch-178-tit-2327";
+    let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--7/model-vae-epoch-106-tit-1139";
+    let () = midi_gen::utils::auto_encode::auto_encode(
         &name,
         &config.model,
         auto_encoder_filepath,
@@ -113,37 +97,37 @@ pub async fn run_auto_encode<B: Backend>() -> rmg2k::Result<()> {
     Ok(())
 }
 
-pub async fn run_training_auto_encoder<AutoB: burn::tensor::backend::AutodiffBackend>()
-    -> rmg2k::Result<()> {
+pub async fn run_training_auto_encoder()
+    -> midi_gen::Result<()> {
     log::info!("started run_training_auto_encoder()");
     // let (name, conf) = config::auto_encoder::a::train::config_00();
     let (name, mut conf) = config::auto_encoder::a::train::config_02();
     // conf.outer_io.patch_dim = 2195; // harmony as a single patch
-    let () = auto_encoder::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
+    let () = auto_encoder::train::train(&name, conf, LOAD_FILE).await?;
     log::info!("finished run_training_auto_encoder()");
     Ok(())
 }
 
-pub async fn run_training_auto_regressive<AutoB: burn::tensor::backend::AutodiffBackend>(
+pub async fn run_training_auto_regressive(
     auto_encoder_filename_path: &str,
-) -> rmg2k::Result<()> {
+) -> midi_gen::Result<()> {
     log::info!("started run_training_auto_regressive()");
     let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
-    let () = auto_regressive::train::train::<AutoB>(&name, conf, LOAD_FILE).await?;
+    let () = auto_regressive::train::train(&name, conf, LOAD_FILE).await?;
     log::info!("finished run_training_auto_regressive()");
     Ok(())
 }
 
-pub async fn run_generation<B: Backend>(
+pub async fn run_generation(
     auto_encoder_filename_path: &str,
     auto_regressive_filename_path: &str,
-) -> rmg2k::Result<()> {
+) -> midi_gen::Result<()> {
     log::info!("started run_generation()");
     let (name, conf) = config::generation::a::generation::config_00(
         auto_encoder_filename_path,
         auto_regressive_filename_path,
     );
-    let () = auto_regressive::generation::generate::<B>(&name, conf).await?;
+    let () = auto_regressive::generation::generate(&name, conf).await?;
     log::info!("finished run_generation()");
     Ok(())
 }

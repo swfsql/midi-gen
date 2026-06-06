@@ -405,11 +405,11 @@ impl SingleTickNotes {
     }
 
     /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
-    pub fn to_tensor<B: Backend>(
+    pub fn to_tensor(
         &self,
-        device: &<B as Backend>::Device,
+        device: &Device,
         config: &OuterConfig,
-    ) -> Tensor<B, 1> {
+    ) -> Tensor<1> {
         self.check_config(config);
         let mut tensor = vec![0.; config.io_dim()];
         let mut skip = 0;

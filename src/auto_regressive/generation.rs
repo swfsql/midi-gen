@@ -8,8 +8,7 @@ use crate::utils::quantization::quantization;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
-use burn::tensor::backend::AutodiffBackend;
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockCacheConfig};
+use burn_mamba::prelude::*;
 use core::time::Duration;
 use midly::num::*;
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
@@ -19,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use burn_mamba::mamba3::single_ssd::cache;
 
 #[derive(Config, Debug)]
 pub struct GenerationConfig {
@@ -145,16 +145,16 @@ impl<'a> SmfState<'a> {
     /// # Shapes
     ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
     ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
-    pub fn clean_decoded_latents<B: Backend>(
+    pub fn clean_decoded_latents(
         &mut self,
-        decoded_latents: Tensor<B, 3>,
+        decoded_latents: Tensor<3>,
         apply_activations: bool,
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
         quantization: usize,
         rng: &mut ChaCha8Rng,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         assert_eq!(
             [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
             decoded_latents.dims()
@@ -204,7 +204,7 @@ impl<'a> SmfState<'a> {
                 );
 
                 let ons = channels_notes_on.clone().squeeze_dim::<2>(1).narrow(0, 1, 1).squeeze_dim::<1>(0);
-                let ons = ons.sum().into_scalar().to_f32();
+                let ons = ons.sum().into_scalar::<f32>().to_f32();
 
 
                 let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
@@ -415,7 +415,7 @@ impl<'a> SmfState<'a> {
         // refresher:
         // decoded chunk shape: [config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()]
         // pre-encode chunk has the same shape as above
-        let decoded_clean: Vec<Tensor<B, 3>> = decoded_clean
+        let decoded_clean: Vec<Tensor<3>> = decoded_clean
             .into_iter()
             .map(|dc| dc.single_patch_to_tensor(0, &outer_io, &device))
             .collect();
@@ -444,32 +444,32 @@ impl<'a> SmfState<'a> {
 /// # Shape
 ///   - Input input_patch: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
 ///   - Output prediction_patch: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
-pub fn generation_step<B: Backend>(
-    input_patch: Tensor<B, 3>,
-    mut caches: Vec<Mamba2BlockCache<B>>,
-    mut encoder_caches: Vec<Mamba2BlockCache<B>>,
-    mut decoder_caches: Vec<Mamba2BlockCache<B>>,
+pub fn generation_step(
+    input_patch: Tensor<3>,
+    mut caches: Mamba3Caches,
+    mut encoder_caches: Mamba3Caches,
+    mut decoder_caches: Mamba3Caches,
     iteration: usize,
-    encoder_model: &Encoder<B>,
-    codebook_model: &Codebook<B>,
-    decoder_model: &Decoder<B>,
-    auto_regressive_model: &AutoRegressive<B>,
+    encoder_model: &Encoder,
+    codebook_model: &Codebook,
+    decoder_model: &Decoder,
+    auto_regressive_model: &AutoRegressive,
     smfs: &mut SmfState,
     config: &GenerationConfig,
     rng: &mut ChaCha8Rng,
 ) -> (
-    Tensor<B, 3>,
-    Vec<Mamba2BlockCache<B>>,
-    Vec<Mamba2BlockCache<B>>,
-    Vec<Mamba2BlockCache<B>>,
+    Tensor<3>,
+    Mamba3Caches,
+    Mamba3Caches,
+    Mamba3Caches,
 ) {
     let device = input_patch.device();
 
     // 1. Encodes the `inputₜ₋₁` with the `encoder_model` to `ẑₜ₋₁`.
-    let (z_hat, encoder_caches_): (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) =
+    let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
         encoder_model.forward_with_caches(input_patch, encoder_caches, None);
     // 2. Encodes `ẑₜ₋₁` with the `codebook_model` to `zₜ₋₁` (latents).
-    let (_probs, z): (_, Tensor<B, 2>) = codebook_model.forward(z_hat);
+    let (_probs, z): (_, Tensor<2>) = codebook_model.forward(z_hat);
     assert_eq!(
         [config.batch_size * 16, config.outer_io.latent_dim],
         z.dims()
@@ -530,7 +530,7 @@ pub fn generation_step<B: Backend>(
                 latent.logsigma.squeeze_dims(&[0, 1]),
                 rng,
             );
-            let single_latent_sample: Tensor<B, 1> = Tensor::from_floats([latent_sample], &device);
+            let single_latent_sample: Tensor<1> = Tensor::from_floats([latent_sample], &device);
             assert_eq!([1], single_latent_sample.dims());
             channel_latents.push(single_latent_sample);
         }
@@ -583,7 +583,7 @@ pub fn generation_step<B: Backend>(
     (decoded_clean, caches, encoder_caches_, decoder_caches_)
 }
 
-pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> crate::Result<()> {
+pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
     let mut subdir_ext = String::new();
     let mut dir_increment = 0;
@@ -608,13 +608,15 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
         .save(artifact_sub_dir.join("generation-config.json"))
         .expect("Config should be saved successfully");
 
-    let device: <B as Backend>::Device = Default::default();
-    let () = B::seed(&device, config.seed);
+    let mut device = Device::default();
+    crate::utils::device::configure_dtype(&mut device);
+    device.seed(config.seed);
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    
 
     let () = tokio::task::block_in_place(move || {
-        let (encoder_model, codebook_model, decoder_model): (Encoder<B>, Codebook<B>, Decoder<B>) = {
-            let mut auto_encoder_model: SoftVqVaeModel<B> = config.auto_encoder_model.init(&device);
+        let (encoder_model, codebook_model, decoder_model): (Encoder, Codebook, Decoder) = {
+            let mut auto_encoder_model: SoftVqVaeModel = config.auto_encoder_model.init(&device);
             auto_encoder_model = auto_encoder_model
                 .load_file(
                     &config.outer_auto_encoder_filename_path,
@@ -631,7 +633,7 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
         };
         log::info!("auto-encoder model loaded");
 
-        let mut auto_regressive_model = config.auto_regressive_model.init::<B>(&device);
+        let mut auto_regressive_model = config.auto_regressive_model.init(&device);
         auto_regressive_model = auto_regressive_model
             .load_file(
                 &config.inner_auto_regressive_filename_path,
@@ -658,36 +660,25 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
             assert_eq!(config.batch_size, 1, "only batch_size=1 allowed for now");
 
             // prepare cache (once per song batch)
-            let mut caches: Vec<Mamba2BlockCache<B>> =
-                Vec::with_capacity(config.auto_regressive_model.n_layer);
-            for _ in 0..config.auto_regressive_model.n_layer {
-                let cache: Mamba2BlockCache<B> = Mamba2BlockCacheConfig::new(
+            let mut caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.auto_regressive_model.n_layer,
                     config.batch_size,
-                    config.auto_regressive_model.mamba_block.clone(),
-                )
-                    .init(&device);
-                caches.push(cache);
-            }
-            let mut encoder_caches: Vec<Mamba2BlockCache<B>> =
-                Vec::with_capacity(config.auto_encoder_model.encoder.n_layer);
-            for _ in 0..config.auto_encoder_model.encoder.n_layer {
-                let cache: Mamba2BlockCache<B> = Mamba2BlockCacheConfig::new(
+                    config.auto_encoder_model.encoder.mamba_block.clone()
+                ).init(&device).into();
+            let mut encoder_caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.auto_encoder_model.encoder.n_layer,
                     16,
-                    config.auto_encoder_model.encoder.mamba_block.clone(),
-                )
-                    .init(&device);
-                encoder_caches.push(cache);
-            }
-            let mut decoder_caches: Vec<Mamba2BlockCache<B>> =
-                Vec::with_capacity(config.auto_encoder_model.decoder.n_layer);
-            for _ in 0..config.auto_encoder_model.decoder.n_layer {
-                let cache: Mamba2BlockCache<B> = Mamba2BlockCacheConfig::new(
+                    config.auto_encoder_model.encoder.mamba_block.clone()
+                ).init(&device).into();
+            let mut decoder_caches: Mamba3Caches =
+                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                    config.auto_encoder_model.decoder.n_layer,
                     16,
-                    config.auto_encoder_model.decoder.mamba_block.clone(),
-                )
-                    .init(&device);
-                decoder_caches.push(cache);
-            }
+                    config.auto_encoder_model.decoder.mamba_block.clone()
+                ).init(&device).into();
+
 
             // prepare smfs (once per song batch)
             let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
@@ -703,14 +694,14 @@ pub async fn generate<B: Backend>(sub_dir: &str, config: GenerationConfig) -> cr
             // replicate the null chunk to all channels as the first mini-batch of a mini-epoch.
             let null_mini_epoch = MiniEpoch::from_single_notes_patch(null_inner_patch);
             // transfer to tensors
-            let null_patch: Tensor<B, 3> =
+            let null_patch: Tensor<3> =
                 null_mini_epoch.single_patch_to_tensor(0, &config.outer_io, &device);
             assert_eq!(
                 [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                 null_patch.dims()
             );
             // broadcast to batch_size
-            let null_patch: Tensor<B, 3> = null_patch
+            let null_patch: Tensor<3> = null_patch
                 .unsqueeze_dim::<4>(0)
                 .expand([
                     config.batch_size,

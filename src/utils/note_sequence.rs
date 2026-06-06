@@ -4,14 +4,14 @@ use crate::auto_encoder::{note_sequence::ChannelsNotes, train::MiniEpoch};
 use crate::auto_regressive::generation::{GenerationConfig, SmfState};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockCacheConfig};
+use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
 /// Reads, quantize, sequence the notes and save each song.
 ///
 /// This is useful to check how the note-sequencing settings behave.
-pub async fn note_sequence<B: Backend>(
+pub async fn note_sequence(
     sub_dir: &str,
     outer_io: &OuterConfig,
     note_sequence_config: &NoteSequenceConfig,
@@ -73,7 +73,7 @@ pub async fn note_sequence<B: Backend>(
         ));
 
     let () = tokio::task::block_in_place(move || {
-        let device: B::Device = Default::default();
+        let device: Device = Default::default();
 
         let song_amount = 1;
         // let song_amount = 415;
@@ -95,7 +95,7 @@ pub async fn note_sequence<B: Backend>(
             let patches_maxlen = mini_epoch.channels[0].len();
             for j in 0..patches_maxlen {
                 log::info!("patch {j}/{patches_maxlen}");
-                let channels_ipatch: Tensor<B, 3> =
+                let channels_ipatch: Tensor<3> =
                     mini_epoch.single_patch_to_tensor(j, &outer_io, &device);
                 assert_eq!(
                     [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],

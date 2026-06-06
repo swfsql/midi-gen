@@ -82,7 +82,7 @@ impl OuterConfig {
     ///   - Output.2 instruments `[batch_size, sequence, `[Self::instrument_bins]`]`.
     ///
     /// See [`Self::io_lengths`] for more info.
-    pub fn split<B: Backend>(&self, input: Tensor<B, 3>) -> [Tensor<B, 3>; 3] {
+    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 3] {
         let mut targets_split = input.split_with_sizes(self.io_lengths(), 2).into_iter();
         let notes_on = targets_split.next().unwrap();
         let notes_off_after = targets_split.next().unwrap();

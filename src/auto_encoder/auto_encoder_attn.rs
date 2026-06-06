@@ -4,9 +4,9 @@ use burn::module::{AutodiffModule, Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::DType;
-use burn_mamba::mamba2::{Mamba2Layer, Mamba2LayerConfig};
-use burn_mamba::mamba2_block::{Mamba2BlockCache, Mamba2BlockConfig};
-use burn_mamba::utils::{div_eps, contains_nan_or_inf};
+use burn_mamba::prelude::*;
+use burn_mamba::utils::{div_eps};
+use crate::utils::sanity::sanity as san;
 
 #[derive(Config, Debug)]
 pub struct CommonConfig {
@@ -61,43 +61,43 @@ pub struct DecoderConfig {
 }
 
 #[derive(Module, Debug)]
-pub struct SoftVqVaeModel<B: Backend> {
-    pub encoder: Encoder<B>,
-    pub codebook: Codebook<B>,
-    pub decoder: Decoder<B>,
+pub struct SoftVqVaeModel {
+    pub encoder: Encoder,
+    pub codebook: Codebook,
+    pub decoder: Decoder,
 }
 
 #[derive(Module, Debug)]
-pub struct Encoder<B: Backend> {
-    pub in_proj: Linear<B>,
-    pub layers: Vec<Mamba2Layer<B>>,
-    pub latent: Linear<B>,
+pub struct Encoder {
+    pub in_proj: Linear,
+    pub layers: Vec<Mamba2Layer>,
+    pub latent: Linear,
 }
 
 #[derive(Module, Debug)]
-pub struct Codebook<B: Backend> {
+pub struct Codebook {
     /// Shape: `[codebook_size, latent_dim]`.
-    pub codebook: Param<Tensor<B, 2>>,
+    pub codebook: Param<Tensor<2>>,
 
     /// Temperature parameter for softmax in soft quantization.
     ///
     /// Shape: `[1]`.
-    pub tau_logit: Param<Tensor<B, 1>>,
+    pub tau_logit: Param<Tensor<1>>,
 
     /// Whether the ẑ and codebook are L2 normalized.
     pub is_unit_norm: bool,
 }
 
 #[derive(Module, Debug)]
-pub struct Decoder<B: Backend> {
-    pub in_proj: Linear<B>,
-    pub layers: Vec<Mamba2Layer<B>>,
-    pub out_proj: Linear<B>,
+pub struct Decoder {
+    pub in_proj: Linear,
+    pub layers: Vec<Mamba2Layer>,
+    pub out_proj: Linear,
 }
 
 impl SoftVqVaeConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> SoftVqVaeModel<B> {
+    pub fn init(&self, device: &B::Device) -> SoftVqVaeModel {
         let encoder = self.encoder.init(device);
         let codebook = self.codebook.init(device);
         let decoder = self.decoder.init(device);
@@ -111,7 +111,7 @@ impl SoftVqVaeConfig {
 
 impl EncoderConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> Encoder<B> {
+    pub fn init(&self, device: &B::Device) -> Encoder {
         // let embedding = LinearConfig::new(self.common.input_dim, self.common.embedding_dim)
         //     .with_bias(true)
         //     .init(device);
@@ -138,7 +138,7 @@ impl EncoderConfig {
 
 impl CodebookConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> Codebook<B> {
+    pub fn init(&self, device: &B::Device) -> Codebook {
         let shape = [self.codebook_size, self.common.latent_dim];
         let codebook = self.initializer.init_with(
             shape,
@@ -157,7 +157,7 @@ impl CodebookConfig {
 
 impl DecoderConfig {
     /// Returns the initialized model.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> Decoder<B> {
+    pub fn init(&self, device: &B::Device) -> Decoder {
         let d_model = self.mamba_block.d_model;
         let in_proj = LinearConfig::new(self.common.latent_dim, d_model)
             .with_bias(true)
@@ -179,31 +179,31 @@ impl DecoderConfig {
     }
 }
 
-pub struct Output<B: Backend> {
+pub struct Output {
     /// Reconstructed input tensor.
     ///
     /// Shape: `[batch_size, sequence, input_dim]`.
-    pub reconstructed: Tensor<B, 3>,
+    pub reconstructed: Tensor<3>,
     /// Soft assignment probabilities.
     ///
     /// Shape: `[batch_size, latent_dim]`.
-    pub probabilities: Tensor<B, 2>,
+    pub probabilities: Tensor<2>,
     /// Quantized latent representation.
     ///
     /// Shape: `[batch_size, latent_dim]`.
-    pub z: Tensor<B, 2>,
-    pub encoder_caches: Vec<Mamba2BlockCache<B>>,
-    pub decoder_caches: Vec<Mamba2BlockCache<B>>,
+    pub z: Tensor<2>,
+    pub encoder_caches: Mamba3Caches,
+    pub decoder_caches: Mamba3Caches,
 }
 
-impl<B: Backend> SoftVqVaeModel<B> {
+impl SoftVqVaeModel {
     pub fn forward_with_caches(
         &self,
-        x: Tensor<B, 3>,
-        encoder_caches: Vec<Mamba2BlockCache<B>>,
-        decoder_caches: Vec<Mamba2BlockCache<B>>,
+        x: Tensor<3>,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
         chunk_size: Option<usize>,
-    ) -> Output<B> {
+    ) -> Output {
         let [_batch_size, sequence_len, _input_dim] = x.dims();
 
         let (z_hat, encoder_caches) =
@@ -229,7 +229,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
     }
 }
 
-impl<B: Backend> Encoder<B> {
+impl Encoder {
     /// Returns:
     /// - ẑ: latent representation.
     ///
@@ -238,35 +238,26 @@ impl<B: Backend> Encoder<B> {
     ///   - Output ẑ `[batch_size, latent_dim]`.
     pub fn forward_with_caches(
         &self,
-        mut x: Tensor<B, 3>,
-        mut caches: Vec<Mamba2BlockCache<B>>,
+        mut x: Tensor<3>,
+        mut caches: Mamba3Caches,
         chunk_size: Option<usize>,
-    ) -> (Tensor<B, 2>, Vec<Mamba2BlockCache<B>>) {
+    ) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, sequence_len, input_dim] = x.dims();
         let [_input_dim, d_model] = self.in_proj.weight.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
         let chunk_size = chunk_size.unwrap_or(256);
 
-        if contains_nan_or_inf(&x) {
-            panic!();
-        }
+        san(&x);
         
         let in_proj = self.in_proj.weight.val().no_grad();
-        if contains_nan_or_inf(&in_proj) {
-            log::error!("{in_proj}");
-            panic!();
-        }
+        san(&in_proj);
 
         let mut x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
-        if contains_nan_or_inf(&x) {
-            panic!();
-        }
+        san(&x);
         // x = burn_mamba::silu::Silu::new().forward(x);
         x = burn::tensor::activation::leaky_relu(x, -0.01);
-        if contains_nan_or_inf(&x) {
-            panic!();
-        }
+        san(&x);
 
         assert_eq!(sequence_len, 1);
         for (i, layer) in self.layers.iter().enumerate() {
@@ -275,9 +266,7 @@ impl<B: Backend> Encoder<B> {
             let (x_, cache_) = layer.step(x_, caches[i].clone());
             x = x_.unsqueeze_dim(1);
             caches[i] = cache_;
-            if contains_nan_or_inf(&x) {
-                panic!();
-            }
+            san(&x);
         }
         // x = burn_mamba::silu::Silu::new().forward(x);
         x = burn::tensor::activation::leaky_relu(x, -0.01);
@@ -286,23 +275,19 @@ impl<B: Backend> Encoder<B> {
         let pre_z_hat = x.narrow(1, sequence_len - 1, 1);
         let pre_z_hat = pre_z_hat.squeeze_dim(1);
         assert_eq!([batch_size, d_model], pre_z_hat.dims());
-        if contains_nan_or_inf(&pre_z_hat) {
-            panic!();
-        }
+        san(&pre_z_hat);
 
         // latent
         let mut z_hat = self.latent.forward(pre_z_hat);
         assert_eq!([batch_size, latent_dim], z_hat.dims());
         // z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
         z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
-        if contains_nan_or_inf(&z_hat) {
-            panic!();
-        }
+        san(&z_hat);
         (z_hat, caches)
     }
 }
 
-impl<B: Backend> Codebook<B> {
+impl Codebook {
     /// Returns:
     /// - probs: Soft assignment probabilities.
     /// - z: Quantized latent representation.
@@ -311,7 +296,7 @@ impl<B: Backend> Codebook<B> {
     ///   - Input ẑ `[batch_size, latent_dim]`.
     ///   - Output.0 probs `[batch_size, latent_dim]`.
     ///   - Output.1 z `[batch_size, latent_dim]`.
-    pub fn forward(&self, z_hat: Tensor<B, 2>) -> (Tensor<B, 2>, Tensor<B, 2>) {
+    pub fn forward(&self, z_hat: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
         let [batch_size, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
         assert_eq!(latent_dim, _latent_dim);
@@ -327,9 +312,7 @@ impl<B: Backend> Codebook<B> {
                 .clone()
                 .unsqueeze_dim::<3>(0)
                 .expand([batch_size, codebook_size, latent_dim]);
-        if contains_nan_or_inf(&codebook) {
-            panic!();
-        }
+        san(&codebook);
 
         let dist = if self.is_unit_norm {
             // regularization to avoid numerical instability
@@ -343,9 +326,7 @@ impl<B: Backend> Codebook<B> {
             (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2)
         };
         assert_eq!([batch_size, codebook_size], dist.dims());
-        if contains_nan_or_inf(&dist) {
-            panic!();
-        }
+        san(&dist);
 
         let tau_logit = self.tau_logit.val();
         assert_eq!([1], tau_logit.dims());
@@ -353,32 +334,24 @@ impl<B: Backend> Codebook<B> {
         let tau_inv = tau_inv
             .unsqueeze_dim::<2>(0)
             .expand([batch_size, codebook_size]);
-        if contains_nan_or_inf(&tau_inv) {
-            panic!();
-        }
+        san(&tau_inv);
         // soft assignments (softmax)
         let probs = (-dist * tau_inv).exp();
-        let probs = probs.clone().div(probs.sum_dim(1) + div_eps::<B>());
+        let dtype = probs.dtype();
+        let probs = probs.clone().div(probs.sum_dim(1) + div_eps(dtype));
         assert_eq!([batch_size, codebook_size], probs.dims());
-        if contains_nan_or_inf(&probs) {
-            panic!();
-        }
+        san(&probs);
 
         // softly quantized latent
         let z = probs.clone().matmul(codebook);
         assert_eq!([batch_size, latent_dim], z.dims());
-        if contains_nan_or_inf(&probs) {
-            panic!();
-        }
-        if contains_nan_or_inf(&z) {
-            panic!();
-        }
+        san(&z);
 
         (probs, z)
     }
 }
 
-impl<B: Backend> Decoder<B> {
+impl Decoder {
     /// Returns:
     /// - reconstructed: Reconstructed input tensor.
     ///
@@ -387,11 +360,11 @@ impl<B: Backend> Decoder<B> {
     ///   - Output reconstructed `[batch_size,` [`DecoderConfig::sequence_len`], [`DecoderConfig::input_dim`] `]`.
     pub fn forward_with_caches(
         &self,
-        mut z: Tensor<B, 2>,
+        mut z: Tensor<2>,
         sequence_len: usize,
-        mut caches: Vec<Mamba2BlockCache<B>>,
+        mut caches: Mamba3Caches,
         chunk_size: Option<usize>,
-    ) -> (Tensor<B, 3>, Vec<Mamba2BlockCache<B>>) {
+    ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, latent_dim] = z.dims();
         let [_latent_dim, d_model] = self.in_proj.weight.dims();
         let [_d_model, input_dim] = self.out_proj.weight.dims();
@@ -400,67 +373,55 @@ impl<B: Backend> Decoder<B> {
         // de-latent
         z = self.in_proj.forward(z);
         assert_eq!([batch_size, d_model], z.dims());
-        if contains_nan_or_inf(&z) {
-            panic!();
-        }
+        san(&z);
         // z = burn_mamba::silu::Silu::new().forward(z);
         z = burn::tensor::activation::leaky_relu(z, -0.01);
         let mut z = z
             .unsqueeze_dim::<3>(1)
             .expand([batch_size, sequence_len, d_model]);
-        if contains_nan_or_inf(&z) {
-            panic!();
-        }
+        san(&z);
 
         assert_eq!(sequence_len, 1);
         for (i, layer) in self.layers.iter().enumerate() {
             let mut z_ = z.squeeze_dim(1);
-            if contains_nan_or_inf(&z_) {
-                panic!();
-            }
+            san(&z_);
             // let (z_, cache_) = layer.forward_with_cache(z, caches[i].clone(), chunk_size);
             let (z_, cache_) = layer.step(z_, caches[i].clone());
             z = z_.unsqueeze_dim(1);
             caches[i] = cache_;
-            if contains_nan_or_inf(&z) {
-                panic!();
-            }
+            san(&z);
         }
         // z = burn_mamba::silu::Silu::new().forward(z);
         z = burn::tensor::activation::leaky_relu(z, -0.01);
-        if contains_nan_or_inf(&z) {
-            panic!();
-        }
+        san(&z);
 
         // de-embedding
         z = self.out_proj.forward(z);
         assert_eq!([batch_size, sequence_len, input_dim], z.dims());
-        if contains_nan_or_inf(&z) {
-            panic!();
-        }
+        san(&z);
 
         (z, caches)
     }
 }
 
-impl<B: Backend> SoftVqVaeModel<B> {
+impl SoftVqVaeModel {
     /// lambda_kl defaults to 0.01.
     ///
     /// # Shapes
     ///   - inputs `[batch_size * 16, sequence_len, input_dim]`
     pub fn forward_regression(
         &self,
-        inputs: Tensor<B, 3>,
+        inputs: Tensor<3>,
         lambda_kl: Option<f32>,
         neg_kl: bool,
-        encoder_caches: Vec<Mamba2BlockCache<B>>,
-        decoder_caches: Vec<Mamba2BlockCache<B>>,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
         chunk_size: Option<usize>,
         config: &OuterConfig,
     ) -> (
-        RegressionOutputVae<B>,
-        Vec<Mamba2BlockCache<B>>,
-        Vec<Mamba2BlockCache<B>>,
+        RegressionOutputVae,
+        Mamba3Caches,
+        Mamba3Caches,
     ) {
         let lambda_kl = lambda_kl.unwrap_or(0.01);
         // let device = self.pre_out_proj.weight.device();
@@ -507,7 +468,8 @@ impl<B: Backend> SoftVqVaeModel<B> {
         // losses
         // kl term
         let mut kl_loss = {
-            let log_probs = (output.probabilities.clone() + div_eps::<B>()).log();
+            let dtype = output.probabilities.dtype();
+            let log_probs = (output.probabilities.clone() + div_eps(dtype)).log();
             let entropies = -(output.probabilities * log_probs).sum_dim(1);
             let mean_entropy = entropies.mean();
             // cross-entropy (uniform prior)
@@ -540,7 +502,7 @@ impl<B: Backend> SoftVqVaeModel<B> {
         // );
 
         // total loss
-        let loss: Tensor<B, 1> =
+        let loss: Tensor<1> =
             notes_on_bce_loss.clone() + notes_off_after_bce_loss.clone() + instrument_loss.clone() + (kl_loss.clone());
 
         (
@@ -562,16 +524,16 @@ impl<B: Backend> SoftVqVaeModel<B> {
 
 /// Simple regression output adapted for multiple metrics.
 #[derive(derive_new::new)]
-pub struct RegressionOutputVae<B: Backend> {
+pub struct RegressionOutputVae {
     /// The loss.
-    pub loss: Tensor<B, 1>,
-    pub kl_loss: Tensor<B, 1>,
-    pub notes_on_loss: Tensor<B, 1>,
-    pub notes_off_loss: Tensor<B, 1>,
-    pub instruments_loss: Tensor<B, 1>,
-    pub notes_on_acc: Tensor<B, 1>,
-    pub notes_off_acc: Tensor<B, 1>,
-    pub instruments_acc: Tensor<B, 1>,
+    pub loss: Tensor<1>,
+    pub kl_loss: Tensor<1>,
+    pub notes_on_loss: Tensor<1>,
+    pub notes_off_loss: Tensor<1>,
+    pub instruments_loss: Tensor<1>,
+    pub notes_on_acc: Tensor<1>,
+    pub notes_off_acc: Tensor<1>,
+    pub instruments_acc: Tensor<1>,
     // /// The targets.
-    // pub targets: Tensor<B, 3>,
+    // pub targets: Tensor<3>,
 }

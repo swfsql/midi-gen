@@ -1,10 +1,13 @@
 pub mod auto_encode;
 pub mod quantization;
 pub mod note_sequence;
+pub mod device;
+pub mod cache;
+pub mod sanity;
 
 use burn::prelude::*;
 use burn::tensor::DType;
-use burn_mamba::mamba2_block::Mamba2BlockCache;
+use burn_mamba::prelude::*;
 use log::info;
 use std::path::{Path, PathBuf};
 
@@ -34,22 +37,9 @@ pub fn create_artifact_sub_dir(artifact_sub_dir: &Path) {
     std::fs::create_dir_all(&artifact_sub_dir).ok();
 }
 
-pub fn unset_grad_and_detach<B: Backend>(
-    caches: Vec<Mamba2BlockCache<B>>,
-) -> Vec<Mamba2BlockCache<B>> {
-    let mut detached_cache = Vec::with_capacity(caches.len());
-    for cache in caches {
-        detached_cache.push(Mamba2BlockCache {
-            // 3.. 2.. 1.. detach!
-            // TODO: detach after require_grad unset may be redundant
-            conv: cache.conv.set_require_grad(false).detach(),
-            ssm: cache.ssm.set_require_grad(false).detach(),
-        });
-    }
-    detached_cache
-}
 
-// pub fn div_eps<B: Backend>() -> B::FloatElem {
+
+// pub fn div_eps() -> B::FloatElem {
 //     use burn::tensor::Element;
 //     use ElementConversion;
 //     match <B::FloatElem as Element>::dtype() {

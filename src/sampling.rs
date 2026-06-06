@@ -9,8 +9,8 @@ pub mod binary_classification {
     /// # Shapes
     ///   - Input tensor `[batch_size]`.
     ///   - Output `[batch_size]`.
-    pub fn binary_class_batch<B: Backend, R: Rng + ?Sized>(
-        tensor: Tensor<B, 1>,
+    pub fn binary_class_batch<R: Rng + ?Sized>(
+        tensor: Tensor<1>,
         apply_sigmoid: bool,
         rng: &mut R,
     ) -> Vec<bool> {
@@ -26,14 +26,14 @@ pub mod binary_classification {
     ///
     /// # Shapes
     ///   - Input tensor `[1]`.
-    pub fn binary_class<B: Backend, R: Rng + ?Sized>(tensor: Tensor<B, 1>, apply_sigmoid: bool, rng: &mut R) -> bool {
+    pub fn binary_class<R: Rng + ?Sized>(tensor: Tensor<1>, apply_sigmoid: bool, rng: &mut R) -> bool {
         assert_eq!([1], tensor.dims());
         let probability = if apply_sigmoid {
             burn::tensor::activation::sigmoid(tensor)
         } else {
             tensor
         };
-        let probability_f64 = probability.into_scalar().to_f64();
+        let probability_f64 = probability.into_scalar::<f32>().to_f64();
         rng.random_bool(probability_f64)
     }
 }
@@ -46,8 +46,8 @@ pub mod categorical {
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
     ///   - Output `[batch_size]`.
-    pub fn multinomial_class_batch<B: Backend, R: Rng + ?Sized>(
-        tensor: Tensor<B, 2>,
+    pub fn multinomial_class_batch<R: Rng + ?Sized>(
+        tensor: Tensor<2>,
         apply_softmax: bool,
         rng: &mut R,
     ) -> Vec<usize> {
@@ -64,8 +64,8 @@ pub mod categorical {
     ///
     /// # Shapes
     ///   - Input tensor `[num_classes]`.
-    pub fn multinomial_class<B: Backend, R: Rng + ?Sized>(
-        tensor: Tensor<B, 1>,
+    pub fn multinomial_class<R: Rng + ?Sized>(
+        tensor: Tensor<1>,
         apply_softmax: bool,
         rng: &mut R,
     ) -> usize {
@@ -75,7 +75,8 @@ pub mod categorical {
         } else {
             tensor
         };
-        let probabilities = probabilities.into_data().to_vec::<B::FloatElem>().unwrap();
+        assert!(!probabilities.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+        let probabilities = probabilities.into_data().to_vec::<f32>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
         let class = rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
         class.iter().next().unwrap()
@@ -94,10 +95,10 @@ pub mod mdn {
     ///   - Input mu `[batch_size, gaussians_per_latent]`.
     ///   - Input logsigma `[batch_size, gaussians_per_latent]`.
     ///   - Output `[batch_size]`.
-    pub fn mdn_batch<B: Backend, R: Rng + ?Sized>(
-        pi_logits: Tensor<B, 2>,
-        mu: Tensor<B, 2>,
-        logsigma: Tensor<B, 2>,
+    pub fn mdn_batch<R: Rng + ?Sized>(
+        pi_logits: Tensor<2>,
+        mu: Tensor<2>,
+        logsigma: Tensor<2>,
         rng: &mut R,
     ) -> Vec<f32> {
         let [batch_size, gaussians_per_latent] = pi_logits.dims();
@@ -132,34 +133,37 @@ pub mod mdn {
     ///   - Input pi_logits `[gaussians_per_latent]`.
     ///   - Input mu `[gaussians_per_latent]`.
     ///   - Input logsigma `[gaussians_per_latent]`.
-    pub fn mdn<B: Backend, R: Rng + ?Sized>(
-        pi_logits: Tensor<B, 1>,
-        mu: Tensor<B, 1>,
-        logsigma: Tensor<B, 1>,
+    pub fn mdn<R: Rng + ?Sized>(
+        pi_logits: Tensor<1>,
+        mu: Tensor<1>,
+        logsigma: Tensor<1>,
         rng: &mut R,
     ) -> f32 {
         use rand_distr::{Distribution, Normal};
         let [gaussians_per_latent] = pi_logits.dims();
 
         let pi_probs = burn::tensor::activation::softmax(pi_logits, 0);
+        assert!(!pi_probs.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
         let pi_prob: Vec<f32> = pi_probs
             .into_data()
-            .to_vec::<B::FloatElem>()
+            .to_vec::<f32>()
             .unwrap()
             .into_iter()
             .map(|e| e.to_f32())
             .collect();
+        assert!(!mu.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
         let mu: Vec<f32> = mu
             .into_data()
-            .to_vec::<B::FloatElem>()
+            .to_vec::<f32>()
             .unwrap()
             .into_iter()
             .map(|e| e.to_f32())
             .collect();
+        assert!(!logsigma.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
         let sigma: Vec<f32> = logsigma
             .exp()
             .into_data()
-            .to_vec::<B::FloatElem>()
+            .to_vec::<f32>()
             .unwrap()
             .into_iter()
             .map(|e| e.to_f32())
