@@ -4,10 +4,10 @@ use crate::auto_encoder::{note_sequence::ChannelsNotes, train::MiniEpoch};
 use crate::auto_regressive::generation::{GenerationConfig, SmfState};
 use burn::prelude::*;
 use burn::record::CompactRecorder;
+use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
-use burn_mamba::mamba3::single_ssd::cache;
 
 /// Reads, quantize, encode, decode and save each song.
 ///
@@ -118,14 +118,18 @@ pub async fn auto_encode(
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     auto_encoder_model.encoder.n_layer,
                     16 * batch_size,
-                    auto_encoder_model.encoder.mamba_block.clone()
-                ).init(&device).into();
+                    auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&device)
+                .into();
             let mut decoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     auto_encoder_model.decoder.n_layer,
                     16 * batch_size,
-                    auto_encoder_model.decoder.mamba_block.clone()
-                ).init(&device).into();
+                    auto_encoder_model.decoder.mamba_block.clone(),
+                )
+                .init(&device)
+                .into();
 
             let mut smfs = SmfState::new(batch_size, &note_sequence_config);
 
@@ -138,8 +142,7 @@ pub async fn auto_encode(
                     [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
                     channels_ipatch.dims()
                 );
-                
-                
+
                 // // save quantized tensor
                 // use burn::module::Param;
                 // #[derive(Module, Debug)]

@@ -3,8 +3,8 @@ use crate::auto_regressive::regression_output2::RegressionOutput2;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn_mamba::prelude::*;
 use burn_mamba::modules::LayersBuilder;
+use burn_mamba::prelude::*;
 
 #[derive(Config, Debug)]
 pub struct AutoRegressiveConfig {
@@ -149,7 +149,8 @@ impl EarlyOutputChannels {
 impl AutoRegressiveConfig {
     /// Returns the initialized model.
     pub fn init(&self, device: &Device) -> AutoRegressive {
-        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
+        let layers =
+            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
         let d_model = self.mamba_block.d_model;
 
         AutoRegressive {
@@ -182,7 +183,9 @@ impl AutoRegressive {
 
         let mut x = self.in_proj.forward(x);
 
-        let (x, caches) = self.layers.forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+        let (x, caches) =
+            self.layers
+                .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         let x = self.norm_f.forward(x);
 
         let early_output = self.early_out_proj.forward(x);
@@ -191,11 +194,7 @@ impl AutoRegressive {
 
     /// # Shapes
     ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
-    pub fn step(
-        &self,
-        x: Tensor<2>,
-        mut caches: Mamba3Caches,
-    ) -> (Tensor<2>, Mamba3Caches) {
+    pub fn step(&self, x: Tensor<2>, mut caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, _d_model_1] = x.dims();
         let x = x.unsqueeze();
 

@@ -26,7 +26,11 @@ pub mod binary_classification {
     ///
     /// # Shapes
     ///   - Input tensor `[1]`.
-    pub fn binary_class<R: Rng + ?Sized>(tensor: Tensor<1>, apply_sigmoid: bool, rng: &mut R) -> bool {
+    pub fn binary_class<R: Rng + ?Sized>(
+        tensor: Tensor<1>,
+        apply_sigmoid: bool,
+        rng: &mut R,
+    ) -> bool {
         assert_eq!([1], tensor.dims());
         let probability = if apply_sigmoid {
             burn::tensor::activation::sigmoid(tensor)
@@ -56,7 +60,9 @@ pub mod categorical {
             .reshape([batch_size * num_classes])
             .chunk(batch_size, 0)
             .into_iter()
-            .map(|classes_probabilities| multinomial_class(classes_probabilities, apply_softmax, rng))
+            .map(|classes_probabilities| {
+                multinomial_class(classes_probabilities, apply_softmax, rng)
+            })
             .collect()
     }
 
@@ -75,7 +81,10 @@ pub mod categorical {
         } else {
             tensor
         };
-        assert!(!probabilities.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+        assert!(
+            !probabilities.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
         let probabilities = probabilities.into_data().to_vec::<f32>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
         let class = rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
@@ -143,7 +152,10 @@ pub mod mdn {
         let [gaussians_per_latent] = pi_logits.dims();
 
         let pi_probs = burn::tensor::activation::softmax(pi_logits, 0);
-        assert!(!pi_probs.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+        assert!(
+            !pi_probs.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
         let pi_prob: Vec<f32> = pi_probs
             .into_data()
             .to_vec::<f32>()
@@ -151,7 +163,10 @@ pub mod mdn {
             .into_iter()
             .map(|e| e.to_f32())
             .collect();
-        assert!(!mu.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+        assert!(
+            !mu.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
         let mu: Vec<f32> = mu
             .into_data()
             .to_vec::<f32>()
@@ -159,7 +174,10 @@ pub mod mdn {
             .into_iter()
             .map(|e| e.to_f32())
             .collect();
-        assert!(!logsigma.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+        assert!(
+            !logsigma.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
         let sigma: Vec<f32> = logsigma
             .exp()
             .into_data()

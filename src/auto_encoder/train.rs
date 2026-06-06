@@ -1,14 +1,14 @@
+use crate::Error;
+use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
-use crate::auto_encoder::SoftVqVaeConfig;
 use crate::utils::cache::unset_grad_and_detach;
-use crate::Error;
+use crate::utils::sanity::sanity as san;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
-use burn_mamba::prelude::*;
 use burn::{
     data::dataloader::{DataLoader, DataLoaderBuilder, Progress},
     module::AutodiffModule,
@@ -17,15 +17,15 @@ use burn::{
     train::metric::{Adaptor, Metric, MetricMetadata, Numeric},
     train::{InferenceStep, RegressionOutput, TrainOutput, TrainStep},
 };
+use burn_mamba::mamba3::single_ssd::cache;
+use burn_mamba::prelude::*;
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
-use burn_mamba::mamba3::single_ssd::cache;
-use crate::utils::sanity::sanity as san;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
@@ -245,11 +245,7 @@ impl NotesPatch {
     ///
     /// # Shapes
     ///   - Output single_channel_ipatch `[`[`OuterConfig::patch_dim`],  [`OuterConfig::io_dim`] ].
-    pub fn to_tensor(
-        &self,
-        outer_io: &OuterConfig,
-        device: &Device,
-    ) -> Tensor<2> {
+    pub fn to_tensor(&self, outer_io: &OuterConfig, device: &Device) -> Tensor<2> {
         let ipatch_ticks: Vec<Tensor<1>> = self
             .patch
             .iter()
@@ -276,11 +272,7 @@ pub async fn mini_epoch_builder_worker(
     Ok(())
 }
 
-pub async fn train(
-    sub_dir: &str,
-    config: TrainingConfig,
-    load_file: bool,
-) -> crate::Result<()> {
+pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
     let mut dir_increment = 0;
     let mut subdir_ext = format!("--{dir_increment:03}");
@@ -397,14 +389,18 @@ pub async fn train(
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.model.encoder.n_layer,
                     16 * config.batch_size,
-                    config.model.encoder.mamba_block.clone()
-                ).init(&train_device).into();
+                    config.model.encoder.mamba_block.clone(),
+                )
+                .init(&train_device)
+                .into();
             let mut decoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.model.decoder.n_layer,
                     16 * config.batch_size,
-                    config.model.decoder.mamba_block.clone()
-                ).init(&train_device).into();
+                    config.model.decoder.mamba_block.clone(),
+                )
+                .init(&train_device)
+                .into();
 
             let patches_maxlen: usize = mini_epochs
                 .iter()
@@ -464,8 +460,7 @@ pub async fn train(
                 //     log::info!("model saved");
                 //     panic!();
                 // }
-                
-                
+
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
                     channels_ipatch,
@@ -517,11 +512,10 @@ pub async fn train(
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; calculating gradients");
                 let mut grads = loss.backward();
-                
+
                 use burn::optim::GradientsParams;
                 let grads_params = GradientsParams::from_module(&mut grads, &model);
-                
-                
+
                 // let ei = model.encoder.in_proj.weight.id; // 2d
                 // let eib = model.encoder.in_proj.bias.as_ref().unwrap().id; // 1d
                 // let elayers: Vec<_> = model.decoder.layers.iter().map(|l| {
@@ -562,14 +556,14 @@ pub async fn train(
                 // }).collect();
                 // let do_ = model.decoder.out_proj.weight.id;
                 // let dob = model.decoder.out_proj.bias.as_ref().unwrap().id;
-                
+
                 // let gg1 = |id: burn::module::ParamId| {
                 //     grads_params.get::<1>(id).unwrap()
                 // };
                 // let gg2 = |id: burn::module::ParamId| {
                 //     grads_params.get::<2>(id).unwrap()
                 // };
-                
+
                 // let gei = gg2(ei);
                 // let geib = gg1(eib);
                 // let gelayers: Vec<_> = elayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
@@ -608,7 +602,7 @@ pub async fn train(
                 // }).collect();
                 // let gdo = gg2(do_);
                 // let gdob = gg1(dob);
-                
+
                 // san(&gdob);
                 // san(&gdo);
                 // for (l, gdlayer) in gdlayers.into_iter().enumerate().rev() {
@@ -635,14 +629,10 @@ pub async fn train(
                 // san(&gel);
                 // san(&geib);
                 // san(&gei);
-                
-                
-                
+
                 // let grads_in_proj_w = grads_params.get::<AutoB::InnerBackend, 2>(model.encoder.in_proj.weight.id).unwrap();
                 // let grads_in_proj_b = grads_params.get::<AutoB::InnerBackend, 1>(model.encoder.in_proj.bias.as_ref().unwrap().id).unwrap();
 
-                
-                
                 // let grads = GradientsParams::from_grads(grads, &model);
                 // let grads_len = grads.len();
 
@@ -686,21 +676,18 @@ pub async fn train(
 
                 // Update the model using the optimizer.
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; updating model");
-                
+
                 // let ma_oee = AutoB::grad(&model.encoder.in_proj.weight.val().into_primitive(), &grads);
-                
+
                 use burn::optim::Optimizer;
                 // model = optim.step(config.learning_rate, model, grads);
                 model = optim.step(config.learning_rate, model, grads_params);
-                
-                
+
                 {
-                    
                     let in_proj = model.encoder.in_proj.weight.val().no_grad();
                     san(&in_proj);
                 }
-                
-                
+
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; model updated");
 
                 if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(5)

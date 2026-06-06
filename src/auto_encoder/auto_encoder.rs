@@ -1,13 +1,13 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::loss;
+use crate::utils::sanity::sanity as san;
 use burn::module::{AutodiffModule, Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::DType;
-use burn_mamba::prelude::*;
-use burn_mamba::utils::{div_eps};
-use crate::utils::sanity::sanity as san;
 use burn_mamba::modules::LayersBuilder;
+use burn_mamba::prelude::*;
+use burn_mamba::utils::div_eps;
 
 #[derive(Config, Debug)]
 pub struct CommonConfig {
@@ -120,7 +120,8 @@ impl EncoderConfig {
         let in_proj = LinearConfig::new(self.common.input_dim, d_model)
             .with_bias(true)
             .init(device);
-        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
+        let layers =
+            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
@@ -158,7 +159,8 @@ impl DecoderConfig {
         let in_proj = LinearConfig::new(self.common.latent_dim, d_model)
             .with_bias(true)
             .init(device);
-        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
+        let layers =
+            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
         let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
@@ -250,7 +252,9 @@ impl Encoder {
         san(&x);
 
         assert_eq!(sequence_len, 1);
-        let (x, caches) = self.layers.forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+        let (x, caches) =
+            self.layers
+                .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         // for (i, layer) in self.layers.iter().enumerate() {
         //     let mut x_ = x.squeeze_dim(1);
         //     // let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
@@ -375,7 +379,9 @@ impl Decoder {
 
         assert_eq!(sequence_len, 1);
 
-        let (z, caches) = self.layers.forward(z, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+        let (z, caches) =
+            self.layers
+                .forward(z, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         // for (i, layer) in self.layers.iter().enumerate() {
         //     let mut z_ = z.squeeze_dim(1);
         //     san(&z_);
@@ -413,11 +419,7 @@ impl SoftVqVaeModel {
         decoder_caches: Mamba3Caches,
         chunk_size: Option<usize>,
         config: &OuterConfig,
-    ) -> (
-        RegressionOutputVae,
-        Mamba3Caches,
-        Mamba3Caches,
-    ) {
+    ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         let lambda_kl = lambda_kl.unwrap_or(0.01);
         // let device = self.pre_out_proj.weight.device();
         let [batch_size, sequence_len, input_dim] = inputs.dims();
@@ -429,9 +431,9 @@ impl SoftVqVaeModel {
 
         let targets_detached = inputs.clone().set_require_grad(false).detach();
         let [
-        targets_notes_on,
-        targets_notes_off_after,
-        targets_instruments,
+            targets_notes_on,
+            targets_notes_off_after,
+            targets_instruments,
         ] = config.split(targets_detached);
 
         let output = self.forward_with_caches(inputs, encoder_caches, decoder_caches, chunk_size);
@@ -480,15 +482,28 @@ impl SoftVqVaeModel {
         kl_loss = kl_loss * lambda_kl;
         // binary cross-entropy losses
         let notes_on_bce_loss = loss::categorical::nll_loss(notes_on, targets_notes_on);
-        log::info!("^notes_on loss: {}", notes_on_bce_loss.clone().into_scalar::<f32>().to_f32());
+        log::info!(
+            "^notes_on loss: {}",
+            notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
+        );
         let notes_off_after_bce_loss =
             loss::categorical::nll_loss(notes_off_after, targets_notes_off_after);
-        log::info!("^notes_off loss: {}", notes_off_after_bce_loss.clone().into_scalar::<f32>().to_f32());
+        log::info!(
+            "^notes_off loss: {}",
+            notes_off_after_bce_loss
+                .clone()
+                .into_scalar::<f32>()
+                .to_f32()
+        );
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
         let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
         let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
-        log::info!("^instr loss: {}; null target mean: {}", instrument_loss.clone().into_scalar::<f32>().to_f32(), instr_target_null.into_scalar::<f32>().to_f32());
+        log::info!(
+            "^instr loss: {}; null target mean: {}",
+            instrument_loss.clone().into_scalar::<f32>().to_f32(),
+            instr_target_null.into_scalar::<f32>().to_f32()
+        );
         // TODO: get acc
         // log::info!("losses: notes-on: {}, notes-off: {}, instr: {}",
         //     notes_on_bce_loss.clone().into_scalar().to_f32(),
@@ -497,8 +512,10 @@ impl SoftVqVaeModel {
         // );
 
         // total loss
-        let loss: Tensor<1> =
-            notes_on_bce_loss.clone() + notes_off_after_bce_loss.clone() + instrument_loss.clone() + (kl_loss.clone());
+        let loss: Tensor<1> = notes_on_bce_loss.clone()
+            + notes_off_after_bce_loss.clone()
+            + instrument_loss.clone()
+            + (kl_loss.clone());
 
         (
             RegressionOutputVae {

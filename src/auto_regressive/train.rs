@@ -1,21 +1,21 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::train::{midi_reader_worker, mini_epoch_builder_worker, MiniEpoch};
+use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::AutoRegressiveConfig;
 use crate::utils::cache::unset_grad_and_detach;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
+use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
-use burn_mamba::mamba3::single_ssd::cache;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
@@ -111,7 +111,6 @@ pub async fn train(
         .save(artifact_sub_dir.join("auto-regressive-config.json"))
         .expect("Config should be saved successfully");
 
-
     let mut inference_device = Device::default();
     crate::utils::device::configure_dtype(&mut inference_device);
     inference_device.seed(config.seed);
@@ -146,10 +145,7 @@ pub async fn train(
     let () = tokio::task::block_in_place(move || {
         let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
-        let (encoder_model, codebook_model): (
-            Encoder,
-            Codebook,
-        ) = {
+        let (encoder_model, codebook_model): (Encoder, Codebook) = {
             let mut auto_encoder_model: SoftVqVaeModel =
                 config.auto_encoder_model.init(&inference_device);
             auto_encoder_model = auto_encoder_model
@@ -200,14 +196,18 @@ pub async fn train(
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.model.n_layer,
                     config.batch_size,
-                    config.model.mamba_block.clone()
-                ).init(&train_device).into();
+                    config.model.mamba_block.clone(),
+                )
+                .init(&train_device)
+                .into();
             let mut encoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.auto_encoder_model.encoder.n_layer,
                     16,
-                    config.auto_encoder_model.encoder.mamba_block.clone()
-                ).init(&inference_device).into();
+                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&inference_device)
+                .into();
             // debug!("e: {epoch}; RAM MIDI data created");
 
             let patches_maxlen = mini_epoch.channels[0].len();
@@ -225,32 +225,27 @@ pub async fn train(
                 // those tensors don't yet require grads, but they are still done on the non-autodiff device
                 let mut inner_patch_latents = vec![];
                 for j in 0..config.inner_patch_dim {
-                    let channels_ipatch: Tensor<3> = mini_epoch
-                        .single_patch_to_tensor(
-                            i * config.inner_patch_dim + j,
-                            &config.outer_io,
-                            &inference_device,
-                        );
+                    let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(
+                        i * config.inner_patch_dim + j,
+                        &config.outer_io,
+                        &inference_device,
+                    );
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                     assert_eq!(
                         [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
                         channels_ipatch.dims()
                     );
 
-                    let (z_hat, encoder_caches_): (
-                        Tensor<2>,
-                        Mamba3Caches,
-                    ) = encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
+                    let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
+                        encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
                     encoder_caches = unset_grad_and_detach(encoder_caches_);
-                    let (_probs, z): (_, Tensor<2>) =
-                        codebook_model.forward(z_hat);
+                    let (_probs, z): (_, Tensor<2>) = codebook_model.forward(z_hat);
                     // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                     assert_eq!([16, config.outer_io.latent_dim], z.dims());
 
                     inner_patch_latents.push(z);
                 }
-                let inner_patch_latents: Tensor<3> =
-                    Tensor::stack(inner_patch_latents, 0);
+                let inner_patch_latents: Tensor<3> = Tensor::stack(inner_patch_latents, 0);
                 // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                 assert_eq!(
                     [config.inner_patch_dim, 16, config.outer_io.latent_dim],
@@ -277,7 +272,10 @@ pub async fn train(
                 );
 
                 // transfer over to the autodiff device
-                assert!(!inner_patch_latents.device().is_autodiff(), "uses into_data, autodiff device is not allowed");
+                assert!(
+                    !inner_patch_latents.device().is_autodiff(),
+                    "uses into_data, autodiff device is not allowed"
+                );
                 let patch_latents: Tensor<3> =
                     Tensor::from_data(inner_patch_latents.into_data(), &train_device);
                 patch_latents.to_data().into_vec::<f32>();

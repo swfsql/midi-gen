@@ -119,8 +119,14 @@ pub mod categorical {
 
         let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
         let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
-        log::info!("target_sum_avg: {}", target_sum.into_scalar::<f32>().to_f32());
-        log::info!("logits_sum_avg sum avg: {}", logits_sum_avg.into_scalar::<f32>().to_f32());
+        log::info!(
+            "target_sum_avg: {}",
+            target_sum.into_scalar::<f32>().to_f32()
+        );
+        log::info!(
+            "logits_sum_avg sum avg: {}",
+            logits_sum_avg.into_scalar::<f32>().to_f32()
+        );
 
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities).sum_dim(2);
@@ -254,13 +260,12 @@ pub mod mdn {
         assert_eq!([batch_size, sequence, gaussians_per_latent], log_pi.dims());
 
         // log Gaussian probabilities for each component
-        let log_2pi: Tensor<1> =
-            Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
+        let log_2pi: Tensor<1> = Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<3> = 2. * logsigma;
         let dtype = _2logsigma.dtype();
-        let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps(dtype));
+        let sq_term = (single_latent_target - mu).powi_scalar(2)
+            / (_2logsigma.clone().exp() + div_eps(dtype));
         let log_gauss: Tensor<3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp
@@ -307,13 +312,12 @@ pub mod mdn {
         assert_eq!([batch_size, sequence, gaussians_per_latent], log_pi.dims());
 
         // log Gaussian probabilities for each component
-        let log_2pi: Tensor<1> =
-            Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
+        let log_2pi: Tensor<1> = Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
         let log_2pi = log_2pi.unsqueeze_dims(&[0, 1]);
         let _2logsigma: Tensor<3> = 2. * logsigma;
         let dtype = _2logsigma.dtype();
-        let sq_term =
-            (single_latent_target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps(dtype));
+        let sq_term = (single_latent_target - mu).powi_scalar(2)
+            / (_2logsigma.clone().exp() + div_eps(dtype));
         let log_gauss: Tensor<3> = -0.5 * (log_2pi + _2logsigma + sq_term);
 
         // log mixture probability using manual logsumexp

@@ -103,7 +103,6 @@ pub async fn note_sequence(
                 );
                 // log::info!("{channels_ipatch}");
 
-
                 // currently skipping i==0
                 // TODO: maybe it's always needed to be selected.
                 let apply_activations = false;

@@ -345,7 +345,12 @@ impl SingleTickNotes {
     pub fn set_instrument(&mut self, instrument: Option<InstrumentIndex>) {
         self.instrument = self.instrument.iter_mut().map(|_v| 0.).collect();
         if let Some(instrument) = instrument {
-            assert!(self.instrument.len() > instrument.0 + 1, "{} not grater than {}", self.instrument.len(), instrument.0 + 1);
+            assert!(
+                self.instrument.len() > instrument.0 + 1,
+                "{} not grater than {}",
+                self.instrument.len(),
+                instrument.0 + 1
+            );
             self.instrument[instrument.0 + 1] = 1.;
         } else {
             assert!(self.instrument.len() > 0);
@@ -379,12 +384,17 @@ impl SingleTickNotes {
 
     /// Whether no key is set (neither "on" nor "off") and the "no-instrument" is set.
     pub fn is_empty(&self) -> bool {
-        let note_on_empty =
-            self.note_on.iter().skip(1).all(|key| (*key).is_zero());
-        let note_off_empty =
-            self.note_off_after.iter().skip(1).all(|key| (*key).is_zero());
-        let instrument_empty =
-            self.instrument.iter().skip(1).all(|instrument| (*instrument).is_zero());
+        let note_on_empty = self.note_on.iter().skip(1).all(|key| (*key).is_zero());
+        let note_off_empty = self
+            .note_off_after
+            .iter()
+            .skip(1)
+            .all(|key| (*key).is_zero());
+        let instrument_empty = self
+            .instrument
+            .iter()
+            .skip(1)
+            .all(|instrument| (*instrument).is_zero());
         if note_on_empty {
             assert_eq!(self.note_on[0], 1.);
         }
@@ -405,11 +415,7 @@ impl SingleTickNotes {
     }
 
     /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
-    pub fn to_tensor(
-        &self,
-        device: &Device,
-        config: &OuterConfig,
-    ) -> Tensor<1> {
+    pub fn to_tensor(&self, device: &Device, config: &OuterConfig) -> Tensor<1> {
         self.check_config(config);
         let mut tensor = vec![0.; config.io_dim()];
         let mut skip = 0;
@@ -456,8 +462,7 @@ pub fn notes_sequence<'a>(
     io_config: &OuterConfig,
 ) -> ChannelsNotes {
     let normalized_tempo = 60_000_000f64 / sequence_config.tempo_bpm;
-    let mut normalized_us_per_tick: f64 =
-        normalized_tempo / sequence_config.metrical_timing as f64;
+    let mut normalized_us_per_tick: f64 = normalized_tempo / sequence_config.metrical_timing as f64;
     let mut quantized_us_per_tick: f64 =
         normalized_us_per_tick * sequence_config.quantization as f64;
     // log::info!("norm tempo: {normalized_tempo}us/qn (config)");

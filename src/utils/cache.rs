@@ -1,6 +1,6 @@
 use burn::prelude::*;
-use burn_mamba::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCache;
+use burn_mamba::prelude::*;
 
 // pub trait CacheExt {
 //     fn new_cache(&self, batch: usize) -> Mamba3SingleSsdCache;
@@ -33,9 +33,7 @@ use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCache;
 //     }
 // }
 
-pub fn unset_grad_and_detach(
-    caches: Mamba3Caches,
-) -> Mamba3Caches {
+pub fn unset_grad_and_detach(caches: Mamba3Caches) -> Mamba3Caches {
     use burn_mamba::mamba3::single_ssd::cache;
     let mut detached_caches = Vec::with_capacity(caches.caches_len());
     match caches {
@@ -47,16 +45,18 @@ pub fn unset_grad_and_detach(
                     k_state_bmhr: cache.k_state_bmhr.set_require_grad(false).detach(),
                     v_state_bhp: cache.v_state_bhp.set_require_grad(false).detach(),
                     rotation: match cache.rotation {
-                        RotationState::Angle(t) => RotationState::Angle(t.set_require_grad(false).detach()),
-                        RotationState::Quaternion(t) => RotationState::Quaternion(t.set_require_grad(false).detach()),
-                    }
+                        RotationState::Angle(t) => {
+                            RotationState::Angle(t.set_require_grad(false).detach())
+                        }
+                        RotationState::Quaternion(t) => {
+                            RotationState::Quaternion(t.set_require_grad(false).detach())
+                        }
+                    },
                 });
             }
         }
     }
-    Mamba3Caches::SingleSsd(
-        cache::Mamba3SingleSsdCaches {
-            caches: detached_caches,
-        }
-    )
+    Mamba3Caches::SingleSsd(cache::Mamba3SingleSsdCaches {
+        caches: detached_caches,
+    })
 }

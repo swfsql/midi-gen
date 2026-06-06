@@ -1,7 +1,7 @@
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use midi_gen::auto_encoder::{
-    self, data::OuterConfig, note_sequence::NoteSequenceConfig, train::TrainingConfig,
-    SoftVqVaeConfig,
+    self, SoftVqVaeConfig, data::OuterConfig, note_sequence::NoteSequenceConfig,
+    train::TrainingConfig,
 };
 
 pub fn adam_w() -> AdamWConfig {
@@ -44,8 +44,8 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-                .with_num_epochs(20_000)
-                .with_max_consecutive_patches(500),
+            .with_num_epochs(20_000)
+            .with_max_consecutive_patches(500),
         )
     }
 
@@ -65,7 +65,7 @@ pub mod train {
             .with_has_proj_bias(true)
             .with_has_outproj_norm(true)
             .with_rotation(RotationKind::Quaternion4D);
-        
+
         let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
         let encoder = EncoderConfig::new(ae_common.clone(), 6, mamba_block.clone());
         let codebook = CodebookConfig::new(ae_common.clone(), 2048).with_is_unit_norm(false);
@@ -78,17 +78,18 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-                .with_batch_size(4)
-                .with_num_epochs(20_000)
-                .with_max_consecutive_patches(500),
+            .with_batch_size(4)
+            .with_num_epochs(20_000)
+            .with_max_consecutive_patches(500),
         )
     }
 
     pub fn config_02() -> (String, TrainingConfig) {
         let outer = OuterConfig::new()
             .with_instrument_bins(2)
-            .with_latent_dim(512).with_patch_dim(1);
-        let mamba_block =  Mamba3Config::new(512) // d_model
+            .with_latent_dim(512)
+            .with_patch_dim(1);
+        let mamba_block = Mamba3Config::new(512) // d_model
             .with_state_rank(512)
             .with_expand(2)
             // d_inner = expand·d_model = 2·512 = 1024
@@ -102,7 +103,7 @@ pub mod train {
             .with_has_proj_bias(true)
             .with_has_outproj_norm(true)
             .with_rotation(RotationKind::Quaternion4D);
-        
+
         let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
         let encoder = EncoderConfig::new(ae_common.clone(), 8, mamba_block.clone());
         let codebook = CodebookConfig::new(ae_common.clone(), 2048).with_is_unit_norm(false);
@@ -115,9 +116,9 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-                .with_batch_size(1)
-                .with_num_epochs(20_000)
-                .with_max_consecutive_patches(500),
+            .with_batch_size(1)
+            .with_num_epochs(20_000)
+            .with_max_consecutive_patches(500),
         )
     }
 }

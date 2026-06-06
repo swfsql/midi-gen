@@ -4,8 +4,8 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
 use midi_gen::{
-    auto_encoder::{self, note_sequence::NoteSequenceConfig},
     Precision,
+    auto_encoder::{self, note_sequence::NoteSequenceConfig},
 };
 use soundfont::SoundFont2;
 pub mod _main;
@@ -72,7 +72,7 @@ pub async fn run_note_sequence() -> midi_gen::Result<()> {
         1,
         config.seed,
     )
-        .await?;
+    .await?;
     log::info!("finished run_note_sequence()");
     Ok(())
 }
@@ -82,7 +82,8 @@ pub async fn run_auto_encode() -> midi_gen::Result<()> {
     let (mut name, config) = config::auto_encoder::a::train::config_01();
     name = "midi_gen-sanity-auto-encode-A-01".into();
     // let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--6/model-vae-epoch-178-tit-2327";
-    let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--7/model-vae-epoch-106-tit-1139";
+    let auto_encoder_filepath =
+        "/shared/artifacts/midi_gen-vae-A-01--7/model-vae-epoch-106-tit-1139";
     let () = midi_gen::utils::auto_encode::auto_encode(
         &name,
         &config.model,
@@ -92,13 +93,12 @@ pub async fn run_auto_encode() -> midi_gen::Result<()> {
         1,
         config.seed,
     )
-        .await?;
+    .await?;
     log::info!("finished run_auto_encode()");
     Ok(())
 }
 
-pub async fn run_training_auto_encoder()
-    -> midi_gen::Result<()> {
+pub async fn run_training_auto_encoder() -> midi_gen::Result<()> {
     log::info!("started run_training_auto_encoder()");
     // let (name, conf) = config::auto_encoder::a::train::config_00();
     let (name, mut conf) = config::auto_encoder::a::train::config_02();

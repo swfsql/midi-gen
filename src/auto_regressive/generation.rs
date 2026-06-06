@@ -1,13 +1,14 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_encoder::note_sequence::{notes_sequence, NoteSequenceConfig, SingleTickNotes};
-use crate::auto_encoder::train::{midi_reader_worker, MiniEpoch, NotesPatch};
+use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
+use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
 use crate::utils::quantization::quantization;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn::record::CompactRecorder;
+use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use core::time::Duration;
 use midly::num::*;
@@ -17,8 +18,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
-use burn_mamba::mamba3::single_ssd::cache;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Config, Debug)]
 pub struct GenerationConfig {
@@ -76,7 +76,7 @@ impl GenerationConfig {
     pub fn with_max_duration(mut self, max_duration: Duration) -> Self {
         let max_steps = max_duration.as_micros()
             / (self.note_sequence_config.duration_per_tick().as_micros()
-            * self.outer_io.patch_dim as u128);
+                * self.outer_io.patch_dim as u128);
         self.max_steps = max_steps as usize;
         self
     }
@@ -189,9 +189,9 @@ impl<'a> SmfState<'a> {
                 assert_eq!([16, 1, outer_io.io_dim()], single_batch_decoded_tick.dims());
                 // let smf = &mut smfs.smfs[ibatch];
                 let [
-                channels_notes_on,
-                channels_notes_off_after,
-                channels_instruments,
+                    channels_notes_on,
+                    channels_notes_off_after,
+                    channels_instruments,
                 ] = outer_io.split(single_batch_decoded_tick);
                 assert_eq!([16, 1, outer_io.note_on_bins], channels_notes_on.dims());
                 assert_eq!(
@@ -203,9 +203,12 @@ impl<'a> SmfState<'a> {
                     channels_instruments.dims()
                 );
 
-                let ons = channels_notes_on.clone().squeeze_dim::<2>(1).narrow(0, 1, 1).squeeze_dim::<1>(0);
+                let ons = channels_notes_on
+                    .clone()
+                    .squeeze_dim::<2>(1)
+                    .narrow(0, 1, 1)
+                    .squeeze_dim::<1>(0);
                 let ons = ons.sum().into_scalar::<f32>().to_f32();
-
 
                 let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
                     channels_notes_on.reshape([16 * outer_io.note_on_bins]),
@@ -236,8 +239,14 @@ impl<'a> SmfState<'a> {
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
-                    let notes_off_sum = notes_off_after.iter().map(|b| if *b { 1.0 } else { 0. }).sum::<f32>();
-                    let notes_on_sum = notes_on.iter().map(|b| if *b { 1.0 } else { 0. }).sum::<f32>();
+                    let notes_off_sum = notes_off_after
+                        .iter()
+                        .map(|b| if *b { 1.0 } else { 0. })
+                        .sum::<f32>();
+                    let notes_on_sum = notes_on
+                        .iter()
+                        .map(|b| if *b { 1.0 } else { 0. })
+                        .sum::<f32>();
                     let instr_cp = instr.clone();
 
                     // loop over the note-off keys
@@ -457,12 +466,7 @@ pub fn generation_step(
     smfs: &mut SmfState,
     config: &GenerationConfig,
     rng: &mut ChaCha8Rng,
-) -> (
-    Tensor<3>,
-    Mamba3Caches,
-    Mamba3Caches,
-    Mamba3Caches,
-) {
+) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
     let device = input_patch.device();
 
     // 1. Encodes the `inputₜ₋₁` with the `encoder_model` to `ẑₜ₋₁`.
@@ -612,7 +616,6 @@ pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<
     crate::utils::device::configure_dtype(&mut device);
     device.seed(config.seed);
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    
 
     let () = tokio::task::block_in_place(move || {
         let (encoder_model, codebook_model, decoder_model): (Encoder, Codebook, Decoder) = {
@@ -664,21 +667,26 @@ pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.auto_regressive_model.n_layer,
                     config.batch_size,
-                    config.auto_encoder_model.encoder.mamba_block.clone()
-                ).init(&device).into();
+                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&device)
+                .into();
             let mut encoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.auto_encoder_model.encoder.n_layer,
                     16,
-                    config.auto_encoder_model.encoder.mamba_block.clone()
-                ).init(&device).into();
+                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                )
+                .init(&device)
+                .into();
             let mut decoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.auto_encoder_model.decoder.n_layer,
                     16,
-                    config.auto_encoder_model.decoder.mamba_block.clone()
-                ).init(&device).into();
-
+                    config.auto_encoder_model.decoder.mamba_block.clone(),
+                )
+                .init(&device)
+                .into();
 
             // prepare smfs (once per song batch)
             let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
