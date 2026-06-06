@@ -199,6 +199,7 @@ impl MiniEpoch {
     // TODO: consider doing the tensor preparation in another device
     // https://burn.dev/books/burn/performance/good-practices/asynchronous-execution.html#using-different-backends-for-different-tasks
     // TODO: this will be different when patches are read sequentially
+    //
     /// All 16 MIDI channels for a single patch.
     ///
     /// # Shapes
@@ -307,10 +308,13 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
         .save(artifact_sub_dir.join("auto-encoder-config.json"))
         .expect("Config should be saved successfully");
 
-    let mut device = Device::default();
+    let mut device = Device::flex();
+    let mut train_device = Device::default();
     crate::utils::device::configure_dtype(&mut device);
+    crate::utils::device::configure_dtype(&mut train_device);
     device.seed(config.seed);
-    let train_device = device.clone().autodiff();
+    train_device.seed(config.seed);
+    let train_device = train_device.autodiff();
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
@@ -409,7 +413,7 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
                 .unwrap();
             let mut max_patch_index = 4;
             for i in 0.. {
-                log::info!("i: {i}");
+                // log::info!("i: {i}");
                 // `i` represents patch advancement
                 if i >= max_patch_index
                     || i >= patches_maxlen
@@ -422,7 +426,7 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
                 let channels_ipatch: Vec<_> = mini_epochs
                     .iter()
                     .map(|mini_epoch| {
-                        mini_epoch.single_patch_to_tensor(i, &config.outer_io, &train_device)
+                        mini_epoch.single_patch_to_tensor(i, &config.outer_io, &device)
                     })
                     .collect();
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
@@ -460,6 +464,13 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
                 //     log::info!("model saved");
                 //     panic!();
                 // }
+
+                // TODO: move inputs to the correct device
+                assert!(
+                    !channels_ipatch.device().is_autodiff(),
+                    "uses into_data, autodiff device is not allowed"
+                );
+                let channels_ipatch = Tensor::from_data(channels_ipatch.into_data(), &train_device);
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(

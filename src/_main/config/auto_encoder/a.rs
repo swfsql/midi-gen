@@ -18,13 +18,13 @@ pub mod train {
     /// For testing.
     pub fn config_00() -> (String, TrainingConfig) {
         let outer = OuterConfig::new().with_latent_dim(2).with_patch_dim(2);
-        let mamba_block = Mamba3Config::new(192) // d_model
+        let mamba_block = Mamba3Config::new(32) // d_model
             .with_state_rank(32)
             .with_expand(2)
-            // d_inner = expand·d_model = 2·192 = 384
-            // per_head_dim = 48
-            // nheads = d_inner/per_head_dim = 384/48 = 8
-            .with_per_head_dim(48)
+            // d_inner = expand·d_model = 2·32 = 64
+            // per_head_dim = 16
+            // nheads = d_inner/per_head_dim = 64/16 = 4
+            .with_per_head_dim(16)
             .with_ngroups(1)
             .with_mimo_rank(1)
             .with_rope_fraction(1.0)
@@ -89,13 +89,13 @@ pub mod train {
             .with_instrument_bins(2)
             .with_latent_dim(512)
             .with_patch_dim(1);
-        let mamba_block = Mamba3Config::new(512) // d_model
-            .with_state_rank(512)
+        let mamba_block = Mamba3Config::new(32) // d_model
+            .with_state_rank(32)
             .with_expand(2)
-            // d_inner = expand·d_model = 2·512 = 1024
-            // per_head_dim = 64
-            // nheads = d_inner/per_head_dim = 1024/64 = 16
-            .with_per_head_dim(64)
+            // d_inner = expand·d_model = 2·32 = 64
+            // per_head_dim = 16
+            // nheads = d_inner/per_head_dim = 64/16 = 4
+            .with_per_head_dim(16)
             .with_ngroups(1)
             .with_mimo_rank(1)
             .with_rope_fraction(1.0)

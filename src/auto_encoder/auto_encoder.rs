@@ -482,28 +482,28 @@ impl SoftVqVaeModel {
         kl_loss = kl_loss * lambda_kl;
         // binary cross-entropy losses
         let notes_on_bce_loss = loss::categorical::nll_loss(notes_on, targets_notes_on);
-        log::info!(
-            "^notes_on loss: {}",
-            notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
-        );
+        // log::info!(
+        //     "^notes_on loss: {}",
+        //     notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
+        // );
         let notes_off_after_bce_loss =
             loss::categorical::nll_loss(notes_off_after, targets_notes_off_after);
-        log::info!(
-            "^notes_off loss: {}",
-            notes_off_after_bce_loss
-                .clone()
-                .into_scalar::<f32>()
-                .to_f32()
-        );
+        // log::info!(
+        //     "^notes_off loss: {}",
+        //     notes_off_after_bce_loss
+        //         .clone()
+        //         .into_scalar::<f32>()
+        //         .to_f32()
+        // );
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
         let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
         let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
-        log::info!(
-            "^instr loss: {}; null target mean: {}",
-            instrument_loss.clone().into_scalar::<f32>().to_f32(),
-            instr_target_null.into_scalar::<f32>().to_f32()
-        );
+        // log::info!(
+        //     "^instr loss: {}; null target mean: {}",
+        //     instrument_loss.clone().into_scalar::<f32>().to_f32(),
+        //     instr_target_null.into_scalar::<f32>().to_f32()
+        // );
         // TODO: get acc
         // log::info!("losses: notes-on: {}, notes-off: {}, instr: {}",
         //     notes_on_bce_loss.clone().into_scalar().to_f32(),

@@ -119,14 +119,14 @@ pub mod categorical {
 
         let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
         let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
-        log::info!(
-            "target_sum_avg: {}",
-            target_sum.into_scalar::<f32>().to_f32()
-        );
-        log::info!(
-            "logits_sum_avg sum avg: {}",
-            logits_sum_avg.into_scalar::<f32>().to_f32()
-        );
+        // log::info!(
+        //     "target_sum_avg: {}",
+        //     target_sum.into_scalar::<f32>().to_f32()
+        // );
+        // log::info!(
+        //     "logits_sum_avg sum avg: {}",
+        //     logits_sum_avg.into_scalar::<f32>().to_f32()
+        // );
 
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities).sum_dim(2);
