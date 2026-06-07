@@ -13,6 +13,9 @@ pub mod _main;
 use _main::config;
 use midi_gen::auto_regressive;
 
+pub const LOAD_FILE: bool = false;
+pub const AE_FILEPATH: &str = "/shared/artifacts/midi_gen-vae-A-02--003/model-vae-epoch-111-tit-1808";
+
 // note: worker threads must be higher than 1.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
@@ -35,13 +38,13 @@ async fn main() -> anyhow::Result<()> {
         // run_auto_encode::<MyBackend>().await?;
     }
 
-    run_training_auto_encoder().await?;
-    // run_training(
-    //     "/shared/artifacts/midi_gen-vae-A-00/model-vae-epoch-115-tit-51786",
-    // )
-    // .await?;
+    // run_training_auto_encoder().await?;
+    run_training_auto_regressive(
+        AE_FILEPATH,
+    )
+    .await?;
     // run_generation(
-    //     "/shared/artifacts/midi_gen-vae-A-00/model-vae-epoch-115-tit-51786",
+    //     AE_FILEPATH,
     //     "/shared/artifacts/midi_gen-A-00--13/model-epoch-11882-tit-11881",
     // )
     // .await?;
@@ -49,7 +52,6 @@ async fn main() -> anyhow::Result<()> {
     info!("finished (success)");
     Ok(())
 }
-pub const LOAD_FILE: bool = false;
 
 pub async fn run_quantization() -> midi_gen::Result<()> {
     log::info!("started run_quantization()");
@@ -82,12 +84,10 @@ pub async fn run_auto_encode() -> midi_gen::Result<()> {
     let (mut name, config) = config::auto_encoder::a::train::config_01();
     name = "midi_gen-sanity-auto-encode-A-01".into();
     // let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--6/model-vae-epoch-178-tit-2327";
-    let auto_encoder_filepath =
-        "/shared/artifacts/midi_gen-vae-A-01--7/model-vae-epoch-106-tit-1139";
     let () = midi_gen::utils::auto_encode::auto_encode(
         &name,
         &config.model,
-        auto_encoder_filepath,
+        AE_FILEPATH,
         &config.outer_io,
         &config.note_sequence_config,
         1,

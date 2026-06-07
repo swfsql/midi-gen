@@ -186,9 +186,14 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut print_timing = tokio::time::Instant::now();
+        let mut mini_epochs = Vec::with_capacity(config.batch_size);
         while let Ok(mini_epoch) =
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
+            if mini_epochs.len() < config.batch_size  {
+                mini_epochs.push(mini_epoch);
+                continue;
+            }
             epoch += 1;
 
             // prepare cache (once per epoch)
@@ -203,14 +208,14 @@ pub async fn train(
             let mut encoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     config.auto_encoder_model.encoder.n_layer,
-                    16,
+                    config.batch_size * 16,
                     config.auto_encoder_model.encoder.mamba_block.clone(),
                 )
                 .init(&inference_device)
                 .into();
             // debug!("e: {epoch}; RAM MIDI data created");
 
-            let patches_maxlen = mini_epoch.channels[0].len();
+            let patches_maxlen = mini_epochs.iter().map(|mini_epoch| mini_epoch.channels[0].len()).min().unwrap();
             let mut max_patch_index = 1;
             for i in 0.. {
                 if i + 1 > max_patch_index
@@ -225,46 +230,45 @@ pub async fn train(
                 // those tensors don't yet require grads, but they are still done on the non-autodiff device
                 let mut inner_patch_latents = vec![];
                 for j in 0..config.inner_patch_dim {
-                    let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(
-                        i * config.inner_patch_dim + j,
-                        &config.outer_io,
-                        &inference_device,
-                    );
-                    // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
+
+                    let mut channels_ipatches = Vec::with_capacity(config.batch_size);
+                    for b in 0..config.batch_size {
+                        let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(
+                            i * config.inner_patch_dim + j,
+                            &config.outer_io,
+                            &inference_device,
+                        );
+                        assert_eq!(
+                            [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
+                            channels_ipatch.dims()
+                        );
+                        channels_ipatches.push(channels_ipatch);
+                    }
+                    let channels_ipatches = Tensor::cat(channels_ipatches, 0);
                     assert_eq!(
-                        [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
-                        channels_ipatch.dims()
+                        [config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()],
+                        channels_ipatches.dims()
                     );
 
                     let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
-                        encoder_model.forward_with_caches(channels_ipatch, encoder_caches, None);
+                        encoder_model.forward_with_caches(channels_ipatches, encoder_caches, None);
                     encoder_caches = unset_grad_and_detach(encoder_caches_);
                     let (_probs, z): (_, Tensor<2>) = codebook_model.forward(z_hat);
-                    // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
-                    assert_eq!([16, config.outer_io.latent_dim], z.dims());
+                    assert_eq!([config.batch_size * 16, config.outer_io.latent_dim], z.dims());
 
                     inner_patch_latents.push(z);
                 }
                 let inner_patch_latents: Tensor<3> = Tensor::stack(inner_patch_latents, 0);
-                // TODO: although dim0=16, this is still batch_size=1 (for the auto-regressive model)
                 assert_eq!(
-                    [config.inner_patch_dim, 16, config.outer_io.latent_dim],
+                    [config.inner_patch_dim, config.batch_size * 16, config.outer_io.latent_dim],
                     inner_patch_latents.dims()
                 );
                 let inner_patch_latents = inner_patch_latents
-                    .reshape([config.inner_patch_dim, 16 * config.outer_io.latent_dim]);
-                let inner_patch_latents = inner_patch_latents.unsqueeze_dim(0);
-                // TODO: only batch_size=1 available for now
-                // for batching: do this in loop and stack vectors into dim0 (before unsqueeze)
-                //
-                // other related ideas:
-                // - use another auto-encoder to encode the 16 streams of latents into a single latent stream
-                // - adopt mamba3 and mess with the MIMO part of it, making a new stream dimension for the input
-                // - possibly combine the above two..? and leave auto-regressive with a single latent stream.
-                assert_eq!(
-                    [1, config.inner_patch_dim, 16 * config.outer_io.latent_dim],
-                    inner_patch_latents.dims()
-                );
+                    .reshape([config.inner_patch_dim, config.batch_size * 16 * config.outer_io.latent_dim])
+                    .reshape([config.inner_patch_dim, config.batch_size, 16 * config.outer_io.latent_dim])
+                    .permute([1, 0, 2])
+                ;
+                assert_eq!([config.batch_size, config.inner_patch_dim, 16 * config.outer_io.latent_dim], inner_patch_latents.dims());
                 // log::info!("{:?}", config.model.inner_io);
                 assert_eq!(
                     16 * config.outer_io.latent_dim,
@@ -382,6 +386,7 @@ pub async fn train(
                 }
             }
             drop(caches);
+            mini_epochs.clear();
             // log::debug!("e: {epoch}; end of epoch");
         }
         log::info!("finished training");

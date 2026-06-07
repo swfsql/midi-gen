@@ -11,15 +11,15 @@ pub fn adam_w() -> AdamWConfig {
 
 /// With 16 layers, this results in a 7.7 MB model.
 pub fn block_config() -> Mamba3Config {
-    Mamba3Config::new(192) // d_model
-        .with_state_rank(32)
+    Mamba3Config::new(128) // d_model
+        .with_state_rank(64)
         .with_expand(2)
-        // d_inner = expand·d_model = 2·192 = 384
-        // per_head_dim = 48
-        // nheads = d_inner/per_head_dim = 384/48 = 8
-        .with_per_head_dim(48)
+        // d_inner = expand·d_model = 2·128 = 256
+        // per_head_dim = 16
+        // nheads = d_inner/per_head_dim = 256/16 = 16
+        .with_per_head_dim(16)
         .with_ngroups(1)
-        .with_mimo_rank(1)
+        .with_mimo_rank(4)
         .with_rope_fraction(1.0)
         // .with_dt_limit((0., 5.))
         .with_has_proj_bias(true)
@@ -33,8 +33,8 @@ pub mod train {
     /// For testing.
     pub fn config_00(auto_encode_filename_path: &str) -> (String, TrainingConfig) {
         let (_auto_encode_name, auto_encode_config) =
-            crate::config::auto_encoder::a::train::config_00();
-        let outer = OuterConfig::new().with_latent_dim(2).with_patch_dim(2);
+            crate::config::auto_encoder::a::train::config_02();
+        let outer = OuterConfig::new().with_latent_dim(16).with_patch_dim(4);
         (
             "midi_gen-A-00".into(),
             TrainingConfig::new(
@@ -42,7 +42,7 @@ pub mod train {
                     InnerConfig::new()
                         .with_gaussians_per_latent(1)
                         .with_latents_per_channel(outer.latent_dim),
-                    2,
+                    16, // layers
                     block_config(),
                 ),
                 auto_encode_config.model,
@@ -53,8 +53,9 @@ pub mod train {
             )
             .with_num_epochs(20_000)
             .with_max_consecutive_inner_patches(500)
-            .with_chunk_size(32)
-            .with_inner_patch_dim(8),
+            .with_chunk_size(8)
+            .with_inner_patch_dim(64) // the sequence-len at the forward call
+            .with_batch_size(8),
         )
     }
 }
