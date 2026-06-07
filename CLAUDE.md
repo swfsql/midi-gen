@@ -1,0 +1,111 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What This Project Is
+
+A Rust application that **generates MIDI songs with a Mamba-3 SSM**. It is a two-stage
+model: a VQ-VAE compresses each quantized MIDI tick into a latent code, and an
+autoregressive Mamba-3 predicts the next latent. Both stages use the SSM core from the
+sibling crate [`burn-mamba`](../burn-mamba/CLAUDE.md) (a **path dependency** at
+`../burn-mamba`) on top of the [Burn](https://github.com/tracel-ai/burn/) framework.
+RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib.rs`,
+`/shared/data/runescape/*.mid`).
+
+## Check & Run Commands
+
+```bash
+cargo check                      # default features = flex (CPU) backend
+cargo run --release              # runs src/main.rs (edit it to pick what runs)
+cargo run --release --features backend-cuda   # CUDA backend
+cargo doc --no-deps --document-private-items --features backend-flex
+```
+
+- **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
+- **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
+  enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). Default
+  build resolves to flex/CPU; `backend-cuda` adds CUDA. Library types carry no `<B>`.
+- `default = ["burn-mamba/mamba3", "autodiff"]`. `dev-f16` switches precision to fp16
+  (see `utils/device.rs`); `release` profile keeps `overflow-checks`/`debug-assertions`
+  on (temporary testing setting).
+- `.cargo/config.toml` uses clang + lld. `cubecl.toml` pins `max_streams = 1` to avoid a
+  VRAM leak. `rust-toolchain.toml.off` is disabled (rename to `.toml` to re-enable).
+
+## Entry Point & Configs
+
+`src/main.rs` is the dispatcher: **uncomment one `run_*` call** to choose the task
+(`run_training_auto_encoder`, `run_training_auto_regressive`, `run_generation`, or the
+`run_quantization`/`run_note_sequence`/`run_auto_encode` sanity dumps). Each pulls a
+hardcoded config from `src/_main/config/` (binary-only module, not part of the lib):
+`auto_encoder/a.rs` (`config_00..02`), `auto_regressive/a.rs`, `generation/a.rs`. Numbered
+configs are named experiments; artifacts and TensorBoard logs go under `/shared/artifacts`
+(`utils::ARTIFACT_DIR`), each run creating a fresh `name--NNN` subdir.
+
+## Architecture
+
+### Two-stage pipeline
+
+```text
+MIDI (.mid) ──parse(midly)──► quantized note sequence ──► [Stage 1: VQ-VAE] ──► latents
+latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──►[VAE decoder]──decode──►generated MIDI
+```
+
+- **Stage 1 — Auto-encoder** (`src/auto_encoder/`, `SoftVqVaeModel`): a soft **VQ-VAE**.
+  `Encoder` (`Linear` in-proj → `Layers<Mamba3>` → latent `Linear`) maps a tick/patch to
+  `ẑ`; `Codebook` does **soft** vector quantization (softmax over squared distances to
+  codebook entries, learnable temperature `tau_logit`) → `z`; `Decoder`
+  (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs. Output splits into note-on /
+  note-off / instrument heads (see `OuterConfig::split`); loss = per-head NLL/BCE + a KL
+  term toward a uniform codebook prior (`forward_regression`).
+- **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
+  `Layers<Mamba3>` → `RmsNorm` → out-proj, predicting the **next latent** per MIDI channel.
+  Output is a **Mixture Density Network** (gaussian mixture: `pi_logits`/`mu`/`logsigma`
+  per latent, `loss::mdn`). Operates on all 16 channels at once; `latents_per_channel`
+  equals the VAE's `latent_dim`.
+- **Generation** (`auto_regressive/generation.rs`): loads both trained models, rolls out
+  the AR model (sampling latents via `sampling::mdn`), feeds latents through the VAE
+  decoder, samples discrete note/instrument events (`sampling::{binary_class,
+  multinomial_class}`), and writes an SMF.
+
+### Mamba-3 usage
+
+Both stages use `Layers<Mamba3>` (built via `LayersBuilder::<Mamba3Config>`) with
+`Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Quaternion4D`. `forward()` is
+the chunked/parallel path (training); `step()` is recurrent token-by-token decode. Streaming
+state lives in `Mamba3Caches` (single-ssd variant here); `utils/cache.rs` detaches caches
+between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals.
+
+### Data representation
+
+MIDI is turned into a **quantized note sequence** (`auto_encoder/note_sequence.rs`):
+per quantized tick, per each of **16 channels**, a `SingleTickNotes` with note-on bins,
+note-off-after bins, and a one-hot instrument class. `NoteSequenceConfig` sets tick
+quantization / TPQN / tempo (controls ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`)
+sets the bin counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
+are mapped through fixed tables in `auto_encoder/instruments.rs` (114 non-drum + 7 drum).
+`InnerConfig` (`auto_regressive/data.rs`) lays out the AR model's per-channel latent and
+gaussian-mixture dimensions.
+
+### Training pipeline (custom, not Burn's `Learner`)
+
+`*/train.rs` run a hand-written **tokio async pipeline**, not `burn::train::Learner`:
+`midi_reader_worker` (glob → parse → note-sequence, with song/channel shuffling) feeds
+`async_channel`s → `MiniEpoch`/`NotesPatch` batching → manual `AdamW` optimizer steps over
+the autodiff backend, with metrics logged to **TensorBoard** (`tensorboard-rs`) and model +
+optimizer state saved via `NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). Songs are
+processed as 16 parallel channels; sequences are streamed in patches carrying SSM caches
+forward.
+
+## Conventions
+
+- **Shape-suffixed tensor names** (`x_bhpr`, etc.) backed by `assert_eq!` on `.dims()`,
+  matching burn-mamba's notation (see its CLAUDE.md notation table). Burn `Tensor<N>` here
+  is rank-only (no `<B>`) because of the Dispatch backend.
+- **Sanity guards**: `lib.rs` `DENY_NAN`/`DENY_INF` + `utils::sanity::sanity` (aliased `san`)
+  is sprinkled through forward passes to catch non-finite values early.
+- `Precision`/`PRECISION_D_TYPE` in `lib.rs` set the working float type (f32 default).
+- `crate::Error` (`lib.rs`, `thiserror`) wraps IO / `midly` / `soundfont` / glob / tokio
+  errors; `crate::Result<E>` is the alias.
+- `auto_encoder/auto_encoder_attn.rs` is an **unused** attention-based alternative to the
+  Mamba encoder/decoder (not declared in `mod.rs`, not compiled).
+- `src/_main/` is binary-only (experiment configs); everything else is the `midi_gen` lib.

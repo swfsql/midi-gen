@@ -194,13 +194,13 @@ impl AutoRegressive {
 
     /// # Shapes
     ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
-    pub fn step(&self, x: Tensor<2>, mut caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+    pub fn step(&self, x: Tensor<2>, mut caches: Mamba3Caches, index: &mut usize, indexes: &mut Vec<usize>) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, _d_model_1] = x.dims();
         let x = x.unsqueeze();
 
         let mut x = self.in_proj.forward(x);
 
-        let (x, caches) = self.layers.step(x, Some(caches), None, None);
+        let (x, caches) = self.layers.step(x, Some(caches), Some(index), Some(indexes));
         let x = self.norm_f.forward(x);
 
         let early_output = self.early_out_proj.forward(x);

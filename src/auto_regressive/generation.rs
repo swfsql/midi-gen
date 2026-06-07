@@ -466,6 +466,8 @@ pub fn generation_step(
     smfs: &mut SmfState,
     config: &GenerationConfig,
     rng: &mut ChaCha8Rng,
+    index: &mut usize,
+    indexes: &mut Vec<usize>
 ) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
     let device = input_patch.device();
 
@@ -487,7 +489,7 @@ pub fn generation_step(
     );
 
     // 4. Predicts the next timestep `źₜ` with the `auto_regressive_model` (early outputs).
-    let (early_output, caches_) = auto_regressive_model.step(chunk_latents, caches);
+    let (early_output, caches_) = auto_regressive_model.step(chunk_latents, caches, index, indexes);
     caches = caches_;
     assert_eq!(
         [
@@ -650,6 +652,9 @@ pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut print_timing = tokio::time::Instant::now();
 
+        let mut index = 0;
+        let mut indexes = vec![0; config.auto_regressive_model.n_layer];
+
         log::info!("staring generation for {} songs", config.items);
         let mut i = 0;
         loop {
@@ -737,6 +742,8 @@ pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<
                 &mut smfs,
                 &config,
                 &mut rng,
+                &mut index,
+                &mut indexes,
             );
             caches = caches_;
             encoder_caches = encoder_caches_;
@@ -757,6 +764,8 @@ pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<
                     &mut smfs,
                     &config,
                     &mut rng,
+                    &mut index,
+                    &mut indexes,
                 );
                 prediction = prediction_;
                 caches = caches_;

@@ -344,7 +344,8 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
 
     // actual training code
     let () = tokio::task::block_in_place(move || {
-        let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
+        let mut log_loss_writer = SummaryWriter::new(&(log_topdir.to_string()));
+        let mut log_acc_writer = SummaryWriter::new(&(log_topdir.to_string()));
 
         let mut model = config.model.init(&train_device);
         if load_file {
@@ -649,20 +650,26 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
 
                 // tensorboard logging
                 {
-                    let mut log_write: HashMap<String, f32> = HashMap::new();
-                    log_write.insert("loss".into(), f32_loss);
-                    log_write.insert("loss_kl".into(), f32_kl_loss);
-                    log_write.insert("loss_notes_on".into(), f32_notes_on_loss);
-                    log_write.insert("loss_notes_ff".into(), f32_notes_off_loss);
-                    log_write.insert("loss_instr".into(), f32_instr_loss);
-                    log_write.insert("acc_avg".into(), avg_acc_perc);
-                    log_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
-                    log_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
-                    log_write.insert("acc_instr".into(), f32_acc_instr * 100.);
+                    let mut log_loss_write: HashMap<String, f32> = HashMap::new();
+                    let mut log_acc_write: HashMap<String, f32> = HashMap::new();
+                    log_loss_write.insert("loss".into(), f32_loss);
+                    log_loss_write.insert("loss_kl".into(), f32_kl_loss);
+                    log_loss_write.insert("loss_notes_on".into(), f32_notes_on_loss);
+                    log_loss_write.insert("loss_notes_ff".into(), f32_notes_off_loss);
+                    log_loss_write.insert("loss_instr".into(), f32_instr_loss);
+                    log_acc_write.insert("acc_avg".into(), avg_acc_perc);
+                    log_acc_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
+                    log_acc_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
+                    log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
 
-                    log_writer.add_scalars(
-                        &log_subdir.to_string_lossy().to_string(),
-                        &log_write,
+                    log_loss_writer.add_scalars(
+                        &log_subdir.join("loss").to_string_lossy().to_string(),
+                        &log_loss_write,
+                        total_batch_iterations,
+                    );
+                    log_acc_writer.add_scalars(
+                        &log_subdir.join("acc").to_string_lossy().to_string(),
+                        &log_acc_write,
                         total_batch_iterations,
                     );
                     // note: tensorboard flush may be delayed
@@ -725,7 +732,8 @@ pub async fn train(sub_dir: &str, config: TrainingConfig, load_file: bool) -> cr
                     // let () = AutoB::graph_cleanup();
                     // let () = AutoB::sync(&train_device);
                     // let () = AutoB::memory_cleanup(&train_device);
-                    log_writer.flush(); // ensure the tensorboard log is sometimes flushed
+                    log_loss_writer.flush(); // ensure the tensorboard log is sometimes flushed
+                    log_acc_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
             }
             // log_writer.flush();

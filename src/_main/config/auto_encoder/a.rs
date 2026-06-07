@@ -86,18 +86,17 @@ pub mod train {
 
     pub fn config_02() -> (String, TrainingConfig) {
         let outer = OuterConfig::new()
-            .with_instrument_bins(2)
-            .with_latent_dim(512)
-            .with_patch_dim(1);
-        let mamba_block = Mamba3Config::new(32) // d_model
-            .with_state_rank(32)
+            .with_latent_dim(16)
+            .with_patch_dim(4);
+        let mamba_block = Mamba3Config::new(128) // d_model
+            .with_state_rank(64)
             .with_expand(2)
-            // d_inner = expand·d_model = 2·32 = 64
+            // d_inner = expand·d_model = 2·128 = 256
             // per_head_dim = 16
-            // nheads = d_inner/per_head_dim = 64/16 = 4
+            // nheads = d_inner/per_head_dim = 256/16 = 16
             .with_per_head_dim(16)
             .with_ngroups(1)
-            .with_mimo_rank(1)
+            .with_mimo_rank(4)
             .with_rope_fraction(1.0)
             // .with_dt_limit((0., 5.))
             .with_has_proj_bias(true)
@@ -116,9 +115,9 @@ pub mod train {
                 outer.clone(),
                 adam_w(),
             )
-            .with_batch_size(1)
+            .with_batch_size(4)
             .with_num_epochs(20_000)
-            .with_max_consecutive_patches(500),
+            .with_max_consecutive_patches(800),
         )
     }
 }

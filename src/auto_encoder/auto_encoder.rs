@@ -251,7 +251,6 @@ impl Encoder {
         x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
-        assert_eq!(sequence_len, 1);
         let (x, caches) =
             self.layers
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
@@ -376,8 +375,6 @@ impl Decoder {
             .unsqueeze_dim::<3>(1)
             .expand([batch_size, sequence_len, d_model]);
         san(&z);
-
-        assert_eq!(sequence_len, 1);
 
         let (z, caches) =
             self.layers
