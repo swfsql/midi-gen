@@ -124,8 +124,10 @@ impl ChannelsNotes {
                     .note_off_after
                     .iter()
                     .enumerate()
+                    .skip(1) // skip the "no-off" sentinel at index 0
                     .filter(|(_key, off)| **off == 1.)
                 {
+                    let key = key - 1; // real MIDI key
                     let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                     if state.active_notes.contains(&set_key) {
                         // log::info!("tick: {itick}; key: {key}; note-off (1)");
@@ -207,7 +209,8 @@ impl ChannelsNotes {
                 // note: disallow note-ons for the prediction of the first iteration.
                 if instr.is_some() {
                     // loop over the note-on keys
-                    for (key, note_on) in tick_notes.note_on.iter().enumerate() {
+                    for (key, note_on) in tick_notes.note_on.iter().enumerate().skip(1) {
+                        let key = key - 1; // real MIDI key (index 0 is the "no-note" sentinel)
                         let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                         match (state.active_notes.contains(&set_key), *note_on) {
                             (false, 0.) => {} // keep non note-on
@@ -580,16 +583,16 @@ pub fn notes_sequence<'a>(
                     let instrument = if channel != 9 {
                         // non-drum channel
                         // TODO: restore the instrument setting
-                        // InstrumentIndex::from_non_drum_program(program)
+                        InstrumentIndex::from_non_drum_program(program)
                         // temporarily enforcing all non-drum instruments to be piano
-                        InstrumentIndex::from_non_drum_program(u7::new(0))
+                        // InstrumentIndex::from_non_drum_program(u7::new(0))
                     } else {
                         // drum channel
                         // TODO: restore the instrument setting
-                        // InstrumentIndex::from_drum_program(program)
+                        InstrumentIndex::from_drum_program(program)
                         // InstrumentIndex::from_drum_program(u7::new(0))
                         // temporarily disabling drum selection (but is later selected anyway)
-                        continue;
+                        // continue;
                     };
                     // skip 1 because index zero is reserved to "no-instrument".
                     active_instruments[channel_idx] = Some(instrument);
@@ -636,9 +639,8 @@ pub fn notes_sequence<'a>(
             "A note event should have a no-instrument in here"
         );
         let channel_idx = note.channel.as_int() as usize;
-        // TODO: use the actual instrument
-        // let instrument = note.instrument.unwrap();
-        let instrument = InstrumentIndex(0);
+        let instrument = note.instrument.unwrap();
+        // let instrument = InstrumentIndex(0); // force piano
         if first_instrument_ticks[channel_idx].is_none() {
             // sets the first instrument information, if not yet set
             first_instrument_ticks[channel_idx] = Some((instrument, quantized_tick));

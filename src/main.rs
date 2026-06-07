@@ -15,6 +15,7 @@ use midi_gen::auto_regressive;
 
 pub const LOAD_FILE: bool = false;
 pub const AE_FILEPATH: &str = "/shared/artifacts/midi_gen-vae-A-02--003/model-vae-epoch-111-tit-1808";
+pub const AR_FILEPATH: &str = "/shared/artifacts/midi_gen-A-00--000/model-epoch-126-tit-283";
 
 // note: worker threads must be higher than 1.
 #[tokio::main(worker_threads = 4)]
@@ -33,21 +34,21 @@ async fn main() -> anyhow::Result<()> {
 
     // sanity checks
     {
-        // run_quantization().await?;
-        // run_note_sequence::<MyBackend>().await?;
-        // run_auto_encode::<MyBackend>().await?;
+        run_quantization().await?;
+        run_note_sequence().await?;
+        run_auto_encode().await?;
     }
 
     // run_training_auto_encoder().await?;
-    run_training_auto_regressive(
-        AE_FILEPATH,
-    )
-    .await?;
-    // run_generation(
+    // run_training_auto_regressive(
     //     AE_FILEPATH,
-    //     "/shared/artifacts/midi_gen-A-00--13/model-epoch-11882-tit-11881",
     // )
     // .await?;
+    run_generation(
+        AE_FILEPATH,
+        AR_FILEPATH,
+    )
+    .await?;
 
     info!("finished (success)");
     Ok(())
@@ -55,8 +56,8 @@ async fn main() -> anyhow::Result<()> {
 
 pub async fn run_quantization() -> midi_gen::Result<()> {
     log::info!("started run_quantization()");
-    let (mut name, mut conf) = config::auto_encoder::a::train::config_00();
-    name = "midi_gen-sanity-quant-A-00".into();
+    let (mut name, mut conf) = config::auto_encoder::a::train::config_02();
+    name = "midi_gen-sanity-quant-A-02".into();
     let () = midi_gen::utils::quantization::quantization(&name, conf).await?;
     log::info!("finished run_quantization()");
     Ok(())
@@ -64,9 +65,9 @@ pub async fn run_quantization() -> midi_gen::Result<()> {
 
 pub async fn run_note_sequence() -> midi_gen::Result<()> {
     log::info!("started run_note_sequence()");
-    let (mut name, mut config) = config::auto_encoder::a::train::config_01();
+    let (mut name, mut config) = config::auto_encoder::a::train::config_02();
     config.outer_io.patch_dim = 2195;
-    name = "midi_gen-sanity-note-sequence-A-01".into();
+    name = "midi_gen-sanity-note-sequence-A-02".into();
     let () = midi_gen::utils::note_sequence::note_sequence(
         &name,
         &config.outer_io,
@@ -81,8 +82,8 @@ pub async fn run_note_sequence() -> midi_gen::Result<()> {
 
 pub async fn run_auto_encode() -> midi_gen::Result<()> {
     log::info!("started run_auto_encode()");
-    let (mut name, config) = config::auto_encoder::a::train::config_01();
-    name = "midi_gen-sanity-auto-encode-A-01".into();
+    let (mut name, config) = config::auto_encoder::a::train::config_02();
+    name = "midi_gen-sanity-auto-encode-A-02".into();
     // let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--6/model-vae-epoch-178-tit-2327";
     let () = midi_gen::utils::auto_encode::auto_encode(
         &name,
