@@ -1,134 +1,129 @@
 #![allow(warnings)]
 
-use burn::grad_clipping::GradientClippingConfig;
 use burn::prelude::*;
 use log::info;
-use midi_gen::{
-    Precision,
-    auto_encoder::{self, note_sequence::NoteSequenceConfig},
-};
-use soundfont::SoundFont2;
+use midi_gen::cli::{AppArgs, Stage};
+use midi_gen::{auto_encoder, auto_regressive};
 pub mod _main;
-
 use _main::config;
-use midi_gen::auto_regressive;
-
-pub const LOAD_FILE: bool = false;
-pub const AE_FILEPATH: &str = "/shared/artifacts/midi_gen-vae-A-02--003/model-vae-epoch-111-tit-1808";
-pub const AR_FILEPATH: &str = "/shared/artifacts/midi_gen-A-00--000/model-epoch-126-tit-283";
 
 // note: worker threads must be higher than 1.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
-        // .filter(Some("midi_gen"), log::LevelFilter::Error)
         .filter(Some("midi_gen"), log::LevelFilter::Info)
-        // .filter(Some("midi_gen"), log::LevelFilter::Debug)
         .init();
     info!("init");
 
-    // let sf = std::fs::read("/shared/data/soundfont/Older RuneScape.sf2")?;
-    // let mut cursor = std::io::Cursor::new(sf);
-    // #[allow(unused_variables)]
-    // let sf2 = soundfont::SoundFont2::load(&mut cursor)?;
+    let app_args = AppArgs::parse()?;
+    app_args.create_artifact_dir();
 
-    // sanity checks
-    {
-        run_quantization().await?;
-        run_note_sequence().await?;
-        run_auto_encode().await?;
+    match app_args.stage {
+        Stage::Ae => ae_launch(&app_args).await?,
+        Stage::Ar => ar_launch(&app_args).await?,
+        Stage::Sanity => sanity(&app_args).await?,
     }
-
-    run_training_auto_encoder().await?;
-    run_training_auto_regressive(
-        AE_FILEPATH,
-    )
-    .await?;
-    run_generation(
-        AE_FILEPATH,
-        AR_FILEPATH,
-    )
-    .await?;
 
     info!("finished (success)");
     Ok(())
 }
 
-pub async fn run_quantization() -> midi_gen::Result<()> {
-    log::info!("started run_quantization()");
-    let (mut name, mut conf) = config::auto_encoder::a::train::config_02();
-    name = "midi_gen-sanity-quant-A-02".into();
-    let () = midi_gen::utils::quantization::quantization(&name, conf).await?;
-    log::info!("finished run_quantization()");
+/// Auto-encoder stage: `--training` trains the VQ-VAE; `--inference` reconstructs
+/// songs to `.mid`.
+async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
+    let training_config = app_args
+        .load_training_config()
+        .unwrap_or_else(config::auto_encoder::a::training_config);
+    let model_config = app_args
+        .load_model_config()
+        .unwrap_or_else(config::auto_encoder::a::model_config);
+
+    let mut device = Device::default();
+    midi_gen::utils::device::configure_dtype(&mut device);
+    device.seed(training_config.seed);
+    let train_device = device.clone().autodiff();
+
+    if app_args.training {
+        auto_encoder::train::train(
+            training_config.clone(),
+            model_config.clone(),
+            train_device.clone(),
+            app_args,
+        )
+        .await?;
+    }
+    if app_args.inference {
+        auto_encoder::train::infer(
+            training_config.clone(),
+            model_config.clone(),
+            device.clone(),
+            app_args,
+            2, // songs to reconstruct
+        )
+        .await?;
+    }
+    if !app_args.training && !app_args.inference {
+        println!("neither --training nor --inference were enabled");
+        println!("{}", midi_gen::cli::HELP);
+    }
     Ok(())
 }
 
-pub async fn run_note_sequence() -> midi_gen::Result<()> {
-    log::info!("started run_note_sequence()");
-    let (mut name, mut config) = config::auto_encoder::a::train::config_02();
-    // config.outer_io.patch_dim = 2195;
-    name = "midi_gen-sanity-note-sequence-A-02".into();
+/// Auto-regressive stage: `--training` trains the AR model (loading the trained
+/// auto-encoder from `--ae-artifacts-path`); `--inference` generates `.mid`.
+async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
+    let training_config = app_args
+        .load_training_config()
+        .unwrap_or_else(config::auto_regressive::a::training_config);
+    let model_config = app_args
+        .load_model_config()
+        .unwrap_or_else(config::auto_regressive::a::model_config);
+
+    let mut device = Device::default();
+    midi_gen::utils::device::configure_dtype(&mut device);
+    device.seed(training_config.seed);
+    let train_device = device.clone().autodiff();
+
+    if app_args.training {
+        auto_regressive::train::train(
+            training_config.clone(),
+            model_config.clone(),
+            train_device.clone(),
+            app_args,
+        )
+        .await?;
+    }
+    if app_args.inference {
+        auto_regressive::generation::generate(
+            model_config.clone(),
+            training_config.note_sequence_config.clone(),
+            training_config.outer_io.clone(),
+            device.clone(),
+            app_args,
+            config::generation::a::MAX_STEPS,
+            config::generation::a::ITEMS,
+            training_config.seed,
+        )
+        .await?;
+    }
+    if !app_args.training && !app_args.inference {
+        println!("neither --training nor --inference were enabled");
+        println!("{}", midi_gen::cli::HELP);
+    }
+    Ok(())
+}
+
+/// Sanity dumps: quantization + note-sequence round-trips (no training).
+async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
+    let tc = config::auto_encoder::a::training_config();
+    let () = midi_gen::utils::quantization::quantization("midi_gen-sanity-quant", tc.clone()).await?;
     let () = midi_gen::utils::note_sequence::note_sequence(
-        &name,
-        &config.outer_io,
-        &config.note_sequence_config,
+        "midi_gen-sanity-note-sequence",
+        &tc.outer_io,
+        &tc.note_sequence_config,
         1,
-        config.seed,
+        tc.seed,
     )
     .await?;
-    log::info!("finished run_note_sequence()");
-    Ok(())
-}
-
-pub async fn run_auto_encode() -> midi_gen::Result<()> {
-    log::info!("started run_auto_encode()");
-    let (mut name, config) = config::auto_encoder::a::train::config_02();
-    name = "midi_gen-sanity-auto-encode-A-02".into();
-    // let auto_encoder_filepath = "/shared/artifacts/midi_gen-vae-A-01--6/model-vae-epoch-178-tit-2327";
-    let () = midi_gen::utils::auto_encode::auto_encode(
-        &name,
-        &config.model,
-        AE_FILEPATH,
-        &config.outer_io,
-        &config.note_sequence_config,
-        1,
-        config.seed,
-    )
-    .await?;
-    log::info!("finished run_auto_encode()");
-    Ok(())
-}
-
-pub async fn run_training_auto_encoder() -> midi_gen::Result<()> {
-    log::info!("started run_training_auto_encoder()");
-    // let (name, conf) = config::auto_encoder::a::train::config_00();
-    let (name, mut conf) = config::auto_encoder::a::train::config_02();
-    // conf.outer_io.patch_dim = 2195; // harmony as a single patch
-    let () = auto_encoder::train::train(&name, conf, LOAD_FILE).await?;
-    log::info!("finished run_training_auto_encoder()");
-    Ok(())
-}
-
-pub async fn run_training_auto_regressive(
-    auto_encoder_filename_path: &str,
-) -> midi_gen::Result<()> {
-    log::info!("started run_training_auto_regressive()");
-    let (name, conf) = config::auto_regressive::a::train::config_00(auto_encoder_filename_path);
-    let () = auto_regressive::train::train(&name, conf, LOAD_FILE).await?;
-    log::info!("finished run_training_auto_regressive()");
-    Ok(())
-}
-
-pub async fn run_generation(
-    auto_encoder_filename_path: &str,
-    auto_regressive_filename_path: &str,
-) -> midi_gen::Result<()> {
-    log::info!("started run_generation()");
-    let (name, conf) = config::generation::a::generation::config_00(
-        auto_encoder_filename_path,
-        auto_regressive_filename_path,
-    );
-    let () = auto_regressive::generation::generate(&name, conf).await?;
-    log::info!("finished run_generation()");
     Ok(())
 }

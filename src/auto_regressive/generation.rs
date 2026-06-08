@@ -2,12 +2,12 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
-use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeModel};
+use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
+use crate::cli::AppArgs;
 use crate::utils::quantization::quantization;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
-use burn::record::CompactRecorder;
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use core::time::Duration;
@@ -582,207 +582,198 @@ pub fn generation_step(
     (decoded_clean, caches, encoder_caches_, decoder_caches_)
 }
 
-pub async fn generate(sub_dir: &str, config: GenerationConfig) -> crate::Result<()> {
-    // tries to check the base artifact dir is correct
-    let mut subdir_ext = String::new();
-    let mut dir_increment = 0;
-    let mut artifact_sub_dir;
+/// Roll out the auto-regressive model into `config.items` songs and write each as
+/// `.mid` into `out_dir`. Reusable both by standalone generation ([`generate`])
+/// and by the periodic samples emitted during auto-regressive training.
+///
+/// All models must live on `device` (`batch_size = 1`).
+pub fn generate_songs(
+    encoder_model: &Encoder,
+    codebook_model: &Codebook,
+    decoder_model: &Decoder,
+    auto_regressive_model: &AutoRegressive,
+    config: &GenerationConfig,
+    device: &Device,
+    out_dir: &std::path::Path,
+    rng: &mut ChaCha8Rng,
+) {
+    std::fs::create_dir_all(out_dir).ok();
 
-    // always tries to create a new empty directory
+    let mut index = 0;
+    let mut indexes = vec![0; config.auto_regressive_model.n_layer];
+
+    log::info!("starting generation for {} songs", config.items);
+    let mut i = 0;
     loop {
-        artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
-        if tokio::fs::try_exists(&artifact_sub_dir).await? {
-            dir_increment += 1;
-            subdir_ext = format!("--{dir_increment}");
-            continue;
+        if i >= config.items {
+            break;
         }
-        break;
-    }
+        log::info!("generating songs {i}-{}", i + config.batch_size);
+        assert_eq!(config.batch_size, 1, "only batch_size=1 allowed for now");
 
-    #[allow(unused_variables)]
-    let sub_dir = ();
-
-    let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
-    let () = config
-        .save(artifact_sub_dir.join("generation-config.json"))
-        .expect("Config should be saved successfully");
-
-    let mut device = Device::default();
-    crate::utils::device::configure_dtype(&mut device);
-    device.seed(config.seed);
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-
-    let () = tokio::task::block_in_place(move || {
-        let (encoder_model, codebook_model, decoder_model): (Encoder, Codebook, Decoder) = {
-            let mut auto_encoder_model: SoftVqVaeModel = config.auto_encoder_model.init(&device);
-            auto_encoder_model = auto_encoder_model
-                .load_file(
-                    &config.outer_auto_encoder_filename_path,
-                    &CompactRecorder::new(),
-                    &device,
-                )
-                .expect("Model should be loaded successfully");
-            let SoftVqVaeModel {
-                encoder,
-                codebook,
-                decoder,
-            } = auto_encoder_model;
-            (encoder, codebook, decoder)
-        };
-        log::info!("auto-encoder model loaded");
-
-        let mut auto_regressive_model = config.auto_regressive_model.init(&device);
-        auto_regressive_model = auto_regressive_model
-            .load_file(
-                &config.inner_auto_regressive_filename_path,
-                &CompactRecorder::new(),
-                &device,
+        // prepare cache (once per song batch)
+        let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+            config.auto_regressive_model.n_layer,
+            config.batch_size,
+            config.auto_encoder_model.encoder.mamba_block.clone(),
+        )
+        .init(device)
+        .into();
+        let mut encoder_caches: Mamba3Caches =
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                config.auto_encoder_model.encoder.n_layer,
+                16,
+                config.auto_encoder_model.encoder.mamba_block.clone(),
             )
-            .expect("Model should be loaded successfully");
-        log::info!("auto-regressive model loaded");
+            .init(device)
+            .into();
+        let mut decoder_caches: Mamba3Caches =
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                config.auto_encoder_model.decoder.n_layer,
+                16,
+                config.auto_encoder_model.decoder.mamba_block.clone(),
+            )
+            .init(device)
+            .into();
 
-        let mut total_batch_iterations = 0;
-        let mut cleanup_timing = tokio::time::Instant::now();
-        let mut print_timing = tokio::time::Instant::now();
+        // prepare smfs (once per song batch)
+        let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
 
-        let mut index = 0;
-        let mut indexes = vec![0; config.auto_regressive_model.n_layer];
-
-        log::info!("staring generation for {} songs", config.items);
-        let mut i = 0;
-        loop {
-            if i >= config.items {
-                break;
-            }
-            log::info!(
-                "starting generation for songs {i}-{}",
-                i + config.batch_size
-            );
-            assert_eq!(config.batch_size, 1, "only batch_size=1 allowed for now");
-
-            // prepare cache (once per song batch)
-            let mut caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    config.auto_regressive_model.n_layer,
-                    config.batch_size,
-                    config.auto_encoder_model.encoder.mamba_block.clone(),
-                )
-                .init(&device)
-                .into();
-            let mut encoder_caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    config.auto_encoder_model.encoder.n_layer,
-                    16,
-                    config.auto_encoder_model.encoder.mamba_block.clone(),
-                )
-                .init(&device)
-                .into();
-            let mut decoder_caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    config.auto_encoder_model.decoder.n_layer,
-                    16,
-                    config.auto_encoder_model.decoder.mamba_block.clone(),
-                )
-                .init(&device)
-                .into();
-
-            // prepare smfs (once per song batch)
-            let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
-
-            // null initial chunk, without any notes nor any instruments.
-            // this is useful as a common/null/standard starting point during generation.
-            //
-            // full outer_io.patch_dim chunk of null notes and null instruments
-            let null_inner_patch = NotesPatch::new(vec![
-                SingleTickNotes::new(&config.outer_io);
-                config.outer_io.patch_dim
+        // null initial chunk, without any notes nor any instruments: a common
+        // standard starting point during generation.
+        let null_inner_patch = NotesPatch::new(vec![
+            SingleTickNotes::new(&config.outer_io);
+            config.outer_io.patch_dim
+        ]);
+        let null_mini_epoch = MiniEpoch::from_single_notes_patch(null_inner_patch);
+        let null_patch: Tensor<3> =
+            null_mini_epoch.single_patch_to_tensor(0, &config.outer_io, device);
+        assert_eq!(
+            [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
+            null_patch.dims()
+        );
+        let null_patch: Tensor<3> = null_patch
+            .unsqueeze_dim::<4>(0)
+            .expand([
+                config.batch_size,
+                16,
+                config.outer_io.patch_dim,
+                config.outer_io.io_dim(),
+            ])
+            .reshape([
+                config.batch_size * 16,
+                config.outer_io.patch_dim,
+                config.outer_io.io_dim(),
             ]);
-            // replicate the null chunk to all channels as the first mini-batch of a mini-epoch.
-            let null_mini_epoch = MiniEpoch::from_single_notes_patch(null_inner_patch);
-            // transfer to tensors
-            let null_patch: Tensor<3> =
-                null_mini_epoch.single_patch_to_tensor(0, &config.outer_io, &device);
-            assert_eq!(
-                [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
-                null_patch.dims()
-            );
-            // broadcast to batch_size
-            let null_patch: Tensor<3> = null_patch
-                .unsqueeze_dim::<4>(0)
-                .expand([
-                    config.batch_size,
-                    16,
-                    config.outer_io.patch_dim,
-                    config.outer_io.io_dim(),
-                ])
-                // merge batches with channels (channels are not considered together by the encoder)
-                .reshape([
-                    config.batch_size * 16,
-                    config.outer_io.patch_dim,
-                    config.outer_io.io_dim(),
-                ]);
 
-            let (mut prediction, caches_, encoder_caches_, decoder_caches_) = generation_step(
-                null_patch,
+        let (mut prediction, caches_, encoder_caches_, decoder_caches_) = generation_step(
+            null_patch,
+            caches,
+            encoder_caches,
+            decoder_caches,
+            0,
+            encoder_model,
+            codebook_model,
+            decoder_model,
+            auto_regressive_model,
+            &mut smfs,
+            config,
+            rng,
+            &mut index,
+            &mut indexes,
+        );
+        caches = caches_;
+        encoder_caches = encoder_caches_;
+        decoder_caches = decoder_caches_;
+
+        for j in 1..config.max_steps {
+            let (prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
+                prediction,
                 caches,
                 encoder_caches,
                 decoder_caches,
-                0,
-                &encoder_model,
-                &codebook_model,
-                &decoder_model,
-                &auto_regressive_model,
+                j,
+                encoder_model,
+                codebook_model,
+                decoder_model,
+                auto_regressive_model,
                 &mut smfs,
-                &config,
-                &mut rng,
+                config,
+                rng,
                 &mut index,
                 &mut indexes,
             );
+            prediction = prediction_;
             caches = caches_;
             encoder_caches = encoder_caches_;
             decoder_caches = decoder_caches_;
-
-            for j in 1..config.max_steps {
-                // log::info!("i: {i}/{}; j: {j}/{}", config.items, config.max_steps);
-                let (mut prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
-                    prediction,
-                    caches,
-                    encoder_caches,
-                    decoder_caches,
-                    j,
-                    &encoder_model,
-                    &codebook_model,
-                    &decoder_model,
-                    &auto_regressive_model,
-                    &mut smfs,
-                    &config,
-                    &mut rng,
-                    &mut index,
-                    &mut indexes,
-                );
-                prediction = prediction_;
-                caches = caches_;
-                encoder_caches = encoder_caches_;
-                decoder_caches = decoder_caches_;
-
-                for (s, smf) in smfs.smfs.iter().enumerate() {
-                    let event_len = &smf.tracks[0].len();
-                    log::info!("s: {s}; events: {}", event_len);
-                    smf.save(artifact_sub_dir.join(&format!("generation-pre-{i}-{j}.mid")))
-                        .unwrap();
-                }
-            }
-
-            log::info!("saving songs {i}-{}", i + config.batch_size);
-            for (s, smf) in smfs.smfs.into_iter().enumerate() {
-                smf.save(artifact_sub_dir.join(&format!("generation-{i}.mid")))
-                    .unwrap();
-            }
-            i += config.batch_size;
         }
-        log::info!("finished generation");
 
-        ()
+        for (s, smf) in smfs.smfs.into_iter().enumerate() {
+            smf.save(out_dir.join(format!("generation-{i}-{s}.mid")))
+                .unwrap();
+        }
+        i += config.batch_size;
+    }
+    log::info!("finished generation");
+}
+
+/// Standalone auto-regressive generation (`--stage ar --inference`): loads the
+/// trained AR model (artifacts dir) and the trained auto-encoder
+/// (`--ae-artifacts-path`), then writes generated songs into
+/// `<artifacts>/inference/`.
+pub async fn generate(
+    model_config: AutoRegressiveConfig,
+    note_sequence_config: NoteSequenceConfig,
+    outer_io: OuterConfig,
+    mut device: Device,
+    app_args: &AppArgs,
+    max_steps: usize,
+    items: usize,
+    seed: u64,
+) -> crate::Result<()> {
+    crate::utils::device::configure_dtype(&mut device);
+    device.seed(seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    let ae_config: SoftVqVaeConfig = app_args
+        .load_ae_model_config::<SoftVqVaeConfig>()
+        .expect("no auto-encoder model_config.json found in the AE artifacts directory");
+
+    let () = tokio::task::block_in_place(move || {
+        let ae_model: SoftVqVaeModel = app_args
+            .load_ae_model(&ae_config, &device)
+            .expect("no trained auto-encoder model found in the AE artifacts directory");
+        log::info!("auto-encoder model loaded");
+        let auto_regressive_model: AutoRegressive = app_args
+            .load_model(&model_config, &device)
+            .expect("no trained auto-regressive model found in the artifacts directory");
+        log::info!("auto-regressive model loaded");
+
+        let gen_config = GenerationConfig::new(
+            model_config,
+            ae_config,
+            String::new(),
+            String::new(),
+            note_sequence_config,
+            outer_io,
+        )
+        .with_batch_size(1)
+        .with_max_steps(max_steps)
+        .with_items(items)
+        .with_seed(seed);
+
+        let out_dir = app_args.artifacts_path.join("inference");
+        generate_songs(
+            &ae_model.encoder,
+            &ae_model.codebook,
+            &ae_model.decoder,
+            &auto_regressive_model,
+            &gen_config,
+            &device,
+            &out_dir,
+            &mut rng,
+        );
     });
 
     Ok(())

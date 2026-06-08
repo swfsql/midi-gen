@@ -1,7 +1,12 @@
+//! Default auto-encoder (VQ-VAE) configs. Split into a model config (persisted
+//! as `model_config.json`) and a training config (`training_config.json`), so
+//! they map onto the burn-mamba-style CLI load-or-init flow.
+
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
+use burn_mamba::prelude::*;
 use midi_gen::auto_encoder::{
-    self, SoftVqVaeConfig, data::OuterConfig, note_sequence::NoteSequenceConfig,
-    train::TrainingConfig,
+    self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::OuterConfig,
+    note_sequence::NoteSequenceConfig, train::TrainingConfig,
 };
 
 pub fn adam_w() -> AdamWConfig {
@@ -10,114 +15,39 @@ pub fn adam_w() -> AdamWConfig {
         .with_grad_clipping(Some(GradientClippingConfig::Value(0.1)))
 }
 
-pub mod train {
-    use super::*;
-    use burn_mamba::prelude::*;
-    use midi_gen::auto_encoder::{CodebookConfig, DecoderConfig, EncoderConfig};
+/// Data layout shared by the model and training configs (must match the AR side).
+pub fn outer() -> OuterConfig {
+    OuterConfig::new().with_latent_dim(16).with_patch_dim(4)
+}
 
-    /// For testing.
-    pub fn config_00() -> (String, TrainingConfig) {
-        let outer = OuterConfig::new().with_latent_dim(2).with_patch_dim(2);
-        let mamba_block = Mamba3Config::new(32) // d_model
-            .with_state_rank(32)
-            .with_expand(2)
-            // d_inner = expand·d_model = 2·32 = 64
-            // per_head_dim = 16
-            // nheads = d_inner/per_head_dim = 64/16 = 4
-            .with_per_head_dim(16)
-            .with_ngroups(1)
-            .with_mimo_rank(1)
-            .with_rope_fraction(1.0)
-            // .with_dt_limit((0., 5.))
-            .with_has_proj_bias(true)
-            .with_has_outproj_norm(true)
-            .with_rotation(RotationKind::Quaternion4D);
-        let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-        let encoder = EncoderConfig::new(ae_common.clone(), 2, mamba_block.clone());
-        let codebook = CodebookConfig::new(ae_common.clone(), 10).with_is_unit_norm(false);
-        let decoder = DecoderConfig::new(ae_common.clone(), 2, mamba_block.clone());
-        (
-            "midi_gen-vae-A-00".into(),
-            TrainingConfig::new(
-                SoftVqVaeConfig::new(ae_common.clone(), encoder, codebook, decoder),
-                NoteSequenceConfig::new(), // 100ms/tick
-                outer.clone(),
-                adam_w(),
-            )
-            .with_num_epochs(20_000)
-            .with_max_consecutive_patches(500),
-        )
-    }
+/// The default VQ-VAE model config (FiLM decoder conditioning).
+pub fn model_config() -> SoftVqVaeConfig {
+    let outer = outer();
+    let mamba_block = Mamba3Config::new(128) // d_model
+        .with_state_rank(64)
+        .with_expand(2)
+        // d_inner = 256, per_head_dim = 16, nheads = 16
+        .with_per_head_dim(16)
+        .with_ngroups(1)
+        .with_mimo_rank(4)
+        .with_rope_fraction(1.0)
+        .with_has_proj_bias(true)
+        .with_has_outproj_norm(true)
+        .with_rotation(RotationKind::Quaternion4D);
 
-    pub fn config_01() -> (String, TrainingConfig) {
-        let outer = OuterConfig::new().with_latent_dim(8).with_patch_dim(32);
-        let mamba_block = Mamba3Config::new(192) // d_model
-            .with_state_rank(32)
-            .with_expand(2)
-            // d_inner = expand·d_model = 2·192 = 384
-            // per_head_dim = 48
-            // nheads = d_inner/per_head_dim = 384/48 = 8
-            .with_per_head_dim(48)
-            .with_ngroups(1)
-            .with_mimo_rank(1)
-            .with_rope_fraction(1.0)
-            // .with_dt_limit((0., 5.))
-            .with_has_proj_bias(true)
-            .with_has_outproj_norm(true)
-            .with_rotation(RotationKind::Quaternion4D);
+    let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
+    let encoder = EncoderConfig::new(common.clone(), 8, mamba_block.clone());
+    let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(false);
+    // FiLM decoder: cond defaults to DecoderCond::Film; patch_dim must match outer.
+    let decoder =
+        DecoderConfig::new(common.clone(), 16, mamba_block.clone()).with_patch_dim(outer.patch_dim);
+    SoftVqVaeConfig::new(common, encoder, codebook, decoder)
+}
 
-        let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-        let encoder = EncoderConfig::new(ae_common.clone(), 6, mamba_block.clone());
-        let codebook = CodebookConfig::new(ae_common.clone(), 2048).with_is_unit_norm(false);
-        let decoder = DecoderConfig::new(ae_common.clone(), 12, mamba_block.clone());
-        (
-            "midi_gen-vae-A-01".into(),
-            TrainingConfig::new(
-                SoftVqVaeConfig::new(ae_common.clone(), encoder, codebook, decoder),
-                NoteSequenceConfig::new(), // 100ms/tick
-                outer.clone(),
-                adam_w(),
-            )
-            .with_batch_size(4)
-            .with_num_epochs(20_000)
-            .with_max_consecutive_patches(500),
-        )
-    }
-
-    pub fn config_02() -> (String, TrainingConfig) {
-        let outer = OuterConfig::new()
-            .with_latent_dim(16)
-            .with_patch_dim(4);
-        let mamba_block = Mamba3Config::new(128) // d_model
-            .with_state_rank(64)
-            .with_expand(2)
-            // d_inner = expand·d_model = 2·128 = 256
-            // per_head_dim = 16
-            // nheads = d_inner/per_head_dim = 256/16 = 16
-            .with_per_head_dim(16)
-            .with_ngroups(1)
-            .with_mimo_rank(4)
-            .with_rope_fraction(1.0)
-            // .with_dt_limit((0., 5.))
-            .with_has_proj_bias(true)
-            .with_has_outproj_norm(true)
-            .with_rotation(RotationKind::Quaternion4D);
-
-        let ae_common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-        let encoder = EncoderConfig::new(ae_common.clone(), 8, mamba_block.clone());
-        let codebook = CodebookConfig::new(ae_common.clone(), 2048).with_is_unit_norm(false);
-        let decoder = DecoderConfig::new(ae_common.clone(), 16, mamba_block.clone());
-        (
-            "midi_gen-vae-A-02".into(),
-            TrainingConfig::new(
-                SoftVqVaeConfig::new(ae_common.clone(), encoder, codebook, decoder),
-                NoteSequenceConfig::new(), // 100ms/tick
-                outer.clone(),
-                adam_w(),
-            )
-            .with_batch_size(4)
-            .with_num_epochs(20_000)
-            .with_max_consecutive_patches(800),
-        )
-    }
+/// The default auto-encoder training config.
+pub fn training_config() -> TrainingConfig {
+    TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
+        .with_batch_size(4)
+        .with_num_epochs(20_000)
+        .with_max_consecutive_patches(800)
 }

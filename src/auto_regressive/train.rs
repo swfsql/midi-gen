@@ -2,39 +2,36 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
-use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeModel};
-use crate::auto_regressive::AutoRegressiveConfig;
+use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
+use crate::auto_regressive::generation::GenerationConfig;
+use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
+use crate::cli::AppArgs;
 use crate::utils::cache::unset_grad_and_detach;
+use burn::module::AutodiffModule;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
-use burn::record::CompactRecorder;
+use burn::{
+    data::dataloader::Progress,
+    train::metric::{IterationSpeedMetric, LossInput, LossMetric, Metric, MetricMetadata, Numeric},
+};
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
 
+/// Training-side configuration for the auto-regressive model.
+///
+/// The AR **model** config ([`AutoRegressiveConfig`]) is persisted separately
+/// (`model_config.json`); the trained auto-encoder is loaded from the
+/// `--ae-artifacts-path` directory (its model + `model_config.json`).
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
-    pub model: AutoRegressiveConfig,
-
-    /// Configuration needed by the AutoEncoder.
-    pub auto_encoder_model: crate::auto_encoder::SoftVqVaeConfig,
-
-    /// The filename path for the auto-encoder model.
-    ///
-    /// e.g. `/some/path/auto-encoder-model` (without extension).
-    pub outer_auto_encoder_filename_path: String,
-
     /// Mostly about how ticks are normalized in time and quantized.
-    ///
-    /// Configuration needed by the AutoEncoder.
     pub note_sequence_config: NoteSequenceConfig,
 
-    /// Configuration needed by the AutoEncoder.
+    /// Configuration needed by the AutoEncoder data pipeline.
     pub outer_io: OuterConfig,
 
     pub optimizer: AdamWConfig,
@@ -68,53 +65,38 @@ pub struct TrainingConfig {
 
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
+
+    /// How often (seconds) to checkpoint model+optim and emit a generated sample.
+    #[config(default = 300)]
+    pub checkpoint_secs: u64,
+
+    /// Rollout length (outer-patches) for the periodic generated `.mid` samples.
+    #[config(default = 8)]
+    pub sample_max_steps: usize,
 }
 
 pub async fn train(
-    sub_dir: &str,
-    config: TrainingConfig,
-    load_auto_regressive_file: bool,
+    training_config: TrainingConfig,
+    model_config: AutoRegressiveConfig,
+    train_device: Device,
+    app_args: &AppArgs,
 ) -> crate::Result<()> {
-    // tries to check the base artifact dir is correct
-    let mut dir_increment = 0;
-    let mut subdir_ext = format!("--{dir_increment:03}");
-    let mut artifact_sub_dir;
-    let log_topdir = "/shared/logs";
-    let mut log_subdir;
+    let config = training_config;
+    // persist the configs into the artifacts directory.
+    app_args.save_training_config(&config);
+    app_args.save_model_config(&model_config);
 
-    if load_auto_regressive_file {
-        artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
-        log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
-    } else {
-        // always tries to create a new empty directory
-        loop {
-            artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
-            log_subdir = PathBuf::from(log_topdir).join(&format!("{sub_dir}{subdir_ext}"));
-            if tokio::fs::try_exists(&artifact_sub_dir).await?
-                || tokio::fs::try_exists(&log_subdir).await?
-            {
-                dir_increment += 1;
-                subdir_ext = format!("--{dir_increment:03}");
-                continue;
-            }
-            break;
-        }
-    }
+    // the trained auto-encoder lives in the --ae-artifacts-path directory.
+    let ae_config: SoftVqVaeConfig = app_args
+        .load_ae_model_config::<SoftVqVaeConfig>()
+        .expect("no auto-encoder model_config.json found in the AE artifacts directory");
 
-    #[allow(unused_variables)]
-    let sub_dir = ();
+    let log_dir = app_args.artifacts_path.join("tensorboard");
+    std::fs::create_dir_all(&log_dir).ok();
 
-    if !load_auto_regressive_file {
-        let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
-    }
-    let () = config
-        .save(artifact_sub_dir.join("auto-regressive-config.json"))
-        .expect("Config should be saved successfully");
-
-    let mut inference_device = Device::default();
+    let mut inference_device = train_device.clone().inner();
     crate::utils::device::configure_dtype(&mut inference_device);
     inference_device.seed(config.seed);
-    let train_device = inference_device.clone().autodiff();
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
@@ -143,73 +125,63 @@ pub async fn train(
     ));
 
     let () = tokio::task::block_in_place(move || {
-        let mut log_writer = SummaryWriter::new(&(log_topdir.to_string()));
+        let mut rng = rng;
+        let log_dir_str = log_dir.to_string_lossy().to_string();
+        let mut log_writer = SummaryWriter::new(&log_dir_str);
 
-        let (encoder_model, codebook_model): (Encoder, Codebook) = {
-            let mut auto_encoder_model: SoftVqVaeModel =
-                config.auto_encoder_model.init(&inference_device);
-            auto_encoder_model = auto_encoder_model
-                .load_file(
-                    config.outer_auto_encoder_filename_path,
-                    &CompactRecorder::new(),
-                    &inference_device,
-                )
-                .expect("Model should be loaded successfully");
-            let SoftVqVaeModel {
-                encoder,
-                codebook,
-                decoder,
-            } = auto_encoder_model;
-            drop(decoder);
-            (encoder, codebook)
+        // load the trained auto-encoder (encoder + codebook for training,
+        // decoder kept for the periodic generated samples).
+        let ae_model: SoftVqVaeModel = app_args
+            .load_ae_model(&ae_config, &inference_device)
+            .expect("no trained auto-encoder model found in the AE artifacts directory");
+        let encoder_model: &Encoder = &ae_model.encoder;
+        let codebook_model: &Codebook = &ae_model.codebook;
+
+        // load (or init and save) the AR model and its optimizer.
+        let mut model: AutoRegressive = app_args.load_or_save_model(&model_config, &train_device);
+        log::info!("Number of parameters: {}", model.num_params());
+        let mut optim = app_args.load_or_save_optim::<AutoRegressive>(&config.optimizer);
+
+        let mut loss_metric = LossMetric::new();
+        let mut iter_speed_metric = IterationSpeedMetric::new();
+        let mut metric_meta = MetricMetadata {
+            progress: Progress::new(0, 1),
+            global_progress: Progress::new(0, 1),
+            iteration: Some(0),
+            lr: Some(config.learning_rate),
         };
-
-        let mut model = config.model.init(&train_device);
-        if load_auto_regressive_file {
-            model = model
-                .load_file(
-                    artifact_sub_dir.join(&format!("model-init")),
-                    &CompactRecorder::new(),
-                    &train_device,
-                )
-                .expect("Model should be loaded successfully");
-            log::info!("model-init loaded");
-        }
-
-        let mut optim = config
-            .optimizer
-            .init::<crate::auto_regressive::AutoRegressive>();
 
         let mut epoch = 0;
         let mut total_batch_iterations = 0;
-        let mut last_total_batch_iterations = 0;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
-        let mut print_timing = tokio::time::Instant::now();
         let mut mini_epochs = Vec::with_capacity(config.batch_size);
         while let Ok(mini_epoch) =
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
-            if mini_epochs.len() < config.batch_size  {
+            if mini_epochs.len() < config.batch_size {
                 mini_epochs.push(mini_epoch);
                 continue;
             }
             epoch += 1;
+            if epoch > config.num_epochs {
+                break;
+            }
 
             // prepare cache (once per epoch)
             let mut caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    config.model.n_layer,
+                    model_config.n_layer,
                     config.batch_size,
-                    config.model.mamba_block.clone(),
+                    model_config.mamba_block.clone(),
                 )
                 .init(&train_device)
                 .into();
             let mut encoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    config.auto_encoder_model.encoder.n_layer,
+                    ae_config.encoder.n_layer,
                     config.batch_size * 16,
-                    config.auto_encoder_model.encoder.mamba_block.clone(),
+                    ae_config.encoder.mamba_block.clone(),
                 )
                 .init(&inference_device)
                 .into();
@@ -269,10 +241,10 @@ pub async fn train(
                     .permute([1, 0, 2])
                 ;
                 assert_eq!([config.batch_size, config.inner_patch_dim, 16 * config.outer_io.latent_dim], inner_patch_latents.dims());
-                // log::info!("{:?}", config.model.inner_io);
+                // log::info!("{:?}", model_config.inner_io);
                 assert_eq!(
                     16 * config.outer_io.latent_dim,
-                    config.model.inner_io.io_dim()
+                    model_config.inner_io.io_dim()
                 );
 
                 // transfer over to the autodiff device
@@ -287,7 +259,7 @@ pub async fn train(
                 let (output, caches_) = model.forward_regression(
                     patch_latents,
                     caches,
-                    config.model.inner_io.clone(),
+                    model_config.inner_io.clone(),
                     Some(config.chunk_size),
                 );
                 caches = unset_grad_and_detach(caches_);
@@ -326,52 +298,65 @@ pub async fn train(
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
                     log_write.insert("acc".into(), acc_perc);
-                    log_writer.add_scalars(
-                        &log_subdir.to_string_lossy().to_string(),
-                        &log_write,
-                        total_batch_iterations,
-                    );
+                    log_writer.add_scalars("metrics", &log_write, total_batch_iterations);
                     // note: tensorboard flush may be delayed
                 }
 
-                let print_loss =
-                    |i: usize,
-                     total_batch_iterations: usize,
-                     last_total_batch_iterations: &mut usize| {
-                        log::info!(
-                            "e: {epoch}; it {}/{max_patch_index}; loss/acc: {f32_loss:.4}/{:.1}; grads: {grads_len}; steps/min: {:.2}",
-                            i + 1,
-                            acc_perc,
-                            (total_batch_iterations - *last_total_batch_iterations) as f32 * 60.
-                                / 5.
-                        );
-                        *last_total_batch_iterations = total_batch_iterations;
-                    };
-                if print_timing.elapsed() > std::time::Duration::from_secs(5) {
-                    print_timing = tokio::time::Instant::now();
-                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
-                }
+                // structured loss / iteration-speed metrics (burn-mamba style).
+                metric_meta.iteration = Some(total_batch_iterations + 1);
+                metric_meta.progress.items_processed += 1;
+                metric_meta.global_progress.items_processed += 1;
+                loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
+                iter_speed_metric.update(&(), &metric_meta);
+                log::info!(
+                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%); lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    config.num_epochs,
+                    i + 1,
+                    loss_metric.value().current(),
+                    config.learning_rate,
+                    iter_speed_metric.value().current(),
+                );
 
                 // Update the model using the optimizer.
-                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; updating model");
                 use burn::optim::Optimizer;
                 model = optim.step(config.learning_rate, model, grads);
-                // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; model updated");
 
-                if checkpoint_timing.elapsed() > tokio::time::Duration::from_mins(15)
+                // Periodically checkpoint model + optimizer and emit a generated
+                // `.mid` sample so quality can be watched over time.
+                if checkpoint_timing.elapsed()
+                    > std::time::Duration::from_secs(config.checkpoint_secs)
                     || total_batch_iterations == 0
                 {
                     checkpoint_timing = tokio::time::Instant::now();
-                    model
-                        .clone()
-                        .save_file(
-                            artifact_sub_dir
-                                .join(&format!("model-epoch-{epoch}-tit-{total_batch_iterations}")),
-                            &CompactRecorder::new(),
-                        )
-                        .expect("Trained model should be saved successfully");
-                    print_loss(i, total_batch_iterations, &mut last_total_batch_iterations);
-                    log::info!("e: {epoch}; checkpoint saved");
+                    app_args.save_model(&model);
+                    app_args.save_optim(&optim);
+
+                    let gen_config = GenerationConfig::new(
+                        model_config.clone(),
+                        ae_config.clone(),
+                        String::new(),
+                        String::new(),
+                        config.note_sequence_config.clone(),
+                        config.outer_io.clone(),
+                    )
+                    .with_batch_size(1)
+                    .with_max_steps(config.sample_max_steps)
+                    .with_items(1)
+                    .with_seed(config.seed);
+                    let sample_dir = app_args
+                        .artifacts_path
+                        .join(format!("sample-e{epoch}-it{total_batch_iterations}"));
+                    crate::auto_regressive::generation::generate_songs(
+                        &ae_model.encoder,
+                        &ae_model.codebook,
+                        &ae_model.decoder,
+                        &model.valid(),
+                        &gen_config,
+                        &inference_device,
+                        &sample_dir,
+                        &mut rng,
+                    );
+                    log::info!("e: {epoch}; checkpoint + generated sample saved to {sample_dir:?}");
                 }
                 total_batch_iterations += 1;
 
@@ -391,23 +376,16 @@ pub async fn train(
         }
         log::info!("finished training");
 
-        log::info!("saving checkpoint");
-        model
-            .save_file(
-                artifact_sub_dir.join(&format!(
-                    "model-final-epoch-{}-tit-{total_batch_iterations}",
-                    config.num_epochs
-                )),
-                &CompactRecorder::new(),
-            )
-            .expect("Trained model should be saved successfully");
+        log::info!("saving final checkpoint");
+        app_args.save_model(&model);
+        app_args.save_optim(&optim);
         log::info!("checkpoint saved");
 
         ()
     });
-    let (join1, join2) = tokio::join!(midi_reader_handle, mini_epoch_builder_handle);
-    let () = join1??;
-    let () = join2??;
+    // the data workers loop forever; stop them now that training has finished.
+    midi_reader_handle.abort();
+    mini_epoch_builder_handle.abort();
 
     Ok(())
 }
