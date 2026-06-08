@@ -26,6 +26,9 @@ half = "2.7.1"
 glob = "0.3.2"
 derive-new = { version = "0.7.0", default-features = false }
 async-channel = "2.5.0"
+# CLI argument parsing (matches the burn-mamba examples)
+pico-args = { version = "0.5.0", features = ["eq-separator", "combined-flags"] }
+temp-dir = "0.1.16"
 # caution
 tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 # conflicts

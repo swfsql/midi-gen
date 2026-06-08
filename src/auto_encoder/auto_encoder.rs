@@ -9,6 +9,22 @@ use burn_mamba::modules::LayersBuilder;
 use burn_mamba::prelude::*;
 use burn_mamba::utils::div_eps;
 
+/// How the [`Decoder`] conditions its per-position queries on the latent `z`.
+///
+/// A plain `Copy` enum (no `Module`/`Config` derive) usable both as a
+/// `#[derive(Module)]` constant field (via `#[module(skip)]`) and a
+/// `#[derive(Config)]` field — same recipe as `RotationKind`. Mirrors the
+/// `mnist-ae` example's `DecoderCond`, but the midi-gen decoder stays **causal**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DecoderCond {
+    /// FiLM: `dec_in = (1 + scale(z)) · query + shift(z)` — `z` multiplicatively
+    /// modulates and biases each learned positional query channel (recommended).
+    Film,
+    /// Additive broadcast: `dec_in = query + shift(z)` — `z` added identically at
+    /// every position (the weaker, original-style conditioning).
+    Add,
+}
+
 #[derive(Config, Debug)]
 pub struct CommonConfig {
     /// See [`OuterConfig::io_dim`].
@@ -59,6 +75,14 @@ pub struct DecoderConfig {
     pub n_layer: usize,
     /// Configuration for each [`Mamba2Block`].
     pub mamba_block: Mamba3Config,
+    /// Length of the learned per-position query embedding ([`Decoder::dec_pos`]).
+    ///
+    /// Must equal [`OuterConfig::patch_dim`]: one query per reconstructed tick.
+    #[config(default = 32)]
+    pub patch_dim: usize,
+    /// How the decoder conditions its per-position queries on `z`.
+    #[config(default = "DecoderCond::Film")]
+    pub cond: DecoderCond,
 }
 
 #[derive(Module, Debug)]
@@ -91,9 +115,22 @@ pub struct Codebook {
 
 #[derive(Module, Debug)]
 pub struct Decoder {
-    pub in_proj: Linear,
+    /// Learned per-position query embedding, `[patch_dim, d_model]`. Carries
+    /// *where* (which tick within the patch); the sample-specific *what* is
+    /// injected from `z` via FiLM.
+    pub dec_pos: Param<Tensor<2>>,
+    /// FiLM scale projection `latent_dim → d_model` (used when `cond = Film`).
+    pub z_to_scale: Linear,
+    /// FiLM shift projection `latent_dim → d_model` (also the additive seed when
+    /// `cond = Add`).
+    pub z_to_shift: Linear,
     pub layers: Layers<Mamba3>,
     pub out_proj: Linear,
+    /// How the decoder conditions on `z`.
+    #[module(skip)]
+    pub cond: DecoderCond,
+    /// Per-position query length (== [`OuterConfig::patch_dim`]).
+    pub patch_dim: usize,
 }
 
 impl SoftVqVaeConfig {
@@ -156,7 +193,15 @@ impl DecoderConfig {
     /// Returns the initialized model.
     pub fn init(&self, device: &Device) -> Decoder {
         let d_model = self.mamba_block.d_model;
-        let in_proj = LinearConfig::new(self.common.latent_dim, d_model)
+        let pos_init = Initializer::Normal {
+            mean: 0.0,
+            std: 0.02,
+        };
+        let dec_pos = pos_init.init([self.patch_dim, d_model], device);
+        let z_to_scale = LinearConfig::new(self.common.latent_dim, d_model)
+            .with_bias(true)
+            .init(device);
+        let z_to_shift = LinearConfig::new(self.common.latent_dim, d_model)
             .with_bias(true)
             .init(device);
         let layers =
@@ -165,9 +210,13 @@ impl DecoderConfig {
             .with_bias(true)
             .init(device);
         Decoder {
-            in_proj,
+            dec_pos,
+            z_to_scale,
+            z_to_shift,
             layers,
             out_proj,
+            cond: self.cond,
+            patch_dim: self.patch_dim,
         }
     }
 }
@@ -355,43 +404,46 @@ impl Decoder {
     ///   - Output reconstructed `[batch_size,` [`DecoderConfig::sequence_len`], [`DecoderConfig::input_dim`] `]`.
     pub fn forward_with_caches(
         &self,
-        mut z: Tensor<2>,
+        z: Tensor<2>,
         sequence_len: usize,
-        mut caches: Mamba3Caches,
-        chunk_size: Option<usize>,
+        caches: Mamba3Caches,
+        _chunk_size: Option<usize>,
     ) -> (Tensor<3>, Mamba3Caches) {
-        let [batch_size, latent_dim] = z.dims();
-        let [_latent_dim, d_model] = self.in_proj.weight.dims();
+        let [batch_size, _latent_dim] = z.dims();
         let [_d_model, input_dim] = self.out_proj.weight.dims();
-        let chunk_size = chunk_size.unwrap_or(256);
-
-        // de-latent
-        z = self.in_proj.forward(z);
-        assert_eq!([batch_size, d_model], z.dims());
-        san(&z);
-        // z = burn_mamba::silu::Silu::new().forward(z);
-        z = burn::tensor::activation::leaky_relu(z, -0.01);
-        let mut z = z
-            .unsqueeze_dim::<3>(1)
-            .expand([batch_size, sequence_len, d_model]);
+        let [patch_dim, d_model] = self.dec_pos.dims();
+        assert_eq!(
+            sequence_len, patch_dim,
+            "FiLM decoder query length must equal patch_dim"
+        );
         san(&z);
 
+        // Per-position learned queries: the same for every sample (they carry
+        // *where* within the patch, not *what*). The only sample-specific signal
+        // the decoder sees is injected from `z`.
+        let pos = self.dec_pos.val().unsqueeze_dim::<3>(0); // [1, patch_dim, d_model]
+        let dec_in = match self.cond {
+            DecoderCond::Film => {
+                // (1 + scale(z)) · query + shift(z): z modulates the canvas.
+                let scale = self.z_to_scale.forward(z.clone()).unsqueeze_dim::<3>(1); // [batch, 1, d_model]
+                let shift = self.z_to_shift.forward(z).unsqueeze_dim::<3>(1);
+                pos.mul(scale.add_scalar(1.0)).add(shift) // → [batch, patch_dim, d_model]
+            }
+            DecoderCond::Add => {
+                let shift = self.z_to_shift.forward(z).unsqueeze_dim::<3>(1);
+                pos.add(shift) // broadcast → [batch, patch_dim, d_model]
+            }
+        };
+        assert_eq!([batch_size, sequence_len, d_model], dec_in.dims());
+        san(&dec_in);
+        let dec_in = burn::tensor::activation::leaky_relu(dec_in, -0.01);
+        san(&dec_in);
+
+        // causal SSM refinement (state carried across patches via `caches`)
         let (z, caches) =
             self.layers
-                .forward(z, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
-        // for (i, layer) in self.layers.iter().enumerate() {
-        //     let mut z_ = z.squeeze_dim(1);
-        //     san(&z_);
-        //     // let (z_, cache_) = layer.forward_with_cache(z, caches[i].clone(), chunk_size);
-        //     let (z_, cache_) = layer.step(z_, caches[i].clone());
-        //     z = z_.unsqueeze_dim(1);
-        //     caches[i] = cache_;
-        //     san(&z);
-        // }
+                .forward(dec_in, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         san(&z);
-        // z = burn_mamba::silu::Silu::new().forward(z);
-        // z = burn::tensor::activation::leaky_relu(z, -0.01);
-        // san(&z);
 
         // de-embedding
         let z = self.out_proj.forward(z);

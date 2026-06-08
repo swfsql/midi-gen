@@ -3362,6 +3362,7 @@ dependencies = [
  "log",
  "midly",
  "num-traits",
+ "pico-args",
  "pretty_env_logger",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
@@ -3369,6 +3370,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soundfont",
+ "temp-dir",
  "tensorboard-rs",
  "thiserror 2.0.18",
  "tokio",
@@ -3585,7 +3587,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3890,6 +3892,12 @@ dependencies = [
  "indexmap",
  "serde",
 ]
+
+[[package]]
+name = "pico-args"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
@@ -5035,6 +5043,12 @@ dependencies = [
  "torch-sys",
  "zip",
 ]
+
+[[package]]
+name = "temp-dir"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83176759e9416cf81ee66cb6508dbfe9c96f20b8b56265a39917551c23c70964"
 
 [[package]]
 name = "tempfile"

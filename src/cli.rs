@@ -1,0 +1,425 @@
+//! CLI plumbing for midi-gen, adapted from `burn-mamba/examples/common/cli.rs`.
+//!
+//! Parses arguments into [`AppArgs`] (including a [`Stage`] selector, since
+//! midi-gen is a single binary with several tasks), manages the artifacts
+//! directory, and loads/saves the training config, model config, model weights,
+//! and optimizer state. All on-disk state uses [`RecorderTy`]
+//! ([`NamedMpkFileRecorder`](burn::record::NamedMpkFileRecorder)).
+
+use burn::optim::AdamWConfig;
+use burn::optim::adaptor::OptimizerAdaptor;
+use burn::prelude::*;
+use burn::record::{FileRecorder, Recorder};
+use burn::optim::Optimizer;
+use burn::{module::AutodiffModule, module::Module};
+use crate::utils::device::RecorderTy;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// A model config that can build its module on a device — the seam the generic
+/// load/save helpers use to stay model-agnostic. Mirrors the burn-mamba
+/// `ModelConfigExt`.
+pub trait ModelConfigExt: Config {
+    /// The module type this config builds.
+    type Model: Module;
+    /// Allocate and initialise the model on `device`.
+    fn init(&self, device: &Device) -> Self::Model;
+}
+
+impl ModelConfigExt for crate::auto_encoder::SoftVqVaeConfig {
+    type Model = crate::auto_encoder::SoftVqVaeModel;
+    fn init(&self, device: &Device) -> Self::Model {
+        // inherent `init` wins over the trait method, so this delegates.
+        self.init(device)
+    }
+}
+
+impl ModelConfigExt for crate::auto_regressive::AutoRegressiveConfig {
+    type Model = crate::auto_regressive::AutoRegressive;
+    fn init(&self, device: &Device) -> Self::Model {
+        self.init(device)
+    }
+}
+
+/// Which stage/task the binary runs (single binary, several tasks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// VQ-VAE auto-encoder. `--training` trains it; `--inference` reconstructs
+    /// songs to `.mid`.
+    Ae,
+    /// Autoregressive Mamba-3. `--training` trains it; `--inference` generates
+    /// `.mid` (needs a trained auto-encoder; see `--ae-artifacts-path`).
+    Ar,
+    /// Sanity dumps (quantization / note-sequence) — no training.
+    Sanity,
+}
+
+impl Stage {
+    fn parse(s: &str) -> Result<Self, &'static str> {
+        match s {
+            "ae" | "auto-encoder" => Ok(Stage::Ae),
+            "ar" | "auto-regressive" => Ok(Stage::Ar),
+            "sanity" => Ok(Stage::Sanity),
+            _ => Err("--stage must be one of: ae, ar, sanity"),
+        }
+    }
+}
+
+/// The `--help` text describing every flag and the train/infer/config flow.
+pub const HELP: &str = "\
+midi-gen
+
+Generate MIDI songs with a two-stage Mamba-3 model (VQ-VAE auto-encoder + an
+autoregressive latent model). Models, optimizers, and configurations are
+persisted in an artifacts directory.
+
+USAGE:
+    midi-gen [OPTIONS] [-- <EXTRA_ARGS>...]
+
+When neither --training nor --inference is provided, the program exits after
+handling configuration logic.
+
+FLAGS:
+    -h, --help                  Show this help message and exit
+
+OPTIONS:
+    -s, --stage <STAGE>         Which stage to run: ae | ar | sanity (default: ae)
+    -t, --training              Run training (creates or updates model / optimizer)
+    -i, --inference             Run inference (AE: reconstruct; AR: generate) after
+                                training (if both flags) or immediately
+    -r, --remove-artifacts      Delete existing model and optimizer files from the
+                                artifacts directory before training
+    -c, --training-config <PATH>
+                                Load training configuration from this file
+                                (overrides any config in the artifacts directory)
+    -m, --model-config <PATH>   Load model configuration from this file
+                                (overrides any config in the artifacts directory)
+    -a, --artifacts-path <PATH>
+                                Directory where configurations, model weights, and
+                                optimizer state are saved and loaded. Created if
+                                missing. Defaults to a fresh temporary directory
+                                (path will be printed).
+        --ae-artifacts-path <PATH>
+                                For --stage ar: the auto-encoder artifacts directory
+                                to load the trained VQ-VAE (model + model_config)
+                                from. Defaults to --artifacts-path.
+
+ARGS:
+    -- <EXTRA_ARGS>             All arguments after -- are forwarded verbatim.
+";
+
+/// Parsed command-line arguments. For field descriptions, see [`HELP`].
+#[derive(Debug)]
+pub struct AppArgs {
+    /// Which stage/task to run.
+    pub stage: Stage,
+    /// Whether to run training.
+    pub training: bool,
+    /// Whether to run inference.
+    pub inference: bool,
+    /// Whether to delete existing model/optim artifacts before training.
+    pub remove_artifacts: bool,
+    /// Optional path to load the training config from.
+    pub training_config: Option<PathBuf>,
+    /// Optional path to load the model config from.
+    pub model_config: Option<PathBuf>,
+    /// Directory for configs, model weights, and optimizer state.
+    pub artifacts_path: PathBuf,
+    /// For `--stage ar`: auto-encoder artifacts directory (defaults to
+    /// [`Self::artifacts_path`]).
+    pub ae_artifacts_path: PathBuf,
+    /// Arguments after `--`, forwarded verbatim to downstream processing.
+    pub extra_args: Vec<OsString>,
+}
+
+impl AppArgs {
+    /// Parse [`AppArgs`] from `std::env::args_os` (handles `--`, `-h/--help`).
+    pub fn parse() -> Result<Self, pico_args::Error> {
+        let mut args: Vec<_> = std::env::args_os().collect();
+        args.remove(0); // remove the executable path.
+
+        // Find and process `--`.
+        let extra_args = if let Some(dash_dash) = args.iter().position(|arg| arg == "--") {
+            let later_args = args.drain(dash_dash + 1..).collect();
+            args.pop(); // remove the `--`
+            later_args
+        } else {
+            Vec::new()
+        };
+
+        let mut pargs = pico_args::Arguments::from_vec(args);
+
+        if pargs.contains(["-h", "--help"]) {
+            println!("{}", HELP);
+            std::process::exit(0);
+        }
+
+        let stage = pargs
+            .opt_value_from_fn(["-s", "--stage"], |s: &str| Stage::parse(s))?
+            .unwrap_or(Stage::Ae);
+
+        let artifacts_path = pargs
+            .opt_value_from_os_str(["-a", "--artifacts-path"], parse_path)?
+            .unwrap_or_else(|| {
+                let name = format!("{}-", std::env!("CARGO_PKG_NAME"));
+                let tmp = temp_dir::TempDir::with_prefix(name)
+                    .expect("Failed to create the temporary directory")
+                    .dont_delete_on_drop();
+                let path = tmp.path();
+                println!("new artifacts directory: {path:?}");
+                path.into()
+            });
+        let ae_artifacts_path = pargs
+            .opt_value_from_os_str("--ae-artifacts-path", parse_path)?
+            .unwrap_or_else(|| artifacts_path.clone());
+
+        let args = AppArgs {
+            stage,
+            training_config: pargs
+                .opt_value_from_os_str(["-c", "--training-config"], parse_path)?,
+            model_config: pargs.opt_value_from_os_str(["-m", "--model-config"], parse_path)?,
+            artifacts_path,
+            ae_artifacts_path,
+            // must parse flags after values
+            training: pargs.contains(["-t", "--training"]),
+            inference: pargs.contains(["-i", "--inference"]),
+            remove_artifacts: pargs.contains(["-r", "--remove-artifacts"]),
+            extra_args,
+        };
+
+        let remaining = pargs.finish();
+        if !remaining.is_empty() {
+            panic!("unused arguments: {remaining:?}");
+        }
+
+        Ok(args)
+    }
+
+    /// Create the artifacts directory (removing model/optim first if requested).
+    pub fn create_artifact_dir(&self) {
+        create_artifact_dir(&self.artifacts_path, self.remove_artifacts && self.training)
+    }
+
+    /// Save the training config into the artifacts directory.
+    pub fn save_training_config(&self, training_config: &impl Config) {
+        let path = self.artifacts_path.join(TRAINING_CONFIG_FILE);
+        save_config(&path, training_config, "training config")
+    }
+
+    /// Load the training config (from `--training-config` or the artifacts dir).
+    pub fn load_training_config<C: Config>(&self) -> Option<C> {
+        self.training_config
+            .as_ref()
+            .map(|path| load_config(path, "training config").expect("training config not found"))
+            .or_else(|| {
+                let path = self.artifacts_path.join(TRAINING_CONFIG_FILE);
+                load_config(&path, "training config")
+            })
+    }
+
+    /// Save the model config into the artifacts directory.
+    pub fn save_model_config(&self, model_config: &impl Config) {
+        let path = self.artifacts_path.join(MODEL_CONFIG_FILE);
+        save_config(&path, model_config, "model config")
+    }
+
+    /// Load the model config (from `--model-config` or the artifacts dir).
+    pub fn load_model_config<C: ModelConfigExt>(&self) -> Option<C> {
+        self.model_config
+            .as_ref()
+            .map(|path| load_config::<C>(path, "model config").expect("model config not found"))
+            .or_else(|| {
+                let path = self.artifacts_path.join(MODEL_CONFIG_FILE);
+                load_config::<C>(&path, "model config")
+            })
+    }
+
+    /// Load the auto-encoder model config from the AE artifacts directory.
+    pub fn load_ae_model_config<C: ModelConfigExt>(&self) -> Option<C> {
+        let path = self.ae_artifacts_path.join(MODEL_CONFIG_FILE);
+        load_config::<C>(&path, "ae model config")
+    }
+
+    /// Save the model weights into the artifacts directory.
+    pub fn save_model(&self, model: &impl Module) {
+        save_model(&self.artifacts_path, MODEL_NAME, model)
+    }
+
+    /// Load model weights from the artifacts directory, if present.
+    pub fn load_model<C: ModelConfigExt>(
+        &self,
+        model_config: &C,
+        device: &Device,
+    ) -> Option<C::Model> {
+        load_model(&self.artifacts_path, MODEL_NAME, model_config, device)
+    }
+
+    /// Load the model if saved, otherwise initialise a new one and save it.
+    pub fn load_or_save_model<C: ModelConfigExt>(
+        &self,
+        model_config: &C,
+        device: &Device,
+    ) -> C::Model {
+        self.load_model(model_config, device).unwrap_or_else(|| {
+            println!("Initializing new model");
+            let model_init = model_config.init(device);
+            self.save_model(&model_init);
+            model_init
+        })
+    }
+
+    /// Load the trained auto-encoder model from the AE artifacts directory.
+    pub fn load_ae_model<C: ModelConfigExt>(
+        &self,
+        model_config: &C,
+        device: &Device,
+    ) -> Option<C::Model> {
+        load_model(&self.ae_artifacts_path, MODEL_NAME, model_config, device)
+    }
+
+    /// Save the optimizer state into the artifacts directory.
+    pub fn save_optim<M: AutodiffModule>(&self, optim: &OptimizerAdaptor<burn::optim::AdamW, M>) {
+        save_optim(&self.artifacts_path, optim)
+    }
+
+    /// Load optimizer state from the artifacts directory, if present.
+    pub fn load_optim<M: AutodiffModule>(
+        &self,
+        optim_config: &AdamWConfig,
+    ) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
+        load_optim(&self.artifacts_path, optim_config)
+    }
+
+    /// Load the optimizer if saved, otherwise initialise a new one and save it.
+    pub fn load_or_save_optim<M: AutodiffModule>(
+        &self,
+        optim_config: &AdamWConfig,
+    ) -> OptimizerAdaptor<burn::optim::AdamW, M> {
+        self.load_optim::<M>(optim_config).unwrap_or_else(|| {
+            println!("Initializing new optim");
+            let optim_init = optim_config.init::<M>();
+            self.save_optim(&optim_init);
+            optim_init
+        })
+    }
+}
+
+/// `pico-args` value parser turning an `OsStr` into a `PathBuf`.
+pub fn parse_path(s: &std::ffi::OsStr) -> Result<std::path::PathBuf, &'static str> {
+    Ok(s.into())
+}
+
+/// Create the artifacts directory; when `delete` is set, remove any existing
+/// `model`/`optim` files first.
+pub fn create_artifact_dir(artifact_dir: &Path, delete: bool) {
+    if delete {
+        let model = record_path(&artifact_dir.join(MODEL_NAME));
+        let optim = record_path(&artifact_dir.join(OPTIM_NAME));
+        println!("removing {model:?} and {optim:?}");
+        std::fs::remove_file(&model).ok();
+        std::fs::remove_file(&optim).ok();
+    }
+    std::fs::create_dir_all(artifact_dir).ok();
+}
+
+/// Filename for the persisted training config.
+pub const TRAINING_CONFIG_FILE: &str = "training_config.json";
+/// Filename for the persisted model config.
+pub const MODEL_CONFIG_FILE: &str = "model_config.json";
+/// Base filename (without extension) for the persisted model weights.
+pub const MODEL_NAME: &str = "model";
+/// Base filename (without extension) for the persisted optimizer state.
+pub const OPTIM_NAME: &str = "optim";
+
+/// Append the recorder's file extension to a base path (avoids relying on the
+/// unstable `Path::with_added_extension`).
+fn record_path(base: &Path) -> PathBuf {
+    let mut s = base.as_os_str().to_owned();
+    s.push(".");
+    s.push(<RecorderTy as FileRecorder>::file_extension());
+    PathBuf::from(s)
+}
+
+/// Save a config as JSON to `path`.
+fn save_config(path: &Path, config: &impl Config, what: &str) {
+    println!("Saving {what} into {path:?}");
+    config.save(path).expect("Failed to save the config");
+}
+
+/// Load a config from `path`, or `None` if the file is absent.
+fn load_config<C: Config>(path: &Path, what: &str) -> Option<C> {
+    let exists = std::fs::exists(path).expect("failed to check config path");
+    if exists {
+        println!("Loading {what} from {path:?}");
+        Some(C::load(path).expect("Failed to load the config"))
+    } else {
+        None
+    }
+}
+
+/// Save model weights into `artifact_dir` under `name` using [`RecorderTy`].
+pub fn save_model(artifact_dir: &Path, name: &str, model: &impl Module) {
+    let path = artifact_dir.join(name);
+    let path_ext = record_path(&path);
+    println!("Saving model to {path_ext:?}");
+    model
+        .clone()
+        .save_file(path, &RecorderTy::new()) // ext added automatically
+        .expect("Failed to save the model");
+}
+
+/// Load model weights from `artifact_dir`/`name`, or `None` if absent.
+pub fn load_model<C: ModelConfigExt>(
+    artifact_dir: &Path,
+    name: &str,
+    model_config: &C,
+    device: &Device,
+) -> Option<C::Model> {
+    let path = artifact_dir.join(name);
+    let path_ext = record_path(&path);
+    let exists = std::fs::exists(&path_ext).expect("failed to check model path");
+    if exists {
+        println!("Loading model from {path_ext:?}");
+        let model_init = model_config.init(device);
+        let model = model_init
+            .load_file(path, &RecorderTy::new(), device) // ext added automatically
+            .expect("Failed to load the model");
+        Some(model)
+    } else {
+        None
+    }
+}
+
+/// Save optimizer state into `artifact_dir` using [`RecorderTy`].
+pub fn save_optim<M: AutodiffModule>(
+    artifact_dir: &Path,
+    optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
+) {
+    let path = artifact_dir.join(OPTIM_NAME);
+    let path_ext = record_path(&path);
+    println!("Saving optim to {path_ext:?}");
+    let record = optim.to_record();
+    RecorderTy::new()
+        .record(record, path) // ext added automatically
+        .expect("Failed to save the optim");
+}
+
+/// Load optimizer state from `artifact_dir`, or `None` if absent.
+pub fn load_optim<M: AutodiffModule>(
+    artifact_dir: &Path,
+    optim_config: &AdamWConfig,
+) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
+    let path = artifact_dir.join(OPTIM_NAME);
+    let path_ext = record_path(&path);
+    let exists = std::fs::exists(&path_ext).expect("failed to check optim path");
+    if exists {
+        println!("Loading optim from {path_ext:?}");
+        let optim_init = optim_config.init::<M>();
+        let record = RecorderTy::new()
+            .load(path, &Device::default()) // ext added automatically
+            .expect("Failed to load the optim");
+        Some(optim_init.load_record(record))
+    } else {
+        None
+    }
+}

@@ -39,11 +39,11 @@ async fn main() -> anyhow::Result<()> {
         run_auto_encode().await?;
     }
 
-    // run_training_auto_encoder().await?;
-    // run_training_auto_regressive(
-    //     AE_FILEPATH,
-    // )
-    // .await?;
+    run_training_auto_encoder().await?;
+    run_training_auto_regressive(
+        AE_FILEPATH,
+    )
+    .await?;
     run_generation(
         AE_FILEPATH,
         AR_FILEPATH,
@@ -66,7 +66,7 @@ pub async fn run_quantization() -> midi_gen::Result<()> {
 pub async fn run_note_sequence() -> midi_gen::Result<()> {
     log::info!("started run_note_sequence()");
     let (mut name, mut config) = config::auto_encoder::a::train::config_02();
-    config.outer_io.patch_dim = 2195;
+    // config.outer_io.patch_dim = 2195;
     name = "midi_gen-sanity-note-sequence-A-02".into();
     let () = midi_gen::utils::note_sequence::note_sequence(
         &name,

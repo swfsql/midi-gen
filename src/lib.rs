@@ -3,6 +3,7 @@
 use burn::tensor::DType;
 pub mod auto_encoder;
 pub mod auto_regressive;
+pub mod cli;
 pub mod loss;
 pub mod sampling;
 pub mod utils;
