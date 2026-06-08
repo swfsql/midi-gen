@@ -379,10 +379,17 @@ impl Codebook {
             .unsqueeze_dim::<2>(0)
             .expand([batch_size, codebook_size]);
         san(&tau_inv);
-        // soft assignments (softmax)
-        let probs = (-dist * tau_inv).exp();
-        let dtype = probs.dtype();
-        let probs = probs.clone().div(probs.sum_dim(1) + div_eps(dtype));
+        // soft assignments via a numerically STABLE softmax over `-dist * tau_inv`.
+        //
+        // The previous manual `exp(.) / (sum + eps)` had no max-subtraction: as
+        // activations grow (e.g. a larger model), the squared distances grow,
+        // `exp(-dist * tau_inv)` underflows to 0 for every entry, and the sum
+        // collapses to ~0. The forward loss stays finite, but the softmax
+        // backward becomes 0/0 → NaN gradients that propagate back into the
+        // encoder's `in_proj`. `activation::softmax` subtracts the max first.
+        let logits = -dist * tau_inv;
+        san(&logits);
+        let probs = burn::tensor::activation::softmax(logits, 1);
         assert_eq!([batch_size, codebook_size], probs.dims());
         san(&probs);
 

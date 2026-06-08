@@ -73,7 +73,8 @@ Both stages use `Layers<Mamba3>` (built via `LayersBuilder::<Mamba3Config>`) wit
 `Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Quaternion4D`. `forward()` is
 the chunked/parallel path (training); `step()` is recurrent token-by-token decode. Streaming
 state lives in `Mamba3Caches` (single-ssd variant here); `utils/cache.rs` detaches caches
-between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals.
+between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals and `../burn/` for
+`burn` source.
 
 ### Data representation
 
