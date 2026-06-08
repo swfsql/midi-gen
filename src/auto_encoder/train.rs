@@ -482,6 +482,13 @@ pub async fn train(
                 let f32_acc_note_on = output.notes_on_acc.into_scalar::<f32>().to_f32();
                 let f32_acc_note_off = output.notes_off_acc.into_scalar::<f32>().to_f32();
                 let f32_acc_instr = output.instruments_acc.into_scalar::<f32>().to_f32();
+                let f32_codebook_perplexity =
+                    output.codebook_perplexity.into_scalar::<f32>().to_f32();
+                // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
+                let f32_tau_inv = {
+                    let tau_logit = model.codebook.tau_logit.val().into_scalar::<f32>().to_f32();
+                    (-tau_logit).exp() + 1.
+                };
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
                     panic!(
                         "e: {epoch}; it {}/{patches_maxlen}: NAN or infinite loss",
@@ -646,8 +653,17 @@ pub async fn train(
                     log_acc_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
                     log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
 
+                    let mut log_codebook_write: HashMap<String, f32> = HashMap::new();
+                    log_codebook_write.insert("perplexity".into(), f32_codebook_perplexity);
+                    log_codebook_write.insert("tau_inv".into(), f32_tau_inv);
+
                     log_loss_writer.add_scalars("loss", &log_loss_write, total_batch_iterations);
                     log_acc_writer.add_scalars("acc", &log_acc_write, total_batch_iterations);
+                    log_acc_writer.add_scalars(
+                        "codebook",
+                        &log_codebook_write,
+                        total_batch_iterations,
+                    );
                     // note: tensorboard flush may be delayed
                 }
 
@@ -658,10 +674,12 @@ pub async fn train(
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%); lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
+                    f32_acc_instr * 100.,
+                    f32_codebook_perplexity,
                     config.learning_rate,
                     iter_speed_metric.value().current(),
                 );

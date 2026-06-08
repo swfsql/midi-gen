@@ -331,6 +331,18 @@ impl Encoder {
     }
 }
 
+/// L2-normalize each row (last dim) of a 2D tensor to unit length.
+///
+/// The norm is eps-guarded: the sum-of-squares is clamped *before* the sqrt
+/// (dtype-aware eps), avoiding a `sqrt(0)` → NaN gradient — the same recipe used
+/// for the burn-mamba quaternion-rotation fix.
+fn l2_normalize_rows(x: Tensor<2>, dtype: DType) -> Tensor<2> {
+    let eps = div_eps(dtype);
+    let sumsq = x.clone().powi_scalar(2).sum_dim(1); // [rows, 1]
+    let norm = sumsq.clamp_min(eps).sqrt(); // [rows, 1]
+    x / norm // broadcast over the last dim
+}
+
 impl Codebook {
     /// Returns:
     /// - probs: Soft assignment probabilities.
@@ -345,30 +357,45 @@ impl Codebook {
         let [codebook_size, _latent_dim] = self.codebook.dims();
         assert_eq!(latent_dim, _latent_dim);
 
-        // squared Euclidean distances
-        let z_hat = z_hat
-            .unsqueeze_dim::<3>(1)
-            .expand([batch_size, codebook_size, latent_dim]);
         let codebook = self.codebook.val();
         assert_eq!([codebook_size, latent_dim], codebook.dims());
-        let codebook_ =
-            codebook
-                .clone()
-                .unsqueeze_dim::<3>(0)
-                .expand([batch_size, codebook_size, latent_dim]);
         san(&codebook);
+        let dtype = z_hat.dtype();
 
-        let dist = if self.is_unit_norm {
-            // regularization to avoid numerical instability
-            let z_hat = burn::tensor::linalg::l2_norm(z_hat, 2);
-            let codebook_ = burn::tensor::linalg::l2_norm(codebook_, 2);
-            // ||a - b||² = 2 - 2 a·b  when ||a|| = ||b|| = 1
-            ((z_hat * codebook_).neg() * 2. + 2.)
-                .sum_dim(2)
-                .squeeze_dim(2)
+        // Optionally L2-normalize the encoder output and the codebook so the soft
+        // assignment is driven by *direction* (cosine), not magnitude.
+        //
+        // This is what makes the assignment input-dependent from the start. With
+        // the default (tiny) codebook init, the raw squared distance
+        //   ‖z_hat - code‖² = ‖z_hat‖² - 2·z_hat·code + ‖code‖²
+        // is dominated by the shared ‖z_hat‖² term (every code is ~equidistant),
+        // so the softmax is ~uniform and z = probs·codebook collapses to a
+        // near-constant vector regardless of the input — the decoder then can only
+        // learn input-independent biases (e.g. always predicting "no instrument").
+        // Normalizing both removes the magnitude terms (‖·‖² = 1), leaving the
+        // cosine term, which differs per code direction → input-dependent z.
+        //
+        // The previous `is_unit_norm` path was a no-op-but-wrong: `l2_norm`
+        // returns the norm *magnitude* (reducing the last dim to 1), not a unit
+        // vector, so it compared products of norms rather than directions.
+        let (z_hat_dist, codebook_z) = if self.is_unit_norm {
+            (
+                l2_normalize_rows(z_hat.clone(), dtype),
+                l2_normalize_rows(codebook.clone(), dtype),
+            )
         } else {
-            (z_hat - codebook_).square().sum_dim(2).squeeze_dim(2)
+            (z_hat.clone(), codebook.clone())
         };
+
+        // squared Euclidean distances (on the normalized vectors when unit-norm).
+        let z_hat_e = z_hat_dist
+            .unsqueeze_dim::<3>(1)
+            .expand([batch_size, codebook_size, latent_dim]);
+        let codebook_e = codebook_z
+            .clone()
+            .unsqueeze_dim::<3>(0)
+            .expand([batch_size, codebook_size, latent_dim]);
+        let dist = (z_hat_e - codebook_e).square().sum_dim(2).squeeze_dim(2);
         assert_eq!([batch_size, codebook_size], dist.dims());
         san(&dist);
 
@@ -393,8 +420,10 @@ impl Codebook {
         assert_eq!([batch_size, codebook_size], probs.dims());
         san(&probs);
 
-        // softly quantized latent
-        let z = probs.clone().matmul(codebook);
+        // softly quantized latent (uses the same codebook representation the
+        // distances were computed against, so z lives on the unit-sphere scale
+        // when unit-norm — giving the decoder a well-scaled conditioning signal).
+        let z = probs.clone().matmul(codebook_z);
         assert_eq!([batch_size, latent_dim], z.dims());
         san(&z);
 
@@ -506,11 +535,16 @@ impl SoftVqVaeModel {
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
 
         // acc
-        let notes_on_acc = loss::categorical::acc_target(
+        // Notes are multi-hot ("list of sigmoids") and decoded per-bin with a
+        // sigmoid, so they use the *binary* accuracy/loss; only the instrument is
+        // a true one-hot class (softmax). (Binary note-acc has a high sparse
+        // baseline since most bins are 0 — read it as "how clean is the
+        // reconstruction" rather than top-1 accuracy.)
+        let notes_on_acc = loss::binary_cross_entropy::acc_target(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
         );
-        let notes_off_acc = loss::categorical::acc_target(
+        let notes_off_acc = loss::binary_cross_entropy::acc_target(
             notes_off_after.clone().set_require_grad(false).detach(),
             targets_notes_off_after
                 .clone()
@@ -521,6 +555,18 @@ impl SoftVqVaeModel {
             instruments.clone().set_require_grad(false).detach(),
             targets_instruments.clone().set_require_grad(false).detach(),
         );
+
+        // codebook usage diagnostic: perplexity of the *batch-averaged* soft
+        // assignment, exp(H(mean_b probs)). ~1 means collapse (every input maps to
+        // one code); large means many codes are in use. Watch this go up once the
+        // codebook becomes input-dependent.
+        let codebook_perplexity = {
+            let p_bar = output.probabilities.clone().mean_dim(0); // [1, codebook_size]
+            let dtype = p_bar.dtype();
+            let ent = -(p_bar.clone() * (p_bar + div_eps(dtype)).log()).sum_dim(1); // [1, 1]
+            ent.reshape([1]).exp()
+        };
+        san(&codebook_perplexity);
 
         // losses
         // kl term
@@ -541,14 +587,17 @@ impl SoftVqVaeModel {
             kl_loss = kl_loss.neg();
         }
         kl_loss = kl_loss * lambda_kl;
-        // binary cross-entropy losses
-        let notes_on_bce_loss = loss::categorical::nll_loss(notes_on, targets_notes_on);
+        // binary cross-entropy losses (per-bin sigmoids — matches the multi-hot
+        // note data and the sigmoid used when decoding notes). Previously these
+        // used softmax-CE, which cannot represent multiple simultaneous notes and
+        // injected noisy gradients competing with the instrument head.
+        let notes_on_bce_loss = loss::binary_cross_entropy::bce_loss(notes_on, targets_notes_on);
         // log::info!(
         //     "^notes_on loss: {}",
         //     notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
         // );
         let notes_off_after_bce_loss =
-            loss::categorical::nll_loss(notes_off_after, targets_notes_off_after);
+            loss::binary_cross_entropy::bce_loss(notes_off_after, targets_notes_off_after);
         // log::info!(
         //     "^notes_off loss: {}",
         //     notes_off_after_bce_loss
@@ -589,6 +638,7 @@ impl SoftVqVaeModel {
                 notes_on_acc,
                 notes_off_acc,
                 instruments_acc,
+                codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
             },
             output.encoder_caches,
             output.decoder_caches,
@@ -608,6 +658,8 @@ pub struct RegressionOutputVae {
     pub notes_on_acc: Tensor<1>,
     pub notes_off_acc: Tensor<1>,
     pub instruments_acc: Tensor<1>,
+    /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
+    pub codebook_perplexity: Tensor<1>,
     // /// The targets.
     // pub targets: Tensor<3>,
 }
