@@ -14,11 +14,19 @@ pub mod binary_classification {
         apply_sigmoid: bool,
         rng: &mut R,
     ) -> Vec<bool> {
-        let [batch_size] = tensor.dims();
-        tensor
-            .chunk(batch_size, 0)
+        // materialize the whole batch to host once, instead of one device->host
+        // sync per element (which makes large patches pathologically slow).
+        let probabilities = if apply_sigmoid {
+            burn::tensor::activation::sigmoid(tensor)
+        } else {
+            tensor
+        };
+        probabilities
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
             .into_iter()
-            .map(|p| binary_class(p, apply_sigmoid, rng))
+            .map(|p| rng.random_bool(p.to_f64()))
             .collect()
     }
 
@@ -56,12 +64,24 @@ pub mod categorical {
         rng: &mut R,
     ) -> Vec<usize> {
         let [batch_size, num_classes] = tensor.dims();
-        tensor
-            .reshape([batch_size * num_classes])
-            .chunk(batch_size, 0)
-            .into_iter()
-            .map(|classes_probabilities| {
-                multinomial_class(classes_probabilities, apply_softmax, rng)
+        let probabilities = if apply_softmax {
+            burn::tensor::activation::softmax(tensor, 1)
+        } else {
+            tensor
+        };
+        assert!(
+            !probabilities.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
+        // materialize the whole batch to host once, then sample each row.
+        let flat = probabilities.into_data().to_vec::<f32>().unwrap();
+        (0..batch_size)
+            .map(|b| {
+                let row = &flat[b * num_classes..(b + 1) * num_classes];
+                let get_weight = |index: usize| -> f64 { row[index].to_f64() };
+                let class =
+                    rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
+                class.iter().next().unwrap()
             })
             .collect()
     }

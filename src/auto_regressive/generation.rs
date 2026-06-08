@@ -203,13 +203,6 @@ impl<'a> SmfState<'a> {
                     channels_instruments.dims()
                 );
 
-                let ons = channels_notes_on
-                    .clone()
-                    .squeeze_dim::<2>(1)
-                    .narrow(0, 1, 1)
-                    .squeeze_dim::<1>(0);
-                let ons = ons.sum().into_scalar::<f32>().to_f32();
-
                 let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
                     channels_notes_on.reshape([16 * outer_io.note_on_bins]),
                     apply_activations,
