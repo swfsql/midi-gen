@@ -18,6 +18,7 @@ use burn::{
 };
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::{ConstantLr, Lr};
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -60,8 +61,17 @@ pub struct TrainingConfig {
     #[config(default = 0)]
     pub seed: u64,
 
+    /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
+    /// for the actual per-step rate; kept for back-compat of persisted configs.
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
+
+    /// Learning-rate schedule driving the per-step rate passed to the optimizer
+    /// (e.g. cosine annealing with linear warmup). Defaults to a constant rate so
+    /// existing configs behave unchanged; override in the config (see
+    /// `_main/config/auto_encoder/a.rs`) for warmup + cosine decay.
+    #[config(default = "Lr::Constant(ConstantLr::new())")]
+    pub lr: Lr,
 
     /// How often (seconds) to checkpoint model+optim and emit a reconstruction
     /// sample during training.
@@ -342,7 +352,7 @@ pub async fn train(
             progress: Progress::new(0, 1),
             global_progress: Progress::new(0, 1),
             iteration: Some(0),
-            lr: Some(config.learning_rate),
+            lr: Some(config.lr.get_lr(0)),
         };
 
         let mut epoch = 0;
@@ -639,6 +649,10 @@ pub async fn train(
                 // let grads = GradientsParams::from_grads(grads, &model);
                 // let grads_len = grads.len();
 
+                // per-step learning rate from the schedule (warmup + cosine decay).
+                // `total_batch_iterations` is the global, 0-indexed optimizer step.
+                let lr = config.lr.get_lr(total_batch_iterations);
+
                 // tensorboard logging
                 {
                     let mut log_loss_write: HashMap<String, f32> = HashMap::new();
@@ -656,6 +670,7 @@ pub async fn train(
                     let mut log_codebook_write: HashMap<String, f32> = HashMap::new();
                     log_codebook_write.insert("perplexity".into(), f32_codebook_perplexity);
                     log_codebook_write.insert("tau_inv".into(), f32_tau_inv);
+                    log_codebook_write.insert("lr".into(), lr as f32);
 
                     log_loss_writer.add_scalars("loss", &log_loss_write, total_batch_iterations);
                     log_acc_writer.add_scalars("acc", &log_acc_write, total_batch_iterations);
@@ -669,6 +684,7 @@ pub async fn train(
 
                 // structured loss / iteration-speed metrics (burn-mamba style).
                 metric_meta.iteration = Some(total_batch_iterations + 1);
+                metric_meta.lr = Some(lr);
                 metric_meta.progress.items_processed += 1;
                 metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
@@ -680,7 +696,7 @@ pub async fn train(
                     loss_metric.value().current(),
                     f32_acc_instr * 100.,
                     f32_codebook_perplexity,
-                    config.learning_rate,
+                    lr,
                     iter_speed_metric.value().current(),
                 );
 
@@ -691,7 +707,7 @@ pub async fn train(
 
                 // Update the model using the optimizer.
                 use burn::optim::Optimizer;
-                model = optim.step(config.learning_rate, model, grads_params);
+                model = optim.step(lr, model, grads_params);
 
                 {
                     let in_proj = model.encoder.in_proj.weight.val().no_grad();

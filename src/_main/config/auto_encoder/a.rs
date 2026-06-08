@@ -4,6 +4,7 @@
 
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
+use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_encoder::{
     self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::OuterConfig,
     note_sequence::NoteSequenceConfig, train::TrainingConfig,
@@ -49,8 +50,24 @@ pub fn model_config() -> SoftVqVaeConfig {
 
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {
+    // Learning-rate schedule: linear warmup → cosine decay.
+    //
+    // The warmup eases the now-active decoder in gently (once the unit-norm
+    // codebook makes `z` informative, the decoder trains for real and its
+    // activations can spike — see the quaternion-generator NaN). `total_steps` is
+    // measured in *optimizer steps* (one per patch, the global counter), not
+    // epochs; midi-gen's steps/epoch grow as patches unlock, so this is a tunable
+    // horizon after which the LR rides at `min_lr` rather than an exact run length.
+    let lr = Lr::CosineAnnealing(
+        CosineAnnealingLr::new(200_000)
+            .with_max_lr(1e-4)
+            .with_min_lr(1e-5)
+            .with_warmup_steps(500),
+    );
+
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
         .with_batch_size(1)
         .with_num_epochs(20_000)
         .with_max_consecutive_patches(800)
+        .with_lr(lr)
 }

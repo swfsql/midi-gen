@@ -2,7 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::loss;
 use crate::utils::sanity::sanity as san;
 use burn::module::{AutodiffModule, Initializer, Module, Param};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
 use burn::tensor::DType;
 use burn_mamba::modules::LayersBuilder;
@@ -97,6 +97,11 @@ pub struct Encoder {
     pub in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub latent: Linear,
+    /// RmsNorm applied to `ẑ` right before it enters the codebook. Gives the
+    /// latent a stable, unit-RMS scale (learnable per-dim gain), which stabilizes
+    /// the codebook assignment and — more importantly — hands the autoregressive
+    /// stage a consistently-scaled target to model.
+    pub latent_norm: RmsNorm,
 }
 
 #[derive(Module, Debug)]
@@ -162,10 +167,12 @@ impl EncoderConfig {
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
+        let latent_norm = RmsNormConfig::new(self.common.latent_dim).init(device);
         Encoder {
             in_proj,
             layers,
             latent,
+            latent_norm,
         }
     }
 }
@@ -326,6 +333,9 @@ impl Encoder {
         assert_eq!([batch_size, latent_dim], z_hat.dims());
         // z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
         z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
+        san(&z_hat);
+        // RmsNorm just before the codebook: stable unit-RMS latent scale.
+        z_hat = self.latent_norm.forward(z_hat);
         san(&z_hat);
         (z_hat, caches)
     }

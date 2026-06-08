@@ -5,6 +5,7 @@
 
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
+use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_encoder::data::OuterConfig;
 use midi_gen::auto_encoder::note_sequence::NoteSequenceConfig;
 use midi_gen::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
@@ -49,10 +50,21 @@ pub fn model_config() -> AutoRegressiveConfig {
 
 /// The default auto-regressive training config.
 pub fn training_config() -> TrainingConfig {
+    // Learning-rate schedule: linear warmup → cosine decay (see the AE config for
+    // the rationale). `total_steps` is in optimizer steps (one per patch), a
+    // tunable decay horizon rather than an exact run length.
+    let lr = Lr::CosineAnnealing(
+        CosineAnnealingLr::new(200_000)
+            .with_max_lr(1e-4)
+            .with_min_lr(1e-5)
+            .with_warmup_steps(500),
+    );
+
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
         .with_num_epochs(20_000)
         .with_max_consecutive_inner_patches(500)
         .with_chunk_size(8)
         .with_inner_patch_dim(16) // the sequence-len at the forward call
         .with_batch_size(8)
+        .with_lr(lr)
 }

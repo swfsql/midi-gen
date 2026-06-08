@@ -16,6 +16,7 @@ use burn::{
 };
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::{ConstantLr, Lr};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
@@ -63,8 +64,16 @@ pub struct TrainingConfig {
     #[config(default = 0)]
     pub seed: u64,
 
+    /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
+    /// for the actual per-step rate; kept for back-compat of persisted configs.
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
+
+    /// Learning-rate schedule driving the per-step rate (cosine annealing with
+    /// linear warmup, etc). Defaults to a constant rate so existing configs
+    /// behave unchanged; override in `_main/config/auto_regressive/a.rs`.
+    #[config(default = "Lr::Constant(ConstantLr::new())")]
+    pub lr: Lr,
 
     /// How often (seconds) to checkpoint model+optim and emit a generated sample.
     #[config(default = 300)]
@@ -148,7 +157,7 @@ pub async fn train(
             progress: Progress::new(0, 1),
             global_progress: Progress::new(0, 1),
             iteration: Some(0),
-            lr: Some(config.learning_rate),
+            lr: Some(config.lr.get_lr(0)),
         };
 
         let mut epoch = 0;
@@ -293,17 +302,23 @@ pub async fn train(
                 let grads = burn::optim::GradientsParams::from_grads(grads, &model);
                 let grads_len = grads.len();
 
+                // per-step learning rate from the schedule (warmup + cosine decay).
+                // `total_batch_iterations` is the global, 0-indexed optimizer step.
+                let lr = config.lr.get_lr(total_batch_iterations);
+
                 // tensorboard logging
                 {
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
                     log_write.insert("acc".into(), acc_perc);
+                    log_write.insert("lr".into(), lr as f32);
                     log_writer.add_scalars("metrics", &log_write, total_batch_iterations);
                     // note: tensorboard flush may be delayed
                 }
 
                 // structured loss / iteration-speed metrics (burn-mamba style).
                 metric_meta.iteration = Some(total_batch_iterations + 1);
+                metric_meta.lr = Some(lr);
                 metric_meta.progress.items_processed += 1;
                 metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
@@ -313,13 +328,13 @@ pub async fn train(
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
-                    config.learning_rate,
+                    lr,
                     iter_speed_metric.value().current(),
                 );
 
                 // Update the model using the optimizer.
                 use burn::optim::Optimizer;
-                model = optim.step(config.learning_rate, model, grads);
+                model = optim.step(lr, model, grads);
 
                 // Periodically checkpoint model + optimizer and emit a generated
                 // `.mid` sample so quality can be watched over time.
