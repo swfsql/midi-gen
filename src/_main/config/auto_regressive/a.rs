@@ -17,11 +17,11 @@ pub fn adam_w() -> AdamWConfig {
 
 /// With 16 layers, this results in a ~7.7 MB model.
 pub fn block_config() -> Mamba3Config {
-    Mamba3Config::new(128) // d_model
-        .with_state_rank(64)
+    Mamba3Config::new(512) // d_model
+        .with_state_rank(512)
         .with_expand(2)
-        // d_inner = 256, per_head_dim = 16, nheads = 16
-        .with_per_head_dim(16)
+        // d_inner = 256, per_head_dim = 64, nheads = 16
+        .with_per_head_dim(64)
         .with_ngroups(1)
         .with_mimo_rank(4)
         .with_rope_fraction(1.0)
@@ -53,6 +53,6 @@ pub fn training_config() -> TrainingConfig {
         .with_num_epochs(20_000)
         .with_max_consecutive_inner_patches(500)
         .with_chunk_size(8)
-        .with_inner_patch_dim(64) // the sequence-len at the forward call
+        .with_inner_patch_dim(16) // the sequence-len at the forward call
         .with_batch_size(8)
 }

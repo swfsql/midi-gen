@@ -53,7 +53,7 @@ pub fn reconstruct_mini_epoch(
 
     let mut smfs = SmfState::new(batch_size, note_sequence_config);
 
-    let patches_maxlen = mini_epoch.channels[0].len();
+    let patches_maxlen = mini_epoch.channels[0].len().min(8);
     for j in 0..patches_maxlen {
         let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(j, outer_io, device);
         assert_eq!(

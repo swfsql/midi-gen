@@ -477,6 +477,7 @@ impl SoftVqVaeModel {
         assert_eq!(config.io_dim(), input_dim);
         assert_eq!(config.latent_dim, latent_dim);
         assert!(sequence_len > 0);
+        san(&inputs);
 
         let targets_detached = inputs.clone().set_require_grad(false).detach();
         let [
@@ -491,6 +492,9 @@ impl SoftVqVaeModel {
             output.reconstructed.dims()
         );
         assert_eq!([batch_size, codebook_size], output.probabilities.dims());
+        san(&output.reconstructed);
+        san(&output.probabilities);
+        san(&output.z);
 
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
 
@@ -522,6 +526,7 @@ impl SoftVqVaeModel {
             let log_k = (codebook_size as f32).ln();
             mean_entropy - log_k
         };
+        san(&kl_loss);
         if neg_kl {
             // increase stability by making this positive,
             // avoiding kl term dominance on high accuracy reconstruction,
@@ -565,6 +570,7 @@ impl SoftVqVaeModel {
             + notes_off_after_bce_loss.clone()
             + instrument_loss.clone()
             + (kl_loss.clone());
+        san(&loss);
 
         (
             RegressionOutputVae {

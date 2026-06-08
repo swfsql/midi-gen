@@ -23,11 +23,11 @@ pub fn outer() -> OuterConfig {
 /// The default VQ-VAE model config (FiLM decoder conditioning).
 pub fn model_config() -> SoftVqVaeConfig {
     let outer = outer();
-    let mamba_block = Mamba3Config::new(128) // d_model
-        .with_state_rank(64)
-        .with_expand(2)
-        // d_inner = 256, per_head_dim = 16, nheads = 16
-        .with_per_head_dim(16)
+    let mamba_block = Mamba3Config::new(384) // d_model
+        .with_state_rank(256)
+        .with_expand(1)
+        // d_inner = 384, per_head_dim = 32, nheads = 12
+        .with_per_head_dim(32)
         .with_ngroups(1)
         .with_mimo_rank(4)
         .with_rope_fraction(1.0)
@@ -36,18 +36,18 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_rotation(RotationKind::Quaternion4D);
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-    let encoder = EncoderConfig::new(common.clone(), 8, mamba_block.clone());
+    let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone());
     let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(false);
     // FiLM decoder: cond defaults to DecoderCond::Film; patch_dim must match outer.
     let decoder =
-        DecoderConfig::new(common.clone(), 16, mamba_block.clone()).with_patch_dim(outer.patch_dim);
+        DecoderConfig::new(common.clone(), 8, mamba_block.clone()).with_patch_dim(outer.patch_dim);
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_batch_size(4)
+        .with_batch_size(1)
         .with_num_epochs(20_000)
         .with_max_consecutive_patches(800)
 }

@@ -666,6 +666,11 @@ pub async fn train(
                     iter_speed_metric.value().current(),
                 );
 
+                {
+                    let in_proj = model.encoder.in_proj.weight.val().no_grad();
+                    san(&in_proj);
+                }
+
                 // Update the model using the optimizer.
                 use burn::optim::Optimizer;
                 model = optim.step(config.learning_rate, model, grads_params);
