@@ -46,6 +46,46 @@ hardcoded config from `src/_main/config/` (binary-only module, not part of the l
 configs are named experiments; artifacts and TensorBoard logs go under `/shared/artifacts`
 (`utils::ARTIFACT_DIR`), each run creating a fresh `name--NNN` subdir.
 
+## File Map
+
+```text
+src/
+├─ lib.rs
+├─ main.rs
+├─ _main/
+│  ├─ config/
+│  │  ├─ auto_encoder/
+│  │  ├─ auto_regressive/
+│  │  ├─ generation/
+│  │  └─ mod.rs
+│  └─ mod.rs
+├─ auto_encoder/
+│  ├─ auto_encoder.rs
+│  ├─ data.rs
+│  ├─ instruments.rs
+│  ├─ note_sequence.rs
+│  ├─ train.rs
+│  └─ mod.rs
+├─ auto_regressive/
+│  ├─ auto_regressive.rs
+│  ├─ data.rs
+│  ├─ generation.rs
+│  ├─ regression_output2.rs
+│  ├─ train.rs
+│  └─ mod.rs
+├─ utils/
+│  ├─ auto_encode.rs
+│  ├─ cache.rs
+│  ├─ device.rs
+│  ├─ note_sequence.rs
+│  ├─ quantization.rs
+│  ├─ sanity.rs
+│  └─ mod.rs
+├─ cli.rs
+├─ loss.rs
+└─ sampling.rs
+```
+
 ## Architecture
 
 ### Two-stage pipeline
