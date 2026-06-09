@@ -756,12 +756,28 @@ pub async fn train(
                     || total_batch_iterations == 0
                 {
                     checkpoint_timing = tokio::time::Instant::now();
-                    app_args.save_model(&model);
-                    app_args.save_optim(&optim);
+                    // checkpoint into fresh per-step binaries (kept as history)
+                    // rather than overwriting the fixed model/optim files, and
+                    // persist the step that drives the LR schedule (resume).
+                    let ckpt = format!("e{epoch}-it{total_batch_iterations}");
+                    app_args.save_model_as(&format!("model-{ckpt}"), &model);
+                    app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
+                    app_args.save_step(total_batch_iterations);
+
+                    // On the very first checkpoint, also emit the ground-truth
+                    // quantized song so the reconstructions can be compared
+                    // side-by-side against the actual (quantized) input.
+                    if total_batch_iterations == 0 {
+                        crate::utils::auto_encode::emit_quantized_song(
+                            &sample_mini_epoch,
+                            &config.note_sequence_config,
+                            &app_args.artifacts_path.join("quantized-song"),
+                        );
+                    }
 
                     let sample_dir = app_args
                         .artifacts_path
-                        .join(format!("sample-e{epoch}-it{total_batch_iterations}"));
+                        .join(format!("sample-{ckpt}"));
                     crate::utils::auto_encode::reconstruct_mini_epoch(
                         &model.valid(),
                         &model_config,
@@ -798,6 +814,7 @@ pub async fn train(
         log::info!("saving final checkpoint");
         app_args.save_model(&model);
         app_args.save_optim(&optim);
+        app_args.save_step(total_batch_iterations);
         log::info!("checkpoint saved");
 
         ()

@@ -279,7 +279,39 @@ impl AppArgs {
 
     /// Save the optimizer state into the artifacts directory.
     pub fn save_optim<M: AutodiffModule>(&self, optim: &OptimizerAdaptor<burn::optim::AdamW, M>) {
-        save_optim(&self.artifacts_path, optim)
+        save_optim(&self.artifacts_path, OPTIM_NAME, optim)
+    }
+
+    /// Save model weights into the artifacts directory under a custom base name
+    /// (e.g. a per-checkpoint `model-e{epoch}-it{step}`), keeping the fixed
+    /// [`MODEL_NAME`] file untouched.
+    pub fn save_model_as(&self, name: &str, model: &impl Module) {
+        save_model(&self.artifacts_path, name, model)
+    }
+
+    /// Save optimizer state into the artifacts directory under a custom base name
+    /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), keeping the fixed
+    /// [`OPTIM_NAME`] file untouched.
+    pub fn save_optim_as<M: AutodiffModule>(
+        &self,
+        name: &str,
+        optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
+    ) {
+        save_optim(&self.artifacts_path, name, optim)
+    }
+
+    /// Persist the current global training step (the optimizer-step counter that
+    /// drives the LR schedule) so a future run can resume the schedule. Writes the
+    /// canonical [`TRAINING_STATE_FILE`] (latest step).
+    pub fn save_step(&self, step: usize) {
+        let path = self.artifacts_path.join(TRAINING_STATE_FILE);
+        save_config(&path, &TrainingState::new(step), "training state");
+    }
+
+    /// Load the persisted global training step, or `None` if absent.
+    pub fn load_step(&self) -> Option<usize> {
+        let path = self.artifacts_path.join(TRAINING_STATE_FILE);
+        load_config::<TrainingState>(&path, "training state").map(|s| s.step)
     }
 
     /// Load optimizer state from the artifacts directory, if present.
@@ -315,9 +347,11 @@ pub fn create_artifact_dir(artifact_dir: &Path, delete: bool) {
     if delete {
         let model = record_path(&artifact_dir.join(MODEL_NAME));
         let optim = record_path(&artifact_dir.join(OPTIM_NAME));
-        println!("removing {model:?} and {optim:?}");
+        let state = artifact_dir.join(TRAINING_STATE_FILE);
+        println!("removing {model:?}, {optim:?} and {state:?}");
         std::fs::remove_file(&model).ok();
         std::fs::remove_file(&optim).ok();
+        std::fs::remove_file(&state).ok();
     }
     std::fs::create_dir_all(artifact_dir).ok();
 }
@@ -326,6 +360,20 @@ pub fn create_artifact_dir(artifact_dir: &Path, delete: bool) {
 pub const TRAINING_CONFIG_FILE: &str = "training_config.json";
 /// Filename for the persisted model config.
 pub const MODEL_CONFIG_FILE: &str = "model_config.json";
+/// Filename for the persisted mutable training state (the global optimizer-step
+/// counter that drives the LR schedule), enabling schedule-resume.
+pub const TRAINING_STATE_FILE: &str = "training_state.json";
+
+/// Mutable training state persisted alongside the model checkpoints.
+///
+/// Currently just the global optimizer-step counter (the input to the LR
+/// schedule). Kept as its own JSON so a future run can resume the schedule
+/// without re-deriving the step from epoch/patch bookkeeping.
+#[derive(Config, Debug)]
+pub struct TrainingState {
+    /// Global, 0-indexed optimizer step reached at the last checkpoint.
+    pub step: usize,
+}
 /// Base filename (without extension) for the persisted model weights.
 pub const MODEL_NAME: &str = "model";
 /// Base filename (without extension) for the persisted optimizer state.
@@ -390,12 +438,13 @@ pub fn load_model<C: ModelConfigExt>(
     }
 }
 
-/// Save optimizer state into `artifact_dir` using [`RecorderTy`].
+/// Save optimizer state into `artifact_dir` under `name` using [`RecorderTy`].
 pub fn save_optim<M: AutodiffModule>(
     artifact_dir: &Path,
+    name: &str,
     optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
 ) {
-    let path = artifact_dir.join(OPTIM_NAME);
+    let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     println!("Saving optim to {path_ext:?}");
     let record = optim.to_record();

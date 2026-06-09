@@ -7,7 +7,7 @@
 //! periodic sampling step during auto-encoder training.
 
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::NoteSequenceConfig;
+use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequence, NoteSequenceConfig};
 use crate::auto_encoder::train::MiniEpoch;
 use crate::auto_encoder::{SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::SmfState;
@@ -16,6 +16,38 @@ use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::path::Path;
+
+/// How many leading patches (null + instrument lead-ins + song patches) to emit
+/// per reconstruction/ground-truth sample. With `patch_dim = 1` each patch is a
+/// single quantized tick, so this is also the number of ticks rendered.
+pub const SAMPLE_PATCHES: usize = 18;
+
+/// Write the *ground-truth* quantized song (the actual model input, before any
+/// encode/decode) of `mini_epoch`'s first [`SAMPLE_PATCHES`] patches as
+/// `quantized-song.mid` into `out_dir`.
+///
+/// Emitted once (at the first checkpoint) so the periodic reconstructions can be
+/// compared side-by-side against the input the model is trying to reproduce.
+pub fn emit_quantized_song(
+    mini_epoch: &MiniEpoch,
+    note_sequence_config: &NoteSequenceConfig,
+    out_dir: &Path,
+) {
+    std::fs::create_dir_all(out_dir).ok();
+    let patches = SAMPLE_PATCHES.min(mini_epoch.channels[0].len());
+    // flatten the per-channel patches back into a contiguous tick sequence.
+    let channels: [NoteSequence; 16] = core::array::from_fn(|ch| {
+        let mut notes = Vec::new();
+        for p in 0..patches {
+            notes.extend(mini_epoch.channels[ch][p].patch.iter().cloned());
+        }
+        NoteSequence { notes }
+    });
+    let channels_notes = ChannelsNotes { channels };
+    let smf = channels_notes.to_smf(note_sequence_config);
+    smf.save(out_dir.join("quantized-song.mid"))
+        .expect("failed to save the quantized ground-truth song");
+}
 
 /// Reconstruct a single song ([`MiniEpoch`], 16 channels) with the (non-autodiff)
 /// auto-encoder `model` and write the reconstruction(s) as `.mid` into `out_dir`.
@@ -53,7 +85,7 @@ pub fn reconstruct_mini_epoch(
 
     let mut smfs = SmfState::new(batch_size, note_sequence_config);
 
-    let patches_maxlen = mini_epoch.channels[0].len().min(8);
+    let patches_maxlen = mini_epoch.channels[0].len().min(SAMPLE_PATCHES);
     for j in 0..patches_maxlen {
         let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(j, outer_io, device);
         assert_eq!(
