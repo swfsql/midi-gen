@@ -52,6 +52,17 @@ pub struct EncoderConfig {
     /// failing to make `z` informative / used (latent collapse).
     #[config(default = false)]
     pub multi_gate_residual: bool,
+
+    /// Completely bypass the temporal encoder: map each tick's input directly to
+    /// its latent with a single per-position linear (`in_to_latent`), skipping the
+    /// `in_proj`/Mamba stack/`latent` projection entirely. With this on, `ẑ_t` is a
+    /// fixed linear map of input tick `t` alone (no carried SSM state). Combined
+    /// with the codebook+decoder bypasses, the whole model collapses to a plain
+    /// per-tick linear autoencoder `input → ẑ → recon`, the ultimate test that the
+    /// loss/metric/data pipeline can learn a trivial copy at all. The optional
+    /// `latent_norm` (per [`Self::normalize_latent`]) still applies. Default `false`.
+    #[config(default = false)]
+    pub bypass: bool,
 }
 
 #[derive(Config, Debug)]
@@ -61,6 +72,15 @@ pub struct CodebookConfig {
     pub codebook_size: usize,
     #[config(default = false)]
     pub is_unit_norm: bool,
+
+    /// Completely bypass the soft-VQ bottleneck: the codebook returns the encoder
+    /// latent `ẑ` unchanged (`z = ẑ`, gradient flows straight through), so the
+    /// quantization/assignment does not gate the reconstruction at all. Used to
+    /// isolate whether the bottleneck (vs. encoder/decoder) is what limits the AE.
+    /// The soft assignment is still computed (for the perplexity/KL metrics) but
+    /// not used for `z`. Default `false` (the VQ bottleneck is active).
+    #[config(default = false)]
+    pub bypass: bool,
 
     #[config(
         default = "Initializer::KaimingUniform{gain:1.0/num_traits::Float::sqrt(3.0), fan_out_only:false}"
@@ -80,6 +100,27 @@ pub struct DecoderConfig {
     /// [`EncoderConfig::multi_gate_residual`].
     #[config(default = false)]
     pub multi_gate_residual: bool,
+    /// Add a per-position `z → output` skip: a bias-free `Linear(latent_dim →
+    /// input_dim)` whose output is added directly to the reconstruction, bypassing
+    /// the temporal Mamba state. Gives the latent `z_t` a path to the logits that
+    /// does *not* go through the carried SSM state, so the decoder cannot
+    /// reconstruct a per-lane-constant attribute (e.g. the instrument) purely by
+    /// integrating it into state and ignoring `z` — the cheapest loss reduction at
+    /// every position is to make `z_t` informative, which back-props a strong
+    /// gradient into the encoder. Matches the EnCodec-style codec bias (render tick
+    /// `t` primarily from code `z_t`). Default `false`.
+    #[config(default = false)]
+    pub z_skip: bool,
+
+    /// Completely bypass the temporal decoder: reconstruct each tick directly from
+    /// its latent with a single per-position linear (`z_to_out`), skipping the
+    /// `z_in_proj`/Mamba stack/`out_proj` entirely. This removes *all* carried SSM
+    /// state from the decode path, so the reconstruction at tick `t` is a fixed
+    /// linear map of `z_t` alone — isolating "is `z_t` informative?" (the encoder's
+    /// job) from "does the decoder use `z_t`?". Forces `z_to_out` to exist
+    /// regardless of [`Self::z_skip`]. Default `false`.
+    #[config(default = false)]
+    pub bypass: bool,
 }
 
 #[derive(Module, Debug)]
@@ -100,6 +141,13 @@ pub struct Encoder {
     /// autoregressive stage a consistently-scaled target to model. Disabled (`None`)
     /// when [`EncoderConfig::normalize_latent`] is `false`, leaving `ẑ` unconstrained.
     pub latent_norm: Option<RmsNorm>,
+    /// Optional per-position `input → latent` map (`input_dim → latent_dim`),
+    /// present when [`EncoderConfig::bypass`] is set, used in place of the
+    /// `in_proj`/Mamba/`latent` stack.
+    pub in_to_latent: Option<Linear>,
+    /// Fully bypass the temporal encoder, reading `ẑ` from `in_to_latent(x)` alone.
+    /// See [`EncoderConfig::bypass`].
+    pub bypass: bool,
 }
 
 #[derive(Module, Debug)]
@@ -114,6 +162,9 @@ pub struct Codebook {
 
     /// Whether the ẑ and codebook are L2 normalized.
     pub is_unit_norm: bool,
+
+    /// Bypass the VQ bottleneck: return `ẑ` as `z`. See [`CodebookConfig::bypass`].
+    pub bypass: bool,
 }
 
 #[derive(Module, Debug)]
@@ -122,6 +173,13 @@ pub struct Decoder {
     pub z_in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub out_proj: Linear,
+    /// Optional per-position `z → output` skip (`latent_dim → input_dim`, bias-free),
+    /// added directly to the reconstruction, bypassing the temporal Mamba state.
+    /// Present when [`DecoderConfig::z_skip`] or [`DecoderConfig::bypass`] is set.
+    pub z_to_out: Option<Linear>,
+    /// Fully bypass the temporal decoder, reading `recon` from `z_to_out(z)` alone.
+    /// See [`DecoderConfig::bypass`].
+    pub bypass: bool,
 }
 
 impl SoftVqVaeConfig {
@@ -168,11 +226,18 @@ impl EncoderConfig {
         let latent_norm = self
             .normalize_latent
             .then(|| RmsNormConfig::new(self.common.latent_dim).init(device));
+        let in_to_latent = self.bypass.then(|| {
+            LinearConfig::new(self.common.input_dim, self.common.latent_dim)
+                .with_bias(true)
+                .init(device)
+        });
         Encoder {
             in_proj,
             layers,
             latent,
             latent_norm,
+            in_to_latent,
+            bypass: self.bypass,
         }
     }
 }
@@ -192,6 +257,7 @@ impl CodebookConfig {
             codebook,
             tau_logit,
             is_unit_norm: self.is_unit_norm,
+            bypass: self.bypass,
         }
     }
 }
@@ -219,10 +285,18 @@ impl DecoderConfig {
         let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
+        // `bypass` reconstructs from `z_to_out(z)` alone, so it needs the skip too.
+        let z_to_out = (self.z_skip || self.bypass).then(|| {
+            LinearConfig::new(self.common.latent_dim, self.common.input_dim)
+                .with_bias(false)
+                .init(device)
+        });
         Decoder {
             z_in_proj,
             layers,
             out_proj,
+            z_to_out,
+            bypass: self.bypass,
         }
     }
 }
@@ -293,6 +367,25 @@ impl Encoder {
         let [_d_model, latent_dim] = self.latent.weight.dims();
         san(&x);
 
+        // Full encoder bypass: map each input tick directly to its latent via the
+        // per-position linear, skipping the in_proj/Mamba stack entirely. Caches
+        // pass through untouched. The optional `latent_norm` still applies. See
+        // `EncoderConfig::bypass`.
+        if self.bypass {
+            let proj = self
+                .in_to_latent
+                .as_ref()
+                .expect("encoder bypass requires the in_to_latent linear");
+            let mut z_hat = proj.forward(x);
+            assert_eq!([batch_size, sequence_len, latent_dim], z_hat.dims());
+            san(&z_hat);
+            if let Some(latent_norm) = &self.latent_norm {
+                z_hat = latent_norm.forward(z_hat);
+                san(&z_hat);
+            }
+            return (z_hat, caches);
+        }
+
         let mut x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
         san(&x);
@@ -342,9 +435,17 @@ impl Codebook {
     ///   - Output.0 probs `[batch_size, sequence, codebook_size]`.
     ///   - Output.1 z `[batch_size, sequence, latent_dim]`.
     pub fn forward(&self, z_hat: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
-        let z_hat_copy = z_hat.clone();
         let [b, seq, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
+        
+        // When `bypass`, return `ẑ` unchanged (`z = ẑ`, grad flows straight through),
+        // skipping the VQ bottleneck entirely; otherwise return the quantized latent.
+        if self.bypass {
+            let device = z_hat.device();
+            return (Tensor::zeros([b, seq, codebook_size], &device), z_hat.clone());
+        }
+        
+        let z_hat_copy = z_hat.clone();
         assert_eq!(latent_dim, _latent_dim);
         // flatten the (batch, tick) pairs into independent rows for the assignment.
         let batch_size = b * seq;
@@ -422,10 +523,8 @@ impl Codebook {
 
         // restore the (batch, tick) split.
         let probs = probs.reshape([b, seq, codebook_size]);
-        let _z = z.reshape([b, seq, latent_dim]);
-        // NOTE: codebook currently bypassed — `z = ẑ` (debugging). Swap to `_z`
-        // (the quantized latent) to re-enable the soft-VQ bottleneck.
-        (probs, z_hat_copy)
+        let z = z.reshape([b, seq, latent_dim]);
+        (probs, z)
     }
 }
 
@@ -446,6 +545,24 @@ impl Decoder {
         let [_d_model, input_dim] = self.out_proj.weight.dims();
         san(&z);
 
+        // Full decoder bypass: reconstruct each tick directly from its latent via
+        // the per-position linear, skipping the Mamba stack entirely. Caches pass
+        // through untouched (no state is read or written). See `DecoderConfig::bypass`.
+        if self.bypass {
+            let proj = self
+                .z_to_out
+                .as_ref()
+                .expect("decoder bypass requires the z_to_out skip linear");
+            let recon = proj.forward(z);
+            assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
+            san(&recon);
+            return (recon, caches);
+        }
+
+        // optional per-position skip straight from `z` to the output logits,
+        // bypassing the temporal Mamba state (see `DecoderConfig::z_skip`).
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+
         let mut x = self.z_in_proj.forward(z); // [batch, seq, d_model]
         x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
@@ -457,7 +574,10 @@ impl Decoder {
         san(&x);
 
         // de-embedding
-        let recon = self.out_proj.forward(x);
+        let mut recon = self.out_proj.forward(x);
+        if let Some(skip) = z_out_skip {
+            recon = recon + skip;
+        }
         assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
         san(&recon);
 

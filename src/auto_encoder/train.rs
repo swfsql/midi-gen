@@ -168,39 +168,35 @@ impl MiniEpoch {
     pub fn from_single_song(song: &ChannelsNotes, io_config: &OuterConfig) -> Self {
         let lanes = song;
 
-        // split each lane into sub-batches: lane > sub-lane > chunks of exact patch_dim.
+        // split each lane into chunks of exactly `patch_dim` ticks.
         let mut level0_lanes: MiniEpoch = MiniEpoch::new(core::array::from_fn(|_i| Vec::new()));
 
         for i in 0..16 {
-            let level1_lane = &mut level0_lanes.channels[i];
-
-            // null chunk, without any notes nor any instruments.
-            // this is useful as a common/null/standard starting point during generation.
-            let null_chunk = vec![SingleTickNotes::new(&io_config); io_config.patch_dim];
-            level1_lane.push(NotesPatch::new(null_chunk));
-            // TODO: add another null chunk in-between separate songs
-
-            // instrument chunk, without any notes but (possibly) just instruments,
-            // according to the first available tick.
-            // this is useful to allow manual instrument configuration during generation.
             assert!(lanes.channels.len() > i);
             assert!(lanes.channels[i].notes.len() > 0);
-            let first_note = lanes.channels[i].notes[0].clone().clear_notes();
-            let instrument_chunk = vec![first_note; io_config.patch_dim];
-            level1_lane.push(NotesPatch::new(instrument_chunk));
-            // TODO: add another instrument chunk in-between separate songs
-        }
 
-        // TODO: don't discard last chunk
-        // filling with zreroes may be the best approach
-        // note: this will be somewhat avoidable when we sequentialize songs
-        let chunk_qty = lanes.channels[0].notes.len() / io_config.patch_dim;
-        for i in 0..16 {
-            let lane = &lanes.channels[i];
+            // Build the lane's full tick stream with two lead-in ticks prepended
+            // (rather than two whole lead-in patches), so within the first window:
+            //   - tick 0: a null tick (no notes, no instrument) — a common/null/
+            //     standard starting point during generation.
+            //   - tick 1: an instrument-only tick (the first tick's instrument with
+            //     its notes cleared) — lets the instrument be set/configured up
+            //     front during generation.
+            //   - tick 2..: the actual song ticks.
+            // TODO: add another null/instrument lead-in in-between separate songs.
+            let null_tick = SingleTickNotes::new(&io_config);
+            let instrument_tick = lanes.channels[i].notes[0].clone().clear_notes();
+
+            let mut ticks = Vec::with_capacity(2 + lanes.channels[i].notes.len());
+            ticks.push(null_tick);
+            ticks.push(instrument_tick);
+            ticks.extend(lanes.channels[i].notes.iter().cloned());
+
+            // TODO: don't discard the trailing partial chunk (pad with zeroes).
+            // note: lasting data beyond the last full chunk is discarded; this is
+            // somewhat avoidable once songs are sequentialized.
             let level1_lane = &mut level0_lanes.channels[i];
-            // note: lasting data beyond the last full chunk is discarded
-            let chunks = lane.notes.chunks_exact(io_config.patch_dim);
-            for chunk in chunks.take(chunk_qty) {
+            for chunk in ticks.chunks_exact(io_config.patch_dim) {
                 level1_lane.push(NotesPatch::new(chunk.to_vec()));
             }
         }
@@ -383,20 +379,20 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
-        // Fresh SSM caches (batch = songs), built once per lane.
-        let make_encoder_caches = || -> Mamba3Caches {
+        // Fresh SSM caches (batch = active songs on the lane), built once per lane.
+        let make_encoder_caches = |batch: usize| -> Mamba3Caches {
             cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                 model_config.encoder.n_layer,
-                config.batch_size,
+                batch,
                 model_config.encoder.mamba_block.clone(),
             )
             .init(&train_device)
             .into()
         };
-        let make_decoder_caches = || -> Mamba3Caches {
+        let make_decoder_caches = |batch: usize| -> Mamba3Caches {
             cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                 model_config.decoder.n_layer,
-                config.batch_size,
+                batch,
                 model_config.decoder.mamba_block.clone(),
             )
             .init(&train_device)
@@ -431,20 +427,29 @@ pub async fn train(
             // larger model dimensions. Fully-silent lanes carry no signal and are
             // skipped entirely.
             for lane in 0..16 {
-            if mini_epochs
-                .iter()
-                .all(|mini_epoch| mini_epoch.lane_is_empty(lane))
-            {
+            // Only batch the songs that actually use this lane (have notes /
+            // an instrument on it). Songs silent on this lane carry no signal,
+            // and including them would (a) need guarding since songs differ in
+            // length and (b) dilute the per-step instrument diversity with the
+            // null class. The active set is fixed for the whole lane (each
+            // channel is an independent sequence), so the batch — and hence the
+            // cache shape — stays constant across its patches.
+            let active: Vec<usize> = (0..mini_epochs.len())
+                .filter(|&b| !mini_epochs[b].lane_is_empty(lane))
+                .collect();
+            if active.is_empty() {
                 continue;
             }
+            let lane_batch = active.len();
 
-            // fresh caches per lane (each channel is an independent sequence).
-            let mut encoder_caches: Mamba3Caches = make_encoder_caches();
-            let mut decoder_caches: Mamba3Caches = make_decoder_caches();
+            // fresh caches per lane, sized to the active batch.
+            let mut encoder_caches: Mamba3Caches = make_encoder_caches(lane_batch);
+            let mut decoder_caches: Mamba3Caches = make_decoder_caches(lane_batch);
 
-            let patches_maxlen: usize = mini_epochs
+            // cap at the shortest active song so every batched lane has patch `i`.
+            let patches_maxlen: usize = active
                 .iter()
-                .map(|mini_epoch| mini_epoch.channels[lane].len())
+                .map(|&b| mini_epochs[b].channels[lane].len())
                 .min()
                 .unwrap();
             let mut max_patch_index = 4;
@@ -459,10 +464,10 @@ pub async fn train(
                 }
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; creating VRAM notes data");
 
-                let channels_ipatch: Vec<_> = mini_epochs
+                let channels_ipatch: Vec<_> = active
                     .iter()
-                    .map(|mini_epoch| {
-                        mini_epoch.single_lane_patch_to_tensor(
+                    .map(|&b| {
+                        mini_epochs[b].single_lane_patch_to_tensor(
                             lane,
                             i,
                             &config.outer_io,
@@ -473,7 +478,7 @@ pub async fn train(
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
                     [
-                        config.batch_size,
+                        lane_batch,
                         config.outer_io.patch_dim,
                         config.outer_io.io_dim()
                     ],

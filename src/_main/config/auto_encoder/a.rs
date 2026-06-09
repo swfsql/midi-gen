@@ -48,15 +48,23 @@ pub fn model_config() -> SoftVqVaeConfig {
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
+        .with_bypass(true)
         ;
     // unit-norm (cosine) soft-VQ: makes the soft assignment input-dependent from
     // init (see Codebook::forward), the key fix for the latent actually carrying
     // information (e.g. the per-channel instrument identity) into the decoder.
-    let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(false);
+    let codebook = CodebookConfig::new(common.clone(), 2048)
+        .with_is_unit_norm(false)
+        .with_bypass(true);
     // Per-tick causal SSM decoder (no FiLM/positional queries). Residuals default
     // to Standard (matching the known-good mnist-ae); `.with_multi_gate_residual(true)`
-    // re-enables the gated variant as an ablation.
-    let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone());
+    // re-enables the gated variant as an ablation. `z_skip` adds a direct
+    // `z → output` path (bypassing the temporal state) so the decoder is forced to
+    // make `z_t` informative rather than latching per-lane-constant attributes
+    // (e.g. the instrument) into the carried SSM state.
+    let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone())
+        .with_z_skip(true)
+        .with_bypass(true);
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 
@@ -78,7 +86,7 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_batch_size(1)
+        .with_batch_size(32)
         .with_num_epochs(20_000)
         .with_max_consecutive_patches(800)
         .with_lr(lr)
