@@ -473,108 +473,113 @@ pub async fn train(
         // reconstructed at each checkpoint.
         let mut sample_mini_epoch: Option<MiniEpoch> = None;
 
-        // ===== (b) synthetic instrument "set"-phase (pre-training) =====
+        // ===== (b) synthetic instrument "set"-phase — constant inputs =====
         //
-        // Before the main loop, train *only* the synthetic null→instrument
-        // transition until instrument accuracy reaches the target. Each iteration:
-        //   1. step the null tick at batch=1 → a single post-null cache state,
-        //   2. broadcast that cache to batch = `instrument_bins` (all instruments),
-        //   3. step one instrument-only tick per slot (every instrument at once →
-        //      maximal per-step class diversity), and backprop the instrument loss.
-        // Note losses are already zeroed in `forward_regression` (instrument-only
-        // total loss), so this phase is transparently instrument-only. With the
-        // bypasses on this reduces to a pure-linear instrument AE (the diversity
-        // test); with them off it also trains the encoder/decoder SSM null→set
-        // transition (the null-step caches carry grad through the broadcast).
-        if config.instrument_pretrain_max_iters > 0 {
-            let n_instr = config.outer_io.instrument_bins;
-            let io_dim = config.outer_io.io_dim();
-            let note_width = io_dim - n_instr;
+        // Built once and reused: the null tick `[1, 1, io_dim]` and the
+        // all-instruments batch `[instrument_bins, 1, io_dim]` (the null tick's
+        // all-rest note encoding paired with the `instrument_bins`-way identity, one
+        // row per instrument index, row 0 = no-instrument). The actual set-phase
+        // optimization loop runs at the *top of every epoch* (see below) so the
+        // null→instrument transition is always sharp before a batch's caches are
+        // created. `None` when the phase is disabled.
+        let set_phase_inputs: Option<(Tensor<3>, Tensor<3>)> =
+            if config.instrument_pretrain_max_iters > 0 {
+                let n_instr = config.outer_io.instrument_bins;
+                let io_dim = config.outer_io.io_dim();
+                let note_width = io_dim - n_instr;
 
-            // null tick [1, 1, io_dim] and the all-instruments batch [n_instr, 1, io_dim].
-            let null_vec: Tensor<1> =
-                SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
-            let null_input_cpu = null_vec.clone().reshape([1, 1, io_dim]);
-            // notes part = the null tick's (all-rest) note encoding, shared by every
-            // instrument tick; instruments part = the `n_instr`-way identity (one row
-            // per instrument index, row 0 = no-instrument).
-            let notes_part = null_vec.narrow(0, 0, note_width); // [note_width]
-            let notes_b = notes_part.unsqueeze_dim::<2>(0).repeat_dim(0, n_instr); // [n_instr, note_width]
-            let instr_eye: Tensor<2> = Tensor::eye(n_instr, &device);
-            let instr_eye = instr_eye.cast(notes_b.dtype()); // [n_instr, n_instr]
-            let instr_input_cpu =
-                Tensor::cat(vec![notes_b, instr_eye], 1).reshape([n_instr, 1, io_dim]);
+                let null_vec: Tensor<1> =
+                    SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
+                let null_input_cpu = null_vec.clone().reshape([1, 1, io_dim]);
+                let notes_part = null_vec.narrow(0, 0, note_width); // [note_width]
+                let notes_b = notes_part.unsqueeze_dim::<2>(0).repeat_dim(0, n_instr); // [n_instr, note_width]
+                let instr_eye: Tensor<2> = Tensor::eye(n_instr, &device);
+                let instr_eye = instr_eye.cast(notes_b.dtype()); // [n_instr, n_instr]
+                let instr_input_cpu =
+                    Tensor::cat(vec![notes_b, instr_eye], 1).reshape([n_instr, 1, io_dim]);
 
-            // move the (constant) inputs onto the autodiff train device.
-            let null_input: Tensor<3> =
-                Tensor::from_data(null_input_cpu.into_data(), &train_device);
-            let instr_input: Tensor<3> =
-                Tensor::from_data(instr_input_cpu.into_data(), &train_device);
-
-            let target = config.instrument_pretrain_acc_target;
-            let set_lr = config.learning_rate;
-            log::info!(
-                "instrument set-phase: target acc {:.1}% over up to {} iters",
-                target * 100.,
-                config.instrument_pretrain_max_iters,
-            );
-            for it in 0..config.instrument_pretrain_max_iters {
-                // fresh caches at the null state.
-                let enc_caches = make_encoder_caches(1);
-                let dec_caches = make_decoder_caches(1);
-                // null step → post-null caches (batch=1), broadcast to all instruments.
-                let null_out = model.forward_with_caches(
-                    null_input.clone(),
-                    enc_caches,
-                    dec_caches,
-                    Some(config.chunk_size),
-                );
-                let enc_caches =
-                    crate::utils::cache::broadcast_batch(null_out.encoder_caches, n_instr);
-                let dec_caches =
-                    crate::utils::cache::broadcast_batch(null_out.decoder_caches, n_instr);
-
-                // instrument step (batch = every instrument).
-                let (output, _enc, _dec) = model.forward_regression(
-                    instr_input.clone(),
-                    None,
-                    false,
-                    enc_caches,
-                    dec_caches,
-                    Some(config.chunk_size),
-                    &config.outer_io,
-                );
-                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
-                let f32_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
-                if f32_loss.is_nan() || f32_loss.is_infinite() {
-                    panic!("instrument set-phase it {it}: NAN or infinite loss");
-                }
-
-                let mut grads = output.loss.backward();
-                let grads_params =
-                    burn::optim::GradientsParams::from_module(&mut grads, &model);
-                model = optim.step(set_lr, model, grads_params);
-
-                if it % 50 == 0 || f32_acc >= target {
-                    log::info!(
-                        "  set-phase it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
-                        f32_acc * 100.,
-                    );
-                }
-                if f32_acc >= target {
-                    log::info!(
-                        "instrument set-phase reached {:.2}% acc at it {it}; entering main training",
-                        f32_acc * 100.,
-                    );
-                    break;
-                }
-            }
-        }
+                // move the (constant) inputs onto the autodiff train device.
+                let null_input: Tensor<3> =
+                    Tensor::from_data(null_input_cpu.into_data(), &train_device);
+                let instr_input: Tensor<3> =
+                    Tensor::from_data(instr_input_cpu.into_data(), &train_device);
+                Some((null_input, instr_input))
+            } else {
+                None
+            };
 
         'outer: loop {
             epoch += 1;
             if epoch > config.num_epochs {
                 break;
+            }
+
+            // ===== (b) synthetic instrument "set"-phase — re-run each epoch =====
+            //
+            // Before this batch's caches are created, re-sharpen the synthetic
+            // null→instrument transition until instrument acc ≥ target, so the
+            // instrument "setting" is *always* functioning well whenever a fresh
+            // batch run begins. Each iteration: step the null tick at batch=1 → a
+            // single post-null cache state → broadcast to batch = `instrument_bins`
+            // → one step over all instruments (max per-step class diversity),
+            // backprop the (instrument-only) loss. The first epoch does the full
+            // convergence; later epochs are quick top-ups (the model stays trained,
+            // so this usually exits in a handful of iters). `max_iters` bounds the
+            // worst case. With the bypasses on this is a pure-linear instrument AE;
+            // with them off it also trains the encoder/decoder null→set transition
+            // (the null-step caches carry grad through the broadcast).
+            if let Some((null_input, instr_input)) = &set_phase_inputs {
+                let n_instr = config.outer_io.instrument_bins;
+                let target = config.instrument_pretrain_acc_target;
+                let set_lr = config.learning_rate;
+                let mut last_acc = 0.0f32;
+                let mut iters_done = 0usize;
+                for it in 0..config.instrument_pretrain_max_iters {
+                    iters_done = it + 1;
+                    // fresh caches at the null state.
+                    let enc_caches = make_encoder_caches(1);
+                    let dec_caches = make_decoder_caches(1);
+                    // null step → post-null caches (batch=1), broadcast to all instruments.
+                    let null_out = model.forward_with_caches(
+                        null_input.clone(),
+                        enc_caches,
+                        dec_caches,
+                        Some(config.chunk_size),
+                    );
+                    let enc_caches =
+                        crate::utils::cache::broadcast_batch(null_out.encoder_caches, n_instr);
+                    let dec_caches =
+                        crate::utils::cache::broadcast_batch(null_out.decoder_caches, n_instr);
+
+                    // instrument step (batch = every instrument).
+                    let (output, _enc, _dec) = model.forward_regression(
+                        instr_input.clone(),
+                        None,
+                        false,
+                        enc_caches,
+                        dec_caches,
+                        Some(config.chunk_size),
+                        &config.outer_io,
+                    );
+                    let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                    last_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
+                    if f32_loss.is_nan() || f32_loss.is_infinite() {
+                        panic!("instrument set-phase e{epoch} it {it}: NAN or infinite loss");
+                    }
+
+                    let mut grads = output.loss.backward();
+                    let grads_params =
+                        burn::optim::GradientsParams::from_module(&mut grads, &model);
+                    model = optim.step(set_lr, model, grads_params);
+
+                    if last_acc >= target {
+                        break;
+                    }
+                }
+                log::info!(
+                    "e {epoch}: instrument set-phase: {iters_done} iters → instr acc {:.2}%",
+                    last_acc * 100.,
+                );
             }
 
             // Refill the lane pool to a full batch, reading new songs as needed and
