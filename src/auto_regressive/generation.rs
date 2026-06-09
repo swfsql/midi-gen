@@ -193,9 +193,9 @@ impl<'a> SmfState<'a> {
                     channels_notes_off_after,
                     channels_instruments,
                 ] = outer_io.split(single_batch_decoded_tick);
-                assert_eq!([16, 1, outer_io.note_on_bins], channels_notes_on.dims());
+                assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
                 assert_eq!(
-                    [16, 1, outer_io.note_off_bins],
+                    [16, 1, outer_io.note_off_width()],
                     channels_notes_off_after.dims()
                 );
                 assert_eq!(
@@ -203,17 +203,26 @@ impl<'a> SmfState<'a> {
                     channels_instruments.dims()
                 );
 
-                let channels_notes_on = crate::sampling::binary_classification::binary_class_batch(
-                    channels_notes_on.reshape([16 * outer_io.note_on_bins]),
+                // sample each finger and collapse to a flat per-channel multi-hot
+                // (`16 * note_*_bins`), so the MIDI-emission logic below is unchanged.
+                let channels_notes_on = crate::sampling::fingers::sample_to_multihot(
+                    channels_notes_on.reshape([
+                        16,
+                        outer_io.note_on_fingers,
+                        outer_io.note_on_bins,
+                    ]),
                     apply_activations,
                     rng,
                 );
-                let channels_notes_off_after =
-                    crate::sampling::binary_classification::binary_class_batch(
-                        channels_notes_off_after.reshape([16 * outer_io.note_off_bins]),
-                        apply_activations,
-                        rng,
-                    );
+                let channels_notes_off_after = crate::sampling::fingers::sample_to_multihot(
+                    channels_notes_off_after.reshape([
+                        16,
+                        outer_io.note_off_fingers,
+                        outer_io.note_off_bins,
+                    ]),
+                    apply_activations,
+                    rng,
+                );
                 let channels_instr = crate::sampling::categorical::multinomial_class_batch(
                     channels_instruments.reshape([16, outer_io.instrument_bins]),
                     apply_activations,

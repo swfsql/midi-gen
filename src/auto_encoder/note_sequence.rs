@@ -283,6 +283,34 @@ impl ChannelsNotes {
     }
 }
 
+/// Encodes a 129-class multi-hot (index 0 = "no note" rest sentinel, indices
+/// `1..=128` = MIDI key `k-1`) into `fingers` consecutive one-hot blocks of
+/// `classes` entries each, written into `out` (`fingers * classes` long).
+///
+/// Active key-classes are sorted ascending and assigned to successive fingers;
+/// fingers beyond the number of active keys select the rest class (index 0). If
+/// there are more active keys than fingers, the highest-pitched overflow is
+/// dropped. This canonical (pitch-sorted) layout turns the imbalanced multi-hot
+/// into a few well-posed categoricals focused on the keys actually sounding.
+fn encode_fingers(multi_hot: &[f32], fingers: usize, classes: usize, out: &mut [f32]) {
+    debug_assert_eq!(multi_hot.len(), classes);
+    debug_assert_eq!(out.len(), fingers * classes);
+    // active key-classes (skip the rest sentinel at 0), sorted ascending by index.
+    let mut active: Vec<usize> = multi_hot
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_i, v)| **v != 0.)
+        .map(|(i, _v)| i)
+        .collect();
+    active.sort_unstable();
+    for f in 0..fingers {
+        // unused fingers fall back to the rest class (index 0).
+        let class = active.get(f).copied().unwrap_or(0);
+        out[f * classes + class] = 1.;
+    }
+}
+
 impl SingleTickNotes {
     /// Creates a new empty note information.
     ///
@@ -418,14 +446,28 @@ impl SingleTickNotes {
     }
 
     /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
+    ///
+    /// The internal note-on / note-off multi-hots are re-encoded into per-finger
+    /// one-hot blocks (see [`encode_fingers`] and [`OuterConfig::note_on_fingers`]);
+    /// the instrument stays a single one-hot.
     pub fn to_tensor(&self, device: &Device, config: &OuterConfig) -> Tensor<1> {
         self.check_config(config);
         let mut tensor = vec![0.; config.io_dim()];
         let mut skip = 0;
-        tensor[skip..skip + config.note_on_bins].copy_from_slice(&self.note_on);
-        skip += config.note_on_bins;
-        tensor[skip..skip + config.note_off_bins].copy_from_slice(&self.note_off_after);
-        skip += config.note_off_bins;
+        encode_fingers(
+            &self.note_on,
+            config.note_on_fingers,
+            config.note_on_bins,
+            &mut tensor[skip..skip + config.note_on_width()],
+        );
+        skip += config.note_on_width();
+        encode_fingers(
+            &self.note_off_after,
+            config.note_off_fingers,
+            config.note_off_bins,
+            &mut tensor[skip..skip + config.note_off_width()],
+        );
+        skip += config.note_off_width();
         tensor[skip..skip + config.instrument_bins].copy_from_slice(&self.instrument);
         skip += config.instrument_bins;
         assert_eq!(skip, config.io_dim());

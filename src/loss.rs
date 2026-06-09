@@ -213,6 +213,55 @@ pub mod categorical {
     }
 }
 
+/// Per-finger categorical loss/accuracy for the polyphonic note heads.
+///
+/// The note-on / note-off segments are laid out as `fingers` consecutive one-hot
+/// blocks of `classes` each (see `auto_encoder::note_sequence::encode_fingers`).
+/// Each finger is an independent categorical, so these just reshape the segment to
+/// `[batch, sequence * fingers, classes]` and reuse [`categorical`].
+pub mod fingers {
+    use super::*;
+
+    /// Reshape a `[batch, sequence, fingers * classes]` finger segment into
+    /// `[batch, sequence * fingers, classes]` (finger-major, contiguity preserved).
+    fn split_fingers(x: Tensor<3>, fingers: usize) -> Tensor<3> {
+        let [batch, sequence, width] = x.dims();
+        assert_eq!(
+            width % fingers,
+            0,
+            "finger segment width {width} not divisible by fingers {fingers}"
+        );
+        let classes = width / fingers;
+        x.reshape([batch, sequence * fingers, classes])
+    }
+
+    /// Summed per-finger categorical NLL. See [`categorical::nll_loss`].
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[1]`
+    pub fn nll_loss(logits: Tensor<3>, targets: Tensor<3>, fingers: usize) -> Tensor<1> {
+        categorical::nll_loss(
+            split_fingers(logits, fingers),
+            split_fingers(targets, fingers),
+        )
+    }
+
+    /// Mean per-finger categorical accuracy. See [`categorical::acc_target`].
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[1]`
+    pub fn acc_target(logits: Tensor<3>, targets: Tensor<3>, fingers: usize) -> Tensor<1> {
+        categorical::acc_target(
+            split_fingers(logits, fingers),
+            split_fingers(targets, fingers),
+        )
+    }
+}
+
 /// The minimum standard deviation allowed.
 pub mod mdn {
     use super::*;

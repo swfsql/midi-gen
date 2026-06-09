@@ -99,7 +99,11 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   `ẑ`; `Codebook` does **soft** vector quantization (softmax over squared distances to
   codebook entries, learnable temperature `tau_logit`) → `z`; `Decoder`
   (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs. Output splits into note-on /
-  note-off / instrument heads (see `OuterConfig::split`); loss = per-head NLL/BCE + a KL
+  note-off / instrument heads (see `OuterConfig::split`). The note heads are **polyphony
+  "fingers"**: each is `note_on_fingers`/`note_off_fingers` independent softmaxes over
+  `{rest, key0..key127}` (pitch-sorted assignment, see `note_sequence::encode_fingers`),
+  so the loss is per-finger categorical NLL focused on the few sounding keys rather than a
+  124-of-129-off multi-hot BCE. Loss = note-on NLL + note-off NLL + instrument NLL + a KL
   term toward a uniform codebook prior (`forward_regression`).
 - **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
   `Layers<Mamba3>` → `RmsNorm` → out-proj, predicting the **next latent** per MIDI channel.
@@ -108,8 +112,9 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   equals the VAE's `latent_dim`.
 - **Generation** (`auto_regressive/generation.rs`): loads both trained models, rolls out
   the AR model (sampling latents via `sampling::mdn`), feeds latents through the VAE
-  decoder, samples discrete note/instrument events (`sampling::{binary_class,
-  multinomial_class}`), and writes an SMF.
+  decoder, samples discrete note/instrument events (`sampling::{fingers,
+  multinomial_class}` — the per-finger note categoricals collapse back to a flat
+  per-channel key set), and writes an SMF.
 
 ### Mamba-3 usage
 
@@ -123,10 +128,14 @@ between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals and `../bu
 ### Data representation
 
 MIDI is turned into a **quantized note sequence** (`auto_encoder/note_sequence.rs`):
-per quantized tick, per each of **16 channels**, a `SingleTickNotes` with note-on bins,
-note-off-after bins, and a one-hot instrument class. `NoteSequenceConfig` sets tick
+per quantized tick, per each of **16 channels**, a `SingleTickNotes` holding the active
+note-on keys, note-off-after keys, and a one-hot instrument class. Internally the notes
+are 129-wide multi-hots, but `to_tensor` re-encodes each into `note_*_fingers` pitch-sorted
+one-hot blocks (the polyphony "fingers"; overflow beyond the finger count is dropped). Run
+`--stage sanity` to print the corpus-wide max simultaneous note-on/off counts that size
+`note_*_fingers` (`utils/finger_count.rs`). `NoteSequenceConfig` sets tick
 quantization / TPQN / tempo (controls ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`)
-sets the bin counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
+sets the bin/finger counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
 are mapped through fixed tables in `auto_encoder/instruments.rs` (114 non-drum + 7 drum).
 `InnerConfig` (`auto_regressive/data.rs`) lays out the AR model's per-channel latent and
 gaussian-mixture dimensions.
@@ -137,9 +146,10 @@ gaussian-mixture dimensions.
 `midi_reader_worker` (glob → parse → note-sequence, with song/channel shuffling) feeds
 `async_channel`s → `MiniEpoch`/`NotesPatch` batching → manual `AdamW` optimizer steps over
 the autodiff backend, with metrics logged to **TensorBoard** (`tensorboard-rs`) and model +
-optimizer state saved via `NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). Songs are
-processed as 16 parallel channels; sequences are streamed in patches carrying SSM caches
-forward.
+optimizer state saved via `NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). The AE
+trains **one MIDI channel (lane) at a time** (batch dim = songs, not the 16 channels),
+skipping fully-silent lanes (`MiniEpoch::lane_is_empty`) to save VRAM; sequences are
+streamed in patches carrying SSM caches forward.
 
 ## Conventions
 

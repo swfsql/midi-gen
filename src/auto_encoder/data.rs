@@ -11,21 +11,37 @@ use burn::prelude::*;
 /// Outer/Autoencoder Config.
 #[derive(Config, Debug, PartialEq)]
 pub struct OuterConfig {
-    /// How many notes can independently have the note-on status per outer tick.
+    /// Number of classes **per note-on finger**: a categorical over
+    /// `{rest, key0..key127}`.
     ///
     /// Ordering:
-    /// - 1 No-note-on.
+    /// - 1 No-note (rest sentinel).
     /// - 128 notes-on.
+    ///
+    /// Notes are encoded as a small set of polyphonic "fingers" (see
+    /// [`Self::note_on_fingers`]) — each finger is a softmax over these classes —
+    /// instead of a 129-way multi-hot. This focuses the loss on the few sounding
+    /// keys rather than the overwhelmingly-off bins.
     #[config(default = 129)]
     pub note_on_bins: usize,
 
-    /// How many notes can independently have the note-off status per outer tick.
-    ///
-    /// Ordering:
-    /// - 1 No-note-off.
-    /// - 128 notes-off.
+    /// Number of classes **per note-off finger**: a categorical over
+    /// `{rest, key0..key127}`. See [`Self::note_on_bins`] and [`Self::note_off_fingers`].
     #[config(default = 129)]
     pub note_off_bins: usize,
+
+    /// How many simultaneous note-on "fingers" (polyphony slots) are modelled per
+    /// tick. Each finger is an independent [`Self::note_on_bins`]-way categorical;
+    /// the active keys are sorted ascending and assigned to successive fingers,
+    /// unused fingers select the rest class, and ticks with more active keys than
+    /// fingers drop the highest-pitched overflow.
+    #[config(default = 8)]
+    pub note_on_fingers: usize,
+
+    /// How many simultaneous note-off "fingers" are modelled per tick. See
+    /// [`Self::note_on_fingers`].
+    #[config(default = 8)]
+    pub note_off_fingers: usize,
 
     /// Single channel instrument classification per outer tick.
     ///
@@ -62,23 +78,34 @@ impl OuterConfig {
         self.io_lengths().into_iter().sum()
     }
 
+    /// Total width of the note-on segment: `note_on_fingers * note_on_bins`
+    /// (a per-finger one-hot over the key classes, concatenated finger-major).
+    pub fn note_on_width(&self) -> usize {
+        self.note_on_fingers * self.note_on_bins
+    }
+
+    /// Total width of the note-off segment: `note_off_fingers * note_off_bins`.
+    pub fn note_off_width(&self) -> usize {
+        self.note_off_fingers * self.note_off_bins
+    }
+
     /// The input/output ordered lengths.
     ///
-    /// - Note-on, see [`Self::note_on_bins`].
-    /// - Note-off, see [`Self::note_off_bins`].
-    /// - Instrument, see [`Self::instrument_bins`].
+    /// - Note-on, see [`Self::note_on_width`] (per-finger categoricals).
+    /// - Note-off, see [`Self::note_off_width`] (per-finger categoricals).
+    /// - Instrument, see [`Self::instrument_bins`] (single categorical).
     pub fn io_lengths(&self) -> Vec<usize> {
         vec![
-            self.note_on_bins,    // list of sigmoids
-            self.note_off_bins,   // list of sigmoids
-            self.instrument_bins, // classification
+            self.note_on_width(),  // note_on_fingers categoricals
+            self.note_off_width(), // note_off_fingers categoricals
+            self.instrument_bins,  // classification
         ]
     }
 
     /// # Shapes
     ///   - Input `[batch_size, sequence, `[Self::io_dim]`]`.
-    ///   - Output.0 notes_on `[batch_size, sequence, `[Self::note_on_bins]`]`.
-    ///   - Output.1 notes_off_after `[batch_size, sequence, `[Self::note_off_bins]`]`.
+    ///   - Output.0 notes_on `[batch_size, sequence, `[Self::note_on_width]`]`.
+    ///   - Output.1 notes_off_after `[batch_size, sequence, `[Self::note_off_width]`]`.
     ///   - Output.2 instruments `[batch_size, sequence, `[Self::instrument_bins]`]`.
     ///
     /// See [`Self::io_lengths`] for more info.

@@ -112,6 +112,42 @@ pub mod categorical {
     }
 }
 
+pub mod fingers {
+    use super::*;
+
+    /// Samples a per-finger categorical and collapses the chosen key-classes back
+    /// into a flat per-channel multi-hot `Vec<bool>` (the shape the MIDI-emitting
+    /// decode logic consumes).
+    ///
+    /// Each of the `fingers` per channel is sampled independently over `classes`
+    /// (`{rest, key0..key127}`); the rest/sentinel class at index 0 is never set
+    /// true, and two fingers landing on the same key collapse to a single note.
+    ///
+    /// # Shapes
+    ///   - Input logits `[channels, fingers, classes]`.
+    ///   - Output `[channels * classes]`.
+    pub fn sample_to_multihot<R: Rng + ?Sized>(
+        logits: Tensor<3>,
+        apply_softmax: bool,
+        rng: &mut R,
+    ) -> Vec<bool> {
+        let [channels, fingers, classes] = logits.dims();
+        let picks = super::categorical::multinomial_class_batch(
+            logits.reshape([channels * fingers, classes]),
+            apply_softmax,
+            rng,
+        );
+        let mut out = vec![false; channels * classes];
+        for (idx, class) in picks.into_iter().enumerate() {
+            if class != 0 {
+                let channel = idx / fingers;
+                out[channel * classes + class] = true;
+            }
+        }
+        out
+    }
+}
+
 pub mod mdn {
     use super::*;
 

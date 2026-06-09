@@ -572,21 +572,24 @@ impl SoftVqVaeModel {
         let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
 
         // acc
-        // Notes are multi-hot ("list of sigmoids") and decoded per-bin with a
-        // sigmoid, so they use the *binary* accuracy/loss; only the instrument is
-        // a true one-hot class (softmax). (Binary note-acc has a high sparse
-        // baseline since most bins are 0 — read it as "how clean is the
-        // reconstruction" rather than top-1 accuracy.)
-        let notes_on_acc = loss::binary_cross_entropy::acc_target(
+        // Notes are modelled as a small set of polyphonic "fingers", each a
+        // softmax over `{rest, key0..key127}` (see `OuterConfig::note_on_fingers`
+        // and `note_sequence::encode_fingers`). So the note heads use *per-finger
+        // categorical* accuracy/loss, focused on the few sounding keys, rather than
+        // a 129-way multi-hot whose loss is swamped by the off bins. The instrument
+        // stays a single one-hot categorical.
+        let notes_on_acc = loss::fingers::acc_target(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
         );
-        let notes_off_acc = loss::binary_cross_entropy::acc_target(
+        let notes_off_acc = loss::fingers::acc_target(
             notes_off_after.clone().set_require_grad(false).detach(),
             targets_notes_off_after
                 .clone()
                 .set_require_grad(false)
                 .detach(),
+            config.note_off_fingers,
         );
         let instruments_acc = loss::categorical::acc_target(
             instruments.clone().set_require_grad(false).detach(),
@@ -624,17 +627,22 @@ impl SoftVqVaeModel {
             kl_loss = kl_loss.neg();
         }
         kl_loss = kl_loss * lambda_kl;
-        // binary cross-entropy losses (per-bin sigmoids — matches the multi-hot
-        // note data and the sigmoid used when decoding notes). Previously these
-        // used softmax-CE, which cannot represent multiple simultaneous notes and
-        // injected noisy gradients competing with the instrument head.
-        let notes_on_bce_loss = loss::binary_cross_entropy::bce_loss(notes_on, targets_notes_on);
+        // per-finger categorical NLL for the note heads. Each finger is a softmax
+        // over `{rest, key0..key127}`; the pitch-sorted assignment means a wrong
+        // key now costs real loss (unlike multi-hot BCE, where predicting "all
+        // off" already scored ~96% of the bins). Most fingers are "rest", which is
+        // a far milder imbalance than 124-of-129 off bins.
+        let notes_on_bce_loss =
+            loss::fingers::nll_loss(notes_on, targets_notes_on, config.note_on_fingers);
         // log::info!(
         //     "^notes_on loss: {}",
         //     notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
         // );
-        let notes_off_after_bce_loss =
-            loss::binary_cross_entropy::bce_loss(notes_off_after, targets_notes_off_after);
+        let notes_off_after_bce_loss = loss::fingers::nll_loss(
+            notes_off_after,
+            targets_notes_off_after,
+            config.note_off_fingers,
+        );
         // log::info!(
         //     "^notes_off loss: {}",
         //     notes_off_after_bce_loss

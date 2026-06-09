@@ -113,9 +113,13 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sanity dumps: quantization + note-sequence round-trips (no training).
+/// Sanity dumps: finger-count diagnostic + quantization + note-sequence
+/// round-trips (no training).
 async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_encoder::a::training_config();
+    // corpus-wide polyphony scan: how many note-on/off fingers do we need?
+    let () = midi_gen::utils::finger_count::finger_count(&tc.note_sequence_config, &tc.outer_io)
+        .await?;
     let () = midi_gen::utils::quantization::quantization("midi_gen-sanity-quant", tc.clone()).await?;
     let () = midi_gen::utils::note_sequence::note_sequence(
         "midi_gen-sanity-note-sequence",
