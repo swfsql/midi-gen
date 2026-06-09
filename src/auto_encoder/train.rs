@@ -383,8 +383,7 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
-        // Fresh SSM caches (batch = songs). Reused both to seed a lane and — when
-        // `reset_caches_per_patch` — to restart every patch as an independent AE.
+        // Fresh SSM caches (batch = songs), built once per lane.
         let make_encoder_caches = || -> Mamba3Caches {
             cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                 model_config.encoder.n_layer,

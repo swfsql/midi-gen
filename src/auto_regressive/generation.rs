@@ -456,12 +456,15 @@ impl<'a> SmfState<'a> {
 /// 3. Reshapes the MIDI channel (considered a "batch" dimension for the auto-encoder, but not for the auto-regression).
 /// 4. Predicts the next timestep `źₜ` with the `auto_regressive_model` (early outputs).
 /// 5. Samples from the early prediction `źₜ`, getting `zₜ` latent values -- this is done independently for each channel.
-/// 6. Decode the sampled next-step `zₜ` values with the `decoder_model` to a patch of quantized tick notes.
+/// 6. Decode the sampled next-step `zₜ` value with the `decoder_model` to one quantized tick.
 /// 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
 ///
+/// The rollout is **per tick** (sequence length 1): one latent per channel in, one
+/// reconstructed tick out.
+///
 /// # Shape
-///   - Input input_patch: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
-///   - Output prediction_patch: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
+///   - Input input_patch: [[`GenerationConfig::batch_size`] * 16, 1, [`OuterConfig::io_dim`]].
+///   - Output prediction_patch: [[`GenerationConfig::batch_size`] * 16, 1, [`OuterConfig::io_dim`]].
 pub fn generation_step(
     input_patch: Tensor<3>,
     mut caches: Mamba3Caches,
