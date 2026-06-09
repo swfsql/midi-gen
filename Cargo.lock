@@ -381,6 +381,7 @@ dependencies = [
  "burn-cuda",
  "burn-flex",
  "burn-ir",
+ "burn-ndarray",
  "burn-nn",
  "burn-optim",
  "burn-std",
@@ -637,7 +638,9 @@ dependencies = [
  "burn-backend",
  "burn-ir",
  "burn-std",
+ "bytemuck",
  "const-random",
+ "itertools 0.14.0",
  "libm",
  "macerator",
  "matrixmultiply",
@@ -647,6 +650,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "rand 0.10.1",
+ "seq-macro",
 ]
 
 [[package]]

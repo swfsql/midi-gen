@@ -44,11 +44,13 @@ pub fn model_config() -> SoftVqVaeConfig {
     ;
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-    let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone());
+    let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
+        .with_normalize_latent(false)
+        ;
     // unit-norm (cosine) soft-VQ: makes the soft assignment input-dependent from
     // init (see Codebook::forward), the key fix for the latent actually carrying
     // information (e.g. the per-channel instrument identity) into the decoder.
-    let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(true);
+    let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(false);
     // FiLM decoder: cond defaults to DecoderCond::Film; patch_dim must match outer.
     let decoder =
         DecoderConfig::new(common.clone(), 8, mamba_block.clone()).with_patch_dim(outer.patch_dim);

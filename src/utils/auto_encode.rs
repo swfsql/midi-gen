@@ -20,21 +20,23 @@ use std::path::Path;
 /// How many leading patches (null + instrument lead-ins + song patches) to emit
 /// per reconstruction/ground-truth sample. With `patch_dim = 1` each patch is a
 /// single quantized tick, so this is also the number of ticks rendered.
-pub const SAMPLE_PATCHES: usize = 18;
+pub const SAMPLE_PATCHES: usize = 32 / 1;
 
 /// Write the *ground-truth* quantized song (the actual model input, before any
-/// encode/decode) of `mini_epoch`'s first [`SAMPLE_PATCHES`] patches as
+/// encode/decode) — the **whole** `mini_epoch`, every patch — as
 /// `quantized-song.mid` into `out_dir`.
 ///
 /// Emitted once (at the first checkpoint) so the periodic reconstructions can be
-/// compared side-by-side against the input the model is trying to reproduce.
+/// compared against the input the model is trying to reproduce. Unlike the
+/// reconstructions (capped at [`SAMPLE_PATCHES`] for VRAM/time), this is the full
+/// song so it is actually listenable.
 pub fn emit_quantized_song(
     mini_epoch: &MiniEpoch,
     note_sequence_config: &NoteSequenceConfig,
     out_dir: &Path,
 ) {
     std::fs::create_dir_all(out_dir).ok();
-    let patches = SAMPLE_PATCHES.min(mini_epoch.channels[0].len());
+    let patches = mini_epoch.channels[0].len();
     // flatten the per-channel patches back into a contiguous tick sequence.
     let channels: [NoteSequence; 16] = core::array::from_fn(|ch| {
         let mut notes = Vec::new();
@@ -53,6 +55,12 @@ pub fn emit_quantized_song(
 /// auto-encoder `model` and write the reconstruction(s) as `.mid` into `out_dir`.
 ///
 /// `model` must live on `device` (e.g. `model.valid()` for the inner backend).
+///
+/// To keep peak VRAM low (burn does not reclaim the 16-lane peak), each MIDI
+/// channel (lane) is decoded **independently** on `device` and its decoded ticks
+/// are moved to the CPU immediately, so only one lane is resident on the GPU at a
+/// time. The 16 lanes are then recombined on the CPU, where the MIDI-emitting
+/// cleanup (which carries per-channel state across ticks) runs.
 pub fn reconstruct_mini_epoch(
     model: &SoftVqVaeModel,
     model_config: &SoftVqVaeConfig,
@@ -65,48 +73,78 @@ pub fn reconstruct_mini_epoch(
 ) {
     std::fs::create_dir_all(out_dir).ok();
     let batch_size = 1;
-
-    let mut encoder_caches: Mamba3Caches =
-        cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-            model_config.encoder.n_layer,
-            16 * batch_size,
-            model_config.encoder.mamba_block.clone(),
-        )
-        .init(device)
-        .into();
-    let mut decoder_caches: Mamba3Caches =
-        cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-            model_config.decoder.n_layer,
-            16 * batch_size,
-            model_config.decoder.mamba_block.clone(),
-        )
-        .init(device)
-        .into();
-
-    let mut smfs = SmfState::new(batch_size, note_sequence_config);
-
     let patches_maxlen = mini_epoch.channels[0].len().min(SAMPLE_PATCHES);
+
+    // CPU device where the per-lane decodes are gathered and combined.
+    let mut cpu_device = Device::flex();
+    crate::utils::device::configure_dtype(&mut cpu_device);
+
+    // Phase 1 (on `device`, e.g. CUDA): decode each lane on its own, batch=1, with
+    // its own caches; ship each decoded tick to the CPU and drop the GPU tensor.
+    // `lane_decoded[lane][j]` is a `[1, patch_dim, io_dim]` CPU tensor.
+    let mut lane_decoded: Vec<Vec<Tensor<3>>> = Vec::with_capacity(16);
+    for lane in 0..16 {
+        let mut encoder_caches: Mamba3Caches =
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.encoder.n_layer,
+                batch_size,
+                model_config.encoder.mamba_block.clone(),
+            )
+            .init(device)
+            .into();
+        let mut decoder_caches: Mamba3Caches =
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.decoder.n_layer,
+                batch_size,
+                model_config.decoder.mamba_block.clone(),
+            )
+            .init(device)
+            .into();
+
+        let mut decoded_ticks: Vec<Tensor<3>> = Vec::with_capacity(patches_maxlen);
+        for j in 0..patches_maxlen {
+            let ipatch: Tensor<3> = mini_epoch
+                .single_lane_patch_to_tensor(lane, j, outer_io, device)
+                .unsqueeze_dim::<3>(0); // [1, patch_dim, io_dim]
+            assert_eq!(
+                [batch_size, outer_io.patch_dim, outer_io.io_dim()],
+                ipatch.dims()
+            );
+
+            let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
+                model.encoder.forward_with_caches(ipatch, encoder_caches, None);
+            encoder_caches = encoder_caches_;
+            let (_probs, z): (_, Tensor<2>) = model.codebook.forward(z_hat);
+            assert_eq!([batch_size, outer_io.latent_dim], z.dims());
+            let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) =
+                model
+                    .decoder
+                    .forward_with_caches(z, outer_io.patch_dim, decoder_caches, None);
+            decoder_caches = decoder_caches_;
+
+            // move this lane's decoded tick to the CPU; the GPU tensor is freed.
+            let reconstructed_cpu: Tensor<3> =
+                Tensor::from_data(reconstructed.into_data(), &cpu_device);
+            decoded_ticks.push(reconstructed_cpu);
+        }
+        lane_decoded.push(decoded_ticks);
+    }
+
+    // Phase 2 (CPU): recombine the 16 lanes per tick and run the MIDI-emitting
+    // cleanup, which maintains per-channel state across ticks.
+    let mut smfs = SmfState::new(batch_size, note_sequence_config);
     for j in 0..patches_maxlen {
-        let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(j, outer_io, device);
+        let channels_ipatch: Vec<Tensor<3>> =
+            (0..16).map(|lane| lane_decoded[lane][j].clone()).collect();
+        let channels_ipatch = Tensor::cat(channels_ipatch, 0); // [16, patch_dim, io_dim]
         assert_eq!(
             [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
             channels_ipatch.dims()
         );
 
-        let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
-            model.encoder.forward_with_caches(channels_ipatch, encoder_caches, None);
-        encoder_caches = encoder_caches_;
-        let (_probs, z): (_, Tensor<2>) = model.codebook.forward(z_hat);
-        assert_eq!([batch_size * 16, outer_io.latent_dim], z.dims());
-        let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) =
-            model
-                .decoder
-                .forward_with_caches(z, outer_io.patch_dim, decoder_caches, None);
-        decoder_caches = decoder_caches_;
-
         let apply_activations = true;
         let _clean = smfs.clean_decoded_latents(
-            reconstructed,
+            channels_ipatch,
             apply_activations,
             j,
             batch_size,

@@ -507,7 +507,7 @@ pub async fn train(
                     // Some(0.00003),
                     // Some(0.003),
                     None,
-                    false,
+                    false, // neg_kl
                     encoder_caches,
                     decoder_caches,
                     Some(config.chunk_size),

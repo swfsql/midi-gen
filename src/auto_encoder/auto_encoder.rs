@@ -390,6 +390,7 @@ impl Codebook {
     ///   - Output.0 probs `[batch_size, latent_dim]`.
     ///   - Output.1 z `[batch_size, latent_dim]`.
     pub fn forward(&self, z_hat: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        let z_hat_copy = z_hat.clone();
         let [batch_size, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
         assert_eq!(latent_dim, _latent_dim);
@@ -464,7 +465,8 @@ impl Codebook {
         assert_eq!([batch_size, latent_dim], z.dims());
         san(&z);
 
-        (probs, z)
+        // (probs, z)
+        (probs, z_hat_copy)
     }
 }
 
@@ -667,10 +669,10 @@ impl SoftVqVaeModel {
         // );
 
         // total loss
-        let loss: Tensor<1> = notes_on_bce_loss.clone()
-            + notes_off_after_bce_loss.clone()
+        let loss: Tensor<1> = notes_on_bce_loss.clone() * 0.
+            + notes_off_after_bce_loss.clone() * 0.
             + instrument_loss.clone()
-            + (kl_loss.clone());
+            + (kl_loss.clone()) * 0.;
         san(&loss);
 
         (

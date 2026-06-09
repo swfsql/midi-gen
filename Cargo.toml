@@ -61,7 +61,7 @@ version = "0.1.0"
 git = "https://github.com/tracel-ai/burn.git"
 rev = "ed4d313b16ac348093cfa0f979774b4312b17058"
 default-features = false
-features = ["autodiff", "dataset", "std", "optim", "train", "flex"]
+features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 
 # [dependencies.burn-cuda]
 # path = "../burn/crates/burn-cuda"
