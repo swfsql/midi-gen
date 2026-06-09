@@ -238,6 +238,29 @@ impl MiniEpoch {
         );
         channels_ipatch
     }
+
+    /// A single MIDI channel's `ith_patch`, as a `[patch_dim, io_dim]` tensor.
+    ///
+    /// Used by the lane-by-lane training path (one channel at a time), where the
+    /// batch dimension is the number of songs rather than the 16 channels.
+    pub fn single_lane_patch_to_tensor(
+        &self,
+        lane: usize,
+        ith_patch: usize,
+        outer_io: &OuterConfig,
+        device: &Device,
+    ) -> Tensor<2> {
+        self.channels[lane][ith_patch].to_tensor(outer_io, device)
+    }
+
+    /// Whether channel `lane` is silent for the *entire* song (no note-on, no
+    /// note-off, no instrument in any tick). Such lanes carry no information and
+    /// are skipped during training to save VRAM/compute.
+    pub fn lane_is_empty(&self, lane: usize) -> bool {
+        self.channels[lane]
+            .iter()
+            .all(|patch| patch.patch.iter().all(|tick| tick.is_empty()))
+    }
 }
 
 /// Represents a fixed-length sequence of notes.
@@ -382,11 +405,24 @@ pub async fn train(
             // a held-out copy of the first song, reconstructed at each checkpoint.
             let sample_mini_epoch = mini_epochs[0].clone();
 
-            // prepare caches (once per epoch)
+            // Train one MIDI channel (lane) at a time as a true small batch (over
+            // the songs in the batch), instead of folding all 16 channels into the
+            // batch dimension. This cuts activation VRAM ~16x, leaving headroom for
+            // larger model dimensions. Fully-silent lanes carry no signal and are
+            // skipped entirely.
+            for lane in 0..16 {
+            if mini_epochs
+                .iter()
+                .all(|mini_epoch| mini_epoch.lane_is_empty(lane))
+            {
+                continue;
+            }
+
+            // fresh caches per lane (each channel is an independent sequence).
             let mut encoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     model_config.encoder.n_layer,
-                    16 * config.batch_size,
+                    config.batch_size,
                     model_config.encoder.mamba_block.clone(),
                 )
                 .init(&train_device)
@@ -394,7 +430,7 @@ pub async fn train(
             let mut decoder_caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     model_config.decoder.n_layer,
-                    16 * config.batch_size,
+                    config.batch_size,
                     model_config.decoder.mamba_block.clone(),
                 )
                 .init(&train_device)
@@ -402,7 +438,7 @@ pub async fn train(
 
             let patches_maxlen: usize = mini_epochs
                 .iter()
-                .map(|mini_epoch| mini_epoch.channels[0].len())
+                .map(|mini_epoch| mini_epoch.channels[lane].len())
                 .min()
                 .unwrap();
             let mut max_patch_index = 4;
@@ -420,24 +456,23 @@ pub async fn train(
                 let channels_ipatch: Vec<_> = mini_epochs
                     .iter()
                     .map(|mini_epoch| {
-                        mini_epoch.single_patch_to_tensor(i, &config.outer_io, &device)
+                        mini_epoch.single_lane_patch_to_tensor(
+                            lane,
+                            i,
+                            &config.outer_io,
+                            &device,
+                        )
                     })
                     .collect();
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
                     [
                         config.batch_size,
-                        16,
                         config.outer_io.patch_dim,
                         config.outer_io.io_dim()
                     ],
                     channels_ipatch.dims()
                 );
-                let channels_ipatch = channels_ipatch.reshape([
-                    config.batch_size * 16,
-                    config.outer_io.patch_dim,
-                    config.outer_io.io_dim(),
-                ]);
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; VRAM notes data created");
 
                 // // save quantized tensor
@@ -751,6 +786,8 @@ pub async fn train(
                     log_loss_writer.flush(); // ensure the tensorboard log is sometimes flushed
                     log_acc_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
+            }
+            // end of lane (single MIDI channel)
             }
             // log_writer.flush();
             // drop(caches);

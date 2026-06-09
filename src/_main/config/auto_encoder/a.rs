@@ -18,7 +18,7 @@ pub fn adam_w() -> AdamWConfig {
 
 /// Data layout shared by the model and training configs (must match the AR side).
 pub fn outer() -> OuterConfig {
-    OuterConfig::new().with_latent_dim(16).with_patch_dim(4)
+    OuterConfig::new().with_latent_dim(64).with_patch_dim(4)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).

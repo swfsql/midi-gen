@@ -52,6 +52,14 @@ pub struct EncoderConfig {
     pub n_layer: usize,
     /// Configuration for each [`Mamba2Block`].
     pub mamba_block: Mamba3Config,
+    /// Whether to RmsNorm `ẑ` right before it enters the codebook.
+    ///
+    /// Normalizing gives the latent a stable, unit-RMS scale (more stable and
+    /// predictable, and a consistently-scaled target for the AR stage). Disabling
+    /// it lets the latent be "more free" (unconstrained magnitude), which can help
+    /// while the auto-encoding task is still under-fit. See [`Encoder::latent_norm`].
+    #[config(default = true)]
+    pub normalize_latent: bool,
 }
 
 #[derive(Config, Debug)]
@@ -97,11 +105,12 @@ pub struct Encoder {
     pub in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub latent: Linear,
-    /// RmsNorm applied to `ẑ` right before it enters the codebook. Gives the
-    /// latent a stable, unit-RMS scale (learnable per-dim gain), which stabilizes
-    /// the codebook assignment and — more importantly — hands the autoregressive
-    /// stage a consistently-scaled target to model.
-    pub latent_norm: RmsNorm,
+    /// Optional RmsNorm applied to `ẑ` right before it enters the codebook. When
+    /// present, gives the latent a stable, unit-RMS scale (learnable per-dim gain),
+    /// which stabilizes the codebook assignment and — more importantly — hands the
+    /// autoregressive stage a consistently-scaled target to model. Disabled (`None`)
+    /// when [`EncoderConfig::normalize_latent`] is `false`, leaving `ẑ` unconstrained.
+    pub latent_norm: Option<RmsNorm>,
 }
 
 #[derive(Module, Debug)]
@@ -174,7 +183,9 @@ impl EncoderConfig {
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
-        let latent_norm = RmsNormConfig::new(self.common.latent_dim).init(device);
+        let latent_norm = self
+            .normalize_latent
+            .then(|| RmsNormConfig::new(self.common.latent_dim).init(device));
         Encoder {
             in_proj,
             layers,
@@ -347,9 +358,12 @@ impl Encoder {
         // z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
         z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
         san(&z_hat);
-        // RmsNorm just before the codebook: stable unit-RMS latent scale.
-        z_hat = self.latent_norm.forward(z_hat);
-        san(&z_hat);
+        // Optional RmsNorm just before the codebook: stable unit-RMS latent scale.
+        // Skipped (per `EncoderConfig::normalize_latent`) to let `ẑ` be "more free".
+        if let Some(latent_norm) = &self.latent_norm {
+            z_hat = latent_norm.forward(z_hat);
+            san(&z_hat);
+        }
         (z_hat, caches)
     }
 }
