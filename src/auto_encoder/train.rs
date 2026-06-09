@@ -2,6 +2,7 @@ use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::SoftVqVaeModel;
 use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::instruments::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS};
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
@@ -94,6 +95,19 @@ pub struct TrainingConfig {
     /// loop regardless of accuracy (safety guard). `0` disables the phase.
     #[config(default = 5000)]
     pub instrument_pretrain_max_iters: usize,
+
+    /// (c) synthetic instrument "change"-phase — run one extra synthetic step at
+    /// the end of each lane-batch ("epoch").
+    ///
+    /// Starting from the end-of-batch SSM state (which holds each slot's current
+    /// instrument), feed a single tick whose instrument is a *different* random
+    /// instrument of the **same family** (drum→drum, non-drum→non-drum) with no
+    /// notes, and train the reconstruction to emit it. This teaches the model to
+    /// *change* the instrument via `z` (overriding the state-held one) rather than
+    /// only ever holding the current instrument through the carried state. Note
+    /// losses are already zeroed in `forward_regression`.
+    #[config(default = true)]
+    pub instrument_change_phase: bool,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -319,6 +333,32 @@ pub async fn mini_epoch_builder_worker(
         }
     }
     Ok(())
+}
+
+/// Pick a random instrument *different* from `current`, in the **same family**
+/// (drum→drum, non-drum→non-drum). A `None` current is treated as non-drum.
+///
+/// Instrument indices (see `instruments.rs`): non-drum `InstrumentIndex(0..=113)`
+/// (114 of them), drum `InstrumentIndex(114..=120)` (7). Used by the (c)
+/// instrument change-phase to synthesize an instrument switch the model must
+/// realize through `z` rather than the carried state.
+fn pick_changed_instrument(
+    current: Option<InstrumentIndex>,
+    rng: &mut ChaCha8Rng,
+) -> InstrumentIndex {
+    let is_drum = current.map(|c| c.is_drum()).unwrap_or(false);
+    let n_non_drum = NON_DRUM_PROGRAMS.len(); // 114
+    let n_drum = DRUM_PROGRAMS.len(); // 7
+    loop {
+        let cand = if is_drum {
+            InstrumentIndex(n_non_drum + rng.gen_range(0..n_drum))
+        } else {
+            InstrumentIndex(rng.gen_range(0..n_non_drum))
+        };
+        if Some(cand) != current {
+            return cand;
+        }
+    }
 }
 
 pub async fn train(
@@ -931,6 +971,76 @@ pub async fn train(
                     log_loss_writer.flush(); // ensure the tensorboard log is sometimes flushed
                     log_acc_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
+            }
+
+            // ===== (c) synthetic instrument "change"-phase (end of batch) =====
+            //
+            // Start from the just-computed end-of-batch SSM state (each slot holds
+            // its lane's current instrument) and take one step on a synthetic tick
+            // whose instrument is a *different* random instrument of the same family
+            // (drum→drum, non-drum→non-drum), no notes. Training the reconstruction
+            // to emit the new instrument forces `z` to *override* the state-held
+            // instrument — the counterpart to (b), which only taught setting it from
+            // the null state. The end-of-batch caches already carry per-slot state
+            // at batch=`batch_size`, so this is a single batched step (one random
+            // target per slot → per-step class diversity); no cache split needed.
+            // The caches are detached (truncated BPTT), so the change step only
+            // trains model params, using the state as a fixed starting point.
+            if config.instrument_change_phase {
+                // per slot: current instrument (constant per lane) → a different one
+                // of the same family, as a no-notes tick.
+                let change_rows: Vec<Tensor<1>> = batch_lanes
+                    .iter()
+                    .map(|lane| {
+                        let current = lane
+                            .iter()
+                            .flat_map(|patch| patch.patch.iter())
+                            .find_map(|tick| tick.get_instrument());
+                        let new_idx = pick_changed_instrument(current, &mut rng);
+                        let mut tick = SingleTickNotes::new(&config.outer_io);
+                        tick.set_instrument(Some(new_idx));
+                        tick.to_tensor(&device, &config.outer_io)
+                    })
+                    .collect();
+                let change_input = Tensor::stack::<2>(change_rows, 0)
+                    .reshape([config.batch_size, 1, config.outer_io.io_dim()]);
+                let change_input: Tensor<3> =
+                    Tensor::from_data(change_input.into_data(), &train_device);
+
+                let (output, _enc, _dec) = model.forward_regression(
+                    change_input,
+                    None,
+                    false,
+                    encoder_caches,
+                    decoder_caches,
+                    Some(config.chunk_size),
+                    &config.outer_io,
+                );
+                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                let f32_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
+                if f32_loss.is_nan() || f32_loss.is_infinite() {
+                    panic!("instrument change-phase e{epoch}: NAN or infinite loss");
+                }
+
+                let lr = config.lr.get_lr(total_batch_iterations);
+                let mut grads = output.loss.backward();
+                let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
+                model = optim.step(lr, model, grads_params);
+
+                {
+                    let mut log_change_write: HashMap<String, f32> = HashMap::new();
+                    log_change_write.insert("loss_instr".into(), f32_loss);
+                    log_change_write.insert("acc_instr".into(), f32_acc * 100.);
+                    log_acc_writer.add_scalars(
+                        "change",
+                        &log_change_write,
+                        total_batch_iterations,
+                    );
+                }
+                log::info!(
+                    "e {epoch}: instrument change-phase: loss {f32_loss:.4}; instr acc {:.2}%",
+                    f32_acc * 100.,
+                );
             }
             // end of batch
             // log_writer.flush();
