@@ -482,7 +482,9 @@ pub async fn train(
         // optimization loop runs at the *top of every epoch* (see below) so the
         // null→instrument transition is always sharp before a batch's caches are
         // created. `None` when the phase is disabled.
-        let set_phase_inputs: Option<(Tensor<3>, Tensor<3>)> =
+        // Single-tick (rank-2) inputs for the recurrent `step` path: null tick
+        // `[1, io_dim]` and the all-instruments batch `[instrument_bins, io_dim]`.
+        let set_phase_inputs: Option<(Tensor<2>, Tensor<2>)> =
             if config.instrument_pretrain_max_iters > 0 {
                 let n_instr = config.outer_io.instrument_bins;
                 let io_dim = config.outer_io.io_dim();
@@ -490,18 +492,17 @@ pub async fn train(
 
                 let null_vec: Tensor<1> =
                     SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
-                let null_input_cpu = null_vec.clone().reshape([1, 1, io_dim]);
+                let null_input_cpu = null_vec.clone().reshape([1, io_dim]);
                 let notes_part = null_vec.narrow(0, 0, note_width); // [note_width]
                 let notes_b = notes_part.unsqueeze_dim::<2>(0).repeat_dim(0, n_instr); // [n_instr, note_width]
                 let instr_eye: Tensor<2> = Tensor::eye(n_instr, &device);
                 let instr_eye = instr_eye.cast(notes_b.dtype()); // [n_instr, n_instr]
-                let instr_input_cpu =
-                    Tensor::cat(vec![notes_b, instr_eye], 1).reshape([n_instr, 1, io_dim]);
+                let instr_input_cpu = Tensor::cat(vec![notes_b, instr_eye], 1); // [n_instr, io_dim]
 
                 // move the (constant) inputs onto the autodiff train device.
-                let null_input: Tensor<3> =
+                let null_input: Tensor<2> =
                     Tensor::from_data(null_input_cpu.into_data(), &train_device);
-                let instr_input: Tensor<3> =
+                let instr_input: Tensor<2> =
                     Tensor::from_data(instr_input_cpu.into_data(), &train_device);
                 Some((null_input, instr_input))
             } else {
@@ -539,26 +540,21 @@ pub async fn train(
                     // fresh caches at the null state.
                     let enc_caches = make_encoder_caches(1);
                     let dec_caches = make_decoder_caches(1);
-                    // null step → post-null caches (batch=1), broadcast to all instruments.
-                    let null_out = model.forward_with_caches(
-                        null_input.clone(),
-                        enc_caches,
-                        dec_caches,
-                        Some(config.chunk_size),
-                    );
-                    let enc_caches =
-                        crate::utils::cache::broadcast_batch(null_out.encoder_caches, n_instr);
-                    let dec_caches =
-                        crate::utils::cache::broadcast_batch(null_out.decoder_caches, n_instr);
+                    // recurrent null step → post-null caches (batch=1), broadcast to
+                    // all instruments (we only need the caches here).
+                    let (.., enc_caches, dec_caches) =
+                        model.step(null_input.clone(), enc_caches, dec_caches);
+                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, n_instr);
+                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, n_instr);
 
-                    // instrument step (batch = every instrument).
-                    let (output, _enc, _dec) = model.forward_regression(
+                    // recurrent instrument step (batch = every instrument).
+                    let (output, _enc, _dec) = model.step_regression(
                         instr_input.clone(),
                         None,
                         false,
+                        0., // note_loss_scale: set-phase ticks carry no notes (keep instr + kl)
                         enc_caches,
                         dec_caches,
-                        Some(config.chunk_size),
                         &config.outer_io,
                     );
                     let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
@@ -681,6 +677,7 @@ pub async fn train(
                     // Some(0.003),
                     None,
                     false, // neg_kl
+                    1.,    // note_loss_scale: main training trains the notes
                     encoder_caches,
                     decoder_caches,
                     Some(config.chunk_size),
@@ -1007,18 +1004,18 @@ pub async fn train(
                         tick.to_tensor(&device, &config.outer_io)
                     })
                     .collect();
-                let change_input = Tensor::stack::<2>(change_rows, 0)
-                    .reshape([config.batch_size, 1, config.outer_io.io_dim()]);
-                let change_input: Tensor<3> =
+                // single-tick (rank-2) batch for the recurrent `step` path.
+                let change_input = Tensor::stack::<2>(change_rows, 0); // [batch_size, io_dim]
+                let change_input: Tensor<2> =
                     Tensor::from_data(change_input.into_data(), &train_device);
 
-                let (output, _enc, _dec) = model.forward_regression(
+                let (output, _enc, _dec) = model.step_regression(
                     change_input,
                     None,
                     false,
+                    0., // note_loss_scale: change-phase ticks carry no notes (keep instr + kl)
                     encoder_caches,
                     decoder_caches,
-                    Some(config.chunk_size),
                     &config.outer_io,
                 );
                 let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();

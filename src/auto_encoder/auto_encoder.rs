@@ -411,6 +411,52 @@ impl Encoder {
         }
         (z_hat, caches)
     }
+
+    /// Single-tick recurrent variant of [`Self::forward_with_caches`] using the
+    /// Mamba `step` path (no chunk/parallel scan). The class-token cursors are
+    /// unused here, so both index args are `None`.
+    ///
+    /// # Shapes
+    ///   - Input `[batch_size, input_dim]`.
+    ///   - Output ẑ `[batch_size, latent_dim]`.
+    pub fn step(&self, x: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+        let [batch_size, _input_dim] = x.dims();
+        let [_d_model, latent_dim] = self.latent.weight.dims();
+        san(&x);
+
+        // Full encoder bypass (see `EncoderConfig::bypass`): caches pass through.
+        if self.bypass {
+            let proj = self
+                .in_to_latent
+                .as_ref()
+                .expect("encoder bypass requires the in_to_latent linear");
+            let mut z_hat = proj.forward(x);
+            assert_eq!([batch_size, latent_dim], z_hat.dims());
+            san(&z_hat);
+            if let Some(latent_norm) = &self.latent_norm {
+                z_hat = latent_norm.forward(z_hat);
+                san(&z_hat);
+            }
+            return (z_hat, caches);
+        }
+
+        let mut x = self.in_proj.forward(x);
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        san(&x);
+
+        let (x, caches) = self.layers.step(x, Some(caches), None, None);
+        san(&x);
+
+        let mut z_hat = self.latent.forward(x);
+        assert_eq!([batch_size, latent_dim], z_hat.dims());
+        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
+        san(&z_hat);
+        if let Some(latent_norm) = &self.latent_norm {
+            z_hat = latent_norm.forward(z_hat);
+            san(&z_hat);
+        }
+        (z_hat, caches)
+    }
 }
 
 /// L2-normalize each row (last dim) of a 2D tensor to unit length.
@@ -526,6 +572,18 @@ impl Codebook {
         let z = z.reshape([b, seq, latent_dim]);
         (probs, z)
     }
+
+    /// Single-tick variant of [`Self::forward`]. The codebook is stateless (no SSM),
+    /// so this just wraps the rank-3 path with an implicit length-1 sequence.
+    ///
+    /// # Shapes
+    ///   - Input ẑ `[batch_size, latent_dim]`.
+    ///   - Output.0 probs `[batch_size, codebook_size]`.
+    ///   - Output.1 z `[batch_size, latent_dim]`.
+    pub fn step(&self, z_hat: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        let (probs, z) = self.forward(z_hat.unsqueeze_dim::<3>(1));
+        (probs.squeeze_dim(1), z.squeeze_dim(1))
+    }
 }
 
 impl Decoder {
@@ -583,6 +641,50 @@ impl Decoder {
 
         (recon, caches)
     }
+
+    /// Single-tick recurrent variant of [`Self::forward_with_caches`] using the
+    /// Mamba `step` path. The class-token cursors are unused, so both index args
+    /// are `None`.
+    ///
+    /// # Shapes
+    ///   - Input z `[batch_size, latent_dim]`.
+    ///   - Output recon `[batch_size, input_dim]`.
+    pub fn step(&self, z: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+        let [batch_size, _latent_dim] = z.dims();
+        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        san(&z);
+
+        // Full decoder bypass (see `DecoderConfig::bypass`): caches pass through.
+        if self.bypass {
+            let proj = self
+                .z_to_out
+                .as_ref()
+                .expect("decoder bypass requires the z_to_out skip linear");
+            let recon = proj.forward(z);
+            assert_eq!([batch_size, input_dim], recon.dims());
+            san(&recon);
+            return (recon, caches);
+        }
+
+        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+
+        let mut x = self.z_in_proj.forward(z); // [batch, d_model]
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        san(&x);
+
+        let (x, caches) = self.layers.step(x, Some(caches), None, None);
+        san(&x);
+
+        let mut recon = self.out_proj.forward(x);
+        if let Some(skip) = z_out_skip {
+            recon = recon + skip;
+        }
+        assert_eq!([batch_size, input_dim], recon.dims());
+        san(&recon);
+
+        (recon, caches)
+    }
 }
 
 impl SoftVqVaeModel {
@@ -595,42 +697,65 @@ impl SoftVqVaeModel {
         inputs: Tensor<3>,
         lambda_kl: Option<f32>,
         neg_kl: bool,
+        // Scale applied to the note-on/note-off NLL terms in the *total* loss.
+        // `1.0` trains the notes (main training); `0.0` drops them while keeping
+        // the instrument + KL terms (the synthetic instrument set/change phases,
+        // whose ticks carry no notes). The note accuracies/losses are still
+        // reported regardless (diagnostic).
+        note_loss_scale: f32,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         chunk_size: Option<usize>,
         config: &OuterConfig,
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
+        san(&inputs);
+        let output =
+            self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches, chunk_size);
+        san(&output.z);
+        let regression = self.regression_loss(
+            inputs,
+            output.reconstructed,
+            output.probabilities,
+            lambda_kl,
+            neg_kl,
+            note_loss_scale,
+            config,
+        );
+        (regression, output.encoder_caches, output.decoder_caches)
+    }
+
+    /// Shared loss + metrics for both the chunked [`Self::forward_regression`] and
+    /// the single-tick [`Self::step_regression`] paths. Operates on rank-3
+    /// `[batch, sequence, *]` tensors (the step path passes a length-1 sequence).
+    fn regression_loss(
+        &self,
+        inputs: Tensor<3>,
+        reconstructed: Tensor<3>,
+        probabilities: Tensor<3>,
+        lambda_kl: Option<f32>,
+        neg_kl: bool,
+        note_loss_scale: f32,
+        config: &OuterConfig,
+    ) -> RegressionOutputVae {
         let lambda_kl = lambda_kl.unwrap_or(0.01);
-        // let device = self.pre_out_proj.weight.device();
         let [batch_size, sequence_len, input_dim] = inputs.dims();
         let [codebook_size, latent_dim] = self.codebook.codebook.dims();
-        // let [_io_channels, _d_model] = self.in_proj.weight.dims();
         assert_eq!(config.io_dim(), input_dim);
         assert_eq!(config.latent_dim, latent_dim);
         assert!(sequence_len > 0);
-        san(&inputs);
+        assert_eq!([batch_size, sequence_len, input_dim], reconstructed.dims());
+        assert_eq!([batch_size, sequence_len, codebook_size], probabilities.dims());
+        san(&reconstructed);
+        san(&probabilities);
 
-        let targets_detached = inputs.clone().set_require_grad(false).detach();
+        let targets_detached = inputs.set_require_grad(false).detach();
         let [
             targets_notes_on,
             targets_notes_off_after,
             targets_instruments,
         ] = config.split(targets_detached);
 
-        let output = self.forward_with_caches(inputs, encoder_caches, decoder_caches, chunk_size);
-        assert_eq!(
-            [batch_size, sequence_len, input_dim],
-            output.reconstructed.dims()
-        );
-        assert_eq!(
-            [batch_size, sequence_len, codebook_size],
-            output.probabilities.dims()
-        );
-        san(&output.reconstructed);
-        san(&output.probabilities);
-        san(&output.z);
-
-        let [notes_on, notes_off_after, instruments] = config.split(output.reconstructed);
+        let [notes_on, notes_off_after, instruments] = config.split(reconstructed);
 
         // acc
         // Notes are modelled as a small set of polyphonic "fingers", each a
@@ -662,8 +787,7 @@ impl SoftVqVaeModel {
         // one code); large means many codes are in use. Watch this go up once the
         // codebook becomes input-dependent.
         // flatten (batch, tick) into independent assignment rows for the diagnostics.
-        let probs2d = output
-            .probabilities
+        let probs2d = probabilities
             .clone()
             .reshape([batch_size * sequence_len, codebook_size]);
         let codebook_perplexity = {
@@ -732,28 +856,68 @@ impl SoftVqVaeModel {
         //     instrument_loss.clone().into_scalar().to_f32(),
         // );
 
-        // total loss
-        let loss: Tensor<1> = notes_on_bce_loss.clone() * 0.
-            + notes_off_after_bce_loss.clone() * 0.
+        // total loss: notes (scaled by `note_loss_scale`) + instrument + KL.
+        let loss: Tensor<1> = notes_on_bce_loss.clone() * note_loss_scale
+            + notes_off_after_bce_loss.clone() * note_loss_scale
             + instrument_loss.clone()
-            + (kl_loss.clone()) * 0.;
+            + kl_loss.clone();
         san(&loss);
 
-        (
-            RegressionOutputVae {
-                loss,
-                kl_loss: kl_loss.set_require_grad(false).detach(),
-                notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
-                notes_off_loss: notes_off_after_bce_loss.set_require_grad(false).detach(),
-                instruments_loss: instrument_loss.set_require_grad(false).detach(),
-                notes_on_acc,
-                notes_off_acc,
-                instruments_acc,
-                codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
-            },
-            output.encoder_caches,
-            output.decoder_caches,
-        )
+        RegressionOutputVae {
+            loss,
+            kl_loss: kl_loss.set_require_grad(false).detach(),
+            notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
+            notes_off_loss: notes_off_after_bce_loss.set_require_grad(false).detach(),
+            instruments_loss: instrument_loss.set_require_grad(false).detach(),
+            notes_on_acc,
+            notes_off_acc,
+            instruments_acc,
+            codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
+        }
+    }
+
+    /// Single-tick recurrent forward through encoder → codebook → decoder using the
+    /// Mamba `step` path (one token, no chunk/parallel scan), the efficient route
+    /// for the length-1 synthetic instrument phases. Returns
+    /// `(reconstructed [b, io], probabilities [b, K], z [b, latent], enc, dec)`.
+    pub fn step(
+        &self,
+        x: Tensor<2>,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Mamba3Caches, Mamba3Caches) {
+        let (z_hat, encoder_caches) = self.encoder.step(x, encoder_caches);
+        let (probabilities, z) = self.codebook.step(z_hat);
+        let (reconstructed, decoder_caches) = self.decoder.step(z.clone(), decoder_caches);
+        (reconstructed, probabilities, z, encoder_caches, decoder_caches)
+    }
+
+    /// Single-tick variant of [`Self::forward_regression`] using the recurrent
+    /// [`Self::step`] path. `inputs` is `[batch, io_dim]` (one tick); the loss is
+    /// computed via the shared [`Self::regression_loss`] with a length-1 sequence.
+    pub fn step_regression(
+        &self,
+        inputs: Tensor<2>,
+        lambda_kl: Option<f32>,
+        neg_kl: bool,
+        note_loss_scale: f32,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
+        config: &OuterConfig,
+    ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
+        san(&inputs);
+        let (reconstructed, probabilities, _z, encoder_caches, decoder_caches) =
+            self.step(inputs.clone(), encoder_caches, decoder_caches);
+        let regression = self.regression_loss(
+            inputs.unsqueeze_dim::<3>(1),
+            reconstructed.unsqueeze_dim::<3>(1),
+            probabilities.unsqueeze_dim::<3>(1),
+            lambda_kl,
+            neg_kl,
+            note_loss_scale,
+            config,
+        );
+        (regression, encoder_caches, decoder_caches)
     }
 }
 
