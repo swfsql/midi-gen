@@ -33,6 +33,44 @@ use burn_mamba::prelude::*;
 //     }
 // }
 
+/// Broadcast a batch-1 `SingleSsd` cache set to batch `n` along the batch dim
+/// (dim 0) of every cache tensor, via a zero-copy `expand` (no materialization).
+///
+/// Used by the (b) instrument set-phase: the null tick is stepped at batch=1
+/// (every slot would be identical), producing a single post-null cache state that
+/// is then shared across the all-instruments batch. `expand` is autodiff-aware —
+/// its backward sums the gradient from the `n` broadcast slots back into the
+/// single source cache — so the null→instrument transition is trained end to end
+/// when the encoder/decoder are not bypassed.
+pub fn broadcast_batch(caches: Mamba3Caches, n: usize) -> Mamba3Caches {
+    use burn_mamba::mamba3::single_ssd::cache;
+    // Expand dim 0 (batch, currently 1) to `n`, keeping every other dim as-is
+    // (`-1` = leave unchanged).
+    fn expand0<const D: usize>(t: Tensor<D>, n: usize) -> Tensor<D> {
+        let mut shape = [-1i32; D];
+        shape[0] = n as i32;
+        t.expand(shape)
+    }
+    match caches {
+        Mamba3Caches::DoubleSsd(_caches) => unimplemented!(),
+        Mamba3Caches::SingleSsd(caches) => {
+            let mut out = Vec::with_capacity(caches.caches.len());
+            for c in caches.caches {
+                out.push(cache::Mamba3SingleSsdCache {
+                    ssm_bhpr: expand0(c.ssm_bhpr, n),
+                    k_state_bmhr: expand0(c.k_state_bmhr, n),
+                    v_state_bhp: expand0(c.v_state_bhp, n),
+                    rotation: match c.rotation {
+                        RotationState::Angle(t) => RotationState::Angle(expand0(t, n)),
+                        RotationState::Quaternion(t) => RotationState::Quaternion(expand0(t, n)),
+                    },
+                });
+            }
+            Mamba3Caches::SingleSsd(cache::Mamba3SingleSsdCaches { caches: out })
+        }
+    }
+}
+
 pub fn unset_grad_and_detach(caches: Mamba3Caches) -> Mamba3Caches {
     use burn_mamba::mamba3::single_ssd::cache;
     let mut detached_caches = Vec::with_capacity(caches.caches_len());
