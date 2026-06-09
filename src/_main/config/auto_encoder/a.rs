@@ -18,12 +18,14 @@ pub fn adam_w() -> AdamWConfig {
 
 /// Data layout shared by the model and training configs (must match the AR side).
 ///
-/// `patch_dim = 1`: one tick per latent (no temporal compression) so the
-/// auto-encoder only has to nail per-tick reconstruction while we debug; the
-/// Mamba caches still carry temporal state across ticks. Notes use the default 8
-/// polyphony fingers per head (see [`OuterConfig::note_on_fingers`]).
+/// The model is now a **per-tick** codec (one latent `z` per quantized tick), so
+/// `patch_dim` is just the **training window**: how many ticks are fed per forward
+/// (one parallel SSM scan) and the truncated-BPTT length (caches detached between
+/// patches). Larger = more temporal context + efficiency, more activation VRAM.
+/// Notes use the default 8 polyphony fingers per head (see
+/// [`OuterConfig::note_on_fingers`]).
 pub fn outer() -> OuterConfig {
-    OuterConfig::new().with_latent_dim(64).with_patch_dim(1)
+    OuterConfig::new().with_latent_dim(64).with_patch_dim(20)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
@@ -51,9 +53,10 @@ pub fn model_config() -> SoftVqVaeConfig {
     // init (see Codebook::forward), the key fix for the latent actually carrying
     // information (e.g. the per-channel instrument identity) into the decoder.
     let codebook = CodebookConfig::new(common.clone(), 2048).with_is_unit_norm(false);
-    // FiLM decoder: cond defaults to DecoderCond::Film; patch_dim must match outer.
-    let decoder =
-        DecoderConfig::new(common.clone(), 8, mamba_block.clone()).with_patch_dim(outer.patch_dim);
+    // Per-tick causal SSM decoder (no FiLM/positional queries). Residuals default
+    // to Standard (matching the known-good mnist-ae); `.with_multi_gate_residual(true)`
+    // re-enables the gated variant as an ablation.
+    let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone());
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 

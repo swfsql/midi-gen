@@ -9,22 +9,6 @@ use burn_mamba::modules::LayersBuilder;
 use burn_mamba::prelude::*;
 use burn_mamba::utils::div_eps;
 
-/// How the [`Decoder`] conditions its per-position queries on the latent `z`.
-///
-/// A plain `Copy` enum (no `Module`/`Config` derive) usable both as a
-/// `#[derive(Module)]` constant field (via `#[module(skip)]`) and a
-/// `#[derive(Config)]` field — same recipe as `RotationKind`. Mirrors the
-/// `mnist-ae` example's `DecoderCond`, but the midi-gen decoder stays **causal**.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DecoderCond {
-    /// FiLM: `dec_in = (1 + scale(z)) · query + shift(z)` — `z` multiplicatively
-    /// modulates and biases each learned positional query channel (recommended).
-    Film,
-    /// Additive broadcast: `dec_in = query + shift(z)` — `z` added identically at
-    /// every position (the weaker, original-style conditioning).
-    Add,
-}
-
 #[derive(Config, Debug)]
 pub struct CommonConfig {
     /// See [`OuterConfig::io_dim`].
@@ -60,6 +44,14 @@ pub struct EncoderConfig {
     /// while the auto-encoding task is still under-fit. See [`Encoder::latent_norm`].
     #[config(default = true)]
     pub normalize_latent: bool,
+
+    /// Use `MultiGate` residuals (gated multi-stream) instead of plain `Standard`
+    /// residuals. Default `false` (Standard), matching the known-good `mnist-ae`
+    /// reconstruction example. `MultiGate`'s near-closed `init_bias = -1` gates
+    /// throttle every layer to ~¼ at init, which was the prime suspect for the AE
+    /// failing to make `z` informative / used (latent collapse).
+    #[config(default = false)]
+    pub multi_gate_residual: bool,
 }
 
 #[derive(Config, Debug)]
@@ -83,14 +75,11 @@ pub struct DecoderConfig {
     pub n_layer: usize,
     /// Configuration for each [`Mamba2Block`].
     pub mamba_block: Mamba3Config,
-    /// Length of the learned per-position query embedding ([`Decoder::dec_pos`]).
-    ///
-    /// Must equal [`OuterConfig::patch_dim`]: one query per reconstructed tick.
-    #[config(default = 32)]
-    pub patch_dim: usize,
-    /// How the decoder conditions its per-position queries on `z`.
-    #[config(default = "DecoderCond::Film")]
-    pub cond: DecoderCond,
+    /// Use `MultiGate` residuals instead of plain `Standard` residuals. Default
+    /// `false` (Standard), matching the known-good `mnist-ae`. See
+    /// [`EncoderConfig::multi_gate_residual`].
+    #[config(default = false)]
+    pub multi_gate_residual: bool,
 }
 
 #[derive(Module, Debug)]
@@ -129,22 +118,10 @@ pub struct Codebook {
 
 #[derive(Module, Debug)]
 pub struct Decoder {
-    /// Learned per-position query embedding, `[patch_dim, d_model]`. Carries
-    /// *where* (which tick within the patch); the sample-specific *what* is
-    /// injected from `z` via FiLM.
-    pub dec_pos: Param<Tensor<2>>,
-    /// FiLM scale projection `latent_dim → d_model` (used when `cond = Film`).
-    pub z_to_scale: Linear,
-    /// FiLM shift projection `latent_dim → d_model` (also the additive seed when
-    /// `cond = Add`).
-    pub z_to_shift: Linear,
+    /// Projects each tick's latent `z` into the model width, `latent_dim → d_model`.
+    pub z_in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub out_proj: Linear,
-    /// How the decoder conditions on `z`.
-    #[module(skip)]
-    pub cond: DecoderCond,
-    /// Per-position query length (== [`OuterConfig::patch_dim`]).
-    pub patch_dim: usize,
 }
 
 impl SoftVqVaeConfig {
@@ -171,13 +148,18 @@ impl EncoderConfig {
         let in_proj = LinearConfig::new(self.common.input_dim, d_model)
             .with_bias(true)
             .init(device);
+        let residuals = if self.multi_gate_residual {
+            ResidualsConfig::MultiGate {
+                n_stream: 2,
+                init_bias: -1.,
+                per_virtual_layer: true,
+            }
+        } else {
+            ResidualsConfig::Standard
+        };
         let layers =
             LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
-                .with_residuals(ResidualsConfig::MultiGate {
-                    n_stream: 2,
-                    init_bias: -1.,
-                    per_virtual_layer: true,
-                })
+                .with_residuals(residuals)
                 .with_ignore_last_residual(true) // z comes from the last layer's state
                 .init(device);
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
@@ -218,36 +200,29 @@ impl DecoderConfig {
     /// Returns the initialized model.
     pub fn init(&self, device: &Device) -> Decoder {
         let d_model = self.mamba_block.d_model;
-        let pos_init = Initializer::Normal {
-            mean: 0.0,
-            std: 0.02,
+        let z_in_proj = LinearConfig::new(self.common.latent_dim, d_model)
+            .with_bias(true)
+            .init(device);
+        let residuals = if self.multi_gate_residual {
+            ResidualsConfig::MultiGate {
+                n_stream: 4,
+                init_bias: -1.,
+                per_virtual_layer: true,
+            }
+        } else {
+            ResidualsConfig::Standard
         };
-        let dec_pos = pos_init.init([self.patch_dim, d_model], device);
-        let z_to_scale = LinearConfig::new(self.common.latent_dim, d_model)
-            .with_bias(true)
-            .init(device);
-        let z_to_shift = LinearConfig::new(self.common.latent_dim, d_model)
-            .with_bias(true)
-            .init(device);
         let layers =
             LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
-                .with_residuals(ResidualsConfig::MultiGate {
-                    n_stream: 4,
-                    init_bias: -1.,
-                    per_virtual_layer: true,
-                })
+                .with_residuals(residuals)
                 .init(device);
         let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
         Decoder {
-            dec_pos,
-            z_to_scale,
-            z_to_shift,
+            z_in_proj,
             layers,
             out_proj,
-            cond: self.cond,
-            patch_dim: self.patch_dim,
         }
     }
 }
@@ -257,14 +232,14 @@ pub struct Output {
     ///
     /// Shape: `[batch_size, sequence, input_dim]`.
     pub reconstructed: Tensor<3>,
-    /// Soft assignment probabilities.
+    /// Soft assignment probabilities, **per tick**.
     ///
-    /// Shape: `[batch_size, latent_dim]`.
-    pub probabilities: Tensor<2>,
-    /// Quantized latent representation.
+    /// Shape: `[batch_size, sequence, codebook_size]`.
+    pub probabilities: Tensor<3>,
+    /// Quantized latent representation, **per tick**.
     ///
-    /// Shape: `[batch_size, latent_dim]`.
-    pub z: Tensor<2>,
+    /// Shape: `[batch_size, sequence, latent_dim]`.
+    pub z: Tensor<3>,
     pub encoder_caches: Mamba3Caches,
     pub decoder_caches: Mamba3Caches,
 }
@@ -277,20 +252,18 @@ impl SoftVqVaeModel {
         decoder_caches: Mamba3Caches,
         chunk_size: Option<usize>,
     ) -> Output {
-        let [_batch_size, sequence_len, _input_dim] = x.dims();
-
+        // per-tick latent: one `z` per input timestep (no temporal compression).
         let (z_hat, encoder_caches) =
             self.encoder
                 .forward_with_caches(x, encoder_caches, chunk_size.clone());
-        let [_batch_size, latent_dim] = z_hat.dims();
 
-        // codebook
+        // codebook (per tick)
         let (probabilities, z) = self.codebook.forward(z_hat);
 
-        // decode
+        // decode (per tick)
         let (reconstructed, decoder_caches) =
             self.decoder
-                .forward_with_caches(z.clone(), sequence_len, decoder_caches, chunk_size);
+                .forward_with_caches(z.clone(), decoder_caches, chunk_size);
 
         Output {
             reconstructed,
@@ -304,58 +277,37 @@ impl SoftVqVaeModel {
 
 impl Encoder {
     /// Returns:
-    /// - ẑ: latent representation.
+    /// - ẑ: per-tick latent representation.
     ///
     /// # Shapes
     ///   - Input `[batch_size, sequence_len, input_dim]`.
-    ///   - Output ẑ `[batch_size, latent_dim]`.
+    ///   - Output ẑ `[batch_size, sequence_len, latent_dim]`.
     pub fn forward_with_caches(
         &self,
-        mut x: Tensor<3>,
-        mut caches: Mamba3Caches,
-        chunk_size: Option<usize>,
-    ) -> (Tensor<2>, Mamba3Caches) {
-        let [batch_size, sequence_len, input_dim] = x.dims();
+        x: Tensor<3>,
+        caches: Mamba3Caches,
+        _chunk_size: Option<usize>,
+    ) -> (Tensor<3>, Mamba3Caches) {
+        let [batch_size, sequence_len, _input_dim] = x.dims();
         let [_input_dim, d_model] = self.in_proj.weight.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
-        let chunk_size = chunk_size.unwrap_or(256);
         san(&x);
-
-        let in_proj = self.in_proj.weight.val().no_grad();
-        san(&in_proj);
 
         let mut x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
         san(&x);
-        // x = burn_mamba::silu::Silu::new().forward(x);
         x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         let (x, caches) =
             self.layers
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
-        // for (i, layer) in self.layers.iter().enumerate() {
-        //     let mut x_ = x.squeeze_dim(1);
-        //     // let (x_, cache_) = layer.forward_with_cache(x, caches[i].clone(), chunk_size);
-        //     let (x_, cache_) = layer.step(x_, caches[i].clone());
-        //     x = x_.unsqueeze_dim(1);
-        //     caches[i] = cache_;
-        //     san(&x);
-        // }
         san(&x);
-        // x = burn_mamba::silu::Silu::new().forward(x);
-        // x = burn::tensor::activation::leaky_relu(x, -0.01);
 
-        // compress info to the last output of the last layer
-        let pre_z_hat = x.narrow(1, sequence_len - 1, 1);
-        let pre_z_hat = pre_z_hat.squeeze_dim(1);
-        assert_eq!([batch_size, d_model], pre_z_hat.dims());
-        san(&pre_z_hat);
-
-        // latent
-        let mut z_hat = self.latent.forward(pre_z_hat);
-        assert_eq!([batch_size, latent_dim], z_hat.dims());
-        // z_hat = burn_mamba::silu::Silu::new().forward(z_hat);
+        // per-tick latent: a `z` for every timestep (the SSM is causal, so `z_t`
+        // summarizes `x_{≤t}`).
+        let mut z_hat = self.latent.forward(x);
+        assert_eq!([batch_size, sequence_len, latent_dim], z_hat.dims());
         z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
         san(&z_hat);
         // Optional RmsNorm just before the codebook: stable unit-RMS latent scale.
@@ -386,14 +338,17 @@ impl Codebook {
     /// - z: Quantized latent representation.
     ///
     /// # Shapes
-    ///   - Input ẑ `[batch_size, latent_dim]`.
-    ///   - Output.0 probs `[batch_size, latent_dim]`.
-    ///   - Output.1 z `[batch_size, latent_dim]`.
-    pub fn forward(&self, z_hat: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+    ///   - Input ẑ `[batch_size, sequence, latent_dim]`.
+    ///   - Output.0 probs `[batch_size, sequence, codebook_size]`.
+    ///   - Output.1 z `[batch_size, sequence, latent_dim]`.
+    pub fn forward(&self, z_hat: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
         let z_hat_copy = z_hat.clone();
-        let [batch_size, latent_dim] = z_hat.dims();
+        let [b, seq, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
         assert_eq!(latent_dim, _latent_dim);
+        // flatten the (batch, tick) pairs into independent rows for the assignment.
+        let batch_size = b * seq;
+        let z_hat = z_hat.reshape([batch_size, latent_dim]);
 
         let codebook = self.codebook.val();
         assert_eq!([codebook_size, latent_dim], codebook.dims());
@@ -465,67 +420,48 @@ impl Codebook {
         assert_eq!([batch_size, latent_dim], z.dims());
         san(&z);
 
-        // (probs, z)
+        // restore the (batch, tick) split.
+        let probs = probs.reshape([b, seq, codebook_size]);
+        let _z = z.reshape([b, seq, latent_dim]);
+        // NOTE: codebook currently bypassed — `z = ẑ` (debugging). Swap to `_z`
+        // (the quantized latent) to re-enable the soft-VQ bottleneck.
         (probs, z_hat_copy)
     }
 }
 
 impl Decoder {
-    /// Returns:
-    /// - reconstructed: Reconstructed input tensor.
+    /// Reconstruct one tick per latent: `z [b, seq, latent] → recon [b, seq, io]`.
     ///
-    /// # Shapes
-    ///   - Input z `[batch_size,`  [`DecoderConfig::latent_dim`] ].
-    ///   - Output reconstructed `[batch_size,` [`DecoderConfig::sequence_len`], [`DecoderConfig::input_dim`] `]`.
+    /// A plain causal SSM decoder (mirror of the encoder): project each tick's `z`
+    /// into the model width, refine with the Mamba stack (state carried across
+    /// patches via `caches`), and project to the output logits. No positional
+    /// queries / FiLM — each `z` maps to exactly one reconstructed tick.
     pub fn forward_with_caches(
         &self,
-        z: Tensor<2>,
-        sequence_len: usize,
+        z: Tensor<3>,
         caches: Mamba3Caches,
         _chunk_size: Option<usize>,
     ) -> (Tensor<3>, Mamba3Caches) {
-        let [batch_size, _latent_dim] = z.dims();
+        let [batch_size, sequence_len, _latent_dim] = z.dims();
         let [_d_model, input_dim] = self.out_proj.weight.dims();
-        let [patch_dim, d_model] = self.dec_pos.dims();
-        assert_eq!(
-            sequence_len, patch_dim,
-            "FiLM decoder query length must equal patch_dim"
-        );
         san(&z);
 
-        // Per-position learned queries: the same for every sample (they carry
-        // *where* within the patch, not *what*). The only sample-specific signal
-        // the decoder sees is injected from `z`.
-        let pos = self.dec_pos.val().unsqueeze_dim::<3>(0); // [1, patch_dim, d_model]
-        let dec_in = match self.cond {
-            DecoderCond::Film => {
-                // (1 + scale(z)) · query + shift(z): z modulates the canvas.
-                let scale = self.z_to_scale.forward(z.clone()).unsqueeze_dim::<3>(1); // [batch, 1, d_model]
-                let shift = self.z_to_shift.forward(z).unsqueeze_dim::<3>(1);
-                pos.mul(scale.add_scalar(1.0)).add(shift) // → [batch, patch_dim, d_model]
-            }
-            DecoderCond::Add => {
-                let shift = self.z_to_shift.forward(z).unsqueeze_dim::<3>(1);
-                pos.add(shift) // broadcast → [batch, patch_dim, d_model]
-            }
-        };
-        assert_eq!([batch_size, sequence_len, d_model], dec_in.dims());
-        san(&dec_in);
-        let dec_in = burn::tensor::activation::leaky_relu(dec_in, -0.01);
-        san(&dec_in);
+        let mut x = self.z_in_proj.forward(z); // [batch, seq, d_model]
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        san(&x);
 
         // causal SSM refinement (state carried across patches via `caches`)
-        let (z, caches) =
+        let (x, caches) =
             self.layers
-                .forward(dec_in, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
-        san(&z);
+                .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+        san(&x);
 
         // de-embedding
-        let z = self.out_proj.forward(z);
-        assert_eq!([batch_size, sequence_len, input_dim], z.dims());
-        san(&z);
+        let recon = self.out_proj.forward(x);
+        assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
+        san(&recon);
 
-        (z, caches)
+        (recon, caches)
     }
 }
 
@@ -566,7 +502,10 @@ impl SoftVqVaeModel {
             [batch_size, sequence_len, input_dim],
             output.reconstructed.dims()
         );
-        assert_eq!([batch_size, codebook_size], output.probabilities.dims());
+        assert_eq!(
+            [batch_size, sequence_len, codebook_size],
+            output.probabilities.dims()
+        );
         san(&output.reconstructed);
         san(&output.probabilities);
         san(&output.z);
@@ -602,8 +541,13 @@ impl SoftVqVaeModel {
         // assignment, exp(H(mean_b probs)). ~1 means collapse (every input maps to
         // one code); large means many codes are in use. Watch this go up once the
         // codebook becomes input-dependent.
+        // flatten (batch, tick) into independent assignment rows for the diagnostics.
+        let probs2d = output
+            .probabilities
+            .clone()
+            .reshape([batch_size * sequence_len, codebook_size]);
         let codebook_perplexity = {
-            let p_bar = output.probabilities.clone().mean_dim(0); // [1, codebook_size]
+            let p_bar = probs2d.clone().mean_dim(0); // [1, codebook_size]
             let dtype = p_bar.dtype();
             let ent = -(p_bar.clone() * (p_bar + div_eps(dtype)).log()).sum_dim(1); // [1, 1]
             ent.reshape([1]).exp()
@@ -613,9 +557,9 @@ impl SoftVqVaeModel {
         // losses
         // kl term
         let mut kl_loss = {
-            let dtype = output.probabilities.dtype();
-            let log_probs = (output.probabilities.clone() + div_eps(dtype)).log();
-            let entropies = -(output.probabilities * log_probs).sum_dim(1);
+            let dtype = probs2d.dtype();
+            let log_probs = (probs2d.clone() + div_eps(dtype)).log();
+            let entropies = -(probs2d.clone() * log_probs).sum_dim(1);
             let mean_entropy = entropies.mean();
             // cross-entropy (uniform prior)
             let log_k = (codebook_size as f32).ln();

@@ -155,8 +155,11 @@ impl<'a> SmfState<'a> {
         quantization: usize,
         rng: &mut ChaCha8Rng,
     ) -> Tensor<3> {
+        // sequence length is read from the tensor: `patch_dim` for AE
+        // reconstruction, `1` for the per-tick generation rollout.
+        let [_, seq, _io] = decoded_latents.dims();
         assert_eq!(
-            [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
+            [batch_size * 16, seq, outer_io.io_dim()],
             decoded_latents.dims()
         );
         let device = decoded_latents.device();
@@ -168,14 +171,15 @@ impl<'a> SmfState<'a> {
         //
         // the clean version is later re-encoded to be used as the actual latent for the next prediction.
         let mut decoded_clean = vec![
-            MiniEpoch::from_single_notes_patch(
-                NotesPatch::from_single_tick_notes(SingleTickNotes::new(outer_io), outer_io)
-            );
+            MiniEpoch::from_single_notes_patch(NotesPatch::new(vec![
+                SingleTickNotes::new(outer_io);
+                seq
+            ]));
             batch_size
         ];
 
         // loop over the tick sequence
-        let decoded_ticks = decoded_latents.chunk(outer_io.patch_dim, 1);
+        let decoded_ticks = decoded_latents.chunk(seq, 1);
         for (itick, decoded_tick) in decoded_ticks.into_iter().enumerate() {
             // batch_size=1, sequence=1
             assert_eq!([batch_size * 16, 1, outer_io.io_dim()], decoded_tick.dims());
@@ -428,15 +432,18 @@ impl<'a> SmfState<'a> {
         // pre-encode chunk has the same shape as above
         let decoded_clean: Vec<Tensor<3>> = decoded_clean
             .into_iter()
-            .map(|dc| dc.single_patch_to_tensor(0, &outer_io, &device))
+            .map(|dc| {
+                // [16, seq, io]; built directly (single_patch_to_tensor hard-codes
+                // the patch_dim length, which need not equal `seq` here).
+                let channels: Vec<Tensor<2>> = (0..16)
+                    .map(|ch| dc.channels[ch][0].to_tensor(outer_io, &device))
+                    .collect();
+                Tensor::stack::<3>(channels, 0)
+            })
             .collect();
         let decoded_clean = Tensor::stack::<4>(decoded_clean, 0);
-        assert_eq!(
-            [batch_size, 16, outer_io.patch_dim, outer_io.io_dim()],
-            decoded_clean.dims()
-        );
-        let decoded_clean =
-            decoded_clean.reshape([batch_size * 16, outer_io.patch_dim, outer_io.io_dim()]);
+        assert_eq!([batch_size, 16, seq, outer_io.io_dim()], decoded_clean.dims());
+        let decoded_clean = decoded_clean.reshape([batch_size * 16, seq, outer_io.io_dim()]);
 
         decoded_clean
     }
@@ -473,15 +480,16 @@ pub fn generation_step(
 ) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
     let device = input_patch.device();
 
-    // 1. Encodes the `inputₜ₋₁` with the `encoder_model` to `ẑₜ₋₁`.
-    let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
+    // 1. Encode the previous tick `inputₜ₋₁` → `ẑₜ₋₁` (one latent per channel).
+    let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
         encoder_model.forward_with_caches(input_patch, encoder_caches, None);
-    // 2. Encodes `ẑₜ₋₁` with the `codebook_model` to `zₜ₋₁` (latents).
-    let (_probs, z): (_, Tensor<2>) = codebook_model.forward(z_hat);
+    // 2. Quantize `ẑₜ₋₁` → `zₜ₋₁`.
+    let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
     assert_eq!(
-        [config.batch_size * 16, config.outer_io.latent_dim],
+        [config.batch_size * 16, 1, config.outer_io.latent_dim],
         z.dims()
     );
+    let z = z.squeeze_dim::<2>(1); // [batch*16, latent]
     //
     // 3. Reshapes the MIDI channel (considered a "batch" dimension for the auto-encoder, but not for the auto-regression).
     let chunk_latents = z.reshape([config.batch_size, 16 * config.outer_io.latent_dim]);
@@ -558,22 +566,17 @@ pub fn generation_step(
         channels_latents.dims()
     );
 
-    let channels_latents =
-        channels_latents.reshape([config.batch_size * 16, config.outer_io.latent_dim]);
+    let bsz = config.batch_size * 16;
+    // one latent per channel → one decoded tick.
+    let channels_latents = channels_latents
+        .reshape([bsz, config.outer_io.latent_dim])
+        .unsqueeze_dim::<3>(1); // [batch*16, 1, latent]
 
-    // 6. Decode the sampled next-step `zₜ` values with the `decoder_model` to a patch of quantized tick notes.
-    let (decoded, decoder_caches_) = decoder_model.forward_with_caches(
-        channels_latents,
-        config.outer_io.patch_dim,
-        decoder_caches,
-        None,
-    );
+    // 6. Decode the sampled next-step `zₜ` into one quantized tick.
+    let (decoded, decoder_caches_) =
+        decoder_model.forward_with_caches(channels_latents, decoder_caches, None);
     assert_eq!(
-        [
-            config.batch_size * 16,
-            config.outer_io.patch_dim,
-            config.outer_io.io_dim()
-        ],
+        [config.batch_size * 16, 1, config.outer_io.io_dim()],
         decoded.dims()
     );
 
@@ -648,32 +651,13 @@ pub fn generate_songs(
         // prepare smfs (once per song batch)
         let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
 
-        // null initial chunk, without any notes nor any instruments: a common
-        // standard starting point during generation.
-        let null_inner_patch = NotesPatch::new(vec![
-            SingleTickNotes::new(&config.outer_io);
-            config.outer_io.patch_dim
-        ]);
-        let null_mini_epoch = MiniEpoch::from_single_notes_patch(null_inner_patch);
-        let null_patch: Tensor<3> =
-            null_mini_epoch.single_patch_to_tensor(0, &config.outer_io, device);
-        assert_eq!(
-            [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
-            null_patch.dims()
-        );
-        let null_patch: Tensor<3> = null_patch
-            .unsqueeze_dim::<4>(0)
-            .expand([
-                config.batch_size,
-                16,
-                config.outer_io.patch_dim,
-                config.outer_io.io_dim(),
-            ])
-            .reshape([
-                config.batch_size * 16,
-                config.outer_io.patch_dim,
-                config.outer_io.io_dim(),
-            ]);
+        // null initial tick, without any notes nor any instruments: a common
+        // standard starting point for the per-tick generation rollout.
+        let null_tick: Tensor<1> =
+            SingleTickNotes::new(&config.outer_io).to_tensor(device, &config.outer_io);
+        let null_patch: Tensor<3> = null_tick
+            .reshape([1, 1, config.outer_io.io_dim()])
+            .expand([config.batch_size * 16, 1, config.outer_io.io_dim()]);
 
         let (mut prediction, caches_, encoder_caches_, decoder_caches_) = generation_step(
             null_patch,
@@ -695,7 +679,8 @@ pub fn generate_songs(
         encoder_caches = encoder_caches_;
         decoder_caches = decoder_caches_;
 
-        for j in 1..config.max_steps {
+        // one generation step = one tick now; keep the same total duration.
+        for j in 1..config.max_steps * config.outer_io.patch_dim {
             let (prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
                 prediction,
                 caches,

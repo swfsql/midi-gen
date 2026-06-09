@@ -383,6 +383,27 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
+        // Fresh SSM caches (batch = songs). Reused both to seed a lane and — when
+        // `reset_caches_per_patch` — to restart every patch as an independent AE.
+        let make_encoder_caches = || -> Mamba3Caches {
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.encoder.n_layer,
+                config.batch_size,
+                model_config.encoder.mamba_block.clone(),
+            )
+            .init(&train_device)
+            .into()
+        };
+        let make_decoder_caches = || -> Mamba3Caches {
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.decoder.n_layer,
+                config.batch_size,
+                model_config.decoder.mamba_block.clone(),
+            )
+            .init(&train_device)
+            .into()
+        };
+
         'outer: loop {
             epoch += 1;
             if epoch > config.num_epochs {
@@ -419,22 +440,8 @@ pub async fn train(
             }
 
             // fresh caches per lane (each channel is an independent sequence).
-            let mut encoder_caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    model_config.encoder.n_layer,
-                    config.batch_size,
-                    model_config.encoder.mamba_block.clone(),
-                )
-                .init(&train_device)
-                .into();
-            let mut decoder_caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    model_config.decoder.n_layer,
-                    config.batch_size,
-                    model_config.decoder.mamba_block.clone(),
-                )
-                .init(&train_device)
-                .into();
+            let mut encoder_caches: Mamba3Caches = make_encoder_caches();
+            let mut decoder_caches: Mamba3Caches = make_decoder_caches();
 
             let patches_maxlen: usize = mini_epochs
                 .iter()
@@ -513,10 +520,11 @@ pub async fn train(
                     Some(config.chunk_size),
                     &config.outer_io,
                 );
+                // Truncate BPTT at the patch boundary: each patch is itself the
+                // BPTT window (one forward over `patch_dim` ticks), so detach the
+                // carried state between patches.
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 decoder_caches = unset_grad_and_detach(decoder_caches_);
-                // encoder_caches = encoder_caches_;
-                // decoder_caches = decoder_caches_;
 
                 // TODO: make a transaction
                 let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();

@@ -207,13 +207,13 @@ pub async fn train(
                     break;
                 }
 
-                // the ticks must be patched, then encoded, codebooked into latents and then patched again.
-                // those tensors don't yet require grads, but they are still done on the non-autodiff device
-                let mut inner_patch_latents = vec![];
+                // Encode each outer patch into its **per-tick** latents and
+                // concatenate them into one long latent sequence; the AR models
+                // it tick-by-tick (one latent-vector per channel per tick).
+                let mut per_patch_latents = vec![]; // each [b*16, patch_dim, latent]
                 for j in 0..config.inner_patch_dim {
-
                     let mut channels_ipatches = Vec::with_capacity(config.batch_size);
-                    for b in 0..config.batch_size {
+                    for _b in 0..config.batch_size {
                         let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(
                             i * config.inner_patch_dim + j,
                             &config.outer_io,
@@ -231,26 +231,37 @@ pub async fn train(
                         channels_ipatches.dims()
                     );
 
-                    let (z_hat, encoder_caches_): (Tensor<2>, Mamba3Caches) =
+                    let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
                         encoder_model.forward_with_caches(channels_ipatches, encoder_caches, None);
                     encoder_caches = unset_grad_and_detach(encoder_caches_);
-                    let (_probs, z): (_, Tensor<2>) = codebook_model.forward(z_hat);
-                    assert_eq!([config.batch_size * 16, config.outer_io.latent_dim], z.dims());
-
-                    inner_patch_latents.push(z);
+                    let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
+                    assert_eq!(
+                        [
+                            config.batch_size * 16,
+                            config.outer_io.patch_dim,
+                            config.outer_io.latent_dim
+                        ],
+                        z.dims()
+                    );
+                    per_patch_latents.push(z);
                 }
-                let inner_patch_latents: Tensor<3> = Tensor::stack(inner_patch_latents, 0);
+                // [b*16, T, latent] with T = inner_patch_dim * patch_dim consecutive ticks.
+                let t = config.inner_patch_dim * config.outer_io.patch_dim;
+                let inner_patch_latents = Tensor::cat(per_patch_latents, 1);
                 assert_eq!(
-                    [config.inner_patch_dim, config.batch_size * 16, config.outer_io.latent_dim],
+                    [config.batch_size * 16, t, config.outer_io.latent_dim],
                     inner_patch_latents.dims()
                 );
+                // re-layout to the AR input [b, T, 16*latent]: the 16 channels (in
+                // the batch-major `b*16` dim) move into the per-tick feature vector.
                 let inner_patch_latents = inner_patch_latents
-                    .reshape([config.inner_patch_dim, config.batch_size * 16 * config.outer_io.latent_dim])
-                    .reshape([config.inner_patch_dim, config.batch_size, 16 * config.outer_io.latent_dim])
-                    .permute([1, 0, 2])
-                ;
-                assert_eq!([config.batch_size, config.inner_patch_dim, 16 * config.outer_io.latent_dim], inner_patch_latents.dims());
-                // log::info!("{:?}", model_config.inner_io);
+                    .reshape([config.batch_size, 16, t, config.outer_io.latent_dim])
+                    .permute([0, 2, 1, 3]) // [b, T, 16, latent]
+                    .reshape([config.batch_size, t, 16 * config.outer_io.latent_dim]);
+                assert_eq!(
+                    [config.batch_size, t, 16 * config.outer_io.latent_dim],
+                    inner_patch_latents.dims()
+                );
                 assert_eq!(
                     16 * config.outer_io.latent_dim,
                     model_config.inner_io.io_dim()
