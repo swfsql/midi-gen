@@ -25,6 +25,11 @@ cargo doc --no-deps --document-private-items --features backend-flex
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
   enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). Default
   build resolves to flex/CPU; `backend-cuda` adds CUDA. Library types carry no `<B>`.
+  **flex (CPU) is always compiled in, as a deliberate fallback** (burn's direction is to
+  guarantee a CPU backend is present; it also avoids the no-backend-enabled compile
+  errors). When `backend-cuda` is *also* enabled, CUDA is selected as the default
+  `Device` over flex — so enabling CUDA does not "replace" flex, it just outranks it for
+  device selection. Leaving flex enabled is safe.
 - `default = ["burn-mamba/mamba3", "autodiff"]`. `dev-f16` switches precision to fp16
   (see `utils/device.rs`); `release` profile keeps `overflow-checks`/`debug-assertions`
   on (temporary testing setting).

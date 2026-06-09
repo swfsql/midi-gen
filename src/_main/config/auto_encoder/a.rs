@@ -25,7 +25,7 @@ pub fn outer() -> OuterConfig {
 pub fn model_config() -> SoftVqVaeConfig {
     let outer = outer();
     let mamba_block = Mamba3Config::new(384) // d_model
-        .with_state_rank(256)
+        .with_state_rank(224)
         .with_expand(1)
         // d_inner = 384, per_head_dim = 32, nheads = 12
         .with_per_head_dim(32)
@@ -34,7 +34,9 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_rope_fraction(1.0)
         .with_has_proj_bias(true)
         .with_has_outproj_norm(true)
-        .with_rotation(RotationKind::Quaternion4D);
+        .with_rotation(RotationKind::Quaternion4D)
+        .with_dt_limit((0., 10.))
+    ;
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone());

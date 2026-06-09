@@ -163,7 +163,14 @@ impl EncoderConfig {
             .with_bias(true)
             .init(device);
         let layers =
-            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
+            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
+                .with_residuals(ResidualsConfig::MultiGate {
+                    n_stream: 2,
+                    init_bias: -1.,
+                    per_virtual_layer: true,
+                })
+                .with_ignore_last_residual(true) // z comes from the last layer's state
+                .init(device);
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
@@ -212,7 +219,13 @@ impl DecoderConfig {
             .with_bias(true)
             .init(device);
         let layers =
-            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
+            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
+                .with_residuals(ResidualsConfig::MultiGate {
+                    n_stream: 4,
+                    init_bias: -1.,
+                    per_virtual_layer: true,
+                })
+                .init(device);
         let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
