@@ -343,11 +343,17 @@ pub async fn train(
     device.seed(config.seed);
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
+    // Small prefetch buffers (a few whole songs each). The batch is assembled
+    // incrementally from `lane_buffer` (one mini-epoch `recv` at a time), so these
+    // do NOT need to hold a full `batch_size` worth of songs — keeping the depth a
+    // small constant bounds host RAM (each buffered item is an entire song).
+    const SONG_PREFETCH: usize = 4;
+
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (
         async_channel::Sender<ChannelsNotes>,
         async_channel::Receiver<ChannelsNotes>,
-    ) = async_channel::bounded::<ChannelsNotes>(2 + config.batch_size);
+    ) = async_channel::bounded::<ChannelsNotes>(SONG_PREFETCH);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
         config.outer_io.clone(),
@@ -361,7 +367,7 @@ pub async fn train(
     let (mini_epoch_tx, mini_epoch_rx): (
         async_channel::Sender<MiniEpoch>,
         async_channel::Receiver<MiniEpoch>,
-    ) = async_channel::bounded::<MiniEpoch>(2 + config.batch_size);
+    ) = async_channel::bounded::<MiniEpoch>(SONG_PREFETCH);
     let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder_worker(
         config.outer_io.clone(),
         songs_rx,
