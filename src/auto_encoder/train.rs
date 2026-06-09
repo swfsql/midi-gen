@@ -379,7 +379,7 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
-        // Fresh SSM caches (batch = active songs on the lane), built once per lane.
+        // Fresh SSM caches (batch = the independent lanes in the batch), per batch.
         let make_encoder_caches = |batch: usize| -> Mamba3Caches {
             cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                 model_config.encoder.n_layer,
@@ -399,57 +399,59 @@ pub async fn train(
             .into()
         };
 
+        // Pool of independent lane-sequences (one MIDI channel of one song each)
+        // waiting to be batched. Lanes are treated as fully independent — a batch
+        // freely mixes lanes from different channels and different songs — so we
+        // keep this buffer topped up to `batch_size` by reading new songs and
+        // pushing their non-empty lanes, holding any remainder for later batches.
+        let mut lane_buffer: std::collections::VecDeque<Vec<NotesPatch>> =
+            std::collections::VecDeque::new();
+        // A held-out full song (all 16 channels), captured once from the stream,
+        // reconstructed at each checkpoint.
+        let mut sample_mini_epoch: Option<MiniEpoch> = None;
+
         'outer: loop {
             epoch += 1;
             if epoch > config.num_epochs {
                 break;
             }
 
-            let mut mini_epochs = Vec::with_capacity(config.batch_size);
-            for _b in 0..config.batch_size {
+            // Refill the lane pool to a full batch, reading new songs as needed and
+            // pushing each song's non-empty lanes (silent lanes carry no signal).
+            while lane_buffer.len() < config.batch_size {
                 match tokio::runtime::Handle::current()
                     .block_on(async { mini_epoch_rx.clone().recv().await })
                 {
                     Ok(mini_epoch) => {
-                        mini_epochs.push(mini_epoch);
+                        if sample_mini_epoch.is_none() {
+                            sample_mini_epoch = Some(mini_epoch.clone());
+                        }
+                        for lane in 0..16 {
+                            if !mini_epoch.lane_is_empty(lane) {
+                                lane_buffer.push_back(mini_epoch.channels[lane].clone());
+                            }
+                        }
                     }
-                    Err(_e) => {
-                        break 'outer;
-                    }
+                    Err(_e) => break 'outer,
                 }
             }
-            // a held-out copy of the first song, reconstructed at each checkpoint.
-            let sample_mini_epoch = mini_epochs[0].clone();
 
-            // Train one MIDI channel (lane) at a time as a true small batch (over
-            // the songs in the batch), instead of folding all 16 channels into the
-            // batch dimension. This cuts activation VRAM ~16x, leaving headroom for
-            // larger model dimensions. Fully-silent lanes carry no signal and are
-            // skipped entirely.
-            for lane in 0..16 {
-            // Only batch the songs that actually use this lane (have notes /
-            // an instrument on it). Songs silent on this lane carry no signal,
-            // and including them would (a) need guarding since songs differ in
-            // length and (b) dilute the per-step instrument diversity with the
-            // null class. The active set is fixed for the whole lane (each
-            // channel is an independent sequence), so the batch — and hence the
-            // cache shape — stays constant across its patches.
-            let active: Vec<usize> = (0..mini_epochs.len())
-                .filter(|&b| !mini_epochs[b].lane_is_empty(lane))
+            // Drain exactly `batch_size` independent lanes for this batch; any extra
+            // lanes stay buffered (the "remainder") for the next batch.
+            let batch_lanes: Vec<Vec<NotesPatch>> = (0..config.batch_size)
+                .map(|_| lane_buffer.pop_front().unwrap())
                 .collect();
-            if active.is_empty() {
-                continue;
-            }
-            let lane_batch = active.len();
 
-            // fresh caches per lane, sized to the active batch.
-            let mut encoder_caches: Mamba3Caches = make_encoder_caches(lane_batch);
-            let mut decoder_caches: Mamba3Caches = make_decoder_caches(lane_batch);
+            // Caches live for the whole batch: created here, detached per patch
+            // (truncated BPTT over each `patch_dim`-tick window).
+            let mut encoder_caches: Mamba3Caches = make_encoder_caches(config.batch_size);
+            let mut decoder_caches: Mamba3Caches = make_decoder_caches(config.batch_size);
 
-            // cap at the shortest active song so every batched lane has patch `i`.
-            let patches_maxlen: usize = active
+            // Lanes differ in length; truncate every lane to the shortest in the
+            // batch so each patch index is present for all of them.
+            let patches_maxlen: usize = batch_lanes
                 .iter()
-                .map(|&b| mini_epochs[b].channels[lane].len())
+                .map(|lane| lane.len())
                 .min()
                 .unwrap();
             let mut max_patch_index = 4;
@@ -464,21 +466,14 @@ pub async fn train(
                 }
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; creating VRAM notes data");
 
-                let channels_ipatch: Vec<_> = active
+                let channels_ipatch: Vec<_> = batch_lanes
                     .iter()
-                    .map(|&b| {
-                        mini_epochs[b].single_lane_patch_to_tensor(
-                            lane,
-                            i,
-                            &config.outer_io,
-                            &device,
-                        )
-                    })
+                    .map(|lane| lane[i].to_tensor(&config.outer_io, &device))
                     .collect();
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
                     [
-                        lane_batch,
+                        config.batch_size,
                         config.outer_io.patch_dim,
                         config.outer_io.io_dim()
                     ],
@@ -782,7 +777,7 @@ pub async fn train(
                     // side-by-side against the actual (quantized) input.
                     if total_batch_iterations == 0 {
                         crate::utils::auto_encode::emit_quantized_song(
-                            &sample_mini_epoch,
+                            sample_mini_epoch.as_ref().unwrap(),
                             &config.note_sequence_config,
                             &app_args.artifacts_path.join("quantized-song"),
                         );
@@ -794,7 +789,7 @@ pub async fn train(
                     crate::utils::auto_encode::reconstruct_mini_epoch(
                         &model.valid(),
                         &model_config,
-                        &sample_mini_epoch,
+                        sample_mini_epoch.as_ref().unwrap(),
                         &config.outer_io,
                         &config.note_sequence_config,
                         &valid_device,
@@ -816,8 +811,7 @@ pub async fn train(
                     log_acc_writer.flush(); // ensure the tensorboard log is sometimes flushed
                 }
             }
-            // end of lane (single MIDI channel)
-            }
+            // end of batch
             // log_writer.flush();
             // drop(caches);
             // debug!("e: {epoch}; end of epoch");
