@@ -18,9 +18,8 @@ use rand_chacha::ChaCha8Rng;
 use std::path::Path;
 
 /// How many leading patches (null + instrument lead-ins + song patches) to emit
-/// per reconstruction/ground-truth sample. With `patch_dim = 1` each patch is a
-/// single quantized tick, so this is also the number of ticks rendered.
-pub const SAMPLE_PATCHES: usize = 32 / 1;
+/// per reconstruction/ground-truth sample.
+pub const SAMPLE_PATCHES: usize = 1;
 
 /// Write the *ground-truth* quantized song (the actual model input, before any
 /// encode/decode) — the **whole** `mini_epoch`, every patch — as

@@ -117,8 +117,8 @@ pub mod categorical {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
 
-        let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
-        let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
+        // let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
+        // let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
         // log::info!(
         //     "target_sum_avg: {}",
         //     target_sum.into_scalar::<f32>().to_f32()

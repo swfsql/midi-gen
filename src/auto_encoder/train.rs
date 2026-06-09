@@ -479,6 +479,7 @@ pub async fn train(
                     ],
                     channels_ipatch.dims()
                 );
+                // log::info!("patch dim: {:?}", channels_ipatch.dims());
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; VRAM notes data created");
 
                 // // save quantized tensor

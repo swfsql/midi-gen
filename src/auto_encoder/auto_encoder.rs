@@ -469,7 +469,7 @@ impl SoftVqVaeModel {
     /// lambda_kl defaults to 0.01.
     ///
     /// # Shapes
-    ///   - inputs `[batch_size * 16, sequence_len, input_dim]`
+    ///   - inputs `[batch_size, sequence_len, input_dim]`
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
