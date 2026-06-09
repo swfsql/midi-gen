@@ -21,20 +21,19 @@ cargo run --release --features backend-cuda   # CUDA backend
 cargo doc --no-deps --document-private-items --features backend-flex
 ```
 
+- **Manual runs**: Runs are slow and are always be executed by the user.
 - **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
-  enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). Default
-  build resolves to flex/CPU; `backend-cuda` adds CUDA. Library types carry no `<B>`.
-  **flex (CPU) is always compiled in, as a deliberate fallback** (burn's direction is to
-  guarantee a CPU backend is present; it also avoids the no-backend-enabled compile
-  errors). When `backend-cuda` is *also* enabled, CUDA is selected as the default
-  `Device` over flex — so enabling CUDA does not "replace" flex, it just outranks it for
-  device selection. Leaving flex enabled is safe.
+  enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). 
+  CUDA has priority if enabled, and flex/CPU is always available as a fallback.
 - `default = ["burn-mamba/mamba3", "autodiff"]`. `dev-f16` switches precision to fp16
   (see `utils/device.rs`); `release` profile keeps `overflow-checks`/`debug-assertions`
   on (temporary testing setting).
 - `.cargo/config.toml` uses clang + lld. `cubecl.toml` pins `max_streams = 1` to avoid a
-  VRAM leak. `rust-toolchain.toml.off` is disabled (rename to `.toml` to re-enable).
+  VRAM leak.
+- The current hardware is an RTX 2060 with 6GB VRAM. The maximum VRAM during training
+  must be ~4.6GB. It is problematic to go above this because `burn` *can* silently OOM
+  and *silently* corrupt memory.
 
 ## Entry Point & Configs
 
@@ -152,6 +151,4 @@ forward.
 - `Precision`/`PRECISION_D_TYPE` in `lib.rs` set the working float type (f32 default).
 - `crate::Error` (`lib.rs`, `thiserror`) wraps IO / `midly` / `soundfont` / glob / tokio
   errors; `crate::Result<E>` is the alias.
-- `auto_encoder/auto_encoder_attn.rs` is an **unused** attention-based alternative to the
-  Mamba encoder/decoder (not declared in `mod.rs`, not compiled).
 - `src/_main/` is binary-only (experiment configs); everything else is the `midi_gen` lib.
