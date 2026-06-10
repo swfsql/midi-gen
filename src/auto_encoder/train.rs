@@ -653,10 +653,13 @@ pub async fn train(
         // reconstruction: it runs once before the (d1) wide-silence phase and once more
         // before the main phase (both start from fresh null caches and must
         // reconstruct an arbitrary instrument selection out of the null state). Each
-        // iter: step the null tick at batch=1 → one post-null cache → broadcast to
-        // batch=`instrument_bins` → one step over all instruments (max per-step class
-        // diversity) → backprop the instrument-only loss. First epoch fully
-        // converges; later calls are quick top-ups. The warmup counter is global
+        // iter, three ticks (max per-step class diversity, instrument-only loss): (1)
+        // null step at batch=1 → one post-null cache → broadcast to
+        // `instrument_bins`; (2) instrument-SELECT step over all instruments; (3) a
+        // HOLD step (same input, carried state) so the model learns to keep emitting
+        // any instrument from state, not just set it — un-biasing "hold". Both
+        // note-free ticks' losses are summed and backpropped jointly. First epoch
+        // fully converges; later calls are quick top-ups. The warmup counter is global
         // (threaded in via `&mut`), so warmup is paid once across all calls.
         //
         // Factored as a closure that *takes* `model`/`optim`/the counter (so it can
@@ -686,8 +689,8 @@ pub async fn train(
                     let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, n_instr);
                     let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, n_instr);
 
-                    // recurrent instrument step (batch = every instrument).
-                    let (output, _enc, _dec) = model.step_regression(
+                    // tick 2: instrument-SELECT step (batch = every instrument).
+                    let (out2, enc_caches, dec_caches) = model.step_regression(
                         instr_input.clone(),
                         None,
                         config.neg_kl,
@@ -696,8 +699,26 @@ pub async fn train(
                         dec_caches,
                         &config.outer_io,
                     );
-                    let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
-                    last_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
+                    // tick 3: HOLD the instrument (same input, carried state); notes
+                    // still get no loss. Teaches the model to keep emitting *any*
+                    // instrument from carried state — un-biasing "hold" so it isn't only
+                    // learned on real songs, getting it up to speed with no bias.
+                    let (out3, _enc, _dec) = model.step_regression(
+                        instr_input.clone(),
+                        None,
+                        config.neg_kl,
+                        0.,
+                        enc_caches,
+                        dec_caches,
+                        &config.outer_io,
+                    );
+                    // avg instrument acc over the select + hold ticks.
+                    let a2 = out2.instruments_acc.clone().into_scalar::<f32>().to_f32();
+                    let a3 = out3.instruments_acc.clone().into_scalar::<f32>().to_f32();
+                    last_acc = (a2 + a3) / 2.;
+                    // sum both ticks' losses → joint backward (grad flows tick→tick).
+                    let loss = out2.loss + out3.loss;
+                    let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
                     if f32_loss.is_nan() || f32_loss.is_infinite() {
                         panic!("instrument set-phase ({when}) e{epoch} it {it}: NAN or infinite loss");
                     }
@@ -708,7 +729,7 @@ pub async fn train(
                         *set_phase_step,
                         config.set_phase_warmup_steps,
                     );
-                    let mut grads = output.loss.backward();
+                    let mut grads = loss.backward();
                     let grads_params =
                         burn::optim::GradientsParams::from_module(&mut grads, &model);
                     model = optim.step(set_lr, model, grads_params);
@@ -716,8 +737,10 @@ pub async fn train(
 
                     if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                         log::info!(
-                            "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
+                            "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}% (set {:.1} hold {:.1})",
                             last_acc * 100.,
+                            a2 * 100.,
+                            a3 * 100.,
                         );
                     }
                     if last_acc >= target {
