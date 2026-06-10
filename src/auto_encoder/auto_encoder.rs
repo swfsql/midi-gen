@@ -781,6 +781,23 @@ impl SoftVqVaeModel {
             instruments.clone().set_require_grad(false).detach(),
             targets_instruments.clone().set_require_grad(false).detach(),
         );
+        // Melodic accuracy on the *sounding* keys only (active fingers, target ≠
+        // rest) — the rest-dominated `notes_*_acc` above hides whether the actual
+        // notes are right. `_count` is the number of active fingers in the batch
+        // (≈0 in the all-rest silence phase, where this metric is meaningless).
+        let (notes_on_active_acc, notes_on_active_count) = loss::fingers::active_acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
+        );
+        let (notes_off_active_acc, notes_off_active_count) = loss::fingers::active_acc_target(
+            notes_off_after.clone().set_require_grad(false).detach(),
+            targets_notes_off_after
+                .clone()
+                .set_require_grad(false)
+                .detach(),
+            config.note_off_fingers,
+        );
 
         // codebook usage diagnostic: perplexity of the *batch-averaged* soft
         // assignment, exp(H(mean_b probs)). ~1 means collapse (every input maps to
@@ -872,6 +889,10 @@ impl SoftVqVaeModel {
             notes_on_acc,
             notes_off_acc,
             instruments_acc,
+            notes_on_active_acc,
+            notes_off_active_acc,
+            notes_on_active_count,
+            notes_off_active_count,
             codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
         }
     }
@@ -933,6 +954,15 @@ pub struct RegressionOutputVae {
     pub notes_on_acc: Tensor<1>,
     pub notes_off_acc: Tensor<1>,
     pub instruments_acc: Tensor<1>,
+    /// Note accuracy over *active* fingers only (target ≠ rest) — the true melodic
+    /// accuracy, undiluted by the many rest fingers. See [`loss::fingers::active_acc_target`].
+    pub notes_on_active_acc: Tensor<1>,
+    pub notes_off_active_acc: Tensor<1>,
+    /// Number of active fingers (target ≠ rest) the accuracy above was averaged
+    /// over. `0` means the metric is undefined for this batch (all-rest, e.g. the
+    /// silence phase) — callers should skip logging it rather than read it as 0%.
+    pub notes_on_active_count: Tensor<1>,
+    pub notes_off_active_count: Tensor<1>,
     /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
     pub codebook_perplexity: Tensor<1>,
     // /// The targets.

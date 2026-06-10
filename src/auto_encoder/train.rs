@@ -74,6 +74,18 @@ pub struct TrainingConfig {
     #[config(default = "Lr::Constant(ConstantLr::new())")]
     pub lr: Lr,
 
+    /// Sign of the codebook KL term in the total loss (applies to every phase that
+    /// includes KL — main, set, silence, change).
+    ///
+    /// `false` (default, current behaviour) adds `(mean_assignment_entropy − ln K)·λ`
+    /// to the loss; *minimizing* that drives the assignment entropy DOWN → peaky
+    /// usage → codebook collapse (few live codes). `true` negates it to
+    /// `(ln K − entropy)·λ`, pushing usage toward UNIFORM — anti-collapse, keeping
+    /// more codes live for note content. Flip to `true` if the codebook perplexity
+    /// collapses and starves the notes (see the per-tick active-finger accuracy).
+    #[config(default = false)]
+    pub neg_kl: bool,
+
     /// How often (seconds) to checkpoint model+optim and emit a reconstruction
     /// sample during training.
     #[config(default = 300)]
@@ -93,7 +105,7 @@ pub struct TrainingConfig {
 
     /// Max iterations for the (b) set-phase before falling through to the main
     /// loop regardless of accuracy (safety guard). `0` disables the phase.
-    #[config(default = 200)]
+    #[config(default = 100)]
     pub instrument_pretrain_max_iters: usize,
 
     /// (c) synthetic instrument "change"-phase — run one extra synthetic step at
@@ -127,6 +139,38 @@ pub struct TrainingConfig {
     /// `N` epochs of ramp). `0` disables warmup.
     #[config(default = 500)]
     pub change_phase_warmup_steps: usize,
+
+    /// (d) synthetic "silence"-phase — enable.
+    ///
+    /// Main training filters out fully-silent lanes (`lane_is_empty`), so the model
+    /// is *never* trained to sustain an all-rest input — yet reconstruction decodes
+    /// all 16 lanes, feeding exactly that to the ~10 silent channels of a typical
+    /// song and emitting junk notes in lanes that should be empty. This phase closes
+    /// that train/test gap: from a fresh (beginning-of-song) state it steps a null
+    /// tick, broadcasts to a batch of random instruments (one forced to
+    /// no-instrument), then forwards `patch_dim` all-rest ticks and trains the
+    /// reconstruction to emit the held instrument + sustained rest. Unlike (b)/(c),
+    /// the **notes loss is on** here (`note_loss_scale = 1`) — teaching rest is the
+    /// whole point. Re-runs at the top of every epoch (like the set-phase). Peak
+    /// VRAM is bounded by `patch_dim` (the same forward shape as main training).
+    #[config(default = true)]
+    pub silence_phase: bool,
+
+    /// (d) silence-phase target accuracy (0..1), averaged over note-on / note-off /
+    /// instrument. The phase loops until the reconstruction reaches this on the
+    /// all-rest batch (converge-to-target cadence, like the set-phase).
+    #[config(default = 0.99)]
+    pub silence_phase_acc_target: f32,
+
+    /// Max iterations for the (d) silence-phase before falling through regardless of
+    /// accuracy (safety guard). `0` disables the phase.
+    #[config(default = 50)]
+    pub silence_phase_max_iters: usize,
+
+    /// Linear LR-warmup length for the (d) silence-phase, in its own (global,
+    /// persistent) optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
+    #[config(default = 500)]
+    pub silence_phase_warmup_steps: usize,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -545,6 +589,16 @@ pub async fn train(
         // at full rate. See `set_phase_warmup_steps` / `change_phase_warmup_steps`.
         let mut set_phase_step: usize = 0;
         let mut change_phase_step: usize = 0;
+        let mut silence_phase_step: usize = 0;
+
+        // Null tick `[1, io_dim]` on the train device — the "beginning-of-song" state
+        // the (d) silence-phase steps before broadcasting to its instrument batch.
+        let null_step_input: Tensor<2> = {
+            let io_dim = config.outer_io.io_dim();
+            let null_vec: Tensor<1> =
+                SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
+            Tensor::from_data(null_vec.reshape([1, io_dim]).into_data(), &train_device)
+        };
 
         log::info!("starting training loop");
         'outer: loop {
@@ -588,7 +642,7 @@ pub async fn train(
                     let (output, _enc, _dec) = model.step_regression(
                         instr_input.clone(),
                         None,
-                        false,
+                        config.neg_kl,
                         0., // note_loss_scale: set-phase ticks carry no notes (keep instr + kl)
                         enc_caches,
                         dec_caches,
@@ -612,7 +666,7 @@ pub async fn train(
                     model = optim.step(set_lr, model, grads_params);
                     set_phase_step += 1;
 
-                    if it % 50 == 0 && (it > 0 || epoch == 1) {
+                    if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                         log::info!(
                             "  set-phase it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
                             last_acc * 100.,
@@ -624,6 +678,113 @@ pub async fn train(
                 }
                 log::info!(
                     "e {epoch}: instrument set-phase: {iters_done} iters → instr acc {:.2}%",
+                    last_acc * 100.,
+                );
+            }
+
+            // ===== (d) synthetic "silence"-phase — re-run each epoch =====
+            //
+            // Teach the model to sustain an all-rest input, which main training never
+            // sees (silent lanes are filtered out) yet reconstruction feeds to every
+            // empty channel. From a fresh null state, broadcast to a batch of random
+            // instruments (slot 0 forced to no-instrument), then forward `patch_dim`
+            // all-rest ticks (instrument held every tick, matching the propagated data
+            // layout) and train recon to emit instrument + rest. Notes loss is ON here
+            // (the point is teaching rest); converge until the averaged note/instr acc
+            // ≥ target. VRAM = one main-training-shaped forward.
+            if config.silence_phase && config.silence_phase_max_iters > 0 {
+                let b = config.batch_size;
+                let target = config.silence_phase_acc_target;
+                let n_instr_total = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len(); // 121
+                let mut last_acc = 0.0f32;
+                let mut iters_done = 0usize;
+                for it in 0..config.silence_phase_max_iters {
+                    iters_done = it + 1;
+
+                    // B random instruments, slot 0 = no-instrument; each a no-notes
+                    // (all-rest) tick carrying its instrument one-hot.
+                    let rows: Vec<Tensor<1>> = (0..b)
+                        .map(|slot| {
+                            let mut tick = SingleTickNotes::new(&config.outer_io);
+                            if slot != 0 {
+                                let idx = InstrumentIndex(rng.gen_range(0..n_instr_total));
+                                tick.set_instrument(Some(idx));
+                            }
+                            tick.to_tensor(&device, &config.outer_io)
+                        })
+                        .collect();
+                    let instr_row = Tensor::stack::<2>(rows, 0); // [b, io_dim]
+                    // hold the same instrument + rest tick across the whole window.
+                    let silent_patch = instr_row
+                        .unsqueeze_dim::<3>(1)
+                        .repeat_dim(1, config.outer_io.patch_dim); // [b, patch_dim, io_dim]
+                    let silent_patch: Tensor<3> =
+                        Tensor::from_data(silent_patch.into_data(), &train_device);
+
+                    // fresh null state → broadcast to the instrument batch.
+                    let enc_caches = make_encoder_caches(1);
+                    let dec_caches = make_decoder_caches(1);
+                    let (.., enc_caches, dec_caches) =
+                        model.step(null_step_input.clone(), enc_caches, dec_caches);
+                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, b);
+                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, b);
+
+                    // notes loss ON (1.0): the silence phase trains sustained rest.
+                    let (output, _enc, _dec) = model.forward_regression(
+                        silent_patch,
+                        None,
+                        config.neg_kl, // neg_kl
+                        1.,            // note_loss_scale
+                        enc_caches,
+                        dec_caches,
+                        Some(config.chunk_size),
+                        &config.outer_io,
+                    );
+                    let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                    let a_on = output.notes_on_acc.clone().into_scalar::<f32>().to_f32();
+                    let a_off = output.notes_off_acc.clone().into_scalar::<f32>().to_f32();
+                    let a_instr = output.instruments_acc.clone().into_scalar::<f32>().to_f32();
+                    last_acc = (a_on + a_off + a_instr) / 3.;
+                    if f32_loss.is_nan() || f32_loss.is_infinite() {
+                        panic!("silence-phase e{epoch} it {it}: NAN or infinite loss");
+                    }
+
+                    // per-phase warmup on a global counter (never reset per batch).
+                    let lr = warmup_lr(
+                        config.learning_rate,
+                        silence_phase_step,
+                        config.silence_phase_warmup_steps,
+                    );
+                    let mut grads = output.loss.backward();
+                    let grads_params =
+                        burn::optim::GradientsParams::from_module(&mut grads, &model);
+                    model = optim.step(lr, model, grads_params);
+                    silence_phase_step += 1;
+
+                    if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
+                        log::info!(
+                            "  silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (on {:.1} off {:.1} instr {:.1})",
+                            last_acc * 100.,
+                            a_on * 100.,
+                            a_off * 100.,
+                            a_instr * 100.,
+                        );
+                    }
+                    if last_acc >= target {
+                        break;
+                    }
+                }
+                {
+                    let mut log_silence_write: HashMap<String, f32> = HashMap::new();
+                    log_silence_write.insert("acc".into(), last_acc * 100.);
+                    log_acc_writer.add_scalars(
+                        "silence",
+                        &log_silence_write,
+                        total_batch_iterations,
+                    );
+                }
+                log::info!(
+                    "e {epoch}: silence-phase: {iters_done} iters → acc {:.2}%",
                     last_acc * 100.,
                 );
             }
@@ -726,8 +887,8 @@ pub async fn train(
                     // Some(0.00003),
                     // Some(0.003),
                     None,
-                    false, // neg_kl
-                    1.,    // note_loss_scale: main training trains the notes
+                    config.neg_kl, // neg_kl
+                    1.,            // note_loss_scale: main training trains the notes
                     encoder_caches,
                     decoder_caches,
                     Some(config.chunk_size),
@@ -748,6 +909,19 @@ pub async fn train(
                 let f32_acc_note_on = output.notes_on_acc.into_scalar::<f32>().to_f32();
                 let f32_acc_note_off = output.notes_off_acc.into_scalar::<f32>().to_f32();
                 let f32_acc_instr = output.instruments_acc.into_scalar::<f32>().to_f32();
+                // melodic accuracy on sounding keys only (rest fingers excluded) —
+                // the honest signal behind the rest-dominated note accuracies above.
+                let f32_acc_note_on_active =
+                    output.notes_on_active_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_note_off_active =
+                    output.notes_off_active_acc.into_scalar::<f32>().to_f32();
+                // active-finger counts: when 0 (an all-rest batch), the active-acc
+                // above is undefined and must NOT be logged as 0% (it would pollute
+                // the trend with spurious zeros).
+                let f32_active_on_count =
+                    output.notes_on_active_count.into_scalar::<f32>().to_f32();
+                let f32_active_off_count =
+                    output.notes_off_active_count.into_scalar::<f32>().to_f32();
                 let f32_codebook_perplexity =
                     output.codebook_perplexity.into_scalar::<f32>().to_f32();
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
@@ -922,6 +1096,15 @@ pub async fn train(
                     log_acc_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
                     log_acc_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
                     log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
+                    // skip count==0 batches so the active-acc trend isn't polluted.
+                    if f32_active_on_count > 0. {
+                        log_acc_write
+                            .insert("acc_note_on_active".into(), f32_acc_note_on_active * 100.);
+                    }
+                    if f32_active_off_count > 0. {
+                        log_acc_write
+                            .insert("acc_note_off_active".into(), f32_acc_note_off_active * 100.);
+                    }
 
                     let mut log_codebook_write: HashMap<String, f32> = HashMap::new();
                     log_codebook_write.insert("perplexity".into(), f32_codebook_perplexity);
@@ -945,8 +1128,14 @@ pub async fn train(
                 metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
+                // active note-on acc, or "--" on an all-rest batch (count==0).
+                let on_active_str = if f32_active_on_count > 0. {
+                    format!("{:.1}%", f32_acc_note_on_active * 100.)
+                } else {
+                    "--".to_string()
+                };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%, on* {on_active_str}); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
@@ -1062,7 +1251,7 @@ pub async fn train(
                 let (output, _enc, _dec) = model.step_regression(
                     change_input,
                     None,
-                    false,
+                    config.neg_kl,
                     0., // note_loss_scale: change-phase ticks carry no notes (keep instr + kl)
                     encoder_caches,
                     decoder_caches,

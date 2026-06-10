@@ -260,6 +260,40 @@ pub mod fingers {
             split_fingers(targets, fingers),
         )
     }
+
+    /// Per-finger categorical accuracy restricted to the **active** fingers —
+    /// those whose *target* is a real key, not `rest` (class 0). Most fingers are
+    /// `rest` most of the time, so plain [`acc_target`] is rest-dominated and reads
+    /// high even when the few sounding keys are wrong; this metric isolates the
+    /// model's *melodic* accuracy on the notes that actually sound.
+    ///
+    /// Returns `(active_acc, active_count)`: the mean E[p(true key)] over active
+    /// fingers, and how many active fingers contributed (so callers can tell when
+    /// the metric is undefined — e.g. an all-rest silence batch, where `count == 0`
+    /// and `active_acc` falls back to ~0).
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output.0 active_acc `[1]`, output.1 active_count `[1]`
+    pub fn active_acc_target(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let logits = split_fingers(logits, fingers); // [b, rows, classes]
+        let targets = split_fingers(targets, fingers);
+        // active = the target's `rest` class (index 0) is 0 (i.e. a real key).
+        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 when rest
+        let active = rest.neg() + 1.; // [b, rows, 1], 1.0 when active
+        // E[p(true class)] per finger (targets are one-hot).
+        let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
+        let row_acc = (targets * probs).sum_dim(2); // [b, rows, 1]
+        let count = active.clone().sum(); // [1]
+        let dtype = active.dtype();
+        let active_acc = (row_acc * active).sum() / (count.clone() + div_eps(dtype));
+        (active_acc, count)
+    }
 }
 
 /// The minimum standard deviation allowed.
