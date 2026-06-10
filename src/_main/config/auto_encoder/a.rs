@@ -48,7 +48,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
-        .with_bypass(true)
+        .with_bypass(false)
         ;
     // unit-norm (cosine) soft-VQ: makes the soft assignment input-dependent from
     // init (see Codebook::forward), the key fix for the latent actually carrying
@@ -86,7 +86,7 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_batch_size(32)
+        .with_batch_size(2)
         .with_num_epochs(20_000)
         .with_max_consecutive_patches(800)
         .with_lr(lr)

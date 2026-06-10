@@ -98,6 +98,7 @@ features = ["safetensors", "std"]
 [dependencies.burn-mamba]
 path = "../burn-mamba"
 default-features = false
+# features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]
 
 # temporary settings for testing

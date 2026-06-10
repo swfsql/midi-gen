@@ -509,6 +509,7 @@ pub async fn train(
                 None
             };
 
+        log::info!("starting training loop");
         'outer: loop {
             epoch += 1;
             if epoch > config.num_epochs {
@@ -568,6 +569,12 @@ pub async fn train(
                         burn::optim::GradientsParams::from_module(&mut grads, &model);
                     model = optim.step(set_lr, model, grads_params);
 
+                    if it % 50 == 0 && it > 0 {
+                        log::info!(
+                            "  set-phase it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
+                            last_acc * 100.,
+                        );
+                    }
                     if last_acc >= target {
                         break;
                     }
