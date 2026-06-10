@@ -108,6 +108,25 @@ pub struct TrainingConfig {
     /// losses are already zeroed in `forward_regression`.
     #[config(default = true)]
     pub instrument_change_phase: bool,
+
+    /// Linear LR-warmup length, in the (b) set-phase's *own* optimizer steps.
+    ///
+    /// The set-phase steps a cold / just-un-bypassed encoder+decoder; a full-rate
+    /// step there can diverge (NaN/Inf), most often in the decoder. The warmup
+    /// ramps the rate up gently. The counter is **global** — it persists across
+    /// batches and is never reset — so warmup is paid once (during the first
+    /// epoch's convergence) and the phase then runs at full `learning_rate`. `0`
+    /// disables warmup. Counts the set-phase's inner iterations.
+    #[config(default = 500)]
+    pub set_phase_warmup_steps: usize,
+
+    /// Linear LR-warmup length, in the (c) change-phase's own optimizer steps.
+    ///
+    /// Global/persistent like [`Self::set_phase_warmup_steps`]. The change-phase
+    /// runs once per lane-batch, so this counts in **epochs** (`N` warmup steps =
+    /// `N` epochs of ramp). `0` disables warmup.
+    #[config(default = 500)]
+    pub change_phase_warmup_steps: usize,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -361,6 +380,18 @@ fn pick_changed_instrument(
     }
 }
 
+/// Linear LR warmup: ramps `base_lr` up to `base_lr` over the first `warmup_steps`
+/// of a phase's *own* (persistent) optimizer-step counter, then holds at `base_lr`.
+/// `warmup_steps == 0` means no warmup (full rate from the first step). Keeps the
+/// synthetic instrument phases from taking a divergent first step out of a cold or
+/// just-un-bypassed encoder/decoder.
+fn warmup_lr(base_lr: f64, step: usize, warmup_steps: usize) -> f64 {
+    if warmup_steps == 0 {
+        return base_lr;
+    }
+    base_lr * ((step + 1) as f64 / warmup_steps as f64).min(1.0)
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: SoftVqVaeConfig,
@@ -509,6 +540,12 @@ pub async fn train(
                 None
             };
 
+        // Per-phase warmup step counters: GLOBAL — they persist across batches and
+        // are never reset, so each phase pays its warmup once (early) and then runs
+        // at full rate. See `set_phase_warmup_steps` / `change_phase_warmup_steps`.
+        let mut set_phase_step: usize = 0;
+        let mut change_phase_step: usize = 0;
+
         log::info!("starting training loop");
         'outer: loop {
             epoch += 1;
@@ -533,7 +570,6 @@ pub async fn train(
             if let Some((null_input, instr_input)) = &set_phase_inputs {
                 let n_instr = config.outer_io.instrument_bins;
                 let target = config.instrument_pretrain_acc_target;
-                let set_lr = config.learning_rate;
                 let mut last_acc = 0.0f32;
                 let mut iters_done = 0usize;
                 for it in 0..config.instrument_pretrain_max_iters {
@@ -564,10 +600,17 @@ pub async fn train(
                         panic!("instrument set-phase e{epoch} it {it}: NAN or infinite loss");
                     }
 
+                    // per-phase warmup on a global counter (never reset per batch).
+                    let set_lr = warmup_lr(
+                        config.learning_rate,
+                        set_phase_step,
+                        config.set_phase_warmup_steps,
+                    );
                     let mut grads = output.loss.backward();
                     let grads_params =
                         burn::optim::GradientsParams::from_module(&mut grads, &model);
                     model = optim.step(set_lr, model, grads_params);
+                    set_phase_step += 1;
 
                     if it % 50 == 0 && it > 0 {
                         log::info!(
@@ -1031,10 +1074,16 @@ pub async fn train(
                     panic!("instrument change-phase e{epoch}: NAN or infinite loss");
                 }
 
-                let lr = config.lr.get_lr(total_batch_iterations);
+                // per-phase warmup on a global counter (never reset per batch).
+                let lr = warmup_lr(
+                    config.learning_rate,
+                    change_phase_step,
+                    config.change_phase_warmup_steps,
+                );
                 let mut grads = output.loss.backward();
                 let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
                 model = optim.step(lr, model, grads_params);
+                change_phase_step += 1;
 
                 {
                     let mut log_change_write: HashMap<String, f32> = HashMap::new();

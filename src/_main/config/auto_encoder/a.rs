@@ -64,7 +64,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     // (e.g. the instrument) into the carried SSM state.
     let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone())
         .with_z_skip(true)
-        .with_bypass(true);
+        .with_bypass(false);
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 
