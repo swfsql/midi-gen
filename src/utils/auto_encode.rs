@@ -19,7 +19,7 @@ use std::path::Path;
 
 /// How many leading patches (null + instrument lead-ins + song patches) to emit
 /// per reconstruction/ground-truth sample.
-pub const SAMPLE_PATCHES: usize = 8;
+pub const SAMPLE_PATCHES: usize = 16;
 
 /// Write the *ground-truth* quantized song (the actual model input, before any
 /// encode/decode) — the **whole** `mini_epoch`, every patch — as

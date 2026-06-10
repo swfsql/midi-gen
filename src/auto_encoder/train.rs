@@ -600,27 +600,29 @@ pub async fn train(
             Tensor::from_data(null_vec.reshape([1, io_dim]).into_data(), &train_device)
         };
 
-        log::info!("starting training loop");
-        'outer: loop {
-            epoch += 1;
-            if epoch > config.num_epochs {
-                break;
-            }
-
-            // ===== (b) synthetic instrument "set"-phase — re-run each epoch =====
-            //
-            // Before this batch's caches are created, re-sharpen the synthetic
-            // null→instrument transition until instrument acc ≥ target, so the
-            // instrument "setting" is *always* functioning well whenever a fresh
-            // batch run begins. Each iteration: step the null tick at batch=1 → a
-            // single post-null cache state → broadcast to batch = `instrument_bins`
-            // → one step over all instruments (max per-step class diversity),
-            // backprop the (instrument-only) loss. The first epoch does the full
-            // convergence; later epochs are quick top-ups (the model stays trained,
-            // so this usually exits in a handful of iters). `max_iters` bounds the
-            // worst case. With the bypasses on this is a pure-linear instrument AE;
-            // with them off it also trains the encoder/decoder null→set transition
-            // (the null-step caches carry grad through the broadcast).
+        // ===== (b) synthetic instrument "set"-phase — run before EVERY cache reset.
+        //
+        // Re-sharpen the synthetic null→instrument transition until instrument acc ≥
+        // target. This is bad-bias removal that must precede each fresh-null-state
+        // reconstruction: it runs once before the (d) silence-phase and once more
+        // before the main phase (both start from fresh null caches and must
+        // reconstruct an arbitrary instrument selection out of the null state). Each
+        // iter: step the null tick at batch=1 → one post-null cache → broadcast to
+        // batch=`instrument_bins` → one step over all instruments (max per-step class
+        // diversity) → backprop the instrument-only loss. First epoch fully
+        // converges; later calls are quick top-ups. The warmup counter is global
+        // (threaded in via `&mut`), so warmup is paid once across all calls.
+        //
+        // Factored as a closure that *takes* `model`/`optim`/the counter (so it can
+        // be called at multiple points without holding a long-lived `&mut` on them)
+        // and only captures the immutable inputs (`config`, `set_phase_inputs`, the
+        // cache builders). `when` tags the call site in the logs.
+        let run_set_phase = |mut model: SoftVqVaeModel,
+                             optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+                             set_phase_step: &mut usize,
+                             epoch: usize,
+                             when: &str|
+         -> SoftVqVaeModel {
             if let Some((null_input, instr_input)) = &set_phase_inputs {
                 let n_instr = config.outer_io.instrument_bins;
                 let target = config.instrument_pretrain_acc_target;
@@ -651,24 +653,24 @@ pub async fn train(
                     let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
                     last_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
                     if f32_loss.is_nan() || f32_loss.is_infinite() {
-                        panic!("instrument set-phase e{epoch} it {it}: NAN or infinite loss");
+                        panic!("instrument set-phase ({when}) e{epoch} it {it}: NAN or infinite loss");
                     }
 
                     // per-phase warmup on a global counter (never reset per batch).
                     let set_lr = warmup_lr(
                         config.learning_rate,
-                        set_phase_step,
+                        *set_phase_step,
                         config.set_phase_warmup_steps,
                     );
                     let mut grads = output.loss.backward();
                     let grads_params =
                         burn::optim::GradientsParams::from_module(&mut grads, &model);
                     model = optim.step(set_lr, model, grads_params);
-                    set_phase_step += 1;
+                    *set_phase_step += 1;
 
                     if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                         log::info!(
-                            "  set-phase it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
+                            "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
                             last_acc * 100.,
                         );
                     }
@@ -677,10 +679,23 @@ pub async fn train(
                     }
                 }
                 log::info!(
-                    "e {epoch}: instrument set-phase: {iters_done} iters → instr acc {:.2}%",
+                    "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:.2}%",
                     last_acc * 100.,
                 );
             }
+            model
+        };
+
+        log::info!("starting training loop");
+        'outer: loop {
+            epoch += 1;
+            if epoch > config.num_epochs {
+                break;
+            }
+
+            // (b) set-phase #1 — re-sharpen the null→instrument transition before the
+            // (d) silence-phase resets the caches to a fresh null state.
+            model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-silence");
 
             // ===== (d) synthetic "silence"-phase — re-run each epoch =====
             //
@@ -788,6 +803,11 @@ pub async fn train(
                     last_acc * 100.,
                 );
             }
+
+            // (b) set-phase #2 — the silence-phase just perturbed the null→instrument
+            // transition; re-sharpen it again before the main phase creates its own
+            // fresh null caches and must reconstruct the instrument out of them.
+            model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-main");
 
             // Refill the lane pool to a full batch, reading new songs as needed and
             // pushing each song's non-empty lanes (silent lanes carry no signal).
