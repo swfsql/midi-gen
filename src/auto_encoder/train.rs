@@ -75,7 +75,7 @@ pub struct TrainingConfig {
     pub lr: Lr,
 
     /// Sign of the codebook KL term in the total loss (applies to every phase that
-    /// includes KL — main, set, silence, change).
+    /// includes KL — main, set, wide/deep-silence, change).
     ///
     /// `false` (default, current behaviour) adds `(mean_assignment_entropy − ln K)·λ`
     /// to the loss; *minimizing* that drives the assignment entropy DOWN → peaky
@@ -140,7 +140,35 @@ pub struct TrainingConfig {
     #[config(default = 500)]
     pub change_phase_warmup_steps: usize,
 
-    /// (d) synthetic "silence"-phase — enable.
+    /// (d1) synthetic "wide-silence"-phase — enable.
+    ///
+    /// The instrument-diversity counterpart to deep-silence: like the set-phase it
+    /// covers ALL `instrument_bins` instruments at once (null step → broadcast →
+    /// per-instrument recurrent `step`), but it trains *silence* rather than just the
+    /// instrument. Three ticks: (1) null, (2) instrument-select with **silent notes
+    /// trained** (`note_loss_scale = 1`, unlike the set-phase which zeroes notes),
+    /// (3) a hold tick — silent notes + held instrument — so the model learns to
+    /// sustain rest right after setting any instrument. "Wide" = every instrument,
+    /// shallow in time (3 ticks); deep-silence is the opposite (few instruments, full
+    /// `patch_dim`). Runs before deep-silence (after the pre-silence set-phase).
+    #[config(default = true)]
+    pub wide_silence_phase: bool,
+
+    /// (d1) wide-silence target accuracy (0..1), averaged over note-on / note-off /
+    /// instrument across the select + hold ticks. Converge-to-target cadence.
+    #[config(default = 0.99)]
+    pub wide_silence_phase_acc_target: f32,
+
+    /// Max iterations for the (d1) wide-silence-phase (safety guard). `0` disables it.
+    #[config(default = 100)]
+    pub wide_silence_phase_max_iters: usize,
+
+    /// Linear LR-warmup length for the (d1) wide-silence-phase, in its own global,
+    /// persistent optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
+    #[config(default = 500)]
+    pub wide_silence_phase_warmup_steps: usize,
+
+    /// (d2) synthetic "deep-silence"-phase — enable.
     ///
     /// Main training filters out fully-silent lanes (`lane_is_empty`), so the model
     /// is *never* trained to sustain an all-rest input — yet reconstruction decodes
@@ -151,26 +179,27 @@ pub struct TrainingConfig {
     /// no-instrument), then forwards `patch_dim` all-rest ticks and trains the
     /// reconstruction to emit the held instrument + sustained rest. Unlike (b)/(c),
     /// the **notes loss is on** here (`note_loss_scale = 1`) — teaching rest is the
-    /// whole point. Re-runs at the top of every epoch (like the set-phase). Peak
-    /// VRAM is bounded by `patch_dim` (the same forward shape as main training).
+    /// whole point. "Deep" = sustained over the full `patch_dim` window, for a batch
+    /// of random instruments (wide-silence is the instrument-wide, time-shallow twin).
+    /// Re-runs at the top of every epoch. Peak VRAM is bounded by `patch_dim`.
     #[config(default = true)]
-    pub silence_phase: bool,
+    pub deep_silence_phase: bool,
 
-    /// (d) silence-phase target accuracy (0..1), averaged over note-on / note-off /
+    /// (d2) deep-silence target accuracy (0..1), averaged over note-on / note-off /
     /// instrument. The phase loops until the reconstruction reaches this on the
     /// all-rest batch (converge-to-target cadence, like the set-phase).
     #[config(default = 0.99)]
-    pub silence_phase_acc_target: f32,
+    pub deep_silence_phase_acc_target: f32,
 
-    /// Max iterations for the (d) silence-phase before falling through regardless of
-    /// accuracy (safety guard). `0` disables the phase.
+    /// Max iterations for the (d2) deep-silence-phase before falling through
+    /// regardless of accuracy (safety guard). `0` disables the phase.
     #[config(default = 50)]
-    pub silence_phase_max_iters: usize,
+    pub deep_silence_phase_max_iters: usize,
 
-    /// Linear LR-warmup length for the (d) silence-phase, in its own (global,
+    /// Linear LR-warmup length for the (d2) deep-silence-phase, in its own (global,
     /// persistent) optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
     #[config(default = 500)]
-    pub silence_phase_warmup_steps: usize,
+    pub deep_silence_phase_warmup_steps: usize,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -556,11 +585,15 @@ pub async fn train(
         // row per instrument index, row 0 = no-instrument). The actual set-phase
         // optimization loop runs at the *top of every epoch* (see below) so the
         // null→instrument transition is always sharp before a batch's caches are
-        // created. `None` when the phase is disabled.
+        // created. `None` when both consumers are disabled.
         // Single-tick (rank-2) inputs for the recurrent `step` path: null tick
         // `[1, io_dim]` and the all-instruments batch `[instrument_bins, io_dim]`.
+        // Shared by the (b) set-phase AND the (d1) wide-silence phase (same null +
+        // all-instruments eye), so build them when *either* is enabled.
         let set_phase_inputs: Option<(Tensor<2>, Tensor<2>)> =
-            if config.instrument_pretrain_max_iters > 0 {
+            if config.instrument_pretrain_max_iters > 0
+                || (config.wide_silence_phase && config.wide_silence_phase_max_iters > 0)
+            {
                 let n_instr = config.outer_io.instrument_bins;
                 let io_dim = config.outer_io.io_dim();
                 let note_width = io_dim - n_instr;
@@ -589,10 +622,11 @@ pub async fn train(
         // at full rate. See `set_phase_warmup_steps` / `change_phase_warmup_steps`.
         let mut set_phase_step: usize = 0;
         let mut change_phase_step: usize = 0;
-        let mut silence_phase_step: usize = 0;
+        let mut wide_silence_phase_step: usize = 0;
+        let mut deep_silence_phase_step: usize = 0;
 
         // Null tick `[1, io_dim]` on the train device — the "beginning-of-song" state
-        // the (d) silence-phase steps before broadcasting to its instrument batch.
+        // the (d2) deep-silence phase steps before broadcasting to its instrument batch.
         let null_step_input: Tensor<2> = {
             let io_dim = config.outer_io.io_dim();
             let null_vec: Tensor<1> =
@@ -604,7 +638,7 @@ pub async fn train(
         //
         // Re-sharpen the synthetic null→instrument transition until instrument acc ≥
         // target. This is bad-bias removal that must precede each fresh-null-state
-        // reconstruction: it runs once before the (d) silence-phase and once more
+        // reconstruction: it runs once before the (d1) wide-silence phase and once more
         // before the main phase (both start from fresh null caches and must
         // reconstruct an arbitrary instrument selection out of the null state). Each
         // iter: step the null tick at batch=1 → one post-null cache → broadcast to
@@ -694,10 +728,115 @@ pub async fn train(
             }
 
             // (b) set-phase #1 — re-sharpen the null→instrument transition before the
-            // (d) silence-phase resets the caches to a fresh null state.
+            // (d1) wide-silence phase resets the caches to a fresh null state.
             model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-silence");
 
-            // ===== (d) synthetic "silence"-phase — re-run each epoch =====
+            // ===== (d1) synthetic "wide-silence"-phase — re-run each epoch =====
+            //
+            // Instrument-wide, time-shallow silence: like the set-phase it covers ALL
+            // `instrument_bins` instruments at once (null step → broadcast → recurrent
+            // per-instrument `step`), but trains SILENCE rather than just the
+            // instrument. Three ticks: (1) null, (2) instrument-select with the silent
+            // notes TRAINED (`note_loss_scale = 1`, unlike the set-phase which zeroes
+            // notes), (3) a hold tick — silent notes + held instrument (same input,
+            // carried state) — so every instrument learns to sustain rest right after
+            // being set. The two note-bearing ticks' losses are summed and
+            // backpropped jointly (caches carry grad tick→tick). Converge until the
+            // avg (note-on/off/instr) acc over both ticks ≥ target. "Wide" = every
+            // instrument, 3 ticks deep; deep-silence is the time-deep, instrument-few
+            // twin. VRAM = `instrument_bins` single-tick steps (same as the set-phase).
+            if let Some((null_input, instr_input)) = &set_phase_inputs {
+                if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
+                    let n_instr = config.outer_io.instrument_bins;
+                    let target = config.wide_silence_phase_acc_target;
+                    let mut last_acc = 0.0f32;
+                    let mut iters_done = 0usize;
+                    for it in 0..config.wide_silence_phase_max_iters {
+                        iters_done = it + 1;
+                        // tick 1: null → broadcast to all instruments.
+                        let enc_caches = make_encoder_caches(1);
+                        let dec_caches = make_decoder_caches(1);
+                        let (.., enc_caches, dec_caches) =
+                            model.step(null_input.clone(), enc_caches, dec_caches);
+                        let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, n_instr);
+                        let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, n_instr);
+
+                        // tick 2: instrument-select, silent notes TRAINED (scale 1.0).
+                        let (out2, enc_caches, dec_caches) = model.step_regression(
+                            instr_input.clone(),
+                            None,
+                            config.neg_kl,
+                            1., // note_loss_scale: train the silent notes here
+                            enc_caches,
+                            dec_caches,
+                            &config.outer_io,
+                        );
+                        // tick 3: hold instrument + silent notes (same input, carried state).
+                        let (out3, _enc, _dec) = model.step_regression(
+                            instr_input.clone(),
+                            None,
+                            config.neg_kl,
+                            1.,
+                            enc_caches,
+                            dec_caches,
+                            &config.outer_io,
+                        );
+
+                        // avg (note-on/off/instr) acc over both ticks.
+                        let a2 = (out2.notes_on_acc.clone().into_scalar::<f32>().to_f32()
+                            + out2.notes_off_acc.clone().into_scalar::<f32>().to_f32()
+                            + out2.instruments_acc.clone().into_scalar::<f32>().to_f32())
+                            / 3.;
+                        let a3 = (out3.notes_on_acc.clone().into_scalar::<f32>().to_f32()
+                            + out3.notes_off_acc.clone().into_scalar::<f32>().to_f32()
+                            + out3.instruments_acc.clone().into_scalar::<f32>().to_f32())
+                            / 3.;
+                        last_acc = (a2 + a3) / 2.;
+
+                        // sum both ticks' losses → joint backward (grad flows tick→tick).
+                        let loss = out2.loss + out3.loss;
+                        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+                        if f32_loss.is_nan() || f32_loss.is_infinite() {
+                            panic!("wide-silence-phase e{epoch} it {it}: NAN or infinite loss");
+                        }
+
+                        // per-phase warmup on a global counter (never reset per batch).
+                        let lr = warmup_lr(
+                            config.learning_rate,
+                            wide_silence_phase_step,
+                            config.wide_silence_phase_warmup_steps,
+                        );
+                        let mut grads = loss.backward();
+                        let grads_params =
+                            burn::optim::GradientsParams::from_module(&mut grads, &model);
+                        model = optim.step(lr, model, grads_params);
+                        wide_silence_phase_step += 1;
+
+                        if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
+                            log::info!(
+                                "  wide-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
+                                last_acc * 100.,
+                                a2 * 100.,
+                                a3 * 100.,
+                            );
+                        }
+                        if last_acc >= target {
+                            break;
+                        }
+                    }
+                    {
+                        let mut log_w: HashMap<String, f32> = HashMap::new();
+                        log_w.insert("acc".into(), last_acc * 100.);
+                        log_acc_writer.add_scalars("wide_silence", &log_w, total_batch_iterations);
+                    }
+                    log::info!(
+                        "e {epoch}: wide-silence-phase: {iters_done} iters → acc {:.2}%",
+                        last_acc * 100.,
+                    );
+                }
+            }
+
+            // ===== (d2) synthetic "deep-silence"-phase — re-run each epoch =====
             //
             // Teach the model to sustain an all-rest input, which main training never
             // sees (silent lanes are filtered out) yet reconstruction feeds to every
@@ -707,13 +846,13 @@ pub async fn train(
             // layout) and train recon to emit instrument + rest. Notes loss is ON here
             // (the point is teaching rest); converge until the averaged note/instr acc
             // ≥ target. VRAM = one main-training-shaped forward.
-            if config.silence_phase && config.silence_phase_max_iters > 0 {
+            if config.deep_silence_phase && config.deep_silence_phase_max_iters > 0 {
                 let b = config.batch_size;
-                let target = config.silence_phase_acc_target;
+                let target = config.deep_silence_phase_acc_target;
                 let n_instr_total = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len(); // 121
                 let mut last_acc = 0.0f32;
                 let mut iters_done = 0usize;
-                for it in 0..config.silence_phase_max_iters {
+                for it in 0..config.deep_silence_phase_max_iters {
                     iters_done = it + 1;
 
                     // B random instruments, slot 0 = no-instrument; each a no-notes
@@ -744,7 +883,7 @@ pub async fn train(
                     let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, b);
                     let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, b);
 
-                    // notes loss ON (1.0): the silence phase trains sustained rest.
+                    // notes loss ON (1.0): the deep-silence phase trains sustained rest.
                     let (output, _enc, _dec) = model.forward_regression(
                         silent_patch,
                         None,
@@ -761,24 +900,24 @@ pub async fn train(
                     let a_instr = output.instruments_acc.clone().into_scalar::<f32>().to_f32();
                     last_acc = (a_on + a_off + a_instr) / 3.;
                     if f32_loss.is_nan() || f32_loss.is_infinite() {
-                        panic!("silence-phase e{epoch} it {it}: NAN or infinite loss");
+                        panic!("deep-silence-phase e{epoch} it {it}: NAN or infinite loss");
                     }
 
                     // per-phase warmup on a global counter (never reset per batch).
                     let lr = warmup_lr(
                         config.learning_rate,
-                        silence_phase_step,
-                        config.silence_phase_warmup_steps,
+                        deep_silence_phase_step,
+                        config.deep_silence_phase_warmup_steps,
                     );
                     let mut grads = output.loss.backward();
                     let grads_params =
                         burn::optim::GradientsParams::from_module(&mut grads, &model);
                     model = optim.step(lr, model, grads_params);
-                    silence_phase_step += 1;
+                    deep_silence_phase_step += 1;
 
                     if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                         log::info!(
-                            "  silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (on {:.1} off {:.1} instr {:.1})",
+                            "  deep-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (on {:.1} off {:.1} instr {:.1})",
                             last_acc * 100.,
                             a_on * 100.,
                             a_off * 100.,
@@ -790,23 +929,23 @@ pub async fn train(
                     }
                 }
                 {
-                    let mut log_silence_write: HashMap<String, f32> = HashMap::new();
-                    log_silence_write.insert("acc".into(), last_acc * 100.);
+                    let mut log_deep_silence_write: HashMap<String, f32> = HashMap::new();
+                    log_deep_silence_write.insert("acc".into(), last_acc * 100.);
                     log_acc_writer.add_scalars(
-                        "silence",
-                        &log_silence_write,
+                        "deep_silence",
+                        &log_deep_silence_write,
                         total_batch_iterations,
                     );
                 }
                 log::info!(
-                    "e {epoch}: silence-phase: {iters_done} iters → acc {:.2}%",
+                    "e {epoch}: deep-silence-phase: {iters_done} iters → acc {:.2}%",
                     last_acc * 100.,
                 );
             }
 
-            // (b) set-phase #2 — the silence-phase just perturbed the null→instrument
-            // transition; re-sharpen it again before the main phase creates its own
-            // fresh null caches and must reconstruct the instrument out of them.
+            // (b) set-phase #2 — the wide/deep-silence phases just perturbed the
+            // null→instrument transition; re-sharpen it again before the main phase
+            // creates its own fresh null caches and must reconstruct the instrument.
             model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-main");
 
             // Refill the lane pool to a full batch, reading new songs as needed and
