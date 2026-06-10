@@ -88,12 +88,12 @@ pub struct TrainingConfig {
     /// state with maximal per-step class diversity (the fix for the historically
     /// stuck instrument accuracy). Note losses are already zeroed in
     /// `forward_regression` (instrument-only total loss).
-    #[config(default = 0.9)]
+    #[config(default = 0.99)]
     pub instrument_pretrain_acc_target: f32,
 
     /// Max iterations for the (b) set-phase before falling through to the main
     /// loop regardless of accuracy (safety guard). `0` disables the phase.
-    #[config(default = 5000)]
+    #[config(default = 200)]
     pub instrument_pretrain_max_iters: usize,
 
     /// (c) synthetic instrument "change"-phase — run one extra synthetic step at

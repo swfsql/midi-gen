@@ -54,8 +54,8 @@ pub fn model_config() -> SoftVqVaeConfig {
     // init (see Codebook::forward), the key fix for the latent actually carrying
     // information (e.g. the per-channel instrument identity) into the decoder.
     let codebook = CodebookConfig::new(common.clone(), 2048)
-        .with_is_unit_norm(false)
-        .with_bypass(true);
+        .with_is_unit_norm(true)
+        .with_bypass(false);
     // Per-tick causal SSM decoder (no FiLM/positional queries). Residuals default
     // to Standard (matching the known-good mnist-ae); `.with_multi_gate_residual(true)`
     // re-enables the gated variant as an ablation. `z_skip` adds a direct
