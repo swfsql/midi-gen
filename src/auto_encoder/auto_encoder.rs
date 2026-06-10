@@ -798,6 +798,22 @@ impl SoftVqVaeModel {
                 .detach(),
             config.note_off_fingers,
         );
+        // Complement of the active metric: accuracy at reconstructing *silence* (the
+        // rest fingers). Together with the active accs these partition every finger
+        // — important since the model must reconstruct many forms of silence well.
+        let (notes_on_rest_acc, notes_on_rest_count) = loss::fingers::rest_acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
+        );
+        let (notes_off_rest_acc, notes_off_rest_count) = loss::fingers::rest_acc_target(
+            notes_off_after.clone().set_require_grad(false).detach(),
+            targets_notes_off_after
+                .clone()
+                .set_require_grad(false)
+                .detach(),
+            config.note_off_fingers,
+        );
 
         // codebook usage diagnostic: perplexity of the *batch-averaged* soft
         // assignment, exp(H(mean_b probs)). ~1 means collapse (every input maps to
@@ -893,6 +909,10 @@ impl SoftVqVaeModel {
             notes_off_active_acc,
             notes_on_active_count,
             notes_off_active_count,
+            notes_on_rest_acc,
+            notes_off_rest_acc,
+            notes_on_rest_count,
+            notes_off_rest_count,
             codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
         }
     }
@@ -963,6 +983,14 @@ pub struct RegressionOutputVae {
     /// silence phase) — callers should skip logging it rather than read it as 0%.
     pub notes_on_active_count: Tensor<1>,
     pub notes_off_active_count: Tensor<1>,
+    /// Silence accuracy: the exact complement of the active accs above, over the
+    /// *rest* fingers (target == rest). Measures how well the model reconstructs
+    /// silence. See [`loss::fingers::rest_acc_target`].
+    pub notes_on_rest_acc: Tensor<1>,
+    pub notes_off_rest_acc: Tensor<1>,
+    /// Number of rest fingers averaged over (`0` ⇒ skip logging, a fully-active batch).
+    pub notes_on_rest_count: Tensor<1>,
+    pub notes_off_rest_count: Tensor<1>,
     /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
     pub codebook_perplexity: Tensor<1>,
     // /// The targets.

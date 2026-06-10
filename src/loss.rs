@@ -261,16 +261,40 @@ pub mod fingers {
         )
     }
 
-    /// Per-finger categorical accuracy restricted to the **active** fingers —
-    /// those whose *target* is a real key, not `rest` (class 0). Most fingers are
-    /// `rest` most of the time, so plain [`acc_target`] is rest-dominated and reads
-    /// high even when the few sounding keys are wrong; this metric isolates the
-    /// model's *melodic* accuracy on the notes that actually sound.
+    /// Per-finger categorical accuracy restricted to one half of the fingers, split
+    /// by whether the *target* is `rest` (class 0) or a real key. `keep_rest = false`
+    /// keeps the **active** fingers (real keys); `keep_rest = true` keeps the
+    /// **rest** fingers. The two masks (`1 − rest` and `rest`) partition every
+    /// finger, so [`active_acc_target`] and [`rest_acc_target`] are exact
+    /// complements — each measures the mean E[p(true class)] over its half, plus the
+    /// count of fingers in that half (so callers can skip the metric when `count==0`).
+    fn masked_finger_acc(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+        keep_rest: bool,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let logits = split_fingers(logits, fingers); // [b, rows, classes]
+        let targets = split_fingers(targets, fingers);
+        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
+        let mask = if keep_rest { rest } else { rest.neg() + 1. };
+        // E[p(true class)] per finger (targets are one-hot).
+        let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
+        let row_acc = (targets * probs).sum_dim(2); // [b, rows, 1]
+        let count = mask.clone().sum(); // [1]
+        let dtype = mask.dtype();
+        let acc = (row_acc * mask).sum() / (count.clone() + div_eps(dtype));
+        (acc, count)
+    }
+
+    /// Per-finger categorical accuracy over the **active** fingers — those whose
+    /// *target* is a real key, not `rest` (class 0). Most fingers are `rest` most of
+    /// the time, so plain [`acc_target`] is rest-dominated and reads high even when
+    /// the few sounding keys are wrong; this isolates the model's *melodic* accuracy
+    /// on the notes that actually sound. Complement of [`rest_acc_target`].
     ///
-    /// Returns `(active_acc, active_count)`: the mean E[p(true key)] over active
-    /// fingers, and how many active fingers contributed (so callers can tell when
-    /// the metric is undefined — e.g. an all-rest silence batch, where `count == 0`
-    /// and `active_acc` falls back to ~0).
+    /// Returns `(active_acc, active_count)`; `count == 0` (an all-rest batch, e.g. a
+    /// silence phase) means the metric is undefined — skip logging it.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, fingers * classes]`
@@ -281,18 +305,27 @@ pub mod fingers {
         targets: Tensor<3>,
         fingers: usize,
     ) -> (Tensor<1>, Tensor<1>) {
-        let logits = split_fingers(logits, fingers); // [b, rows, classes]
-        let targets = split_fingers(targets, fingers);
-        // active = the target's `rest` class (index 0) is 0 (i.e. a real key).
-        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 when rest
-        let active = rest.neg() + 1.; // [b, rows, 1], 1.0 when active
-        // E[p(true class)] per finger (targets are one-hot).
-        let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
-        let row_acc = (targets * probs).sum_dim(2); // [b, rows, 1]
-        let count = active.clone().sum(); // [1]
-        let dtype = active.dtype();
-        let active_acc = (row_acc * active).sum() / (count.clone() + div_eps(dtype));
-        (active_acc, count)
+        masked_finger_acc(logits, targets, fingers, false)
+    }
+
+    /// Per-finger categorical accuracy over the **rest** fingers — those whose
+    /// *target* is `rest` (class 0), i.e. silence. The exact complement of
+    /// [`active_acc_target`] (it keeps precisely the fingers the active metric
+    /// skips, and vice-versa): the model's accuracy at reconstructing *silence*.
+    ///
+    /// Returns `(rest_acc, rest_count)`; `count == 0` (a fully-active batch, rare)
+    /// means the metric is undefined — skip logging it.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output.0 rest_acc `[1]`, output.1 rest_count `[1]`
+    pub fn rest_acc_target(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> (Tensor<1>, Tensor<1>) {
+        masked_finger_acc(logits, targets, fingers, true)
     }
 }
 

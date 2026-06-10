@@ -1081,6 +1081,15 @@ pub async fn train(
                     output.notes_on_active_count.into_scalar::<f32>().to_f32();
                 let f32_active_off_count =
                     output.notes_off_active_count.into_scalar::<f32>().to_f32();
+                // silence accuracy: complement of the active metric (rest fingers).
+                let f32_acc_note_on_rest =
+                    output.notes_on_rest_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_note_off_rest =
+                    output.notes_off_rest_acc.into_scalar::<f32>().to_f32();
+                let f32_rest_on_count =
+                    output.notes_on_rest_count.into_scalar::<f32>().to_f32();
+                let f32_rest_off_count =
+                    output.notes_off_rest_count.into_scalar::<f32>().to_f32();
                 let f32_codebook_perplexity =
                     output.codebook_perplexity.into_scalar::<f32>().to_f32();
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
@@ -1255,7 +1264,7 @@ pub async fn train(
                     log_acc_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
                     log_acc_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
                     log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
-                    // skip count==0 batches so the active-acc trend isn't polluted.
+                    // skip count==0 batches so the active/silence-acc trends aren't polluted.
                     if f32_active_on_count > 0. {
                         log_acc_write
                             .insert("acc_note_on_active".into(), f32_acc_note_on_active * 100.);
@@ -1263,6 +1272,14 @@ pub async fn train(
                     if f32_active_off_count > 0. {
                         log_acc_write
                             .insert("acc_note_off_active".into(), f32_acc_note_off_active * 100.);
+                    }
+                    if f32_rest_on_count > 0. {
+                        log_acc_write
+                            .insert("acc_note_on_silence".into(), f32_acc_note_on_rest * 100.);
+                    }
+                    if f32_rest_off_count > 0. {
+                        log_acc_write
+                            .insert("acc_note_off_silence".into(), f32_acc_note_off_rest * 100.);
                     }
 
                     let mut log_codebook_write: HashMap<String, f32> = HashMap::new();
@@ -1287,14 +1304,20 @@ pub async fn train(
                 metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
-                // active note-on acc, or "--" on an all-rest batch (count==0).
+                // active note-on acc (`on*`) and its silence complement (`sil*`), or
+                // "--" when that half is empty (count==0) for this batch.
                 let on_active_str = if f32_active_on_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_active * 100.)
                 } else {
                     "--".to_string()
                 };
+                let on_silence_str = if f32_rest_on_count > 0. {
+                    format!("{:.1}%", f32_acc_note_on_rest * 100.)
+                } else {
+                    "--".to_string()
+                };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%, on* {on_active_str}); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
