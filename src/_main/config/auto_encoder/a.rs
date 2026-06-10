@@ -41,7 +41,7 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_rope_fraction(1.0)
         .with_has_proj_bias(true)
         .with_has_outproj_norm(true)
-        .with_rotation(RotationKind::Quaternion4D)
+        .with_rotation(RotationKind::Complex2D)
         .with_dt_limit((0., 10.))
     ;
 

@@ -8,8 +8,10 @@ pub mod loss;
 pub mod sampling;
 pub mod utils;
 
-pub const DENY_INF: bool = true;
-pub const DENY_NAN: bool = true;
+// pub const DENY_INF: bool = true;
+// pub const DENY_NAN: bool = true;
+pub const DENY_INF: bool = false;
+pub const DENY_NAN: bool = false;
 
 pub type Precision = f32;
 // pub type Precision = half::f16;

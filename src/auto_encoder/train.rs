@@ -612,7 +612,7 @@ pub async fn train(
                     model = optim.step(set_lr, model, grads_params);
                     set_phase_step += 1;
 
-                    if it % 50 == 0 && it > 0 {
+                    if it % 50 == 0 && (it > 0 || epoch == 1) {
                         log::info!(
                             "  set-phase it {it}: loss {f32_loss:.4}; instr acc {:.2}%",
                             last_acc * 100.,
