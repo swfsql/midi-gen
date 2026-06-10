@@ -438,6 +438,21 @@ impl SingleTickNotes {
         note_on_empty && note_off_empty && instrument_empty
     }
 
+    /// Whether this tick carries any note — a note-on or a note-off-after key
+    /// (ignoring the instrument, which is held on every tick). The negation is
+    /// "note-silent": a tick that contributes only `rest` to the note heads. Used
+    /// to find lanes whose readable window is pure silence and skip them in the main
+    /// phase (the silence phases already train sustained rest).
+    pub fn has_any_note(&self) -> bool {
+        let note_on = self.note_on.iter().skip(1).any(|key| !(*key).is_zero());
+        let note_off = self
+            .note_off_after
+            .iter()
+            .skip(1)
+            .any(|key| !(*key).is_zero());
+        note_on || note_off
+    }
+
     /// Asserts the instance matches the config.
     pub fn check_config(&self, config: &OuterConfig) {
         assert_eq!(self.note_on.len(), config.note_on_bins);

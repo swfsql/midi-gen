@@ -160,7 +160,7 @@ pub struct TrainingConfig {
     pub wide_silence_phase_acc_target: f32,
 
     /// Max iterations for the (d1) wide-silence-phase (safety guard). `0` disables it.
-    #[config(default = 100)]
+    #[config(default = 50)]
     pub wide_silence_phase_max_iters: usize,
 
     /// Linear LR-warmup length for the (d1) wide-silence-phase, in its own global,
@@ -451,6 +451,18 @@ fn pick_changed_instrument(
             return cand;
         }
     }
+}
+
+/// Whether a lane has at least one note (on or off) within its first `ceiling`
+/// patches — the window the main phase will actually read this epoch. A lane that
+/// is pure note-silence across that window only feeds the main phase rests (which
+/// the wide/deep-silence phases already train), wasting iterations that never reach
+/// an active note, so it's discarded in favour of another lane. `ceiling` is
+/// clamped to the lane's length by `take`.
+fn lane_has_note_within(lane: &[NotesPatch], ceiling: usize) -> bool {
+    lane.iter()
+        .take(ceiling)
+        .any(|patch| patch.patch.iter().any(|tick| tick.has_any_note()))
 }
 
 /// Linear LR warmup: ramps `base_lr` up to `base_lr` over the first `warmup_steps`
@@ -948,8 +960,23 @@ pub async fn train(
             // creates its own fresh null caches and must reconstruct the instrument.
             model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-main");
 
-            // Refill the lane pool to a full batch, reading new songs as needed and
-            // pushing each song's non-empty lanes (silent lanes carry no signal).
+            // The main phase reads at most this many patches per lane this epoch:
+            // `max_patch_index` resets to 4 each batch and grows up to
+            // `4 + (epoch·batch·20)/341` (see the in-loop cap below), further bounded
+            // by `max_consecutive_patches`. Knowing this ceiling ahead of time, we can
+            // skip lanes whose entire readable window is pure note-silence — they'd
+            // spend every main iteration on rest (already covered by the wide/deep
+            // silence phases) without ever reaching an active note.
+            let read_ceiling = (4 + (epoch * config.batch_size * 20) / 341)
+                .min(config.max_consecutive_patches)
+                .max(1);
+
+            // Refill the lane pool to a full batch, pushing only each song's
+            // non-empty lanes that ALSO have a note within `read_ceiling` (filtered
+            // before cloning, so note-silent lanes cost nothing). Fallback: after a
+            // run of songs that yield no qualifying lane, relax to any non-empty lane
+            // so a corpus that is mostly silent at this ceiling can't stall the batch.
+            let mut empty_songs = 0usize;
             while lane_buffer.len() < config.batch_size {
                 match tokio::runtime::Handle::current()
                     .block_on(async { mini_epoch_rx.clone().recv().await })
@@ -958,10 +985,23 @@ pub async fn train(
                         if sample_mini_epoch.is_none() {
                             sample_mini_epoch = Some(mini_epoch.clone());
                         }
+                        let relax = empty_songs >= 8;
+                        let mut added = 0usize;
                         for lane in 0..16 {
-                            if !mini_epoch.lane_is_empty(lane) {
-                                lane_buffer.push_back(mini_epoch.channels[lane].clone());
+                            if mini_epoch.lane_is_empty(lane) {
+                                continue;
                             }
+                            if relax
+                                || lane_has_note_within(&mini_epoch.channels[lane], read_ceiling)
+                            {
+                                lane_buffer.push_back(mini_epoch.channels[lane].clone());
+                                added += 1;
+                            }
+                        }
+                        if added == 0 {
+                            empty_songs += 1;
+                        } else {
+                            empty_songs = 0;
                         }
                     }
                     Err(_e) => break 'outer,
@@ -969,7 +1009,8 @@ pub async fn train(
             }
 
             // Drain exactly `batch_size` independent lanes for this batch; any extra
-            // lanes stay buffered (the "remainder") for the next batch.
+            // lanes stay buffered (the "remainder") for the next batch. All buffered
+            // lanes already passed the `read_ceiling` note filter above.
             let batch_lanes: Vec<Vec<NotesPatch>> = (0..config.batch_size)
                 .map(|_| lane_buffer.pop_front().unwrap())
                 .collect();
