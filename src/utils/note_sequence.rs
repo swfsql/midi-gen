@@ -106,9 +106,12 @@ pub async fn note_sequence(
                 // currently skipping i==0
                 // TODO: maybe it's always needed to be selected.
                 let apply_activations = false;
+                // faithful decode of the ground-truth one-hots → greedy (argmax).
+                let greedy = true;
                 let _clean_latent = smfs.clean_decoded_latents(
                     channels_ipatch,
                     apply_activations,
+                    greedy,
                     j,
                     batch_size,
                     &outer_io,

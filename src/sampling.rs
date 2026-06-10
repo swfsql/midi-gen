@@ -55,12 +55,19 @@ pub mod categorical {
 
     /// Multinominal classification.
     ///
+    /// `greedy = true` takes the **argmax** of each row (deterministic, ties → first
+    /// index) — the faithful "what did the model predict" decode used for
+    /// reconstruction. `greedy = false` draws each row from its distribution (used
+    /// for generation, where diversity is wanted). Argmax is invariant to the
+    /// softmax, so `apply_softmax` only matters for the sampling branch.
+    ///
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
     ///   - Output `[batch_size]`.
     pub fn multinomial_class_batch<R: Rng + ?Sized>(
         tensor: Tensor<2>,
         apply_softmax: bool,
+        greedy: bool,
         rng: &mut R,
     ) -> Vec<usize> {
         let [batch_size, num_classes] = tensor.dims();
@@ -73,15 +80,28 @@ pub mod categorical {
             !probabilities.device().is_autodiff(),
             "uses into_data, autodiff device is not allowed"
         );
-        // materialize the whole batch to host once, then sample each row.
+        // materialize the whole batch to host once, then pick each row.
         let flat = probabilities.into_data().to_vec::<f32>().unwrap();
         (0..batch_size)
             .map(|b| {
                 let row = &flat[b * num_classes..(b + 1) * num_classes];
-                let get_weight = |index: usize| -> f64 { row[index].to_f64() };
-                let class =
-                    rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
-                class.iter().next().unwrap()
+                if greedy {
+                    // argmax (ties → first index).
+                    row.iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| {
+                            a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap()
+                } else {
+                    let get_weight = |index: usize| -> f64 { row[index].to_f64() };
+                    rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1)
+                        .unwrap()
+                        .iter()
+                        .next()
+                        .unwrap()
+                }
             })
             .collect()
     }
@@ -123,18 +143,24 @@ pub mod fingers {
     /// (`{rest, key0..key127}`); the rest/sentinel class at index 0 is never set
     /// true, and two fingers landing on the same key collapse to a single note.
     ///
+    /// `greedy` is forwarded to [`super::categorical::multinomial_class_batch`]:
+    /// `true` picks each finger's argmax (faithful reconstruction), `false` samples
+    /// (generation).
+    ///
     /// # Shapes
     ///   - Input logits `[channels, fingers, classes]`.
     ///   - Output `[channels * classes]`.
     pub fn sample_to_multihot<R: Rng + ?Sized>(
         logits: Tensor<3>,
         apply_softmax: bool,
+        greedy: bool,
         rng: &mut R,
     ) -> Vec<bool> {
         let [channels, fingers, classes] = logits.dims();
         let picks = super::categorical::multinomial_class_batch(
             logits.reshape([channels * fingers, classes]),
             apply_softmax,
+            greedy,
             rng,
         );
         let mut out = vec![false; channels * classes];

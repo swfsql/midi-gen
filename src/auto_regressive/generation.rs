@@ -149,6 +149,7 @@ impl<'a> SmfState<'a> {
         &mut self,
         decoded_latents: Tensor<3>,
         apply_activations: bool,
+        greedy: bool,
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
@@ -216,6 +217,7 @@ impl<'a> SmfState<'a> {
                         outer_io.note_on_bins,
                     ]),
                     apply_activations,
+                    greedy,
                     rng,
                 );
                 let channels_notes_off_after = crate::sampling::fingers::sample_to_multihot(
@@ -225,11 +227,13 @@ impl<'a> SmfState<'a> {
                         outer_io.note_off_bins,
                     ]),
                     apply_activations,
+                    greedy,
                     rng,
                 );
                 let channels_instr = crate::sampling::categorical::multinomial_class_batch(
                     channels_instruments.reshape([16, outer_io.instrument_bins]),
                     apply_activations,
+                    greedy,
                     rng,
                 );
 
@@ -585,9 +589,12 @@ pub fn generation_step(
 
     // 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
     let apply_activations = true;
+    // generation samples (diversity); only AE reconstruction decodes greedily.
+    let greedy = false;
     let decoded_clean = smfs.clean_decoded_latents(
         decoded,
         apply_activations,
+        greedy,
         iteration,
         config.batch_size,
         &config.outer_io,

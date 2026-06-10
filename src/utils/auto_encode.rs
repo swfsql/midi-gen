@@ -143,9 +143,14 @@ pub fn reconstruct_mini_epoch(
         );
 
         let apply_activations = true;
+        // reconstruction is a faithfulness test → decode greedily (argmax), not
+        // sampled, so a ~99%-accurate model isn't flickered into wrong instruments/
+        // notes by per-tick stochastic sampling.
+        let greedy = true;
         let _clean = smfs.clean_decoded_latents(
             channels_ipatch,
             apply_activations,
+            greedy,
             j,
             batch_size,
             outer_io,
