@@ -88,6 +88,8 @@ pub fn training_config() -> TrainingConfig {
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
         .with_batch_size(2)
         .with_neg_kl(true)
+        .with_instrument_change_phase(false)
+        .with_wide_phase_grad_accum(false)
         .with_num_epochs(20_000)
         .with_max_consecutive_patches(800)
         .with_lr(lr)

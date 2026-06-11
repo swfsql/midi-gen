@@ -41,7 +41,9 @@ async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
     device.seed(training_config.seed);
-    let train_device = device.clone().autodiff();
+    // gradient checkpointing: recompute memory-bound activations during backward
+    // instead of caching them, trading compute for lower peak VRAM (the 4.6GB cap).
+    let train_device = device.clone().autodiff().gradient_checkpointing();
 
     if app_args.training {
         auto_encoder::train::train(
@@ -82,7 +84,9 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
     device.seed(training_config.seed);
-    let train_device = device.clone().autodiff();
+    // gradient checkpointing: recompute memory-bound activations during backward
+    // instead of caching them, trading compute for lower peak VRAM (the 4.6GB cap).
+    let train_device = device.clone().autodiff().gradient_checkpointing();
 
     if app_args.training {
         auto_regressive::train::train(

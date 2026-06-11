@@ -132,6 +132,20 @@ pub struct TrainingConfig {
     #[config(default = 500)]
     pub set_phase_warmup_steps: usize,
 
+    /// Gradient accumulation for the all-instruments phases (b set-phase, d1
+    /// wide-silence).
+    ///
+    /// `true` (default) micro-batches the `instrument_bins` instruments and
+    /// accumulates their gradients into a single optimizer step, so peak autodiff VRAM
+    /// matches the main phase (~`batch*patch_dim*2/3` live caches) instead of holding
+    /// all `instrument_bins * 2` single-tick caches at once. The update is identical to
+    /// the non-accumulated path (each micro-batch's loss is weighted by its share of
+    /// `instrument_bins`), only the memory differs. `false` runs every instrument in
+    /// one backward (the original behaviour) — faster per step but VRAM-heavy; use it
+    /// only when the instrument count or model is small enough to fit.
+    #[config(default = true)]
+    pub wide_phase_grad_accum: bool,
+
     /// Linear LR-warmup length, in the (c) change-phase's own optimizer steps.
     ///
     /// Global/persistent like [`Self::set_phase_warmup_steps`]. The change-phase
@@ -646,26 +660,186 @@ pub async fn train(
             Tensor::from_data(null_vec.reshape([1, io_dim]).into_data(), &train_device)
         };
 
+        // ===== all-instruments phase: ONE micro-batched, grad-accumulated step =====
+        //
+        // Shared engine for the (b) set-phase and (d1) wide-silence phase — both
+        // broadcast a post-null cache to ALL `instrument_bins` instruments and run two
+        // grad ticks (select + hold). Doing that for every instrument at once held
+        // `instrument_bins * 2` (~244) single-tick caches in the autodiff graph — far
+        // above the main phase's footprint and a VRAM blowout.
+        //
+        // Instead we split the instruments into micro-batches, run forward+backward on
+        // each, accumulate the gradients, and apply a SINGLE optimizer step — so the
+        // update is identical to the original full-`instrument_bins` mean, but peak
+        // memory is bounded. Each micro-batch's loss is weighted by its share of
+        // `instrument_bins` (`m / n_instr`); since every loss term is a mean over the
+        // instrument batch, the weighted sum of micro-batch grads equals the grad of
+        // the full-batch mean (the batch-1 null step is redone per micro-batch, so its
+        // grad accumulates exactly as the single broadcast backward would).
+        //
+        // Budget: the main phase runs one `forward` over `batch*patch_dim` ticks, which
+        // costs ~2/3 of the same ticks done as naive per-tick `step`s. These phases use
+        // `step`, so to stay under that footprint we cap the live caches at
+        // `batch*patch_dim*2/3`. Each micro-batch holds 2 grad ticks, so at most
+        // `batch*patch_dim/3` instruments per backward.
+        let n_instr = config.outer_io.instrument_bins;
+        // With grad accumulation off, a single micro-batch covers every instrument —
+        // i.e. one backward over the whole batch, the original (VRAM-heavy) path.
+        let wide_micro_batch = if config.wide_phase_grad_accum {
+            ((config.batch_size * config.outer_io.patch_dim) / 3)
+                .max(1)
+                .min(n_instr)
+        } else {
+            n_instr
+        };
+        log::info!(
+            "all-instruments phases: micro-batch {wide_micro_batch}/{n_instr} instruments per backward (grad_accum {})",
+            config.wide_phase_grad_accum,
+        );
+
+        // Returns (model, summed-loss, [tick2_accs, tick3_accs]) where each accs is
+        // `[note_on, note_off, instrument]` averaged over all instruments. Applies one
+        // optimizer step at `lr`. `note_loss_scale` selects set-phase (0.) vs
+        // wide-silence (1.). Takes `model` by value and `optim` by `&mut` so it can be
+        // driven from multiple call sites.
+        let wide_phase_step = |mut model: SoftVqVaeModel,
+                               optim: &mut OptimizerAdaptor<
+            burn::optim::AdamW,
+            SoftVqVaeModel,
+        >,
+                               null_input: &Tensor<2>,
+                               instr_input: &Tensor<2>,
+                               note_loss_scale: f32,
+                               lr: f64|
+         -> (SoftVqVaeModel, f32, [[f32; 3]; 2]) {
+            // Run the two grad ticks (instrument-select + hold) for the instrument
+            // slice `[start, start+m)`. Returns the (unweighted) loss tensor and the
+            // per-tick `[note_on, note_off, instrument]` accuracies. Borrows `&model`
+            // (the forward needs no ownership), so the caller keeps it for the step.
+            let forward_slice = |model: &SoftVqVaeModel,
+                                 start: usize,
+                                 m: usize|
+             -> (Tensor<1>, [f32; 3], [f32; 3]) {
+                let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
+
+                // fresh null step (batch=1, under grad) → broadcast to this slice.
+                let enc = make_encoder_caches(1);
+                let dec = make_decoder_caches(1);
+                let (.., enc, dec) = model.step(null_input.clone(), enc, dec);
+                let enc = crate::utils::cache::broadcast_batch(enc, m);
+                let dec = crate::utils::cache::broadcast_batch(dec, m);
+
+                // tick 2: instrument-select; tick 3: hold (same input, carried state).
+                let (out2, enc, dec) = model.step_regression(
+                    instr_slice.clone(),
+                    None,
+                    config.neg_kl,
+                    note_loss_scale,
+                    enc,
+                    dec,
+                    &config.outer_io,
+                );
+                let (out3, _enc, _dec) = model.step_regression(
+                    instr_slice.clone(),
+                    None,
+                    config.neg_kl,
+                    note_loss_scale,
+                    enc,
+                    dec,
+                    &config.outer_io,
+                );
+                let loss = out2.loss.clone() + out3.loss.clone();
+                let a2 = [
+                    out2.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
+                    out2.notes_off_acc.clone().into_scalar::<f32>().to_f32(),
+                    out2.instruments_acc.clone().into_scalar::<f32>().to_f32(),
+                ];
+                let a3 = [
+                    out3.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
+                    out3.notes_off_acc.clone().into_scalar::<f32>().to_f32(),
+                    out3.instruments_acc.clone().into_scalar::<f32>().to_f32(),
+                ];
+                (loss, a2, a3)
+            };
+
+            // Fast path: grad accumulation disabled → a single backward over every
+            // instrument, applied directly. No `GradientsAccumulator` is constructed or
+            // visited at all — bit-for-bit the original pre-micro-batch path (and the
+            // VRAM-heavy one, as intended for this knob).
+            if !config.wide_phase_grad_accum {
+                let (loss, a2, a3) = forward_slice(&model, 0, n_instr);
+                let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+                if f32_loss.is_nan() || f32_loss.is_infinite() {
+                    panic!(
+                        "wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss"
+                    );
+                }
+                let mut grads = loss.backward();
+                let grads_params =
+                    burn::optim::GradientsParams::from_module(&mut grads, &model);
+                model = optim.step(lr, model, grads_params);
+                return (model, f32_loss, [a2, a3]);
+            }
+
+            // Accumulation path: micro-batch the instruments, weight each by its share
+            // of `n_instr`, accumulate, and apply a single optimizer step.
+            let mut accumulator =
+                burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
+            let mut total_loss = 0f32;
+            // [tick][on/off/instr], summed weighted by slot count, /n_instr at the end.
+            let mut acc_sum = [[0f32; 3]; 2];
+            let mut start = 0usize;
+            while start < n_instr {
+                let m = wide_micro_batch.min(n_instr - start);
+                let (loss_raw, a2, a3) = forward_slice(&model, start, m);
+
+                // weight so the accumulated grad == the full-`n_instr` mean.
+                let w = m as f32 / n_instr as f32;
+                let loss = loss_raw * w;
+                let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+                if f32_loss.is_nan() || f32_loss.is_infinite() {
+                    panic!(
+                        "wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss"
+                    );
+                }
+                total_loss += f32_loss;
+                for k in 0..3 {
+                    acc_sum[0][k] += a2[k] * m as f32;
+                    acc_sum[1][k] += a3[k] * m as f32;
+                }
+
+                let mut grads = loss.backward();
+                let grads_params =
+                    burn::optim::GradientsParams::from_module(&mut grads, &model);
+                accumulator.accumulate(&model, grads_params);
+                start += m;
+            }
+            let grads = accumulator.grads();
+            model = optim.step(lr, model, grads);
+
+            let inv = 1.0 / n_instr as f32;
+            for k in 0..3 {
+                acc_sum[0][k] *= inv;
+                acc_sum[1][k] *= inv;
+            }
+            (model, total_loss, acc_sum)
+        };
+
         // ===== (b) synthetic instrument "set"-phase — run before EVERY cache reset.
         //
         // Re-sharpen the synthetic null→instrument transition until instrument acc ≥
         // target. This is bad-bias removal that must precede each fresh-null-state
         // reconstruction: it runs once before the (d1) wide-silence phase and once more
         // before the main phase (both start from fresh null caches and must
-        // reconstruct an arbitrary instrument selection out of the null state). Each
-        // iter, three ticks (max per-step class diversity, instrument-only loss): (1)
-        // null step at batch=1 → one post-null cache → broadcast to
-        // `instrument_bins`; (2) instrument-SELECT step over all instruments; (3) a
-        // HOLD step (same input, carried state) so the model learns to keep emitting
-        // any instrument from state, not just set it — un-biasing "hold". Both
-        // note-free ticks' losses are summed and backpropped jointly. First epoch
-        // fully converges; later calls are quick top-ups. The warmup counter is global
-        // (threaded in via `&mut`), so warmup is paid once across all calls.
-        //
-        // Factored as a closure that *takes* `model`/`optim`/the counter (so it can
-        // be called at multiple points without holding a long-lived `&mut` on them)
-        // and only captures the immutable inputs (`config`, `set_phase_inputs`, the
-        // cache builders). `when` tags the call site in the logs.
+        // reconstruct an arbitrary instrument selection out of the null state). Per
+        // iter, three ticks (max per-step class diversity, instrument-only loss): a
+        // null step → broadcast → an instrument-SELECT step → a HOLD step (carried
+        // state) so the model learns to keep emitting any instrument from state, not
+        // just set it — un-biasing "hold". Driven through `wide_phase_step`
+        // (`note_loss_scale = 0`), so the per-instrument work is micro-batched and the
+        // gradient accumulated. First epoch fully converges; later calls are quick
+        // top-ups. The warmup counter is global (threaded in via `&mut`), so warmup is
+        // paid once across all calls. `when` tags the call site in the logs.
         let run_set_phase = |mut model: SoftVqVaeModel,
                              optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
                              set_phase_step: &mut usize,
@@ -673,67 +847,27 @@ pub async fn train(
                              when: &str|
          -> SoftVqVaeModel {
             if let Some((null_input, instr_input)) = &set_phase_inputs {
-                let n_instr = config.outer_io.instrument_bins;
                 let target = config.instrument_pretrain_acc_target;
                 let mut last_acc = 0.0f32;
                 let mut iters_done = 0usize;
                 for it in 0..config.instrument_pretrain_max_iters {
                     iters_done = it + 1;
-                    // fresh caches at the null state.
-                    let enc_caches = make_encoder_caches(1);
-                    let dec_caches = make_decoder_caches(1);
-                    // recurrent null step → post-null caches (batch=1), broadcast to
-                    // all instruments (we only need the caches here).
-                    let (.., enc_caches, dec_caches) =
-                        model.step(null_input.clone(), enc_caches, dec_caches);
-                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, n_instr);
-                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, n_instr);
-
-                    // tick 2: instrument-SELECT step (batch = every instrument).
-                    let (out2, enc_caches, dec_caches) = model.step_regression(
-                        instr_input.clone(),
-                        None,
-                        config.neg_kl,
-                        0., // note_loss_scale: set-phase ticks carry no notes (keep instr + kl)
-                        enc_caches,
-                        dec_caches,
-                        &config.outer_io,
-                    );
-                    // tick 3: HOLD the instrument (same input, carried state); notes
-                    // still get no loss. Teaches the model to keep emitting *any*
-                    // instrument from carried state — un-biasing "hold" so it isn't only
-                    // learned on real songs, getting it up to speed with no bias.
-                    let (out3, _enc, _dec) = model.step_regression(
-                        instr_input.clone(),
-                        None,
-                        config.neg_kl,
-                        0.,
-                        enc_caches,
-                        dec_caches,
-                        &config.outer_io,
-                    );
-                    // avg instrument acc over the select + hold ticks.
-                    let a2 = out2.instruments_acc.clone().into_scalar::<f32>().to_f32();
-                    let a3 = out3.instruments_acc.clone().into_scalar::<f32>().to_f32();
-                    last_acc = (a2 + a3) / 2.;
-                    // sum both ticks' losses → joint backward (grad flows tick→tick).
-                    let loss = out2.loss + out3.loss;
-                    let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
-                    if f32_loss.is_nan() || f32_loss.is_infinite() {
-                        panic!("instrument set-phase ({when}) e{epoch} it {it}: NAN or infinite loss");
-                    }
-
                     // per-phase warmup on a global counter (never reset per batch).
                     let set_lr = warmup_lr(
                         config.learning_rate,
                         *set_phase_step,
                         config.set_phase_warmup_steps,
                     );
-                    let mut grads = loss.backward();
-                    let grads_params =
-                        burn::optim::GradientsParams::from_module(&mut grads, &model);
-                    model = optim.step(set_lr, model, grads_params);
+                    // set-phase trains instrument only (note_loss_scale = 0).
+                    let (model_, f32_loss, accs) =
+                        wide_phase_step(model, optim, null_input, instr_input, 0., set_lr);
+                    model = model_;
                     *set_phase_step += 1;
+
+                    // instrument acc over the select + hold ticks.
+                    let a2 = accs[0][2];
+                    let a3 = accs[1][2];
+                    last_acc = (a2 + a3) / 2.;
 
                     if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                         log::info!(
@@ -769,83 +903,41 @@ pub async fn train(
             // ===== (d1) synthetic "wide-silence"-phase — re-run each epoch =====
             //
             // Instrument-wide, time-shallow silence: like the set-phase it covers ALL
-            // `instrument_bins` instruments at once (null step → broadcast → recurrent
-            // per-instrument `step`), but trains SILENCE rather than just the
-            // instrument. Three ticks: (1) null, (2) instrument-select with the silent
-            // notes TRAINED (`note_loss_scale = 1`, unlike the set-phase which zeroes
-            // notes), (3) a hold tick — silent notes + held instrument (same input,
-            // carried state) — so every instrument learns to sustain rest right after
-            // being set. The two note-bearing ticks' losses are summed and
-            // backpropped jointly (caches carry grad tick→tick). Converge until the
-            // avg (note-on/off/instr) acc over both ticks ≥ target. "Wide" = every
+            // `instrument_bins` instruments (null step → broadcast → per-instrument
+            // `step`), but trains SILENCE rather than just the instrument. Three ticks:
+            // (1) null, (2) instrument-select with the silent notes TRAINED
+            // (`note_loss_scale = 1`, unlike the set-phase which zeroes notes), (3) a
+            // hold tick — silent notes + held instrument — so every instrument learns to
+            // sustain rest right after being set. Driven through `wide_phase_step`
+            // (`note_loss_scale = 1`): the per-instrument work is micro-batched and the
+            // gradient accumulated, so peak VRAM matches the main phase rather than
+            // holding all `instrument_bins` steps at once. Converge until the avg
+            // (note-on/off/instr) acc over both ticks ≥ target. "Wide" = every
             // instrument, 3 ticks deep; deep-silence is the time-deep, instrument-few
-            // twin. VRAM = `instrument_bins` single-tick steps (same as the set-phase).
+            // twin.
             if let Some((null_input, instr_input)) = &set_phase_inputs {
                 if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
-                    let n_instr = config.outer_io.instrument_bins;
                     let target = config.wide_silence_phase_acc_target;
                     let mut last_acc = 0.0f32;
                     let mut iters_done = 0usize;
                     for it in 0..config.wide_silence_phase_max_iters {
                         iters_done = it + 1;
-                        // tick 1: null → broadcast to all instruments.
-                        let enc_caches = make_encoder_caches(1);
-                        let dec_caches = make_decoder_caches(1);
-                        let (.., enc_caches, dec_caches) =
-                            model.step(null_input.clone(), enc_caches, dec_caches);
-                        let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, n_instr);
-                        let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, n_instr);
-
-                        // tick 2: instrument-select, silent notes TRAINED (scale 1.0).
-                        let (out2, enc_caches, dec_caches) = model.step_regression(
-                            instr_input.clone(),
-                            None,
-                            config.neg_kl,
-                            1., // note_loss_scale: train the silent notes here
-                            enc_caches,
-                            dec_caches,
-                            &config.outer_io,
-                        );
-                        // tick 3: hold instrument + silent notes (same input, carried state).
-                        let (out3, _enc, _dec) = model.step_regression(
-                            instr_input.clone(),
-                            None,
-                            config.neg_kl,
-                            1.,
-                            enc_caches,
-                            dec_caches,
-                            &config.outer_io,
-                        );
-
-                        // avg (note-on/off/instr) acc over both ticks.
-                        let a2 = (out2.notes_on_acc.clone().into_scalar::<f32>().to_f32()
-                            + out2.notes_off_acc.clone().into_scalar::<f32>().to_f32()
-                            + out2.instruments_acc.clone().into_scalar::<f32>().to_f32())
-                            / 3.;
-                        let a3 = (out3.notes_on_acc.clone().into_scalar::<f32>().to_f32()
-                            + out3.notes_off_acc.clone().into_scalar::<f32>().to_f32()
-                            + out3.instruments_acc.clone().into_scalar::<f32>().to_f32())
-                            / 3.;
-                        last_acc = (a2 + a3) / 2.;
-
-                        // sum both ticks' losses → joint backward (grad flows tick→tick).
-                        let loss = out2.loss + out3.loss;
-                        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
-                        if f32_loss.is_nan() || f32_loss.is_infinite() {
-                            panic!("wide-silence-phase e{epoch} it {it}: NAN or infinite loss");
-                        }
-
                         // per-phase warmup on a global counter (never reset per batch).
                         let lr = warmup_lr(
                             config.learning_rate,
                             wide_silence_phase_step,
                             config.wide_silence_phase_warmup_steps,
                         );
-                        let mut grads = loss.backward();
-                        let grads_params =
-                            burn::optim::GradientsParams::from_module(&mut grads, &model);
-                        model = optim.step(lr, model, grads_params);
+                        // wide-silence trains the silent notes too (note_loss_scale = 1).
+                        let (model_, f32_loss, accs) =
+                            wide_phase_step(model, &mut optim, null_input, instr_input, 1., lr);
+                        model = model_;
                         wide_silence_phase_step += 1;
+
+                        // avg (note-on/off/instr) acc over both ticks.
+                        let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
+                        let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
+                        last_acc = (a2 + a3) / 2.;
 
                         if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                             log::info!(
