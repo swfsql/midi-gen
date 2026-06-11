@@ -968,13 +968,29 @@ pub async fn train(
             // Teach the model to sustain an all-rest input, which main training never
             // sees (silent lanes are filtered out) yet reconstruction feeds to every
             // empty channel. From a fresh null state, broadcast to a batch of random
-            // instruments (slot 0 forced to no-instrument), then forward `patch_dim`
-            // all-rest ticks (instrument held every tick, matching the propagated data
-            // layout) and train recon to emit instrument + rest. Notes loss is ON here
-            // (the point is teaching rest); converge until the averaged note/instr acc
-            // ≥ target. VRAM = one main-training-shaped forward.
+            // instruments (slot 0 forced to no-instrument), then forward `L'` all-rest
+            // ticks (instrument held every tick, matching the propagated data layout)
+            // and train recon to emit instrument + rest. Notes loss is ON here (the
+            // point is teaching rest); converge until the averaged note/instr acc
+            // ≥ target. The batch `b'` and window `L'` are sampled per-iter along a
+            // VRAM-equivalence curve (see below) so VRAM stays ~one main-shaped forward
+            // even when `batch_size == 1`.
             if config.deep_silence_phase && config.deep_silence_phase_max_iters > 0 {
                 let b = config.batch_size;
+                let l = config.outer_io.patch_dim;
+                // Batch/window VRAM-equivalence curve: the phase's peak scales roughly
+                // as `b + L^(2/3)`, so a bigger batch can be traded for a shorter rest
+                // window at ~constant VRAM via `L' = (L^(2/3) - (b'-b))^(3/2)`. The
+                // largest batch that still leaves a usable window (min `L'=3`, i.e. at
+                // least one silent tick after the null + instrument-select ticks) is
+                // `b'max = b + L^(2/3) - 3^(2/3)` — the L' formula inverted at L'=3, so
+                // the 2/3 power (not 3/2). Each iter samples a random `b' ∈ [b, b'max]`
+                // on this curve and its matching `L'`; with `batch_size == 1` this is
+                // what makes deep-silence train more than the single no-instrument lane.
+                let l_pow = (l as f64).powf(2.0 / 3.0);
+                let min_l_pow = 3.0f64.powf(2.0 / 3.0);
+                let b_prime_max =
+                    ((b as f64) + l_pow - min_l_pow).floor().max(b as f64) as usize;
                 let target = config.deep_silence_phase_acc_target;
                 let n_instr_total = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len(); // 121
                 let mut last_acc = 0.0f32;
@@ -982,9 +998,16 @@ pub async fn train(
                 for it in 0..config.deep_silence_phase_max_iters {
                     iters_done = it + 1;
 
-                    // B random instruments, slot 0 = no-instrument; each a no-notes
+                    // a random point on the VRAM-equivalence curve (per-iter, for variety).
+                    let b_prime = rng.gen_range(b..=b_prime_max);
+                    let l_prime = ((l_pow - (b_prime - b) as f64).max(min_l_pow))
+                        .powf(3.0 / 2.0)
+                        .round()
+                        .clamp(3.0, l as f64) as usize;
+
+                    // b' random instruments, slot 0 = no-instrument; each a no-notes
                     // (all-rest) tick carrying its instrument one-hot.
-                    let rows: Vec<Tensor<1>> = (0..b)
+                    let rows: Vec<Tensor<1>> = (0..b_prime)
                         .map(|slot| {
                             let mut tick = SingleTickNotes::new(&config.outer_io);
                             if slot != 0 {
@@ -994,11 +1017,11 @@ pub async fn train(
                             tick.to_tensor(&device, &config.outer_io)
                         })
                         .collect();
-                    let instr_row = Tensor::stack::<2>(rows, 0); // [b, io_dim]
+                    let instr_row = Tensor::stack::<2>(rows, 0); // [b', io_dim]
                     // hold the same instrument + rest tick across the whole window.
                     let silent_patch = instr_row
                         .unsqueeze_dim::<3>(1)
-                        .repeat_dim(1, config.outer_io.patch_dim); // [b, patch_dim, io_dim]
+                        .repeat_dim(1, l_prime); // [b', l', io_dim]
                     let silent_patch: Tensor<3> =
                         Tensor::from_data(silent_patch.into_data(), &train_device);
 
@@ -1007,8 +1030,8 @@ pub async fn train(
                     let dec_caches = make_decoder_caches(1);
                     let (.., enc_caches, dec_caches) =
                         model.step(null_step_input.clone(), enc_caches, dec_caches);
-                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, b);
-                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, b);
+                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, b_prime);
+                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, b_prime);
 
                     // notes loss ON (1.0): the deep-silence phase trains sustained rest.
                     let (output, _enc, _dec) = model.forward_regression(
