@@ -150,6 +150,7 @@ impl<'a> SmfState<'a> {
         decoded_latents: Tensor<3>,
         apply_activations: bool,
         greedy: bool,
+        allow_first_iter_notes: bool,
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
@@ -184,9 +185,6 @@ impl<'a> SmfState<'a> {
         for (itick, decoded_tick) in decoded_ticks.into_iter().enumerate() {
             // batch_size=1, sequence=1
             assert_eq!([batch_size * 16, 1, outer_io.io_dim()], decoded_tick.dims());
-            for ibatch in 0..batch_size {
-                let () = self.inc_delta(ibatch, quantization as f64);
-            }
 
             // loop over the batch sequence
             let batch_decoded_tick = decoded_tick.chunk(batch_size, 0);
@@ -366,8 +364,14 @@ impl<'a> SmfState<'a> {
                     // TODO: should some heuristic be taken for unset instruments?
                     // placeholder: only allow note-on events for channels that has some instrument
                     //
-                    // note: disallow note-ons for the prediction of the first iteration.
-                    if instr.is_some() && iteration > 0 {
+                    // In GENERATION, `iteration` is the rollout step, so `iteration == 0`
+                    // is the seeded null tick and its note-ons are dropped
+                    // (`allow_first_iter_notes = false`). In RECONSTRUCTION, `iteration`
+                    // is the patch index, so this same guard would silence the WHOLE
+                    // first patch — which holds the song's real opening (after the 2
+                    // lead-in ticks). Reconstruction passes `allow_first_iter_notes =
+                    // true` to keep those notes.
+                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) {
                         // loop over the note-on keys
                         for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
                             let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
@@ -423,6 +427,14 @@ impl<'a> SmfState<'a> {
                     // ...
                 } // channel loop
             } // batch loop
+
+            // advance the tick clock AFTER emitting this tick's events (matching
+            // `ChannelsNotes::to_smf`): an event at this tick carries only the delta
+            // accumulated from *previous* ticks, so the first tick's events land at
+            // time 0 instead of one tick late.
+            for ibatch in 0..batch_size {
+                let () = self.inc_delta(ibatch, quantization as f64);
+            }
         } // tick loop
 
         // the decoded_clean is in sync with actual emitted MIDI events.
@@ -591,10 +603,13 @@ pub fn generation_step(
     let apply_activations = true;
     // generation samples (diversity); only AE reconstruction decodes greedily.
     let greedy = false;
+    // generation drops note-ons on the seeded null tick (iteration 0).
+    let allow_first_iter_notes = false;
     let decoded_clean = smfs.clean_decoded_latents(
         decoded,
         apply_activations,
         greedy,
+        allow_first_iter_notes,
         iteration,
         config.batch_size,
         &config.outer_io,

@@ -147,10 +147,14 @@ pub fn reconstruct_mini_epoch(
         // sampled, so a ~99%-accurate model isn't flickered into wrong instruments/
         // notes by per-tick stochastic sampling.
         let greedy = true;
+        // reconstruction's first patch (j==0) holds the song's real opening after the
+        // 2 lead-in ticks — keep its note-ons (the iteration>0 guard is generation-only).
+        let allow_first_iter_notes = true;
         let _clean = smfs.clean_decoded_latents(
             channels_ipatch,
             apply_activations,
             greedy,
+            allow_first_iter_notes,
             j,
             batch_size,
             outer_io,

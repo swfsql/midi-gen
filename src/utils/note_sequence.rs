@@ -106,12 +106,15 @@ pub async fn note_sequence(
                 // currently skipping i==0
                 // TODO: maybe it's always needed to be selected.
                 let apply_activations = false;
-                // faithful decode of the ground-truth one-hots → greedy (argmax).
+                // faithful decode of the ground-truth one-hots → greedy (argmax),
+                // and keep the first patch's notes (this is real data, not a seed).
                 let greedy = true;
+                let allow_first_iter_notes = true;
                 let _clean_latent = smfs.clean_decoded_latents(
                     channels_ipatch,
                     apply_activations,
                     greedy,
+                    allow_first_iter_notes,
                     j,
                     batch_size,
                     &outer_io,
