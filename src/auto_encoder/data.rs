@@ -59,6 +59,29 @@ pub struct OuterConfig {
     /// How many ticks form a single patch.
     #[config(default = 32)]
     pub patch_dim: usize,
+
+    /// When `true`, note "fingers" are assigned by **voice identity across ticks**
+    /// (a key held from the previous tick keeps its finger slot) instead of being
+    /// re-sorted by pitch every tick. Sticky assignment keeps the per-finger target
+    /// stable for sustained notes — a held note stays a constant target rather than
+    /// hopping between fingers as other notes come and go — which lowers the temporal
+    /// entropy the model must fit. The decode collapses fingers back to a flat key
+    /// set regardless, so this only changes the *training target* layout. Computed
+    /// once per lane at note-sequence build time (see
+    /// `note_sequence::assign_sticky_fingers`); `false` = the per-tick pitch-sorted
+    /// layout (`note_sequence::encode_fingers`).
+    #[config(default = false)]
+    pub sticky_fingers: bool,
+
+    /// Loss weight on the **active** note fingers (those whose target is a real key,
+    /// not `rest`) relative to the rest fingers (which keep weight `1.0`). Most
+    /// fingers are `rest`, so the per-finger note NLL is dominated by predicting
+    /// silence; raising this focuses gradient on the few sounding keys — the melodic
+    /// accuracy `on*` measures, which actually determines whether the song is right.
+    /// `1.0` reproduces the plain per-finger mean NLL. See
+    /// `loss::fingers::nll_loss_active_weighted`.
+    #[config(default = 1.0)]
+    pub note_active_loss_weight: f32,
 }
 
 impl OuterConfig {

@@ -855,16 +855,21 @@ impl SoftVqVaeModel {
         // key now costs real loss (unlike multi-hot BCE, where predicting "all
         // off" already scored ~96% of the bins). Most fingers are "rest", which is
         // a far milder imbalance than 124-of-129 off bins.
-        let notes_on_bce_loss =
-            loss::fingers::nll_loss(notes_on, targets_notes_on, config.note_on_fingers);
+        let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
+            notes_on,
+            targets_notes_on,
+            config.note_on_fingers,
+            config.note_active_loss_weight,
+        );
         // log::info!(
         //     "^notes_on loss: {}",
         //     notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
         // );
-        let notes_off_after_bce_loss = loss::fingers::nll_loss(
+        let notes_off_after_bce_loss = loss::fingers::nll_loss_active_weighted(
             notes_off_after,
             targets_notes_off_after,
             config.note_off_fingers,
+            config.note_active_loss_weight,
         );
         // log::info!(
         //     "^notes_off loss: {}",

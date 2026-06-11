@@ -248,6 +248,39 @@ pub mod fingers {
         )
     }
 
+    /// Per-finger categorical NLL with the **active** fingers (target ≠ `rest`)
+    /// up-weighted relative to the `rest` fingers. A weighted mean: rest fingers keep
+    /// weight `1.0`, active fingers get `active_weight`, and the total is normalized
+    /// by the summed weight — so `active_weight == 1.0` reproduces [`nll_loss`]
+    /// exactly (plain per-finger mean). Most fingers are `rest`, so raising
+    /// `active_weight` shifts gradient onto the few sounding keys (the melodic
+    /// accuracy `on*` measures) instead of the abundant silence. The weight is built
+    /// from the (constant) one-hot targets, so it carries no gradient.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[1]`
+    pub fn nll_loss_active_weighted(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+        active_weight: f32,
+    ) -> Tensor<1> {
+        let logits = split_fingers(logits, fingers); // [b, rows, classes]
+        let targets = split_fingers(targets, fingers);
+        let log_probs = burn::tensor::activation::log_softmax(logits, 2);
+        let nll = -(targets.clone() * log_probs).sum_dim(2); // [b, rows, 1]
+        // per-finger weight: rest → 1.0, active → active_weight (targets are one-hot,
+        // so class-0 mass is exactly 1.0 on rest fingers and 0.0 on active ones).
+        let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
+        let weight = (rest.clone().neg() + 1.) * active_weight + rest; // active→aw, rest→1
+        let dtype = weight.dtype();
+        let loss = (nll * weight.clone()).sum() / (weight.sum() + div_eps(dtype));
+        assert_eq!([1], loss.dims());
+        loss
+    }
+
     /// Mean per-finger categorical accuracy. See [`categorical::acc_target`].
     ///
     /// # Shapes

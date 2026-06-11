@@ -95,6 +95,13 @@ pub struct SmfState<'a> {
     ///
     /// See [`Self::inc_delta`] and [`Self::get_and_reset_delta`].
     delta_acc: Vec<usize>,
+    /// Per-`(batch, channel)` previous-tick sticky finger assignment (class indices,
+    /// `0` = rest) for the note-on / note-off heads, carried across the streaming
+    /// `clean_decoded_latents` calls so the re-encoded feedback matches how the model
+    /// was trained under [`OuterConfig::sticky_fingers`]. Empty / unused when sticky
+    /// is off. See [`SingleTickNotes::assign_sticky_fingers_streaming`].
+    sticky_on: HashMap<(Batch, usize), Vec<usize>>,
+    sticky_off: HashMap<(Batch, usize), Vec<usize>>,
 }
 
 impl<'a> SmfState<'a> {
@@ -129,6 +136,8 @@ impl<'a> SmfState<'a> {
             active_notes: HashSet::new(),
             active_instruments: HashMap::new(),
             delta_acc: vec![0; batch_size],
+            sticky_on: HashMap::new(),
+            sticky_off: HashMap::new(),
         }
     }
     pub fn inc_delta(&mut self, i: usize, amount: f64) {
@@ -422,6 +431,29 @@ impl<'a> SmfState<'a> {
                             }
                         }
                     } // note-on loop
+
+                    // keep the re-encoded feedback consistent with sticky training:
+                    // assign this tick's note-on AND note-off finger slots from the
+                    // channel's carried previous-tick assignment, so the re-encode
+                    // (below) lays fingers out the same way the model was trained
+                    // under `sticky_fingers` (a held key keeps its finger instead of
+                    // re-sorting). The slots are read by `to_tensor`; the decode above
+                    // already collapsed fingers→flat keys, so MIDI emission is
+                    // unaffected. No-op effect for the discarded reconstruction output;
+                    // matters for the generation rollout, whose re-encode feeds the
+                    // next AR step. `None` (sticky off) keeps the per-tick pitch sort.
+                    if outer_io.sticky_fingers {
+                        let key = (ibatch, ichannel);
+                        let prev_on = self
+                            .sticky_on
+                            .entry(key)
+                            .or_insert_with(|| vec![0usize; outer_io.note_on_fingers]);
+                        let prev_off = self
+                            .sticky_off
+                            .entry(key)
+                            .or_insert_with(|| vec![0usize; outer_io.note_off_fingers]);
+                        note_clean.assign_sticky_fingers_streaming(prev_on, prev_off, outer_io);
+                    }
 
                     // TODO: other effects (CC, etc) should continue from here
                     // ...
