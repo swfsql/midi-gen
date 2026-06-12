@@ -984,13 +984,21 @@ pub async fn train(
                 // largest batch that still leaves a usable window (min `L'=3`, i.e. at
                 // least one silent tick after the null + instrument-select ticks) is
                 // `b'max = b + L^(2/3) - 3^(2/3)` — the L' formula inverted at L'=3, so
-                // the 2/3 power (not 3/2). Each iter samples a random `b' ∈ [b, b'max]`
-                // on this curve and its matching `L'`; with `batch_size == 1` this is
-                // what makes deep-silence train more than the single no-instrument lane.
+                // the 2/3 power (not 3/2).
+                //
+                // We don't actually want to go all the way to `b'max`: instead sample
+                // the batch from 4 discrete sizes in `[2, b'max/4]` (the `2` is
+                // independent of `b`). Capping well below `b'max` keeps the window `L'`
+                // long, and the 4-slot quantization bounds us to ≤4 distinct `(b', L')`
+                // shapes — i.e. ≤4 JIT compiles instead of a whole continuum. With
+                // `batch_size == 1` this still makes deep-silence train more than the
+                // lone no-instrument lane.
                 let l_pow = (l as f64).powf(2.0 / 3.0);
                 let min_l_pow = 3.0f64.powf(2.0 / 3.0);
                 let b_prime_max =
                     ((b as f64) + l_pow - min_l_pow).floor().max(b as f64) as usize;
+                let b_lo = 2usize;
+                let b_hi = (b_prime_max / 4).max(b_lo);
                 let target = config.deep_silence_phase_acc_target;
                 let n_instr_total = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len(); // 121
                 let mut last_acc = 0.0f32;
@@ -998,12 +1006,17 @@ pub async fn train(
                 for it in 0..config.deep_silence_phase_max_iters {
                     iters_done = it + 1;
 
-                    // a random point on the VRAM-equivalence curve (per-iter, for variety).
-                    let b_prime = rng.gen_range(b..=b_prime_max);
-                    let l_prime = ((l_pow - (b_prime - b) as f64).max(min_l_pow))
+                    // one of 4 evenly-spaced batch sizes in [b_lo, b_hi] (per-iter, for
+                    // variety); each maps to one window L' on the VRAM curve above.
+                    let b_prime = b_lo + (rng.gen_range(0..4usize) * (b_hi - b_lo)) / 3;
+                    // L' follows the curve exactly with NO cap at `l`: when `b' < b` the
+                    // formula yields `L' > l`, which is still the baseline VRAM budget
+                    // since the curve conserves `b + L^(2/3)`. Floor at 3 (one silent
+                    // tick after the null + instrument-select ticks).
+                    let l_prime = ((l_pow - (b_prime as f64 - b as f64)).max(min_l_pow))
                         .powf(3.0 / 2.0)
                         .round()
-                        .clamp(3.0, l as f64) as usize;
+                        .max(3.0) as usize;
 
                     // b' random instruments, slot 0 = no-instrument; each a no-notes
                     // (all-rest) tick carrying its instrument one-hot.
