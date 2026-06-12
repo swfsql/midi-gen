@@ -89,6 +89,7 @@ pub fn training_config() -> TrainingConfig {
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
         .with_batch_size(1)
+        // TODO: None has wrong behavior, it should default to the max.
         .with_wide_phase_max_batch(Some(64))
         .with_neg_kl(true)
         .with_instrument_change_phase(false)

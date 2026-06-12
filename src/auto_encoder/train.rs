@@ -1167,7 +1167,7 @@ pub async fn train(
                     let silent_patch = instr_row
                         .unsqueeze_dim::<3>(1)
                         .repeat_dim(1, l_prime); // [b', l', io_dim]
-                    log::info!("deep-silence patch dims: {:?}", silent_patch.dims());
+                    // log::info!("deep-silence patch dims: {:?}", silent_patch.dims());
                     let silent_patch: Tensor<3> =
                         Tensor::from_data(silent_patch.into_data(), &train_device);
 
