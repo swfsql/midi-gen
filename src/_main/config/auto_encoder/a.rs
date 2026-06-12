@@ -63,7 +63,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     // make `z_t` informative rather than latching per-lane-constant attributes
     // (e.g. the instrument) into the carried SSM state.
     let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone())
-        .with_z_skip(true)
+        .with_z_skip(false)
         .with_bypass(false);
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
