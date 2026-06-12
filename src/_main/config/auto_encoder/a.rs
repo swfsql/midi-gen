@@ -25,7 +25,7 @@ pub fn adam_w() -> AdamWConfig {
 /// Notes use the default 8 polyphony fingers per head (see
 /// [`OuterConfig::note_on_fingers`]).
 pub fn outer() -> OuterConfig {
-    OuterConfig::new().with_latent_dim(64).with_patch_dim(20)
+    OuterConfig::new().with_latent_dim(64).with_patch_dim(1024)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
@@ -86,7 +86,8 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_batch_size(2)
+        .with_batch_size(1)
+        .with_wide_phase_max_batch(Some(32))
         .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)

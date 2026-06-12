@@ -146,6 +146,23 @@ pub struct TrainingConfig {
     #[config(default = true)]
     pub wide_phase_grad_accum: bool,
 
+    /// Maximum instrument batch size for the all-instruments phases (b set-phase, d1
+    /// wide-silence).
+    ///
+    /// `Some(x)` caps each phase iteration to an `x`-sized *subset* of instruments
+    /// instead of all of them, bounding the per-step compute/VRAM independently of
+    /// `wide_phase_grad_accum` (which only changes how a given batch is split across
+    /// backwards). No-instrument (row 0) is ALWAYS included; the remaining slots are
+    /// drawn **circularly** from a per-epoch shuffle of the other instruments, so each
+    /// iteration sees a *unique* set and successive iterations rotate coverage over the
+    /// full instrument pool. The shuffle happens once per epoch (not per phase
+    /// iteration); the draw cursor is shared by both all-instruments phases within an
+    /// epoch. `x` has the same "cap to `x`" meaning for every value (`x >= instrument_bins`
+    /// is just no effective cap; `Some(0)` is nonsensical but clamps to 1, not a special
+    /// case). `None` disables the cap entirely: all instruments every iteration (original
+    /// behaviour).
+    pub wide_phase_max_batch: Option<usize>,
+
     /// Linear LR-warmup length, in the (c) change-phase's own optimizer steps.
     ///
     /// Global/persistent like [`Self::set_phase_warmup_steps`]. The change-phase
@@ -479,6 +496,45 @@ fn lane_has_note_within(lane: &[NotesPatch], ceiling: usize) -> bool {
         .any(|patch| patch.patch.iter().any(|tick| tick.has_any_note()))
 }
 
+/// Selects the per-iteration instrument micro-batch for the all-instruments phases
+/// (b set-phase, d1 wide-silence) when `max_batch` caps below the full instrument
+/// count.
+///
+/// `instr_input` is the full `[instrument_bins, io_dim]` block (row `i` = the null
+/// notes paired with instrument `i`'s one-hot, row 0 = no-instrument). Row 0 is
+/// ALWAYS included; the remaining `cap - 1` rows are drawn circularly from `shuffled`
+/// (a per-epoch permutation of instruments `1..instrument_bins`), advancing `cursor`.
+/// A circular draw of `cap - 1 <= shuffled.len()` consecutive positions yields
+/// distinct instruments, so the returned batch is unique. `max_batch == None` (or any
+/// `Some(x) >= instrument_bins`) returns `instr_input` unchanged (no cap, no draw, and
+/// `cursor` untouched). `Some(0)` clamps to 1 (kept consistent with "cap to `x`" rather
+/// than special-cased).
+fn select_instr_batch(
+    instr_input: &Tensor<2>,
+    shuffled: &[usize],
+    cursor: &mut usize,
+    max_batch: Option<usize>,
+) -> Tensor<2> {
+    let n_instr = instr_input.dims()[0];
+    let cap = match max_batch {
+        None => n_instr,
+        Some(x) => x.min(n_instr).max(1),
+    };
+    if cap >= n_instr {
+        return instr_input.clone();
+    }
+    // row 0 (no-instrument) always present; the rest drawn circularly from the
+    // per-epoch shuffle (unique, since `cap - 1 <= shuffled.len()`).
+    let mut rows: Vec<Tensor<2>> = Vec::with_capacity(cap);
+    rows.push(instr_input.clone().narrow(0, 0, 1));
+    for _ in 0..(cap - 1) {
+        let idx = shuffled[*cursor % shuffled.len()];
+        *cursor += 1;
+        rows.push(instr_input.clone().narrow(0, idx, 1));
+    }
+    Tensor::cat(rows, 0) // [cap, io_dim]
+}
+
 /// Linear LR warmup: ramps `base_lr` up to `base_lr` over the first `warmup_steps`
 /// of a phase's *own* (persistent) optimizer-step counter, then holds at `base_lr`.
 /// `warmup_steps == 0` means no warmup (full rate from the first step). Keeps the
@@ -683,17 +739,24 @@ pub async fn train(
         // `batch*patch_dim*2/3`. Each micro-batch holds 2 grad ticks, so at most
         // `batch*patch_dim/3` instruments per backward.
         let n_instr = config.outer_io.instrument_bins;
-        // With grad accumulation off, a single micro-batch covers every instrument —
-        // i.e. one backward over the whole batch, the original (VRAM-heavy) path.
+        // Logical batch per phase iteration: capped by `wide_phase_max_batch` (0 = all
+        // instruments). The actual `n`/micro-batch are recomputed inside `wide_phase_step`
+        // from the batch it is handed (the full set, or a capped subset); this is just
+        // the uncapped reference for the startup log.
+        let wide_logical_batch = match config.wide_phase_max_batch {
+            None => n_instr,
+            Some(x) => x.min(n_instr).max(1),
+        };
         let wide_micro_batch = if config.wide_phase_grad_accum {
             ((config.batch_size * config.outer_io.patch_dim) / 3)
                 .max(1)
-                .min(n_instr)
+                .min(wide_logical_batch)
         } else {
-            n_instr
+            wide_logical_batch
         };
         log::info!(
-            "all-instruments phases: micro-batch {wide_micro_batch}/{n_instr} instruments per backward (grad_accum {})",
+            "all-instruments phases: batch {wide_logical_batch}/{n_instr} instruments (max_batch {:?}), micro-batch {wide_micro_batch} per backward (grad_accum {})",
+            config.wide_phase_max_batch,
             config.wide_phase_grad_accum,
         );
 
@@ -762,12 +825,25 @@ pub async fn train(
                 (loss, a2, a3)
             };
 
+            // Batch size = however many instruments were passed in (the full
+            // `instrument_bins`, or a `wide_phase_max_batch`-capped subset). The
+            // micro-batch cap is recomputed against this `n` so the two knobs compose:
+            // `wide_phase_max_batch` bounds the logical batch, grad-accum splits it.
+            let n = instr_input.dims()[0];
+            let micro = if config.wide_phase_grad_accum {
+                ((config.batch_size * config.outer_io.patch_dim) / 3)
+                    .max(1)
+                    .min(n)
+            } else {
+                n
+            };
+
             // Fast path: grad accumulation disabled → a single backward over every
             // instrument, applied directly. No `GradientsAccumulator` is constructed or
             // visited at all — bit-for-bit the original pre-micro-batch path (and the
             // VRAM-heavy one, as intended for this knob).
             if !config.wide_phase_grad_accum {
-                let (loss, a2, a3) = forward_slice(&model, 0, n_instr);
+                let (loss, a2, a3) = forward_slice(&model, 0, n);
                 let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
                     panic!(
@@ -782,19 +858,19 @@ pub async fn train(
             }
 
             // Accumulation path: micro-batch the instruments, weight each by its share
-            // of `n_instr`, accumulate, and apply a single optimizer step.
+            // of `n`, accumulate, and apply a single optimizer step.
             let mut accumulator =
                 burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
             let mut total_loss = 0f32;
-            // [tick][on/off/instr], summed weighted by slot count, /n_instr at the end.
+            // [tick][on/off/instr], summed weighted by slot count, /n at the end.
             let mut acc_sum = [[0f32; 3]; 2];
             let mut start = 0usize;
-            while start < n_instr {
-                let m = wide_micro_batch.min(n_instr - start);
+            while start < n {
+                let m = micro.min(n - start);
                 let (loss_raw, a2, a3) = forward_slice(&model, start, m);
 
-                // weight so the accumulated grad == the full-`n_instr` mean.
-                let w = m as f32 / n_instr as f32;
+                // weight so the accumulated grad == the full-`n` mean.
+                let w = m as f32 / n as f32;
                 let loss = loss_raw * w;
                 let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
@@ -817,7 +893,7 @@ pub async fn train(
             let grads = accumulator.grads();
             model = optim.step(lr, model, grads);
 
-            let inv = 1.0 / n_instr as f32;
+            let inv = 1.0 / n as f32;
             for k in 0..3 {
                 acc_sum[0][k] *= inv;
                 acc_sum[1][k] *= inv;
@@ -843,6 +919,8 @@ pub async fn train(
         let run_set_phase = |mut model: SoftVqVaeModel,
                              optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
                              set_phase_step: &mut usize,
+                             instr_shuffle: &[usize],
+                             instr_cursor: &mut usize,
                              epoch: usize,
                              when: &str|
          -> SoftVqVaeModel {
@@ -858,9 +936,17 @@ pub async fn train(
                         *set_phase_step,
                         config.set_phase_warmup_steps,
                     );
+                    // this iteration's instrument batch (full set, or a capped unique
+                    // subset drawn circularly from the per-epoch shuffle).
+                    let iter_instr = select_instr_batch(
+                        instr_input,
+                        instr_shuffle,
+                        instr_cursor,
+                        config.wide_phase_max_batch,
+                    );
                     // set-phase trains instrument only (note_loss_scale = 0).
                     let (model_, f32_loss, accs) =
-                        wide_phase_step(model, optim, null_input, instr_input, 0., set_lr);
+                        wide_phase_step(model, optim, null_input, &iter_instr, 0., set_lr);
                     model = model_;
                     *set_phase_step += 1;
 
@@ -896,9 +982,28 @@ pub async fn train(
                 break;
             }
 
+            // Per-epoch instrument shuffle for the all-instruments phases' batch
+            // selection (when `wide_phase_max_batch` caps below `instrument_bins`).
+            // Shuffled ONCE here — not per phase iteration — and the cursor is shared by
+            // both all-instruments phases this epoch, so successive iterations draw
+            // unique, rotating subsets. No-instrument (index 0) is added separately by
+            // `select_instr_batch`, so the pool is just `1..instrument_bins`.
+            let mut wide_instr_shuffle: Vec<usize> =
+                (1..config.outer_io.instrument_bins).collect();
+            wide_instr_shuffle.shuffle(&mut rng);
+            let mut wide_instr_cursor: usize = 0;
+
             // (b) set-phase #1 — re-sharpen the null→instrument transition before the
             // (d1) wide-silence phase resets the caches to a fresh null state.
-            model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-silence");
+            model = run_set_phase(
+                model,
+                &mut optim,
+                &mut set_phase_step,
+                &wide_instr_shuffle,
+                &mut wide_instr_cursor,
+                epoch,
+                "pre-silence",
+            );
 
             // ===== (d1) synthetic "wide-silence"-phase — re-run each epoch =====
             //
@@ -928,9 +1033,18 @@ pub async fn train(
                             wide_silence_phase_step,
                             config.wide_silence_phase_warmup_steps,
                         );
+                        // this iteration's instrument batch (full set, or a capped unique
+                        // subset drawn circularly from the per-epoch shuffle — same cursor
+                        // the set-phase advanced).
+                        let iter_instr = select_instr_batch(
+                            instr_input,
+                            &wide_instr_shuffle,
+                            &mut wide_instr_cursor,
+                            config.wide_phase_max_batch,
+                        );
                         // wide-silence trains the silent notes too (note_loss_scale = 1).
                         let (model_, f32_loss, accs) =
-                            wide_phase_step(model, &mut optim, null_input, instr_input, 1., lr);
+                            wide_phase_step(model, &mut optim, null_input, &iter_instr, 1., lr);
                         model = model_;
                         wide_silence_phase_step += 1;
 
@@ -1109,7 +1223,15 @@ pub async fn train(
             // (b) set-phase #2 — the wide/deep-silence phases just perturbed the
             // null→instrument transition; re-sharpen it again before the main phase
             // creates its own fresh null caches and must reconstruct the instrument.
-            model = run_set_phase(model, &mut optim, &mut set_phase_step, epoch, "pre-main");
+            model = run_set_phase(
+                model,
+                &mut optim,
+                &mut set_phase_step,
+                &wide_instr_shuffle,
+                &mut wide_instr_cursor,
+                epoch,
+                "pre-main",
+            );
 
             // The main phase reads at most this many patches per lane this epoch:
             // `max_patch_index` resets to 4 each batch and grows up to
