@@ -231,6 +231,7 @@ pub struct TrainingConfig {
     /// persistent) optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
     #[config(default = 500)]
     pub deep_silence_phase_warmup_steps: usize,
+    
     /// Exponent `p` in the deep-silence VRAM model `peak ~ b * L^p` used to trade
     /// batch for rest-window at ~constant VRAM (window `L' = l * (b / b')^(1/p)`).
     /// `p < 1` because the custom recalculated backward discounts the sequence axis

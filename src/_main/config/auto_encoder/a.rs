@@ -70,6 +70,8 @@ pub fn model_config() -> SoftVqVaeConfig {
 
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {
+    let warmup = 50;
+    
     // Learning-rate schedule: linear warmup → cosine decay.
     //
     // The warmup eases the now-active decoder in gently (once the unit-norm
@@ -82,7 +84,7 @@ pub fn training_config() -> TrainingConfig {
         CosineAnnealingLr::new(200_000)
             .with_max_lr(1e-4)
             .with_min_lr(1e-5)
-            .with_warmup_steps(500),
+            .with_warmup_steps(warmup),
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
@@ -91,9 +93,13 @@ pub fn training_config() -> TrainingConfig {
         .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
-        .with_num_epochs(20_000)
+        .with_num_epochs(200)
         .with_max_consecutive_patches(2)
         .with_lr(lr)
+        .with_set_phase_warmup_steps(warmup)
+        .with_change_phase_warmup_steps(warmup) // unused
+        .with_wide_silence_phase_warmup_steps(warmup)
+        .with_deep_silence_phase_warmup_steps(warmup)
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)
