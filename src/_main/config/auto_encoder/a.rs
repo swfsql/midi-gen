@@ -28,7 +28,9 @@ pub fn outer() -> OuterConfig {
     OuterConfig::new()
         .with_latent_dim(64)
         .with_patch_dim(256 + 64 + 32)
+        .with_note_active_loss_weight(1.)
         .with_sticky_fingers(true)
+        .with_note_matched_loss(true)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
@@ -97,7 +99,7 @@ pub fn training_config() -> TrainingConfig {
         .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
-        .with_num_epochs(200)
+        .with_num_epochs(1_000)
         .with_max_consecutive_patches(2)
         .with_lr(lr)
         .with_set_phase_warmup_steps(warmup)
