@@ -55,6 +55,7 @@ pub fn model_config() -> AutoRegressiveConfig {
 
 /// The default auto-regressive training config.
 pub fn training_config() -> TrainingConfig {
+    let warmup = 50;
     // Learning-rate schedule: linear warmup → cosine decay (see the AE config for
     // the rationale). `total_steps` is in optimizer steps (one per patch), a
     // tunable decay horizon rather than an exact run length.
@@ -62,7 +63,7 @@ pub fn training_config() -> TrainingConfig {
         CosineAnnealingLr::new(200_000)
             .with_max_lr(1e-4)
             .with_min_lr(1e-5)
-            .with_warmup_steps(500),
+            .with_warmup_steps(warmup),
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())

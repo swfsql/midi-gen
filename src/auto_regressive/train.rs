@@ -170,6 +170,9 @@ pub async fn train(
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
             if mini_epochs.len() < config.batch_size {
+                if epoch == 0 {
+                    log::info!("added mini epoch");
+                }
                 mini_epochs.push(mini_epoch);
                 continue;
             }
