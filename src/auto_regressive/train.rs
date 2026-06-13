@@ -169,11 +169,12 @@ pub async fn train(
         while let Ok(mini_epoch) =
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
+            // Buffer `batch_size` songs, one per batch element, before processing.
+            mini_epochs.push(mini_epoch);
             if mini_epochs.len() < config.batch_size {
                 if epoch == 0 {
                     log::info!("added mini epoch");
                 }
-                mini_epochs.push(mini_epoch);
                 continue;
             }
             epoch += 1;
@@ -211,47 +212,40 @@ pub async fn train(
                     break;
                 }
 
-                // Encode each outer patch into its **per-tick** latents and
-                // concatenate them into one long latent sequence; the AR models
-                // it tick-by-tick (one latent-vector per channel per tick).
-                let mut per_patch_latents = vec![]; // each [b*16, patch_dim, latent]
-                for j in 0..config.inner_patch_dim {
-                    let mut channels_ipatches = Vec::with_capacity(config.batch_size);
-                    for _b in 0..config.batch_size {
-                        let channels_ipatch: Tensor<3> = mini_epoch.single_patch_to_tensor(
-                            i * config.inner_patch_dim + j,
-                            &config.outer_io,
-                            &inference_device,
-                        );
-                        assert_eq!(
-                            [16, config.outer_io.patch_dim, config.outer_io.io_dim()],
-                            channels_ipatch.dims()
-                        );
-                        channels_ipatches.push(channels_ipatch);
-                    }
-                    let channels_ipatches = Tensor::cat(channels_ipatches, 0);
-                    assert_eq!(
-                        [config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()],
-                        channels_ipatches.dims()
-                    );
-
-                    let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-                        encoder_model.forward_with_caches(channels_ipatches, encoder_caches, None);
-                    encoder_caches = unset_grad_and_detach(encoder_caches_);
-                    let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
-                    assert_eq!(
-                        [
-                            config.batch_size * 16,
-                            config.outer_io.patch_dim,
-                            config.outer_io.latent_dim
-                        ],
-                        z.dims()
-                    );
-                    per_patch_latents.push(z);
-                }
-                // [b*16, T, latent] with T = inner_patch_dim * patch_dim consecutive ticks.
+                // Build the whole inner-patch tick sequence and encode it in ONE
+                // parallel SSM scan, rather than `inner_patch_dim` single-tick
+                // forwards. The AE is a per-tick codec (`patch_dim == 1`), so the
+                // inner-patch tick count `T` is just `inner_patch_dim`; the encoder
+                // is `patch_dim`-agnostic (it carries its cache across calls), so a
+                // single length-`T` scan yields the same latents far more cheaply.
+                assert_eq!(
+                    1, config.outer_io.patch_dim,
+                    "the AR assumes a per-tick auto-encoder (outer patch_dim == 1)"
+                );
                 let t = config.inner_patch_dim * config.outer_io.patch_dim;
-                let inner_patch_latents = Tensor::cat(per_patch_latents, 1);
+
+                let mut channels_seqs = Vec::with_capacity(config.batch_size);
+                for b in 0..config.batch_size {
+                    let channels_seq: Tensor<3> = mini_epochs[b].patch_range_to_tensor(
+                        i * config.inner_patch_dim,
+                        config.inner_patch_dim,
+                        &config.outer_io,
+                        &inference_device,
+                    );
+                    channels_seqs.push(channels_seq);
+                }
+                let channels_seqs = Tensor::cat(channels_seqs, 0);
+                assert_eq!(
+                    [config.batch_size * 16, t, config.outer_io.io_dim()],
+                    channels_seqs.dims()
+                );
+
+                // Single encoder scan over all T ticks (carry + detach the cache once),
+                // then a single codebook quantization → [b*16, T, latent].
+                let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
+                    encoder_model.forward_with_caches(channels_seqs, encoder_caches, None);
+                encoder_caches = unset_grad_and_detach(encoder_caches_);
+                let (_probs, inner_patch_latents): (_, Tensor<3>) = codebook_model.forward(z_hat);
                 assert_eq!(
                     [config.batch_size * 16, t, config.outer_io.latent_dim],
                     inner_patch_latents.dims()

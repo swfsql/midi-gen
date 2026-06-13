@@ -580,19 +580,21 @@ pub fn generation_step(
         let mut channel_latents = vec![];
         for latent in channel.latents {
             // note: sequence=1
-            assert_eq!(
-                [
-                    config.batch_size,
-                    1,
-                    config.auto_regressive_model.inner_io.gaussians_per_latent
-                ],
-                latent.pi_logits.dims()
-            );
-            assert_eq!(latent.pi_logits.dims(), latent.mu.dims());
-            assert_eq!(latent.pi_logits.dims(), latent.logsigma.dims());
+            let g = config.auto_regressive_model.inner_io.gaussians_per_latent;
+            assert_eq!([config.batch_size, 1, g], latent.mu.dims());
+            assert_eq!(latent.mu.dims(), latent.logsigma.dims());
+            // single gaussian → no selection logits; a uniform (single-entry) weight
+            // recovers the lone component after softmax.
+            let pi_logits: Tensor<1> = match latent.pi_logits {
+                Some(pi) => {
+                    assert_eq!([config.batch_size, 1, g], pi.dims());
+                    pi.squeeze_dims(&[0, 1])
+                }
+                None => Tensor::zeros([g], &device),
+            };
             // TODO: maybe conversion into CPU values can be avoided
             let latent_sample = crate::sampling::mdn::mdn(
-                latent.pi_logits.squeeze_dims(&[0, 1]),
+                pi_logits,
                 latent.mu.squeeze_dims(&[0, 1]),
                 latent.logsigma.squeeze_dims(&[0, 1]),
                 rng,

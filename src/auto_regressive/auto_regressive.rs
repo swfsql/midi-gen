@@ -30,46 +30,6 @@ pub struct AutoRegressive {
 }
 
 #[derive(Default)]
-pub struct IoChannels {
-    /// Shape: `[16]`.
-    pub channels: [IoChannel; 16],
-}
-
-#[derive(Default)]
-pub struct IoChannel {
-    /// Shape: [ [`InnerConfig::latents_per_channel`] ].
-    pub latents: Vec<IoLatent>,
-}
-
-pub struct IoLatent {
-    /// Shape: `[batch_size, sequence, 1]`.
-    pub single_latent: Tensor<3>,
-}
-
-impl IoChannels {
-    /// # Shapes
-    ///   - Input targets `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
-    pub fn from_targets(targets: Tensor<3>, io_config: &InnerConfig) -> Self {
-        let mut targets_vec = targets
-            .split_with_sizes(io_config.io_lengths(), 2)
-            .into_iter();
-        let mut channels = IoChannels::default();
-        for ch in 0..16 {
-            let mut channel = IoChannel::default();
-            for _latent in 0..io_config.latents_per_channel {
-                let latent = targets_vec.next().unwrap();
-                channel.latents.push(IoLatent {
-                    single_latent: latent,
-                });
-            }
-            channels.channels[ch] = channel;
-        }
-        assert!(targets_vec.next().is_none());
-        channels
-    }
-}
-
-#[derive(Default)]
 pub struct EarlyOutputChannels {
     /// Shape: `[16]`.
     pub channels: [EarlyOutputChannel; 16],
@@ -83,7 +43,9 @@ pub struct EarlyOutputChannel {
 
 pub struct EarlyOutputLatent {
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub pi_logits: Tensor<3>,
+    /// `None` for a single gaussian (no mixture-selection weights — see
+    /// [`InnerConfig::has_mixture_weights`]).
+    pub pi_logits: Option<Tensor<3>>,
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
     pub mu: Tensor<3>,
     /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
@@ -94,6 +56,7 @@ impl EarlyOutputChannels {
     /// # Shapes
     ///   - Input early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
     pub fn from_early_output(early_output: Tensor<3>, io_config: &InnerConfig) -> Self {
+        let has_pi = io_config.has_mixture_weights();
         let mut early_output_vec = early_output
             .split_with_sizes(io_config.early_output_lengths(), 2)
             .into_iter();
@@ -101,10 +64,11 @@ impl EarlyOutputChannels {
         for ch in 0..16 {
             let mut channel = EarlyOutputChannel::default();
             for _latent in 0..io_config.latents_per_channel {
-                // each has io_config.gaussians_per_latent elements
-                let mut pi_logits = early_output_vec.next().unwrap();
-                let mut mu = early_output_vec.next().unwrap();
-                let mut logsigma = early_output_vec.next().unwrap();
+                // each block has io_config.gaussians_per_latent elements; the
+                // pi_logits block is only present for a multi-gaussian mixture.
+                let pi_logits = has_pi.then(|| early_output_vec.next().unwrap());
+                let mu = early_output_vec.next().unwrap();
+                let logsigma = early_output_vec.next().unwrap();
                 channel.latents.push(EarlyOutputLatent {
                     pi_logits,
                     mu,
@@ -116,34 +80,41 @@ impl EarlyOutputChannels {
         assert!(early_output_vec.next().is_none());
         channels
     }
+}
 
-    /// The loss is normalized by the amount of latents and channels.
-    ///
-    /// # Shapes
-    ///   - Output loss `[1]`
-    pub fn loss(self, targets: IoChannels) -> Tensor<1> {
-        let channels_len = self.channels.len();
-        let latents_len = targets.channels[0].latents.len();
-        assert!(latents_len > 0);
-        let device = targets.channels[0].latents[0].single_latent.device();
-        let early_outputs = self.channels.into_iter();
-        let targets = targets.channels.into_iter();
-        let mut loss = Tensor::zeros([1], &device);
-        for (early_output_channel, target_channel) in early_outputs.zip(targets) {
-            let early_output_latents = early_output_channel.latents.into_iter();
-            let target_latents = target_channel.latents.into_iter();
-            for (early_output_latents, target_latent) in early_output_latents.zip(target_latents) {
-                loss = loss
-                    + crate::loss::mdn::nll_loss(
-                        early_output_latents.pi_logits,
-                        early_output_latents.mu,
-                        early_output_latents.logsigma,
-                        target_latent.single_latent,
-                    );
-            }
-        }
-        loss / (channels_len * latents_len) as f32
-    }
+/// Vectorized mixture-density NLL over the entire AR output in a handful of ops
+/// (no per-channel / per-latent loop — that builds thousands of tiny tensors and
+/// a backward graph that is enormously expensive to JIT). `early_output` is
+/// reshaped to expose the `[.., latent, component, gaussian]` axes and scored in
+/// bulk; the mixture-weight branch is skipped entirely for a single gaussian.
+///
+/// # Shapes
+///   - early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
+///   - targets `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
+///   - Output loss `[1]`
+pub fn mdn_loss(early_output: Tensor<3>, targets: Tensor<3>, io_config: &InnerConfig) -> Tensor<1> {
+    let [b, s, _early] = early_output.dims();
+    let l = 16 * io_config.latents_per_channel; // latents across all 16 channels
+    let g = io_config.gaussians_per_latent;
+    let has_pi = io_config.has_mixture_weights();
+    let k = if has_pi { 3 } else { 2 }; // per-latent blocks: [pi?], mu, logsigma
+
+    // [b, s, L*k*G] -> [b, s, L, k, G]; the `k` axis indexes (pi?), mu, logsigma.
+    let early_output: Tensor<5> = early_output.reshape([b, s, l, k, g]);
+    let target: Tensor<4> = targets.reshape([b, s, l, 1]);
+
+    let (pi, mu, logsigma) = if has_pi {
+        let pi = early_output.clone().narrow(3, 0, 1).reshape([b, s, l, g]);
+        let mu = early_output.clone().narrow(3, 1, 1).reshape([b, s, l, g]);
+        let logsigma = early_output.narrow(3, 2, 1).reshape([b, s, l, g]);
+        (Some(pi), mu, logsigma)
+    } else {
+        let mu = early_output.clone().narrow(3, 0, 1).reshape([b, s, l, g]);
+        let logsigma = early_output.narrow(3, 1, 1).reshape([b, s, l, g]);
+        (None, mu, logsigma)
+    };
+
+    crate::loss::mdn::nll_loss_vectorized(pi, mu, logsigma, target)
 }
 
 impl AutoRegressiveConfig {
@@ -235,12 +206,8 @@ impl AutoRegressive {
             early_output.dims()
         );
 
-        // early-outputs
-        let early_output_channels =
-            EarlyOutputChannels::from_early_output(early_output.clone(), &io_config);
-        let target_channels = IoChannels::from_targets(targets_narrow, &io_config);
-
-        let loss = early_output_channels.loss(target_channels);
+        // vectorized mixture-density NLL over the whole output at once.
+        let loss = mdn_loss(early_output, targets_narrow, &io_config);
 
         (RegressionOutput2::new(loss), caches)
     }

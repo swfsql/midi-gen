@@ -357,6 +357,46 @@ impl MiniEpoch {
         channels_ipatch
     }
 
+    /// All 16 MIDI channels for a contiguous **range** of patches
+    /// `[start_patch, start_patch + count)`, flattened along time into one
+    /// sequence tensor — the patches' ticks are concatenated end-to-end.
+    ///
+    /// This is the batched counterpart of [`Self::single_patch_to_tensor`]: it
+    /// lets the whole AR inner-patch be built (and then encoded with a single
+    /// parallel SSM scan) in one call instead of `count` per-patch round-trips.
+    ///
+    /// # Shapes
+    ///   - Output `[16, count * `[`OuterConfig::patch_dim`]`, `[`OuterConfig::io_dim`]`]`
+    ///     (with the per-tick codec `patch_dim == 1`, this is `[16, count, io_dim]`).
+    pub fn patch_range_to_tensor(
+        &self,
+        start_patch: usize,
+        count: usize,
+        outer_io: &OuterConfig,
+        device: &Device,
+    ) -> Tensor<3> {
+        let channels_seq: Vec<Tensor<2>> = self
+            .channels
+            .iter()
+            .map(|patches: &Vec<NotesPatch>| {
+                // concat each patch's `[patch_dim, io_dim]` ticks along time →
+                // `[count * patch_dim, io_dim]` for this channel.
+                let ticks: Vec<Tensor<1>> = patches[start_patch..start_patch + count]
+                    .iter()
+                    .flat_map(|patch| patch.patch.iter())
+                    .map(|tick| tick.to_tensor(device, outer_io))
+                    .collect();
+                Tensor::stack(ticks, 0)
+            })
+            .collect();
+        let channels_seq: Tensor<3> = Tensor::stack(channels_seq, 0);
+        assert_eq!(
+            [16, count * outer_io.patch_dim, outer_io.io_dim()],
+            channels_seq.dims()
+        );
+        channels_seq
+    }
+
     /// A single MIDI channel's `ith_patch`, as a `[patch_dim, io_dim]` tensor.
     ///
     /// Used by the lane-by-lane training path (one channel at a time), where the

@@ -576,6 +576,69 @@ pub mod mdn {
         stable_log_probs.exp().sum_dim(dim).log() + max_log_probs
     }
 
+    /// Rank-generic [`logsumexp_manual`] that keeps the reduced dimension (size 1).
+    pub fn logsumexp_keepdim<const N: usize>(log_probs: Tensor<N>, dim: usize) -> Tensor<N> {
+        let max_log_probs: Tensor<N> = log_probs.clone().max_dim(dim);
+        let stable: Tensor<N> = log_probs - max_log_probs.clone();
+        stable.exp().sum_dim(dim).log() + max_log_probs
+    }
+
+    /// Vectorized gaussian-mixture NLL over a flat `[b, seq, L, G]` layout, where
+    /// `L` is *all* latents across the 16 channels and `G = gaussians_per_latent`.
+    ///
+    /// This is the bulk counterpart of [`nll_loss`]: instead of one call per
+    /// (channel, latent) — which builds thousands of tiny ops and a huge autodiff
+    /// graph — the whole AR output is scored in a handful of ops. The result is the
+    /// per-latent NLL averaged over `(b, seq, L)`, identical to summing [`nll_loss`]
+    /// over latents and dividing by their count.
+    ///
+    /// `pi_logits` is `None` for a single gaussian (`G == 1`): there is nothing to
+    /// select between, so the mixture-weight `log_softmax` is skipped (and the
+    /// `logsumexp` over the single component is a no-op). `target` is `[b, seq, L, 1]`,
+    /// broadcast over the `G` gaussians.
+    ///
+    /// # Shapes
+    ///   - pi_logits `Some([b, seq, L, G])` / `None`
+    ///   - mu `[b, seq, L, G]`
+    ///   - logsigma `[b, seq, L, G]`
+    ///   - target `[b, seq, L, 1]`
+    ///   - Output loss `[1]`
+    pub fn nll_loss_vectorized(
+        pi_logits: Option<Tensor<4>>,
+        mu: Tensor<4>,
+        logsigma: Tensor<4>,
+        target: Tensor<4>,
+    ) -> Tensor<1> {
+        let device = mu.device();
+        let [b, s, l, g] = mu.dims();
+        assert_eq!([b, s, l, g], logsigma.dims());
+        assert_eq!([b, s, l, 1], target.dims());
+
+        // regularization
+        let logsigma = logsigma.clamp_min(MIN_STDDEV.ln());
+
+        // log Gaussian probability per component (broadcasting the target over G).
+        let log_2pi: Tensor<1> = Tensor::from_floats([2. * core::f32::consts::PI], &device).log();
+        let log_2pi = log_2pi.unsqueeze_dims(&[0, 1, 2]); // [1, 1, 1, 1]
+        let _2logsigma: Tensor<4> = logsigma * 2.;
+        let dtype = _2logsigma.dtype();
+        let sq_term = (target - mu).powi_scalar(2) / (_2logsigma.clone().exp() + div_eps(dtype));
+        let log_gauss: Tensor<4> = -0.5 * (log_2pi + _2logsigma + sq_term);
+
+        // Mixture: add the log-weights then logsumexp over the gaussian axis. A
+        // single gaussian has no weights to apply and the logsumexp is a no-op.
+        let combined: Tensor<4> = match pi_logits {
+            Some(pi) => {
+                assert_eq!([b, s, l, g], pi.dims());
+                burn::tensor::activation::log_softmax(pi, 3) + log_gauss
+            }
+            None => log_gauss,
+        };
+        let log_prob: Tensor<4> = logsumexp_keepdim(combined, 3); // [b, s, l, 1]
+
+        -log_prob.sum() / (b * s * l) as f32
+    }
+
     /// Negative Log-Likelihood Loss for Gaussian Mixture.
     ///
     /// The `logits` gets normalized by this function.
