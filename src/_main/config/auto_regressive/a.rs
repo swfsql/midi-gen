@@ -28,12 +28,18 @@ pub fn block_config() -> Mamba3Config {
         .with_rope_fraction(1.0)
         .with_has_proj_bias(true)
         .with_has_outproj_norm(true)
-        .with_rotation(RotationKind::Quaternion4D)
+        // Complex2D, matching the AE's known-good choice — the quaternion rotation
+        // has a history of f32 overflow / NaN (see the quaternion-* debug memos).
+        .with_rotation(RotationKind::Complex2D)
 }
 
-/// Data layout shared with the auto-encoder (must match its `outer()`).
+/// Placeholder data layout. **The real layout is the AE's `OuterConfig`**, adopted
+/// at runtime in `ar_launch` from the AE's `training_config.json` (its encoder was
+/// trained under it). Only the AR-free knob `patch_dim` is overridden there. The
+/// values here just make the standalone config valid before that load; `latent_dim`
+/// is re-derived into `InnerConfig::latents_per_channel` from the AE at runtime.
 pub fn outer() -> OuterConfig {
-    OuterConfig::new().with_latent_dim(16).with_patch_dim(4)
+    OuterConfig::new().with_latent_dim(64).with_patch_dim(1)
 }
 
 /// The default auto-regressive model config.
@@ -61,10 +67,10 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_num_epochs(20_000)
-        .with_max_consecutive_inner_patches(500)
+        .with_num_epochs(1_000)
+        .with_max_consecutive_inner_patches(20)
         .with_chunk_size(8)
-        .with_inner_patch_dim(16) // the sequence-len at the forward call
-        .with_batch_size(8)
+        .with_inner_patch_dim(32) // the sequence-len at the forward call
+        .with_batch_size(1)
         .with_lr(lr)
 }

@@ -240,6 +240,17 @@ impl AppArgs {
         load_config::<C>(&path, "ae model config")
     }
 
+    /// Load the auto-encoder **training** config from the AE artifacts directory.
+    ///
+    /// This is the source of truth for the data-layout [`OuterConfig`] the AE was
+    /// trained under (latent dim, fingers/bins, sticky assignment, …); the AR side
+    /// must drive its data pipeline with the *same* layout so the loaded encoder
+    /// sees in-distribution inputs.
+    pub fn load_ae_training_config<C: Config>(&self) -> Option<C> {
+        let path = self.ae_artifacts_path.join(TRAINING_CONFIG_FILE);
+        load_config::<C>(&path, "ae training config")
+    }
+
     /// Save the model weights into the artifacts directory.
     pub fn save_model(&self, model: &impl Module) {
         save_model(&self.artifacts_path, MODEL_NAME, model)

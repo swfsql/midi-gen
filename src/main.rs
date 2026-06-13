@@ -74,12 +74,40 @@ async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
 /// Auto-regressive stage: `--training` trains the AR model (loading the trained
 /// auto-encoder from `--ae-artifacts-path`); `--inference` generates `.mid`.
 async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
-    let training_config = app_args
+    let mut training_config = app_args
         .load_training_config()
         .unwrap_or_else(config::auto_regressive::a::training_config);
-    let model_config = app_args
+    let mut model_config = app_args
         .load_model_config()
         .unwrap_or_else(config::auto_regressive::a::model_config);
+
+    // Source of truth for the data layout is the **AE's** OuterConfig (the layout
+    // its encoder was trained under); the values baked into the AR config are just
+    // placeholders. Load the AE training config and adopt its OuterConfig, then
+    // re-apply the knobs the AR is free to choose independently of the AE.
+    {
+        let ae_training_config: auto_encoder::train::TrainingConfig = app_args
+            .load_ae_training_config()
+            .expect("no auto-encoder training_config.json found in the AE artifacts directory");
+        let outer = ae_training_config
+            .outer_io
+            // Free AR-side knob: the per-tick codec makes the encoder patch_dim-agnostic
+            // (it only sets the encoder-chunk / BPTT window, and caches are carried across
+            // chunks), so the AR can use the smallest possible patch to minimise the
+            // per-forward tick count `inner_patch_dim * patch_dim`.
+            .with_patch_dim(1);
+        // The AR feature width and the MDN head must track the AE latent dim.
+        model_config.inner_io = model_config
+            .inner_io
+            .clone()
+            .with_latents_per_channel(outer.latent_dim);
+        assert_eq!(
+            16 * outer.latent_dim,
+            model_config.inner_io.io_dim(),
+            "AR per-tick feature width must equal 16 * AE latent_dim"
+        );
+        training_config.outer_io = outer;
+    }
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
