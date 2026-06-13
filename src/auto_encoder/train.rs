@@ -731,12 +731,14 @@ pub async fn train(
                                null_input: &Tensor<2>,
                                instr_input: &Tensor<2>,
                                note_loss_scale: f32,
+                               tick3_infinite: bool,
                                lr: f64|
          -> (SoftVqVaeModel, f32, [[f32; 3]; 2]) {
-            // Run the two grad ticks (instrument-select + infinite-hold) for the
-            // instrument slice `[start, start+m)`. Returns the (unweighted) loss and the
-            // per-tick `[note_on, note_off, instrument]` accuracies. Borrows `&model`
-            // (the forward needs no ownership), so the caller keeps it for the step.
+            // Run the two grad ticks (instrument-select + hold) for the instrument
+            // slice `[start, start+m)`. `tick3_infinite` selects the hold flavour (see
+            // the tick-3 comment below). Returns the (unweighted) loss and the per-tick
+            // `[note_on, note_off, instrument]` accuracies. Borrows `&model` (the
+            // forward needs no ownership), so the caller keeps it for the step.
             let forward_slice = |model: &SoftVqVaeModel,
                                  start: usize,
                                  m: usize|
@@ -751,15 +753,20 @@ pub async fn train(
                 let dec = crate::utils::cache::broadcast_batch(dec, m);
 
                 // tick 2: instrument-SELECT — a single `step` out of the broadcast
-                // null state (carries the caches). tick 3: the INFINITE-HOLD — the
-                // constant-input fixed point of feeding `instr_slice` *forever*
-                // (`step_infinite`, cacheless, state-forgetting). So the model is
-                // trained on both the set transition AND the steady state it must
-                // converge to under a held input: sustain the instrument forever
-                // (set-phase, `note_loss_scale = 0`) / sustain silence forever
-                // (wide-silence, `note_loss_scale = 1`). The cacheless infinite tick
-                // is what made the time-deep `deep-silence` phase redundant.
-                let (out2, _enc, _dec) = model.step_regression(
+                // null state (carries the caches). tick 3: the HOLD, in one of two
+                // flavours selected by `tick3_infinite`:
+                //   • finite (`false`, the set-phase): a normal `step` carrying tick-2's
+                //     caches — one extra held tick via the real cache dynamics. Holding
+                //     an arbitrary instrument *forever* is OOD (real songs don't repeat a
+                //     lone instrument tick to infinity), so the set-phase stays on-data
+                //     and lets the model learn to hold instruments from actual sequences.
+                //   • infinite (`true`, wide-silence): the constant-input fixed point of
+                //     feeding `instr_slice` *forever* (`step_infinite`, cacheless,
+                //     state-forgetting). Sustained silence IS data-coherent (rest genuinely
+                //     persists), and the cacheless limit gives silence a direct shortcut to
+                //     the codebook/output without riding the cache dynamics. This infinite
+                //     silence-limit is what made the time-deep `deep-silence` phase redundant.
+                let (out2, enc2, dec2) = model.step_regression(
                     instr_slice.clone(),
                     None,
                     config.neg_kl,
@@ -768,13 +775,26 @@ pub async fn train(
                     dec,
                     &config.outer_io,
                 );
-                let out3 = model.step_infinite_regression(
-                    instr_slice.clone(),
-                    None,
-                    config.neg_kl,
-                    note_loss_scale,
-                    &config.outer_io,
-                );
+                let out3 = if tick3_infinite {
+                    model.step_infinite_regression(
+                        instr_slice.clone(),
+                        None,
+                        config.neg_kl,
+                        note_loss_scale,
+                        &config.outer_io,
+                    )
+                } else {
+                    let (out3, _enc, _dec) = model.step_regression(
+                        instr_slice.clone(),
+                        None,
+                        config.neg_kl,
+                        note_loss_scale,
+                        enc2,
+                        dec2,
+                        &config.outer_io,
+                    );
+                    out3
+                };
                 let loss = out2.loss.clone() + out3.loss.clone();
                 let a2 = [
                     out2.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
@@ -873,12 +893,14 @@ pub async fn train(
         // before the main phase (both start from fresh null caches and must
         // reconstruct an arbitrary instrument selection out of the null state). Per
         // iter, three ticks (max per-step class diversity, instrument-only loss): a
-        // null step → broadcast → an instrument-SELECT step → an INFINITE-HOLD tick
-        // (the cacheless `step_infinite` fixed point of holding that instrument
-        // forever) so the model learns to keep emitting any instrument as a true
-        // steady state, not just for one extra step — un-biasing "hold". Driven
-        // through `wide_phase_step`
-        // (`note_loss_scale = 0`), so the per-instrument work is micro-batched and the
+        // null step → broadcast → an instrument-SELECT step → a FINITE HOLD step (same
+        // input, carrying tick-2's caches) so the model learns to keep emitting any
+        // instrument from state — un-biasing "hold". The hold is finite (NOT the
+        // `step_infinite` fixed point): holding an arbitrary instrument forever is OOD,
+        // so the set-phase stays on-data and leaves infinite-hold to wide-silence, where
+        // sustained rest is data-coherent. Driven through `wide_phase_step`
+        // (`note_loss_scale = 0`, `tick3_infinite = false`), so the per-instrument work
+        // is micro-batched and the
         // gradient accumulated. First epoch fully converges; later calls are quick
         // top-ups. The warmup counter is global (threaded in via `&mut`), so warmup is
         // paid once across all calls. `when` tags the call site in the logs.
@@ -910,9 +932,11 @@ pub async fn train(
                         instr_cursor,
                         config.wide_phase_max_batch,
                     );
-                    // set-phase trains instrument only (note_loss_scale = 0).
+                    // set-phase trains instrument only (note_loss_scale = 0); its hold
+                    // tick is FINITE (`tick3_infinite = false`) — holding an arbitrary
+                    // instrument forever would be OOD, so it stays on-data.
                     let (model_, f32_loss, accs) =
-                        wide_phase_step(model, optim, null_input, &iter_instr, 0., set_lr);
+                        wide_phase_step(model, optim, null_input, &iter_instr, 0., false, set_lr);
                     model = model_;
                     *set_phase_step += 1;
 
@@ -1009,9 +1033,11 @@ pub async fn train(
                             &mut wide_instr_cursor,
                             config.wide_phase_max_batch,
                         );
-                        // wide-silence trains the silent notes too (note_loss_scale = 1).
+                        // wide-silence trains the silent notes too (note_loss_scale = 1);
+                        // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
+                        // silence is data-coherent and gets a cacheless shortcut.
                         let (model_, f32_loss, accs) =
-                            wide_phase_step(model, &mut optim, null_input, &iter_instr, 1., lr);
+                            wide_phase_step(model, &mut optim, null_input, &iter_instr, 1., true, lr);
                         model = model_;
                         wide_silence_phase_step += 1;
 
