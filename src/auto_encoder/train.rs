@@ -75,7 +75,7 @@ pub struct TrainingConfig {
     pub lr: Lr,
 
     /// Sign of the codebook KL term in the total loss (applies to every phase that
-    /// includes KL — main, set, wide/deep-silence, change).
+    /// includes KL — main, set, wide-silence, change).
     ///
     /// `false` (default, current behaviour) adds `(mean_assignment_entropy − ln K)·λ`
     /// to the loss; *minimizing* that drives the assignment entropy DOWN → peaky
@@ -173,20 +173,21 @@ pub struct TrainingConfig {
 
     /// (d1) synthetic "wide-silence"-phase — enable.
     ///
-    /// The instrument-diversity counterpart to deep-silence: like the set-phase it
-    /// covers ALL `instrument_bins` instruments at once (null step → broadcast →
-    /// per-instrument recurrent `step`), but it trains *silence* rather than just the
-    /// instrument. Three ticks: (1) null, (2) instrument-select with **silent notes
-    /// trained** (`note_loss_scale = 1`, unlike the set-phase which zeroes notes),
-    /// (3) a hold tick — silent notes + held instrument — so the model learns to
-    /// sustain rest right after setting any instrument. "Wide" = every instrument,
-    /// shallow in time (3 ticks); deep-silence is the opposite (few instruments, full
-    /// `patch_dim`). Runs before deep-silence (after the pre-silence set-phase).
+    /// Like the set-phase it covers ALL `instrument_bins` instruments at once (null
+    /// step → broadcast → per-instrument recurrent `step`), but it trains *silence*
+    /// rather than just the instrument. Three ticks: (1) null, (2) instrument-select
+    /// with **silent notes trained** (`note_loss_scale = 1`, unlike the set-phase
+    /// which zeroes notes), (3) an **infinite-hold** tick — the cacheless constant-
+    /// input fixed point ([`SoftVqVaeModel::step_infinite_regression`]) of feeding
+    /// that silent instrument tick *forever* — so the model learns to sustain rest
+    /// indefinitely after setting any instrument, not just for one extra step. This
+    /// infinite tick is the true silence-limit, which is why the separate time-deep
+    /// "deep-silence" phase was removed. Runs after the pre-silence set-phase.
     #[config(default = true)]
     pub wide_silence_phase: bool,
 
     /// (d1) wide-silence target accuracy (0..1), averaged over note-on / note-off /
-    /// instrument across the select + hold ticks. Converge-to-target cadence.
+    /// instrument across the select + infinite-hold ticks. Converge-to-target cadence.
     #[config(default = 0.99)]
     pub wide_silence_phase_acc_target: f32,
 
@@ -198,49 +199,6 @@ pub struct TrainingConfig {
     /// persistent optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
     #[config(default = 500)]
     pub wide_silence_phase_warmup_steps: usize,
-
-    /// (d2) synthetic "deep-silence"-phase — enable.
-    ///
-    /// Main training filters out fully-silent lanes (`lane_is_empty`), so the model
-    /// is *never* trained to sustain an all-rest input — yet reconstruction decodes
-    /// all 16 lanes, feeding exactly that to the ~10 silent channels of a typical
-    /// song and emitting junk notes in lanes that should be empty. This phase closes
-    /// that train/test gap: from a fresh (beginning-of-song) state it steps a null
-    /// tick, broadcasts to a batch of random instruments (one forced to
-    /// no-instrument), then forwards `patch_dim` all-rest ticks and trains the
-    /// reconstruction to emit the held instrument + sustained rest. Unlike (b)/(c),
-    /// the **notes loss is on** here (`note_loss_scale = 1`) — teaching rest is the
-    /// whole point. "Deep" = sustained over the full `patch_dim` window, for a batch
-    /// of random instruments (wide-silence is the instrument-wide, time-shallow twin).
-    /// Re-runs at the top of every epoch. Peak VRAM is bounded by `patch_dim`.
-    #[config(default = true)]
-    pub deep_silence_phase: bool,
-
-    /// (d2) deep-silence target accuracy (0..1), averaged over note-on / note-off /
-    /// instrument. The phase loops until the reconstruction reaches this on the
-    /// all-rest batch (converge-to-target cadence, like the set-phase).
-    #[config(default = 0.99)]
-    pub deep_silence_phase_acc_target: f32,
-
-    /// Max iterations for the (d2) deep-silence-phase before falling through
-    /// regardless of accuracy (safety guard). `0` disables the phase.
-    #[config(default = 50)]
-    pub deep_silence_phase_max_iters: usize,
-
-    /// Linear LR-warmup length for the (d2) deep-silence-phase, in its own (global,
-    /// persistent) optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
-    #[config(default = 500)]
-    pub deep_silence_phase_warmup_steps: usize,
-    
-    /// Exponent `p` in the deep-silence VRAM model `peak ~ b * L^p` used to trade
-    /// batch for rest-window at ~constant VRAM (window `L' = l * (b / b')^(1/p)`).
-    /// `p < 1` because the custom recalculated backward discounts the sequence axis
-    /// (it trades compute for memory along `L`), so each tick is cheaper than a whole
-    /// batch-row and `L'` must move more than `b'`. Default `0.5536` is fit from
-    /// measured VRAM (`[2,45]→1800MB`, `[3,25]→1950MB`, zero offset →
-    /// `p = ln(18/13)/ln(1.8)`); lower `p` shrinks the window harder per unit batch.
-    #[config(default = 0.5536)]
-    pub deep_silence_phase_vram_l_exponent: f64,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -497,7 +455,7 @@ fn pick_changed_instrument(
 /// Whether a lane has at least one note (on or off) within its first `ceiling`
 /// patches — the window the main phase will actually read this epoch. A lane that
 /// is pure note-silence across that window only feeds the main phase rests (which
-/// the wide/deep-silence phases already train), wasting iterations that never reach
+/// the wide-silence phase already trains), wasting iterations that never reach
 /// an active note, so it's discarded in favour of another lane. `ceiling` is
 /// clamped to the lane's length by `take`.
 fn lane_has_note_within(lane: &[NotesPatch], ceiling: usize) -> bool {
@@ -715,16 +673,6 @@ pub async fn train(
         let mut set_phase_step: usize = 0;
         let mut change_phase_step: usize = 0;
         let mut wide_silence_phase_step: usize = 0;
-        let mut deep_silence_phase_step: usize = 0;
-
-        // Null tick `[1, io_dim]` on the train device — the "beginning-of-song" state
-        // the (d2) deep-silence phase steps before broadcasting to its instrument batch.
-        let null_step_input: Tensor<2> = {
-            let io_dim = config.outer_io.io_dim();
-            let null_vec: Tensor<1> =
-                SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
-            Tensor::from_data(null_vec.reshape([1, io_dim]).into_data(), &train_device)
-        };
 
         // ===== all-instruments phase: ONE micro-batched, grad-accumulated step =====
         //
@@ -785,8 +733,8 @@ pub async fn train(
                                note_loss_scale: f32,
                                lr: f64|
          -> (SoftVqVaeModel, f32, [[f32; 3]; 2]) {
-            // Run the two grad ticks (instrument-select + hold) for the instrument
-            // slice `[start, start+m)`. Returns the (unweighted) loss tensor and the
+            // Run the two grad ticks (instrument-select + infinite-hold) for the
+            // instrument slice `[start, start+m)`. Returns the (unweighted) loss and the
             // per-tick `[note_on, note_off, instrument]` accuracies. Borrows `&model`
             // (the forward needs no ownership), so the caller keeps it for the step.
             let forward_slice = |model: &SoftVqVaeModel,
@@ -802,8 +750,16 @@ pub async fn train(
                 let enc = crate::utils::cache::broadcast_batch(enc, m);
                 let dec = crate::utils::cache::broadcast_batch(dec, m);
 
-                // tick 2: instrument-select; tick 3: hold (same input, carried state).
-                let (out2, enc, dec) = model.step_regression(
+                // tick 2: instrument-SELECT — a single `step` out of the broadcast
+                // null state (carries the caches). tick 3: the INFINITE-HOLD — the
+                // constant-input fixed point of feeding `instr_slice` *forever*
+                // (`step_infinite`, cacheless, state-forgetting). So the model is
+                // trained on both the set transition AND the steady state it must
+                // converge to under a held input: sustain the instrument forever
+                // (set-phase, `note_loss_scale = 0`) / sustain silence forever
+                // (wide-silence, `note_loss_scale = 1`). The cacheless infinite tick
+                // is what made the time-deep `deep-silence` phase redundant.
+                let (out2, _enc, _dec) = model.step_regression(
                     instr_slice.clone(),
                     None,
                     config.neg_kl,
@@ -812,13 +768,11 @@ pub async fn train(
                     dec,
                     &config.outer_io,
                 );
-                let (out3, _enc, _dec) = model.step_regression(
+                let out3 = model.step_infinite_regression(
                     instr_slice.clone(),
                     None,
                     config.neg_kl,
                     note_loss_scale,
-                    enc,
-                    dec,
                     &config.outer_io,
                 );
                 let loss = out2.loss.clone() + out3.loss.clone();
@@ -919,9 +873,11 @@ pub async fn train(
         // before the main phase (both start from fresh null caches and must
         // reconstruct an arbitrary instrument selection out of the null state). Per
         // iter, three ticks (max per-step class diversity, instrument-only loss): a
-        // null step → broadcast → an instrument-SELECT step → a HOLD step (carried
-        // state) so the model learns to keep emitting any instrument from state, not
-        // just set it — un-biasing "hold". Driven through `wide_phase_step`
+        // null step → broadcast → an instrument-SELECT step → an INFINITE-HOLD tick
+        // (the cacheless `step_infinite` fixed point of holding that instrument
+        // forever) so the model learns to keep emitting any instrument as a true
+        // steady state, not just for one extra step — un-biasing "hold". Driven
+        // through `wide_phase_step`
         // (`note_loss_scale = 0`), so the per-instrument work is micro-batched and the
         // gradient accumulated. First epoch fully converges; later calls are quick
         // top-ups. The warmup counter is global (threaded in via `&mut`), so warmup is
@@ -1017,19 +973,20 @@ pub async fn train(
 
             // ===== (d1) synthetic "wide-silence"-phase — re-run each epoch =====
             //
-            // Instrument-wide, time-shallow silence: like the set-phase it covers ALL
+            // Instrument-wide silence: like the set-phase it covers ALL
             // `instrument_bins` instruments (null step → broadcast → per-instrument
             // `step`), but trains SILENCE rather than just the instrument. Three ticks:
             // (1) null, (2) instrument-select with the silent notes TRAINED
-            // (`note_loss_scale = 1`, unlike the set-phase which zeroes notes), (3) a
-            // hold tick — silent notes + held instrument — so every instrument learns to
-            // sustain rest right after being set. Driven through `wide_phase_step`
-            // (`note_loss_scale = 1`): the per-instrument work is micro-batched and the
-            // gradient accumulated, so peak VRAM matches the main phase rather than
-            // holding all `instrument_bins` steps at once. Converge until the avg
-            // (note-on/off/instr) acc over both ticks ≥ target. "Wide" = every
-            // instrument, 3 ticks deep; deep-silence is the time-deep, instrument-few
-            // twin.
+            // (`note_loss_scale = 1`, unlike the set-phase which zeroes notes), (3) an
+            // INFINITE-HOLD tick — the cacheless `step_infinite` fixed point of holding
+            // that silent instrument tick forever — so every instrument learns to
+            // sustain rest *indefinitely* after being set. Driven through
+            // `wide_phase_step` (`note_loss_scale = 1`): the per-instrument work is
+            // micro-batched and the gradient accumulated, so peak VRAM matches the main
+            // phase rather than holding all `instrument_bins` steps at once. Converge
+            // until the avg (note-on/off/instr) acc over both ticks ≥ target. The
+            // infinite-hold tick is the true silence-limit that replaced the separate
+            // time-deep "deep-silence" phase.
             if let Some((null_input, instr_input)) = &set_phase_inputs {
                 if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
                     let target = config.wide_silence_phase_acc_target;
@@ -1087,159 +1044,7 @@ pub async fn train(
                 }
             }
 
-            // ===== (d2) synthetic "deep-silence"-phase — re-run each epoch =====
-            //
-            // Teach the model to sustain an all-rest input, which main training never
-            // sees (silent lanes are filtered out) yet reconstruction feeds to every
-            // empty channel. From a fresh null state, broadcast to a batch of random
-            // instruments (slot 0 forced to no-instrument), then forward `L'` all-rest
-            // ticks (instrument held every tick, matching the propagated data layout)
-            // and train recon to emit instrument + rest. Notes loss is ON here (the
-            // point is teaching rest); converge until the averaged note/instr acc
-            // ≥ target. The batch `b'` and window `L'` are sampled per-iter along a
-            // VRAM-equivalence curve (see below) so VRAM stays ~one main-shaped forward
-            // even when `batch_size == 1`.
-            if config.deep_silence_phase && config.deep_silence_phase_max_iters > 0 {
-                let b = config.batch_size;
-                let l = config.outer_io.patch_dim;
-                // Batch/window VRAM-equivalence: the forward stores per-row activations
-                // along L, but the custom recalculated backward trades compute for
-                // memory on the sequence axis, so L's VRAM contribution is *discounted*
-                // and grows sub-linearly. Peak VRAM scales as `b * L^p` (p < 1), NOT the
-                // symmetric `b * L`: per row each tick is cheaper than a whole batch-row,
-                // so trading batch for window forces L to move *more* than b. The
-                // exponent `p` (`deep_silence_phase_vram_l_exponent`, fit from measured
-                // VRAM) sets the discount. Conserving `b * L^p` gives
-                //   L' = l * (b / b')^(1/p)
-                // — L follows the `1/p` power of the batch ratio (a bigger batch shortens
-                // the window faster than 1/b'). The largest batch that still leaves a
-                // usable window (min even `L'=4`, i.e. a couple silent ticks after the
-                // null + instrument-select ticks) inverts this at L'=4:
-                //   `b'max = b * (l / 4)^p`.
-                //
-                // We don't actually want to go all the way to `b'max`: instead sample
-                // the batch from 4 discrete sizes in `[2, b'max/2]` (the `2` is
-                // independent of `b`), then snap both `b'` and `L'` to EVEN values (odd
-                // shapes excluded). Capping below `b'max` keeps the window `L'` long, and
-                // the 4-slot even quantization bounds us to a small set of `(b', L')`
-                // shapes — i.e. few JIT compiles instead of a whole continuum. With
-                // `batch_size == 1` this still makes deep-silence train more than the
-                // lone no-instrument lane.
-                let p = config.deep_silence_phase_vram_l_exponent; // VRAM ~ b * L^p
-                let vram_budget = (b as f64) * (l as f64).powf(p);
-                let b_prime_max = (vram_budget / 4.0f64.powf(p)).floor().max(b as f64) as usize;
-                let b_lo = 2usize;
-                let b_hi = (b_prime_max / 2).max(b_lo);
-                let target = config.deep_silence_phase_acc_target;
-                let n_instr_total = NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len(); // 121
-                let mut last_acc = 0.0f32;
-                let mut iters_done = 0usize;
-                for it in 0..config.deep_silence_phase_max_iters {
-                    iters_done = it + 1;
-
-                    // one of 4 evenly-spaced batch sizes in [b_lo, b_hi] (per-iter, for
-                    // variety); each maps to one window L' on the VRAM curve above.
-                    // Snap b' DOWN to an even value (odd shapes excluded); b_lo=2 keeps
-                    // it ≥ 2.
-                    let b_prime_raw = b_lo + (rng.gen_range(0..4usize) * (b_hi - b_lo)) / 3;
-                    let b_prime = (b_prime_raw - (b_prime_raw % 2)).max(b_lo);
-                    // L' conserves the `b * L^p` VRAM budget with NO cap at `l`: when
-                    // `b' < b` the budget yields `L' > l` (a longer window at the same
-                    // VRAM). Snap to the nearest EVEN tick count (odd excluded) and floor
-                    // at 4 (smallest even window after the null + instrument-select ticks).
-                    let l_real = (vram_budget / b_prime as f64).powf(1.0 / p);
-                    let l_prime = (((l_real / 2.0).round() * 2.0) as usize).max(4);
-
-                    // b' random instruments, slot 0 = no-instrument; each a no-notes
-                    // (all-rest) tick carrying its instrument one-hot.
-                    let rows: Vec<Tensor<1>> = (0..b_prime)
-                        .map(|slot| {
-                            let mut tick = SingleTickNotes::new(&config.outer_io);
-                            if slot != 0 {
-                                let idx = InstrumentIndex(rng.gen_range(0..n_instr_total));
-                                tick.set_instrument(Some(idx));
-                            }
-                            tick.to_tensor(&device, &config.outer_io)
-                        })
-                        .collect();
-                    let instr_row = Tensor::stack::<2>(rows, 0); // [b', io_dim]
-                    // hold the same instrument + rest tick across the whole window.
-                    let silent_patch = instr_row
-                        .unsqueeze_dim::<3>(1)
-                        .repeat_dim(1, l_prime); // [b', l', io_dim]
-                    // log::info!("deep-silence patch dims: {:?}", silent_patch.dims());
-                    let silent_patch: Tensor<3> =
-                        Tensor::from_data(silent_patch.into_data(), &train_device);
-
-                    // fresh null state → broadcast to the instrument batch.
-                    let enc_caches = make_encoder_caches(1);
-                    let dec_caches = make_decoder_caches(1);
-                    let (.., enc_caches, dec_caches) =
-                        model.step(null_step_input.clone(), enc_caches, dec_caches);
-                    let enc_caches = crate::utils::cache::broadcast_batch(enc_caches, b_prime);
-                    let dec_caches = crate::utils::cache::broadcast_batch(dec_caches, b_prime);
-
-                    // notes loss ON (1.0): the deep-silence phase trains sustained rest.
-                    let (output, _enc, _dec) = model.forward_regression(
-                        silent_patch,
-                        None,
-                        config.neg_kl, // neg_kl
-                        1.,            // note_loss_scale
-                        enc_caches,
-                        dec_caches,
-                        Some(config.chunk_size),
-                        &config.outer_io,
-                    );
-                    let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
-                    let a_on = output.notes_on_acc.clone().into_scalar::<f32>().to_f32();
-                    let a_off = output.notes_off_acc.clone().into_scalar::<f32>().to_f32();
-                    let a_instr = output.instruments_acc.clone().into_scalar::<f32>().to_f32();
-                    last_acc = (a_on + a_off + a_instr) / 3.;
-                    if f32_loss.is_nan() || f32_loss.is_infinite() {
-                        panic!("deep-silence-phase e{epoch} it {it}: NAN or infinite loss");
-                    }
-
-                    // per-phase warmup on a global counter (never reset per batch).
-                    let lr = warmup_lr(
-                        config.learning_rate,
-                        deep_silence_phase_step,
-                        config.deep_silence_phase_warmup_steps,
-                    );
-                    let mut grads = output.loss.backward();
-                    let grads_params =
-                        burn::optim::GradientsParams::from_module(&mut grads, &model);
-                    model = optim.step(lr, model, grads_params);
-                    deep_silence_phase_step += 1;
-
-                    if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
-                        log::info!(
-                            "  deep-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (on {:.1} off {:.1} instr {:.1})",
-                            last_acc * 100.,
-                            a_on * 100.,
-                            a_off * 100.,
-                            a_instr * 100.,
-                        );
-                    }
-                    if last_acc >= target {
-                        break;
-                    }
-                }
-                {
-                    let mut log_deep_silence_write: HashMap<String, f32> = HashMap::new();
-                    log_deep_silence_write.insert("acc".into(), last_acc * 100.);
-                    log_acc_writer.add_scalars(
-                        "deep_silence",
-                        &log_deep_silence_write,
-                        total_batch_iterations,
-                    );
-                }
-                log::info!(
-                    "e {epoch}: deep-silence-phase: {iters_done} iters → acc {:.2}%",
-                    last_acc * 100.,
-                );
-            }
-
-            // (b) set-phase #2 — the wide/deep-silence phases just perturbed the
+            // (b) set-phase #2 — the wide-silence phase just perturbed the
             // null→instrument transition; re-sharpen it again before the main phase
             // creates its own fresh null caches and must reconstruct the instrument.
             model = run_set_phase(

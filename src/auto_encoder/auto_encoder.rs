@@ -457,6 +457,53 @@ impl Encoder {
         }
         (z_hat, caches)
     }
+
+    /// Constant-input fixed point of the encoder: the limit of [`Self::step`]'s
+    /// ẑ as the same tick `x` is fed *forever* (via [`Layers::step_infinite`]).
+    /// Takes and returns **no cache** — the limit forgets the starting state.
+    /// Used by the synthetic phases' final "infinite-hold" tick.
+    ///
+    /// # Shapes
+    ///   - Input `[batch_size, input_dim]`.
+    ///   - Output ẑ `[batch_size, latent_dim]`.
+    pub fn step_infinite(&self, x: Tensor<2>) -> Tensor<2> {
+        let [batch_size, _input_dim] = x.dims();
+        let [_d_model, latent_dim] = self.latent.weight.dims();
+        san(&x);
+
+        // Bypass: pointwise projection, state-independent → identical to `step`.
+        if self.bypass {
+            let proj = self
+                .in_to_latent
+                .as_ref()
+                .expect("encoder bypass requires the in_to_latent linear");
+            let mut z_hat = proj.forward(x);
+            assert_eq!([batch_size, latent_dim], z_hat.dims());
+            san(&z_hat);
+            if let Some(latent_norm) = &self.latent_norm {
+                z_hat = latent_norm.forward(z_hat);
+                san(&z_hat);
+            }
+            return z_hat;
+        }
+
+        let mut x = self.in_proj.forward(x);
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        san(&x);
+
+        let x = self.layers.step_infinite(x);
+        san(&x);
+
+        let mut z_hat = self.latent.forward(x);
+        assert_eq!([batch_size, latent_dim], z_hat.dims());
+        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
+        san(&z_hat);
+        if let Some(latent_norm) = &self.latent_norm {
+            z_hat = latent_norm.forward(z_hat);
+            san(&z_hat);
+        }
+        z_hat
+    }
 }
 
 /// L2-normalize each row (last dim) of a 2D tensor to unit length.
@@ -684,6 +731,49 @@ impl Decoder {
         san(&recon);
 
         (recon, caches)
+    }
+
+    /// Constant-input fixed point of the decoder: the limit of [`Self::step`]'s
+    /// reconstruction as the same latent `z` is fed *forever* (via
+    /// [`Layers::step_infinite`]). Takes and returns **no cache**.
+    ///
+    /// # Shapes
+    ///   - Input z `[batch_size, latent_dim]`.
+    ///   - Output recon `[batch_size, input_dim]`.
+    pub fn step_infinite(&self, z: Tensor<2>) -> Tensor<2> {
+        let [batch_size, _latent_dim] = z.dims();
+        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        san(&z);
+
+        if self.bypass {
+            let proj = self
+                .z_to_out
+                .as_ref()
+                .expect("decoder bypass requires the z_to_out skip linear");
+            let recon = proj.forward(z);
+            assert_eq!([batch_size, input_dim], recon.dims());
+            san(&recon);
+            return recon;
+        }
+
+        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+
+        let mut x = self.z_in_proj.forward(z); // [batch, d_model]
+        x = burn::tensor::activation::leaky_relu(x, -0.01);
+        san(&x);
+
+        let x = self.layers.step_infinite(x);
+        san(&x);
+
+        let mut recon = self.out_proj.forward(x);
+        if let Some(skip) = z_out_skip {
+            recon = recon + skip;
+        }
+        assert_eq!([batch_size, input_dim], recon.dims());
+        san(&recon);
+
+        recon
     }
 }
 
@@ -964,6 +1054,46 @@ impl SoftVqVaeModel {
             config,
         );
         (regression, encoder_caches, decoder_caches)
+    }
+
+    /// Constant-input fixed point of the whole AE (encoder → codebook → decoder):
+    /// the limit of [`Self::step`]'s reconstruction as the same tick `x` is fed
+    /// *forever*. The codebook is stateless, so this composes the encoder's and
+    /// decoder's [`step_infinite`](Encoder::step_infinite) limits around one
+    /// codebook assignment. Takes/returns **no cache** (the limit forgets the
+    /// starting state). Returns `(reconstructed [b, io], probabilities [b, K],
+    /// z [b, latent])`.
+    pub fn step_infinite(&self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let z_hat = self.encoder.step_infinite(x);
+        let (probabilities, z) = self.codebook.step(z_hat);
+        let reconstructed = self.decoder.step_infinite(z.clone());
+        (reconstructed, probabilities, z)
+    }
+
+    /// Single-tick variant of [`Self::step_regression`] using the constant-input
+    /// fixed point [`Self::step_infinite`] (no caches): trains the model to emit
+    /// the correct reconstruction for an input held *forever* — the synthetic
+    /// phases' infinite-hold tick (sustain the instrument for the set-phase,
+    /// sustain silence for wide-silence).
+    pub fn step_infinite_regression(
+        &self,
+        inputs: Tensor<2>,
+        lambda_kl: Option<f32>,
+        neg_kl: bool,
+        note_loss_scale: f32,
+        config: &OuterConfig,
+    ) -> RegressionOutputVae {
+        san(&inputs);
+        let (reconstructed, probabilities, _z) = self.step_infinite(inputs.clone());
+        self.regression_loss(
+            inputs.unsqueeze_dim::<3>(1),
+            reconstructed.unsqueeze_dim::<3>(1),
+            probabilities.unsqueeze_dim::<3>(1),
+            lambda_kl,
+            neg_kl,
+            note_loss_scale,
+            config,
+        )
     }
 }
 
