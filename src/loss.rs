@@ -221,6 +221,206 @@ pub mod categorical {
 /// `[batch, sequence * fingers, classes]` and reuse [`categorical`].
 pub mod fingers {
     use super::*;
+    use burn::tensor::{Int, TensorData};
+
+    /// Bundle returned by [`nll_loss_matched_eval`]: the (differentiable) matched note
+    /// loss plus the matching-consistent accuracies (all detached). The accuracies are
+    /// computed under the SAME min-cost assignment as the loss, so `on*`/`sil*`/overall
+    /// stay honest when finger identity is no longer supervised.
+    pub struct MatchedNoteEval {
+        pub loss: Tensor<1>,
+        /// Overall mean E[p(true class)] over every finger, under the matching.
+        pub acc: Tensor<1>,
+        /// E[p(true)] over **active** target fingers (target ≠ rest), matched.
+        pub active_acc: Tensor<1>,
+        pub active_count: Tensor<1>,
+        /// E[p(true)] over **rest** target fingers (silence), matched.
+        pub rest_acc: Tensor<1>,
+        pub rest_count: Tensor<1>,
+    }
+
+    /// Min-cost perfect assignment for a square `n×n` cost matrix (`cost[i*n + j]`,
+    /// row-major, `i` = row, `j` = column). Hungarian / Jonker-Volgenant potentials
+    /// method, `O(n³)`. Returns `col_to_row` where `col_to_row[j]` is the row assigned
+    /// to column `j`. Costs must be finite; negatives are fine (potentials make it
+    /// translation-invariant).
+    fn hungarian_min_cost(cost: &[f64], n: usize) -> Vec<usize> {
+        const INF: f64 = f64::INFINITY;
+        // 1-indexed; index 0 is the augmenting-path sentinel column.
+        let mut u = vec![0f64; n + 1];
+        let mut v = vec![0f64; n + 1];
+        let mut p = vec![0usize; n + 1]; // p[j] = row matched to column j
+        let mut way = vec![0usize; n + 1];
+        for i in 1..=n {
+            p[0] = i;
+            let mut j0 = 0usize;
+            let mut minv = vec![INF; n + 1];
+            let mut used = vec![false; n + 1];
+            loop {
+                used[j0] = true;
+                let i0 = p[j0];
+                let mut delta = INF;
+                let mut j1 = 0usize;
+                for j in 1..=n {
+                    if !used[j] {
+                        let cur = cost[(i0 - 1) * n + (j - 1)] - u[i0] - v[j];
+                        if cur < minv[j] {
+                            minv[j] = cur;
+                            way[j] = j0;
+                        }
+                        if minv[j] < delta {
+                            delta = minv[j];
+                            j1 = j;
+                        }
+                    }
+                }
+                for j in 0..=n {
+                    if used[j] {
+                        u[p[j]] += delta;
+                        v[j] -= delta;
+                    } else {
+                        minv[j] -= delta;
+                    }
+                }
+                j0 = j1;
+                if p[j0] == 0 {
+                    break;
+                }
+            }
+            // walk the augmenting path back, flipping matches.
+            loop {
+                let j1 = way[j0];
+                p[j0] = p[j1];
+                j0 = j1;
+                if j0 == 0 {
+                    break;
+                }
+            }
+        }
+        let mut col_to_row = vec![0usize; n];
+        for j in 1..=n {
+            col_to_row[j - 1] = p[j] - 1;
+        }
+        col_to_row
+    }
+
+    /// Prediction-matched ("assignment-invariant") per-finger note loss + accuracies.
+    ///
+    /// Instead of supervising predicted finger *i* against target finger *i*, each tick
+    /// runs a min-cost assignment of predicted fingers → target fingers over the `F×F`
+    /// NLL cost matrix (`cost[i,j] = -log p_i(target_class_j)`, weighted by the target's
+    /// active/rest weight), then supervises each target under its matched prediction. So
+    /// "right key, wrong finger" is not punished — only the target KEY SET must be
+    /// covered, which is exactly what the decode (`sample_to_multihot`, collapses fingers
+    /// to a flat keyset) keeps. This frees `z` from carrying the `~log(F!)`/tick finger
+    /// bookkeeping → tighter codebook / smoother AR latents. The matching is solved on
+    /// the **detached** cost (DETR-style: a target selector, not in the graph); gradient
+    /// flows only through the matched NLL terms. `active_weight` up-weights active
+    /// fingers (target ≠ rest) in both the matching cost and the final weighted mean
+    /// (so `active_weight == 1.0` is plain matching). Accuracies use the SAME assignment.
+    ///
+    /// # Shapes
+    ///   - logits  `[batch, sequence, fingers * classes]`
+    ///   - targets `[batch, sequence, fingers * classes]` (one-hot per finger)
+    pub fn nll_loss_matched_eval(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+        active_weight: f32,
+    ) -> MatchedNoteEval {
+        let [batch, sequence, width] = logits.dims();
+        assert_eq!([batch, sequence, width], targets.dims());
+        assert_eq!(
+            width % fingers,
+            0,
+            "finger segment width {width} not divisible by fingers {fingers}"
+        );
+        let classes = width / fingers;
+        let n = batch * sequence;
+        let device = logits.device();
+
+        // group fingers per tick: [N, F, C].
+        let logits = logits.reshape([n, fingers, classes]);
+        let targets = targets.reshape([n, fingers, classes]);
+        let log_probs = burn::tensor::activation::log_softmax(logits, 2); // [N, F, C]
+
+        // target class index per (tick, target-finger): one-hot → argmax. [N, F, 1]
+        let target_class = targets.clone().argmax(2);
+        // cost[n, i, j] = -log p_i(target_class[n, j]); gather classes by target.
+        // idx[n, i, j] = target_class[n, j] (broadcast over the predicted-finger i).
+        let idx_nff = target_class
+            .clone()
+            .reshape([n, 1, fingers])
+            .expand([n, fingers, fingers]);
+        let cost = log_probs.clone().gather(2, idx_nff).neg(); // [N, F, F], differentiable
+
+        // per-target-finger weight: rest (class 0) → 1.0, active → active_weight. [N,1,F]
+        let rest_1f = targets.narrow(2, 0, 1).reshape([n, 1, fingers]); // 1.0 where rest
+        let weight_n1f = (rest_1f.clone().neg() + 1.) * active_weight + rest_1f.clone();
+
+        // Hungarian over the weighted, detached cost → for each (tick, target j) the
+        // matched predicted finger i.
+        let weighted_host: Vec<f32> = (cost.clone() * weight_n1f.clone())
+            .set_require_grad(false)
+            .detach()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let mut assign_flat: Vec<i64> = vec![0; n * fingers]; // assign_flat[n*F + j] = pred i
+        let mut mat = vec![0f64; fingers * fingers];
+        for tick in 0..n {
+            let base = tick * fingers * fingers;
+            for i in 0..fingers {
+                for j in 0..fingers {
+                    mat[i * fingers + j] = weighted_host[base + i * fingers + j] as f64;
+                }
+            }
+            let col_to_row = hungarian_min_cost(&mat, fingers);
+            for j in 0..fingers {
+                assign_flat[tick * fingers + j] = col_to_row[j] as i64;
+            }
+        }
+        // index over the predicted-finger dim (dim 1): [N, 1, F].
+        let assign = Tensor::<1, Int>::from_data(TensorData::new(assign_flat, [n * fingers]), &device)
+            .reshape([n, 1, fingers]);
+
+        // matched (unweighted) NLL per (tick, target j) = cost[n, assign, j]. [N, F]
+        let matched_nll = cost.gather(1, assign.clone()).reshape([n, fingers]);
+        let weight_nf = weight_n1f.reshape([n, fingers]);
+        let dtype = weight_nf.dtype();
+        let loss = (matched_nll * weight_nf.clone()).sum() / (weight_nf.clone().sum() + div_eps(dtype));
+        assert_eq!([1], loss.dims());
+
+        // matching-consistent accuracies (detached): reorder the predicted fingers'
+        // probs by the assignment, then read p(true class) per target finger.
+        let probs = log_probs.exp().set_require_grad(false).detach(); // [N, F, C]
+        let assign_c = assign
+            .reshape([n, fingers, 1])
+            .expand([n, fingers, classes]); // assign_c[n, j, c] = matched pred i for target j
+        let probs_matched = probs.gather(1, assign_c); // [N, F, C]
+        let p_true = probs_matched
+            .gather(2, target_class.reshape([n, fingers, 1]))
+            .reshape([n, fingers]); // [N, F]
+
+        let rest_nf = rest_1f.reshape([n, fingers]); // 1.0 where target == rest
+        let active_mask = rest_nf.clone().neg() + 1.;
+        let dtype = rest_nf.dtype();
+        let active_count = active_mask.clone().sum();
+        let rest_count = rest_nf.clone().sum();
+        let active_acc =
+            (p_true.clone() * active_mask).sum() / (active_count.clone() + div_eps(dtype));
+        let rest_acc = (p_true.clone() * rest_nf).sum() / (rest_count.clone() + div_eps(dtype));
+        let acc = p_true.mean();
+
+        MatchedNoteEval {
+            loss,
+            acc,
+            active_acc,
+            active_count,
+            rest_acc,
+            rest_count,
+        }
+    }
 
     /// Reshape a `[batch, sequence, fingers * classes]` finger segment into
     /// `[batch, sequence * fingers, classes]` (finger-major, contiguity preserved).

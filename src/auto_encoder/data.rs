@@ -82,6 +82,22 @@ pub struct OuterConfig {
     /// `loss::fingers::nll_loss_active_weighted`.
     #[config(default = 1.0)]
     pub note_active_loss_weight: f32,
+
+    /// When `true`, the note heads use a **prediction-matched** (assignment-invariant)
+    /// loss instead of the fixed finger↔finger pairing: per tick, predicted fingers are
+    /// matched to target fingers by a min-cost assignment (Hungarian over the F×F NLL
+    /// cost), and each target is supervised under its matched prediction. So "right key,
+    /// wrong finger" is not punished — only the target KEY SET must be covered (which is
+    /// all the decode `sample_to_multihot` keeps anyway), freeing `z` from encoding the
+    /// per-tick finger-assignment bookkeeping. The matching is computed on the *detached*
+    /// cost (DETR-style: a target selector, not part of the autodiff graph); gradient
+    /// flows through the matched NLL. When on, the reported note accuracies (`on*`/`sil*`/
+    /// overall) are ALSO computed under the matching, so they stay honest. Independent of
+    /// the data-side `sticky_fingers` layout. `note_active_loss_weight` still applies
+    /// (used in both the matching cost and the final mean). See
+    /// `loss::fingers::nll_loss_matched_eval`.
+    #[config(default = false)]
+    pub note_matched_loss: bool,
 }
 
 impl OuterConfig {

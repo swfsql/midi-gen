@@ -847,62 +847,88 @@ impl SoftVqVaeModel {
 
         let [notes_on, notes_off_after, instruments] = config.split(reconstructed);
 
-        // acc
+        // acc + note loss
         // Notes are modelled as a small set of polyphonic "fingers", each a
         // softmax over `{rest, key0..key127}` (see `OuterConfig::note_on_fingers`
         // and `note_sequence::encode_fingers`). So the note heads use *per-finger
         // categorical* accuracy/loss, focused on the few sounding keys, rather than
         // a 129-way multi-hot whose loss is swamped by the off bins. The instrument
         // stays a single one-hot categorical.
-        let notes_on_acc = loss::fingers::acc_target(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
-            config.note_on_fingers,
-        );
-        let notes_off_acc = loss::fingers::acc_target(
-            notes_off_after.clone().set_require_grad(false).detach(),
-            targets_notes_off_after
-                .clone()
-                .set_require_grad(false)
-                .detach(),
-            config.note_off_fingers,
-        );
+        //
+        // Each note head yields, in one shot, `(loss, acc, active_acc, active_count,
+        // rest_acc, rest_count)`. Two regimes (selected by `note_matched_loss`):
+        //   - **fixed** (default): finger *i* supervised against target finger *i*
+        //     (`nll_loss_active_weighted` + the three fixed-assignment acc metrics).
+        //   - **matched**: a per-tick min-cost assignment frees finger identity (right
+        //     key / wrong finger isn't punished); the accuracies are computed under the
+        //     SAME assignment so they stay honest. See `loss::fingers`.
+        let note_head = |logits: Tensor<3>, targets: Tensor<3>, n_fingers: usize| -> (
+            Tensor<1>,
+            Tensor<1>,
+            Tensor<1>,
+            Tensor<1>,
+            Tensor<1>,
+            Tensor<1>,
+        ) {
+            if config.note_matched_loss {
+                let e = loss::fingers::nll_loss_matched_eval(
+                    logits,
+                    targets,
+                    n_fingers,
+                    config.note_active_loss_weight,
+                );
+                (
+                    e.loss,
+                    e.acc,
+                    e.active_acc,
+                    e.active_count,
+                    e.rest_acc,
+                    e.rest_count,
+                )
+            } else {
+                let acc = loss::fingers::acc_target(
+                    logits.clone().set_require_grad(false).detach(),
+                    targets.clone().set_require_grad(false).detach(),
+                    n_fingers,
+                );
+                let (active_acc, active_count) = loss::fingers::active_acc_target(
+                    logits.clone().set_require_grad(false).detach(),
+                    targets.clone().set_require_grad(false).detach(),
+                    n_fingers,
+                );
+                let (rest_acc, rest_count) = loss::fingers::rest_acc_target(
+                    logits.clone().set_require_grad(false).detach(),
+                    targets.clone().set_require_grad(false).detach(),
+                    n_fingers,
+                );
+                let loss = loss::fingers::nll_loss_active_weighted(
+                    logits,
+                    targets,
+                    n_fingers,
+                    config.note_active_loss_weight,
+                );
+                (loss, acc, active_acc, active_count, rest_acc, rest_count)
+            }
+        };
+        let (
+            notes_on_bce_loss,
+            notes_on_acc,
+            notes_on_active_acc,
+            notes_on_active_count,
+            notes_on_rest_acc,
+            notes_on_rest_count,
+        ) = note_head(notes_on, targets_notes_on, config.note_on_fingers);
+        let (
+            notes_off_after_bce_loss,
+            notes_off_acc,
+            notes_off_active_acc,
+            notes_off_active_count,
+            notes_off_rest_acc,
+            notes_off_rest_count,
+        ) = note_head(notes_off_after, targets_notes_off_after, config.note_off_fingers);
         let instruments_acc = loss::categorical::acc_target(
             instruments.clone().set_require_grad(false).detach(),
             targets_instruments.clone().set_require_grad(false).detach(),
-        );
-        // Melodic accuracy on the *sounding* keys only (active fingers, target ≠
-        // rest) — the rest-dominated `notes_*_acc` above hides whether the actual
-        // notes are right. `_count` is the number of active fingers in the batch
-        // (≈0 in the all-rest silence phase, where this metric is meaningless).
-        let (notes_on_active_acc, notes_on_active_count) = loss::fingers::active_acc_target(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
-            config.note_on_fingers,
-        );
-        let (notes_off_active_acc, notes_off_active_count) = loss::fingers::active_acc_target(
-            notes_off_after.clone().set_require_grad(false).detach(),
-            targets_notes_off_after
-                .clone()
-                .set_require_grad(false)
-                .detach(),
-            config.note_off_fingers,
-        );
-        // Complement of the active metric: accuracy at reconstructing *silence* (the
-        // rest fingers). Together with the active accs these partition every finger
-        // — important since the model must reconstruct many forms of silence well.
-        let (notes_on_rest_acc, notes_on_rest_count) = loss::fingers::rest_acc_target(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
-            config.note_on_fingers,
-        );
-        let (notes_off_rest_acc, notes_off_rest_count) = loss::fingers::rest_acc_target(
-            notes_off_after.clone().set_require_grad(false).detach(),
-            targets_notes_off_after
-                .clone()
-                .set_require_grad(false)
-                .detach(),
-            config.note_off_fingers,
         );
 
         // codebook usage diagnostic: perplexity of the *batch-averaged* soft
@@ -940,34 +966,10 @@ impl SoftVqVaeModel {
             kl_loss = kl_loss.neg();
         }
         kl_loss = kl_loss * lambda_kl;
-        // per-finger categorical NLL for the note heads. Each finger is a softmax
-        // over `{rest, key0..key127}`; the pitch-sorted assignment means a wrong
-        // key now costs real loss (unlike multi-hot BCE, where predicting "all
-        // off" already scored ~96% of the bins). Most fingers are "rest", which is
-        // a far milder imbalance than 124-of-129 off bins.
-        let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
-            notes_on,
-            targets_notes_on,
-            config.note_on_fingers,
-            config.note_active_loss_weight,
-        );
-        // log::info!(
-        //     "^notes_on loss: {}",
-        //     notes_on_bce_loss.clone().into_scalar::<f32>().to_f32()
-        // );
-        let notes_off_after_bce_loss = loss::fingers::nll_loss_active_weighted(
-            notes_off_after,
-            targets_notes_off_after,
-            config.note_off_fingers,
-            config.note_active_loss_weight,
-        );
-        // log::info!(
-        //     "^notes_off loss: {}",
-        //     notes_off_after_bce_loss
-        //         .clone()
-        //         .into_scalar::<f32>()
-        //         .to_f32()
-        // );
+        // note-head NLL (`notes_on_bce_loss` / `notes_off_after_bce_loss`) was already
+        // computed above by `note_head` (fixed or prediction-matched per
+        // `note_matched_loss`), alongside its accuracies.
+
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
         let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
