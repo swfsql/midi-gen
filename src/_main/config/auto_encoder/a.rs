@@ -28,9 +28,9 @@ pub fn outer() -> OuterConfig {
     OuterConfig::new()
         .with_latent_dim(64)
         .with_patch_dim(256 + 64 + 32)
-        .with_note_active_loss_weight(1.)
+        .with_note_active_loss_weight(10.)
         .with_sticky_fingers(true)
-        .with_note_matched_loss(true)
+        .with_note_matched_loss(false)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
