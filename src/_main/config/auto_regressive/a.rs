@@ -18,19 +18,18 @@ pub fn adam_w() -> AdamWConfig {
 
 /// With 16 layers, this results in a ~7.7 MB model.
 pub fn block_config() -> Mamba3Config {
-    Mamba3Config::new(512) // d_model
-        .with_state_rank(512)
-        .with_expand(2)
-        // d_inner = 256, per_head_dim = 64, nheads = 16
-        .with_per_head_dim(64)
+    Mamba3Config::new(384) // d_model
+        .with_state_rank(224)
+        .with_expand(1)
+        // d_inner = 384, per_head_dim = 32, nheads = 12
+        .with_per_head_dim(32)
         .with_ngroups(1)
         .with_mimo_rank(4)
         .with_rope_fraction(1.0)
         .with_has_proj_bias(true)
         .with_has_outproj_norm(true)
-        // Complex2D, matching the AE's known-good choice — the quaternion rotation
-        // has a history of f32 overflow / NaN (see the quaternion-* debug memos).
         .with_rotation(RotationKind::Complex2D)
+        .with_dt_limit((0., 10.))
 }
 
 /// Placeholder data layout. **The real layout is the AE's `OuterConfig`**, adopted
@@ -49,7 +48,7 @@ pub fn model_config() -> AutoRegressiveConfig {
         InnerConfig::new()
             .with_gaussians_per_latent(1)
             .with_latents_per_channel(outer.latent_dim),
-        16, // layers
+        12, // layers
         block_config(),
     )
 }

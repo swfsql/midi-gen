@@ -1527,13 +1527,15 @@ pub async fn train(
                         crate::utils::auto_encode::emit_quantized_song(
                             sample_mini_epoch.as_ref().unwrap(),
                             &config.note_sequence_config,
-                            &app_args.artifacts_path.join("quantized-song"),
+                            &app_args
+                                .artifacts_path
+                                .join(format!("{}quantized-song", app_args.prefix())),
                         );
                     }
 
                     let sample_dir = app_args
                         .artifacts_path
-                        .join(format!("sample-{ckpt}"));
+                        .join(format!("{}sample-{ckpt}", app_args.prefix()));
                     crate::utils::auto_encode::reconstruct_mini_epoch(
                         &model.valid(),
                         &model_config,

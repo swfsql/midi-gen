@@ -98,7 +98,7 @@ pub async fn train(
     // the trained auto-encoder lives in the --ae-artifacts-path directory.
     let ae_config: SoftVqVaeConfig = app_args
         .load_ae_model_config::<SoftVqVaeConfig>()
-        .expect("no auto-encoder model_config.json found in the AE artifacts directory");
+        .expect("no auto-encoder ae-model_config.json found in the AE artifacts directory");
 
     let log_dir = app_args.artifacts_path.join("tensorboard");
     std::fs::create_dir_all(&log_dir).ok();
@@ -165,6 +165,7 @@ pub async fn train(
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut mini_epochs = Vec::with_capacity(config.batch_size);
+        log::info!("starting training loop");
         while let Ok(mini_epoch) =
             tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
         {
@@ -276,6 +277,9 @@ pub async fn train(
                     Tensor::from_data(inner_patch_latents.into_data(), &train_device);
                 patch_latents.to_data().into_vec::<f32>();
 
+                if epoch == 1 {
+                    log::info!("forward training (first epoch)");
+                }
                 let (output, caches_) = model.forward_regression(
                     patch_latents,
                     caches,
@@ -309,6 +313,9 @@ pub async fn train(
                 }
 
                 // debug!("e: {epoch}; it {i}/{max_sub_chunk_index}; calculating gradients");
+                if epoch == 1 {
+                    log::info!("calculating backwards (first epoch)");
+                }
                 let grads = loss.backward();
                 let grads = burn::optim::GradientsParams::from_grads(grads, &model);
                 let grads_len = grads.len();
@@ -371,7 +378,10 @@ pub async fn train(
                     .with_seed(config.seed);
                     let sample_dir = app_args
                         .artifacts_path
-                        .join(format!("sample-e{epoch}-it{total_batch_iterations}"));
+                        .join(format!(
+                            "{}sample-e{epoch}-it{total_batch_iterations}",
+                            app_args.prefix()
+                        ));
                     crate::auto_regressive::generation::generate_songs(
                         &ae_model.encoder,
                         &ae_model.codebook,

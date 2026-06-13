@@ -88,7 +88,7 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     {
         let ae_training_config: auto_encoder::train::TrainingConfig = app_args
             .load_ae_training_config()
-            .expect("no auto-encoder training_config.json found in the AE artifacts directory");
+            .expect("no auto-encoder ae-training_config.json found in the AE artifacts directory");
         let outer = ae_training_config
             .outer_io
             // Free AR-side knob: the per-tick codec makes the encoder patch_dim-agnostic

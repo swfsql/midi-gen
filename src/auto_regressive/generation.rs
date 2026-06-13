@@ -789,7 +789,7 @@ pub async fn generate(
 
     let ae_config: SoftVqVaeConfig = app_args
         .load_ae_model_config::<SoftVqVaeConfig>()
-        .expect("no auto-encoder model_config.json found in the AE artifacts directory");
+        .expect("no auto-encoder ae-model_config.json found in the AE artifacts directory");
 
     let () = tokio::task::block_in_place(move || {
         let ae_model: SoftVqVaeModel = app_args

@@ -195,14 +195,34 @@ impl AppArgs {
         Ok(args)
     }
 
+    /// Filename prefix namespacing this run's artifacts so an AE and an AR run can
+    /// share one artifacts directory without clobbering each other: `ae-` for the
+    /// auto-encoder stage, `ar-` for the auto-regressive stage. Applied to every
+    /// persisted model/config/optim/state file and every created sub-directory
+    /// (`{prefix}sample-…`, `{prefix}quantized-song`). The AE-artifacts loaders
+    /// (`load_ae_*`) always use the `ae-` prefix regardless of the current stage.
+    pub fn prefix(&self) -> &'static str {
+        match self.stage {
+            Stage::Ae => "ae-",
+            Stage::Ar => "ar-",
+            Stage::Sanity => "",
+        }
+    }
+
     /// Create the artifacts directory (removing model/optim first if requested).
     pub fn create_artifact_dir(&self) {
-        create_artifact_dir(&self.artifacts_path, self.remove_artifacts && self.training)
+        create_artifact_dir(
+            &self.artifacts_path,
+            self.prefix(),
+            self.remove_artifacts && self.training,
+        )
     }
 
     /// Save the training config into the artifacts directory.
     pub fn save_training_config(&self, training_config: &impl Config) {
-        let path = self.artifacts_path.join(TRAINING_CONFIG_FILE);
+        let path = self
+            .artifacts_path
+            .join(format!("{}{TRAINING_CONFIG_FILE}", self.prefix()));
         save_config(&path, training_config, "training config")
     }
 
@@ -212,14 +232,18 @@ impl AppArgs {
             .as_ref()
             .map(|path| load_config(path, "training config").expect("training config not found"))
             .or_else(|| {
-                let path = self.artifacts_path.join(TRAINING_CONFIG_FILE);
+                let path = self
+                    .artifacts_path
+                    .join(format!("{}{TRAINING_CONFIG_FILE}", self.prefix()));
                 load_config(&path, "training config")
             })
     }
 
     /// Save the model config into the artifacts directory.
     pub fn save_model_config(&self, model_config: &impl Config) {
-        let path = self.artifacts_path.join(MODEL_CONFIG_FILE);
+        let path = self
+            .artifacts_path
+            .join(format!("{}{MODEL_CONFIG_FILE}", self.prefix()));
         save_config(&path, model_config, "model config")
     }
 
@@ -229,14 +253,18 @@ impl AppArgs {
             .as_ref()
             .map(|path| load_config::<C>(path, "model config").expect("model config not found"))
             .or_else(|| {
-                let path = self.artifacts_path.join(MODEL_CONFIG_FILE);
+                let path = self
+                    .artifacts_path
+                    .join(format!("{}{MODEL_CONFIG_FILE}", self.prefix()));
                 load_config::<C>(&path, "model config")
             })
     }
 
     /// Load the auto-encoder model config from the AE artifacts directory.
     pub fn load_ae_model_config<C: ModelConfigExt>(&self) -> Option<C> {
-        let path = self.ae_artifacts_path.join(MODEL_CONFIG_FILE);
+        let path = self
+            .ae_artifacts_path
+            .join(format!("ae-{MODEL_CONFIG_FILE}"));
         load_config::<C>(&path, "ae model config")
     }
 
@@ -247,13 +275,19 @@ impl AppArgs {
     /// must drive its data pipeline with the *same* layout so the loaded encoder
     /// sees in-distribution inputs.
     pub fn load_ae_training_config<C: Config>(&self) -> Option<C> {
-        let path = self.ae_artifacts_path.join(TRAINING_CONFIG_FILE);
+        let path = self
+            .ae_artifacts_path
+            .join(format!("ae-{TRAINING_CONFIG_FILE}"));
         load_config::<C>(&path, "ae training config")
     }
 
     /// Save the model weights into the artifacts directory.
     pub fn save_model(&self, model: &impl Module) {
-        save_model(&self.artifacts_path, MODEL_NAME, model)
+        save_model(
+            &self.artifacts_path,
+            &format!("{}{MODEL_NAME}", self.prefix()),
+            model,
+        )
     }
 
     /// Load model weights from the artifacts directory, if present.
@@ -262,7 +296,12 @@ impl AppArgs {
         model_config: &C,
         device: &Device,
     ) -> Option<C::Model> {
-        load_model(&self.artifacts_path, MODEL_NAME, model_config, device)
+        load_model(
+            &self.artifacts_path,
+            &format!("{}{MODEL_NAME}", self.prefix()),
+            model_config,
+            device,
+        )
     }
 
     /// Load the model if saved, otherwise initialise a new one and save it.
@@ -285,43 +324,64 @@ impl AppArgs {
         model_config: &C,
         device: &Device,
     ) -> Option<C::Model> {
-        load_model(&self.ae_artifacts_path, MODEL_NAME, model_config, device)
+        load_model(
+            &self.ae_artifacts_path,
+            &format!("ae-{MODEL_NAME}"),
+            model_config,
+            device,
+        )
     }
 
     /// Save the optimizer state into the artifacts directory.
     pub fn save_optim<M: AutodiffModule>(&self, optim: &OptimizerAdaptor<burn::optim::AdamW, M>) {
-        save_optim(&self.artifacts_path, OPTIM_NAME, optim)
+        save_optim(
+            &self.artifacts_path,
+            &format!("{}{OPTIM_NAME}", self.prefix()),
+            optim,
+        )
     }
 
     /// Save model weights into the artifacts directory under a custom base name
-    /// (e.g. a per-checkpoint `model-e{epoch}-it{step}`), keeping the fixed
-    /// [`MODEL_NAME`] file untouched.
+    /// (e.g. a per-checkpoint `model-e{epoch}-it{step}`), stage-prefixed like the
+    /// canonical [`MODEL_NAME`] file but kept separate from it.
     pub fn save_model_as(&self, name: &str, model: &impl Module) {
-        save_model(&self.artifacts_path, name, model)
+        save_model(
+            &self.artifacts_path,
+            &format!("{}{name}", self.prefix()),
+            model,
+        )
     }
 
     /// Save optimizer state into the artifacts directory under a custom base name
-    /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), keeping the fixed
-    /// [`OPTIM_NAME`] file untouched.
+    /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), stage-prefixed like the
+    /// canonical [`OPTIM_NAME`] file but kept separate from it.
     pub fn save_optim_as<M: AutodiffModule>(
         &self,
         name: &str,
         optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
     ) {
-        save_optim(&self.artifacts_path, name, optim)
+        save_optim(
+            &self.artifacts_path,
+            &format!("{}{name}", self.prefix()),
+            optim,
+        )
     }
 
     /// Persist the current global training step (the optimizer-step counter that
     /// drives the LR schedule) so a future run can resume the schedule. Writes the
     /// canonical [`TRAINING_STATE_FILE`] (latest step).
     pub fn save_step(&self, step: usize) {
-        let path = self.artifacts_path.join(TRAINING_STATE_FILE);
+        let path = self
+            .artifacts_path
+            .join(format!("{}{TRAINING_STATE_FILE}", self.prefix()));
         save_config(&path, &TrainingState::new(step), "training state");
     }
 
     /// Load the persisted global training step, or `None` if absent.
     pub fn load_step(&self) -> Option<usize> {
-        let path = self.artifacts_path.join(TRAINING_STATE_FILE);
+        let path = self
+            .artifacts_path
+            .join(format!("{}{TRAINING_STATE_FILE}", self.prefix()));
         load_config::<TrainingState>(&path, "training state").map(|s| s.step)
     }
 
@@ -330,7 +390,11 @@ impl AppArgs {
         &self,
         optim_config: &AdamWConfig,
     ) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
-        load_optim(&self.artifacts_path, optim_config)
+        load_optim(
+            &self.artifacts_path,
+            &format!("{}{OPTIM_NAME}", self.prefix()),
+            optim_config,
+        )
     }
 
     /// Load the optimizer if saved, otherwise initialise a new one and save it.
@@ -353,12 +417,12 @@ pub fn parse_path(s: &std::ffi::OsStr) -> Result<std::path::PathBuf, &'static st
 }
 
 /// Create the artifacts directory; when `delete` is set, remove any existing
-/// `model`/`optim` files first.
-pub fn create_artifact_dir(artifact_dir: &Path, delete: bool) {
+/// (stage-`prefix`ed) `model`/`optim`/`training_state` files first.
+pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
     if delete {
-        let model = record_path(&artifact_dir.join(MODEL_NAME));
-        let optim = record_path(&artifact_dir.join(OPTIM_NAME));
-        let state = artifact_dir.join(TRAINING_STATE_FILE);
+        let model = record_path(&artifact_dir.join(format!("{prefix}{MODEL_NAME}")));
+        let optim = record_path(&artifact_dir.join(format!("{prefix}{OPTIM_NAME}")));
+        let state = artifact_dir.join(format!("{prefix}{TRAINING_STATE_FILE}"));
         println!("removing {model:?}, {optim:?} and {state:?}");
         std::fs::remove_file(&model).ok();
         std::fs::remove_file(&optim).ok();
@@ -464,12 +528,13 @@ pub fn save_optim<M: AutodiffModule>(
         .expect("Failed to save the optim");
 }
 
-/// Load optimizer state from `artifact_dir`, or `None` if absent.
+/// Load optimizer state from `artifact_dir`/`name`, or `None` if absent.
 pub fn load_optim<M: AutodiffModule>(
     artifact_dir: &Path,
+    name: &str,
     optim_config: &AdamWConfig,
 ) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
-    let path = artifact_dir.join(OPTIM_NAME);
+    let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     let exists = std::fs::exists(&path_ext).expect("failed to check optim path");
     if exists {
