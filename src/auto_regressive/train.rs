@@ -252,6 +252,26 @@ pub async fn train(
                 assert_eq!([config.batch_size * 16, t, latent_dim], z.dims());
                 assert_eq!([config.batch_size * 16, t, k], probs.dims());
 
+                // Peakedness probe of the AE's per-tick code distribution — the
+                // soft↔hard diagnostic that decides whether hard-sampling at
+                // generation is in-distribution. `ppl` = effective codes per tick
+                // (1 = one-hot/hard, K = uniform/diffuse); `top1` = average mass on
+                // the most-likely code (→1 hard, →1/eff diffuse). NOTE: silent ticks
+                // dominate the corpus and tend to be peaked, so this mean is biased
+                // toward "hard"; a diffuse reading here is a strong soft signal.
+                let probs_entropy = {
+                    let eps = 1e-9f32;
+                    let h = -(probs.clone() * (probs.clone() + eps).log()).sum_dim(2); // [b*16, t, 1] nats
+                    h.mean().into_scalar::<f32>().to_f32()
+                };
+                let probs_ppl = probs_entropy.exp();
+                let probs_top1 = probs
+                    .clone()
+                    .max_dim(2)
+                    .mean()
+                    .into_scalar::<f32>()
+                    .to_f32();
+
                 // re-layout both to the AR [b, T, 16*·] shape: the 16 channels (in the
                 // batch-major `b*16` dim) move into the per-tick feature vector.
                 let relayout = |x: Tensor<3>, per_channel: usize| -> Tensor<3> {
@@ -329,6 +349,9 @@ pub async fn train(
                     log_write.insert("loss".into(), f32_loss);
                     log_write.insert("acc".into(), acc_perc);
                     log_write.insert("lr".into(), lr as f32);
+                    // AE per-tick code-distribution peakedness (soft↔hard probe).
+                    log_write.insert("probs_ppl".into(), probs_ppl);
+                    log_write.insert("probs_top1".into(), probs_top1);
                     log_writer.add_scalars("metrics", &log_write, total_batch_iterations);
                     // note: tensorboard flush may be delayed
                 }
@@ -341,7 +364,7 @@ pub async fn train(
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
-                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%); lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%); code ppl {probs_ppl:.1}/{k} (top1 {probs_top1:.2}); lr {:.2e}; grads {grads_len}; it/s {:.2}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
