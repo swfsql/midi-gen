@@ -102,6 +102,11 @@ pub struct SmfState<'a> {
     /// is off. See [`SingleTickNotes::assign_sticky_fingers_streaming`].
     sticky_on: HashMap<(Batch, usize), Vec<usize>>,
     sticky_off: HashMap<(Batch, usize), Vec<usize>>,
+    /// Per-batch flag: the previous decoded tick was a fully-null (all-lanes-silent,
+    /// no-instrument) tick — the marker that the current tick is the **instrument
+    /// tick** of a transparent instrument-(re)set block. Carried across the per-tick
+    /// `clean_decoded_latents` / `generation_step` calls. See `insert_instrument_change_ticks`.
+    prev_all_null: Vec<bool>,
 }
 
 impl<'a> SmfState<'a> {
@@ -138,6 +143,7 @@ impl<'a> SmfState<'a> {
             delta_acc: vec![0; batch_size],
             sticky_on: HashMap::new(),
             sticky_off: HashMap::new(),
+            prev_all_null: vec![false; batch_size],
         }
     }
     pub fn inc_delta(&mut self, i: usize, amount: f64) {
@@ -195,6 +201,11 @@ impl<'a> SmfState<'a> {
             // batch_size=1, sequence=1
             assert_eq!([batch_size * 16, 1, outer_io.io_dim()], decoded_tick.dims());
 
+            // Per-batch: whether this tick belongs to a transparent instrument-(re)set
+            // block (the all-lanes-null tick or the instrument tick after it). Such
+            // ticks add no duration, so their clock advance below is skipped.
+            let mut transparent = vec![false; batch_size];
+
             // loop over the batch sequence
             let batch_decoded_tick = decoded_tick.chunk(batch_size, 0);
             for (ibatch, single_batch_decoded_tick) in batch_decoded_tick.into_iter().enumerate() {
@@ -243,6 +254,33 @@ impl<'a> SmfState<'a> {
                     greedy,
                     rng,
                 );
+
+                // Transparent instrument-(re)set block detection. An all-lanes-null
+                // decoded tick (no note-on/off and no instrument on any channel) is the
+                // marker; the tick after it is the instrument tick. Both add no duration
+                // and emit no note events (held notes survive); only the program changes
+                // are emitted, at the instrument tick. See `insert_instrument_change_ticks`.
+                let all_null = {
+                    let on_silent = channels_notes_on
+                        .chunks_exact(outer_io.note_on_bins)
+                        .all(|ch| ch.iter().skip(1).all(|b| !*b));
+                    let off_silent = channels_notes_off_after
+                        .chunks_exact(outer_io.note_off_bins)
+                        .all(|ch| ch.iter().skip(1).all(|b| !*b));
+                    let no_instr = channels_instr.iter().all(|&i| i == 0);
+                    on_silent && off_silent && no_instr
+                };
+                if all_null {
+                    // transparent null tick: skip events + clock; the decoded_clean for
+                    // this tick stays the pre-initialized null tick (re-encodes to null).
+                    self.prev_all_null[ibatch] = true;
+                    transparent[ibatch] = true;
+                    continue;
+                }
+                let instrument_only = core::mem::take(&mut self.prev_all_null[ibatch]);
+                if instrument_only {
+                    transparent[ibatch] = true;
+                }
 
                 // loop over the channel sequence
                 for (ichannel, ((notes_on, notes_off_after), instr)) in channels_notes_on
@@ -336,9 +374,14 @@ impl<'a> SmfState<'a> {
                         .active_instruments
                         .insert(instr_key, instr.clone())
                         .flatten();
+                    // The re-encoded feedback carries the (held) instrument on EVERY
+                    // tick, matching the training representation where the instrument is
+                    // set on every tick — so the AR's next input isn't ambiguous about a
+                    // channel's current instrument. The program-change EVENT below is
+                    // still emitted only on an actual change.
+                    note_clean.set_instrument(instr);
                     if previous != instr {
                         // instrument has changed
-                        note_clean.set_instrument(instr);
                         if let Some(instr) = instr {
                             let event = MidiMessage::ProgramChange {
                                 program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
@@ -380,7 +423,10 @@ impl<'a> SmfState<'a> {
                     // first patch — which holds the song's real opening (after the 2
                     // lead-in ticks). Reconstruction passes `allow_first_iter_notes =
                     // true` to keep those notes.
-                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) {
+                    // `!instrument_only`: the transparent instrument tick emits no note
+                    // events, so held notes (in `active_notes`) survive the block.
+                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) && !instrument_only
+                    {
                         // loop over the note-on keys
                         for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
                             let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
@@ -442,7 +488,10 @@ impl<'a> SmfState<'a> {
                     // unaffected. No-op effect for the discarded reconstruction output;
                     // matters for the generation rollout, whose re-encode feeds the
                     // next AR step. `None` (sticky off) keeps the per-tick pitch sort.
-                    if outer_io.sticky_fingers {
+                    // `!instrument_only`: don't advance sticky state through the
+                    // transparent instrument tick (it carries no notes), so a note held
+                    // across the block keeps its finger rather than being re-sorted.
+                    if outer_io.sticky_fingers && !instrument_only {
                         let key = (ibatch, ichannel);
                         let prev_on = self
                             .sticky_on
@@ -465,7 +514,10 @@ impl<'a> SmfState<'a> {
             // accumulated from *previous* ticks, so the first tick's events land at
             // time 0 instead of one tick late.
             for ibatch in 0..batch_size {
-                let () = self.inc_delta(ibatch, quantization as f64);
+                // transparent block ticks (null / instrument) add no duration.
+                if !transparent[ibatch] {
+                    let () = self.inc_delta(ibatch, quantization as f64);
+                }
             }
         } // tick loop
 

@@ -122,8 +122,20 @@ impl ChannelsNotes {
         let mut state = SmfState::new(ibatch + 1, config);
 
         let notes_len = self.channels[0].notes.len();
+        // A transparent instrument-(re)set block (a fully-null tick across all 16
+        // lanes, then an instrument tick) renders with no clock advance and no note
+        // events (held notes survive); only the program changes are emitted, at the
+        // instrument tick. The all-lanes-null tick is the marker; the tick right after
+        // it is the instrument tick. See `insert_instrument_change_ticks`.
+        let mut prev_all_null = false;
         for itick in 0..notes_len {
             assert_eq!(ibatch, 0);
+            let all_null = (0..16).all(|c| self.channels[c].notes[itick].is_empty());
+            if all_null {
+                prev_all_null = true;
+                continue; // transparent null tick: no events, no clock.
+            }
+            let instrument_only = core::mem::take(&mut prev_all_null);
             // let () = state.inc_delta(ibatch, 1.);
             for ichannel in 0..16 {
                 // TODO: consider optimizing the layout to [itick][ichannel]
@@ -218,7 +230,10 @@ impl ChannelsNotes {
                 // placeholder: only allow note-on events for channels that has some instrument
                 //
                 // note: disallow note-ons for the prediction of the first iteration.
-                if instr.is_some() {
+                if instrument_only {
+                    // transparent instrument tick: emit no note events so held notes
+                    // are not cut (only the program change above is emitted).
+                } else if instr.is_some() {
                     // loop over the note-on keys
                     for (key, note_on) in tick_notes.note_on.iter().enumerate().skip(1) {
                         let key = key - 1; // real MIDI key (index 0 is the "no-note" sentinel)
@@ -276,7 +291,10 @@ impl ChannelsNotes {
                     log::warn!("no instrument set!");
                 }
             }
-            let () = state.inc_delta(ibatch, config.quantization as f64);
+            if !instrument_only {
+                // transparent instrument tick adds no duration.
+                let () = state.inc_delta(ibatch, config.quantization as f64);
+            }
         }
 
         // end of track
@@ -663,6 +681,48 @@ impl NoteSequenceConfig {
     }
 }
 
+/// Inserts a **transparent instrument-(re)set block** across all 16 channels before
+/// every tick where any channel's instrument changes vs. the previous tick: a fully
+/// null tick (no notes, no instrument anywhere — the cross-lane "instrument change
+/// imminent" marker) followed by an instrument tick (each channel's *new* instrument
+/// with notes cleared; channels that don't change just repeat their current one). All
+/// 16 channels are shifted together, so the per-tick alignment across lanes is
+/// preserved. The block is rendered with zero added duration and without cutting held
+/// notes (see [`ChannelsNotes::to_smf`] and `SmfState::clean_decoded_latents`), so it
+/// is MIDI-transparent — it exists only as a crisp learning/generation signal for
+/// instrument changes. The all-lanes-null tick is the detectable marker; it never
+/// occurs naturally mid-song, since any channel that ever plays holds an instrument on
+/// every tick.
+fn insert_instrument_change_ticks(
+    channels_notes: &mut [Vec<SingleTickNotes>; 16],
+    io_config: &OuterConfig,
+) {
+    let len = channels_notes[0].len();
+    if len == 0 {
+        return;
+    }
+    let mut out: [Vec<SingleTickNotes>; 16] = core::array::from_fn(|_| Vec::new());
+    for t in 0..len {
+        if t > 0 {
+            let any_change = (0..16).any(|c| {
+                channels_notes[c][t].get_instrument() != channels_notes[c][t - 1].get_instrument()
+            });
+            if any_change {
+                for c in 0..16 {
+                    // null tick (no notes, no instrument) across all lanes.
+                    out[c].push(SingleTickNotes::new(io_config));
+                    // instrument tick: this channel's new instrument, notes cleared.
+                    out[c].push(channels_notes[c][t].clone().clear_notes());
+                }
+            }
+        }
+        for c in 0..16 {
+            out[c].push(channels_notes[c][t].clone());
+        }
+    }
+    *channels_notes = out;
+}
+
 /// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`SingleTickNotes`].
 ///
 /// E.g.:
@@ -876,6 +936,10 @@ pub fn notes_sequence<'a>(
             }
         }
     }
+
+    // Insert the transparent null+instrument blocks at instrument changes BEFORE
+    // sticky-finger assignment, so the sticky pass runs over the final tick stream.
+    insert_instrument_change_ticks(&mut channels_notes, io_config);
 
     // sticky finger assignment is a per-lane, sequential pass — do it here, where
     // each channel's ticks are whole and contiguous, so a held note keeps its finger
