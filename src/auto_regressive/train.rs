@@ -375,18 +375,7 @@ pub async fn train(
                 let acc_perc = acc * 100.;
                 let mini_epoch_progress =
                     (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;
-                let mini_epoch_progress_perc = mini_epoch_progress * 100.;
-                // required_acc_perc grows from ~0% to ~80%.
-                let required_acc_perc = f32::sqrt(256. * mini_epoch_progress_perc) * 0.5;
-                // mini_epoch@1% requires acc@8%
-                // mini_epoch@2% requires acc@11%
-                // mini_epoch@5% requires acc@18%
-                // mini_epoch@10% requires acc@25%
-                // mini_epoch@25% requires acc@40%
-                // mini_epoch@50% requires acc@56%
-                // mini_epoch@75% requires acc@69% nice
-                // mini_epoch@100% requires acc@80%
-                if acc_perc >= required_acc_perc.clamp(0., 80.) {
+                if acc_perc >= .95 {
                     max_patch_index += 1;
                 }
 

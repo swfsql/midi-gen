@@ -68,9 +68,9 @@ pub fn training_config() -> TrainingConfig {
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
         .with_num_epochs(1_000)
-        .with_max_consecutive_inner_patches(20)
+        .with_max_consecutive_inner_patches(2)
         .with_chunk_size(8)
-        .with_inner_patch_dim(32) // the sequence-len at the forward call
+        .with_inner_patch_dim(128 + 64 + 32) // the sequence-len at the forward call
         .with_batch_size(1)
         .with_active_channel_loss_weight(1.)
         .with_transition_loss_weight(1.)
