@@ -86,6 +86,30 @@ pub struct TrainingConfig {
     #[config(default = false)]
     pub neg_kl: bool,
 
+    /// Codebook-temperature **annealing**. When `true`, the codebook's inverse
+    /// temperature `tau_inv` is *scheduled* (geometrically from [`Self::tau_inv_start`]
+    /// to [`Self::tau_inv_end`] over [`Self::tau_anneal_steps`] global steps, then held),
+    /// overriding the learned `tau`. Higher `tau_inv` = a sharper per-tick code
+    /// assignment (lower per-tick perplexity), which turns the soft-VQ into a more
+    /// discrete vocabulary — the key lever for making the codebook distribution
+    /// informative enough for the downstream auto-regressive prior. Start soft
+    /// (explore, avoid early code collapse) and sharpen. `false` keeps the learned `tau`.
+    #[config(default = false)]
+    pub tau_anneal: bool,
+
+    /// Starting inverse temperature for the anneal (must be `> 1`, the codebook's
+    /// floor). The learned default sits at `tau_inv = 2` (`tau_logit = 0`).
+    #[config(default = 2.0)]
+    pub tau_inv_start: f32,
+
+    /// Final (sharpened) inverse temperature the anneal ramps to and holds.
+    #[config(default = 50.0)]
+    pub tau_inv_end: f32,
+
+    /// Global steps over which `tau_inv` geometrically ramps start→end.
+    #[config(default = 5_000)]
+    pub tau_anneal_steps: usize,
+
     /// How often (seconds) to checkpoint model+optim and emit a reconstruction
     /// sample during training.
     #[config(default = 300)]
@@ -1291,6 +1315,23 @@ pub async fn train(
                     "uses into_data, autodiff device is not allowed"
                 );
                 let channels_ipatch = Tensor::from_data(channels_ipatch.into_data(), &train_device);
+
+                // Codebook-temperature anneal: override the learned `tau` with the
+                // scheduled (geometric) inverse temperature, sharpening the per-tick
+                // code assignment so the codebook becomes a more discrete vocabulary for
+                // the AR prior. `tau_logit` is set as a frozen constant (the schedule, not
+                // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`.
+                if config.tau_anneal {
+                    let t = (total_batch_iterations as f32
+                        / config.tau_anneal_steps.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let tau_inv = config.tau_inv_start
+                        * (config.tau_inv_end / config.tau_inv_start).powf(t);
+                    let tau_logit = -((tau_inv - 1.0).max(1e-6)).ln();
+                    model.codebook.tau_logit = burn::module::Param::from_tensor(
+                        Tensor::from_floats([tau_logit], &train_device).set_require_grad(false),
+                    );
+                }
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(

@@ -101,6 +101,10 @@ pub fn training_config() -> TrainingConfig {
         .with_wide_phase_grad_accum(false)
         .with_num_epochs(1_000)
         .with_max_consecutive_patches(2)
+        .with_tau_anneal(true)
+        .with_tau_inv_start(2.0)     // soft start (= the learned default), explore / avoid collapse
+        .with_tau_inv_end(20.0)      // sharpened target — sweep this
+        .with_tau_anneal_steps(1000) // geometric ramp over global steps, then held
         .with_lr(lr)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
