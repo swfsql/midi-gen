@@ -11,9 +11,6 @@ pub struct AutoRegressiveConfig {
     /// IO configuration.
     pub inner_io: InnerConfig,
 
-    // #[config(default = "INPUT_PROJECTION")]
-    // pub io_channels: usize,
-    // pub early_output_config: IoConfig,
     /// Number of [`Mamba2Block`].
     pub n_layer: usize,
 

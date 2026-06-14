@@ -106,20 +106,28 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   124-of-129-off multi-hot BCE. Loss = note-on NLL + note-off NLL + instrument NLL + a KL
   term toward a uniform codebook prior (`forward_regression`).
 - **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
-  `Layers<Mamba3>` → `RmsNorm` → out-proj, predicting the **next latent** per MIDI channel.
-  Output is a **Mixture Density Network** (gaussian mixture: `pi_logits`/`mu`/`logsigma`
-  per latent, `loss::mdn`). Operates on all 16 channels at once; `latents_per_channel`
-  equals the VAE's `latent_dim`.
+  `Layers<Mamba3>` → `RmsNorm` → out-proj, a **discrete code prior over the soft-VQ
+  codebook ("Regime B")**. Its **input** is the previous tick's continuous latent `z`
+  (`latents_per_channel == latent_dim` per channel); its **output** is, per channel, a
+  categorical over the AE's `codebook_size` codes. The training target is the AE's own
+  soft assignment `probs` (from `Codebook::forward`), and the loss is the per-channel
+  soft-target cross-entropy (`codebook_ce_loss`, == `KL(probs ‖ softmax(logits))` up to
+  the target entropy), optionally re-weighted per channel-tick by active / transition
+  knobs. Operates on all 16 channels at once.
 - **Generation** (`auto_regressive/generation.rs`): loads both trained models, rolls out
-  the AR model (sampling latents via `sampling::mdn`), feeds latents through the VAE
+  the AR model, blends each predicted categorical back through the codebook
+  (`z = softmax(logits)·codebook` via `Codebook::dequantize`, always on the convex hull of
+  code directions so the decoder never sees off-manifold input), feeds `z` through the VAE
   decoder, samples discrete note/instrument events (`sampling::{fingers,
   multinomial_class}` — the per-finger note categoricals collapse back to a flat
-  per-channel key set), and writes an SMF.
+  per-channel key set), and writes an SMF. A teacher-forced **seed** (`sample_seed_ticks`)
+  feeds the song's first real ticks — null tick, instrument-selection tick, then the first
+  actual song tick — into the AR before free-running, to escape the silence fixed-point.
 
 ### Mamba-3 usage
 
 Both stages use `Layers<Mamba3>` (built via `LayersBuilder::<Mamba3Config>`) with
-`Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Quaternion4D`. `forward()` is
+`Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Complex2D`. `forward()` is
 the chunked/parallel path (training); `step()` is recurrent token-by-token decode. Streaming
 state lives in `Mamba3Caches` (single-ssd variant here); `utils/cache.rs` detaches caches
 between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals and `../burn/` for
@@ -137,8 +145,9 @@ one-hot blocks (the polyphony "fingers"; overflow beyond the finger count is dro
 quantization / TPQN / tempo (controls ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`)
 sets the bin/finger counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
 are mapped through fixed tables in `auto_encoder/instruments.rs` (114 non-drum + 7 drum).
-`InnerConfig` (`auto_regressive/data.rs`) lays out the AR model's per-channel latent and
-gaussian-mixture dimensions.
+`InnerConfig` (`auto_regressive/data.rs`) lays out the AR model's per-channel `z` input
+width (`latents_per_channel`) and code-categorical output width (`codebook_size`), both
+sourced from the trained AE at runtime in `ar_launch`.
 
 ### Training pipeline (custom, not Burn's `Learner`)
 
