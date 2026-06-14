@@ -26,7 +26,7 @@ pub fn adam_w() -> AdamWConfig {
 /// [`OuterConfig::note_on_fingers`]).
 pub fn outer() -> OuterConfig {
     OuterConfig::new()
-        .with_latent_dim(64)
+        .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
         .with_note_active_loss_weight(10.)
         .with_sticky_fingers(true)
@@ -58,7 +58,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     // unit-norm (cosine) soft-VQ: makes the soft assignment input-dependent from
     // init (see Codebook::forward), the key fix for the latent actually carrying
     // information (e.g. the per-channel instrument identity) into the decoder.
-    let codebook = CodebookConfig::new(common.clone(), 2048)
+    let codebook = CodebookConfig::new(common.clone(), 256)
         .with_is_unit_norm(true)
         .with_bypass(false);
     // Per-tick causal SSM decoder (no FiLM/positional queries). Residuals default
