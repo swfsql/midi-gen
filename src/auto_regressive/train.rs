@@ -353,9 +353,16 @@ pub async fn train(
                 let loss: Tensor<1> = output.loss;
                 assert_eq!([1], loss.dims());
 
-                // ad-hoc accuracy vs a uniform-over-codes baseline (nll = ln K): 0% is a
-                // random guess over the codebook, 100% is a perfect (zero-CE) prediction.
-                let acc = crate::loss::categorical::acc(f32_loss, (k as f32).ln());
+                // KL-normalized accuracy. The target is the AE's SOFT code distribution,
+                // so the irreducible loss is its entropy H(target) (≈ `probs_entropy`),
+                // not 0. Normalize the reducible part: `acc = 1 - KL/(lnK - H)`, where
+                // KL = CE - H. So 0% = uniform-over-codes guess, 100% = perfect match
+                // (KL→0) — and unlike the raw `1 - CE/lnK` it is NOT capped below 100%
+                // by how soft the target is. (Uses the full-tensor `probs_entropy`, so
+                // under heavy active/transition weighting the baseline is approximate.)
+                let ln_k = (k as f32).ln();
+                let kl = (f32_loss - probs_entropy).max(0.0);
+                let acc = 1.0 - kl / (ln_k - probs_entropy).max(1e-6);
                 let acc_perc = acc * 100.;
                 let mini_epoch_progress =
                     (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;
