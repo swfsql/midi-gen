@@ -241,29 +241,28 @@ pub async fn train(
                 );
 
                 // Single encoder scan over all T ticks (carry + detach the cache once),
-                // then a single codebook quantization → [b*16, T, latent].
+                // then a single codebook quantization. Keep BOTH the latent `z` (the
+                // AR input) and the soft code distribution `probs` (the AR target).
                 let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
                     encoder_model.forward_with_caches(channels_seqs, encoder_caches, None);
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
-                let (_probs, inner_patch_latents): (_, Tensor<3>) = codebook_model.forward(z_hat);
-                assert_eq!(
-                    [config.batch_size * 16, t, config.outer_io.latent_dim],
-                    inner_patch_latents.dims()
-                );
-                // re-layout to the AR input [b, T, 16*latent]: the 16 channels (in
-                // the batch-major `b*16` dim) move into the per-tick feature vector.
-                let inner_patch_latents = inner_patch_latents
-                    .reshape([config.batch_size, 16, t, config.outer_io.latent_dim])
-                    .permute([0, 2, 1, 3]) // [b, T, 16, latent]
-                    .reshape([config.batch_size, t, 16 * config.outer_io.latent_dim]);
-                assert_eq!(
-                    [config.batch_size, t, 16 * config.outer_io.latent_dim],
-                    inner_patch_latents.dims()
-                );
-                assert_eq!(
-                    16 * config.outer_io.latent_dim,
-                    model_config.inner_io.io_dim()
-                );
+                let latent_dim = config.outer_io.latent_dim;
+                let k = model_config.inner_io.codebook_size;
+                let (probs, z): (Tensor<3>, Tensor<3>) = codebook_model.forward(z_hat);
+                assert_eq!([config.batch_size * 16, t, latent_dim], z.dims());
+                assert_eq!([config.batch_size * 16, t, k], probs.dims());
+
+                // re-layout both to the AR [b, T, 16*·] shape: the 16 channels (in the
+                // batch-major `b*16` dim) move into the per-tick feature vector.
+                let relayout = |x: Tensor<3>, per_channel: usize| -> Tensor<3> {
+                    x.reshape([config.batch_size, 16, t, per_channel])
+                        .permute([0, 2, 1, 3]) // [b, T, 16, per_channel]
+                        .reshape([config.batch_size, t, 16 * per_channel])
+                };
+                let inner_patch_latents = relayout(z, latent_dim); // [b, T, 16*latent]
+                let target_probs = relayout(probs, k); // [b, T, 16*K]
+                assert_eq!(16 * latent_dim, model_config.inner_io.io_dim());
+                assert_eq!(16 * k, model_config.inner_io.early_output_dim());
 
                 // transfer over to the autodiff device
                 assert!(
@@ -272,13 +271,15 @@ pub async fn train(
                 );
                 let patch_latents: Tensor<3> =
                     Tensor::from_data(inner_patch_latents.into_data(), &train_device);
-                patch_latents.to_data().into_vec::<f32>();
+                let target_probs: Tensor<3> =
+                    Tensor::from_data(target_probs.into_data(), &train_device);
 
                 if epoch == 1 {
                     log::info!("forward training (first epoch)");
                 }
                 let (output, caches_) = model.forward_regression(
                     patch_latents,
+                    target_probs,
                     caches,
                     model_config.inner_io.clone(),
                     Some(config.chunk_size),
@@ -289,8 +290,9 @@ pub async fn train(
                 let loss: Tensor<1> = output.loss;
                 assert_eq!([1], loss.dims());
 
-                // note: ad-hoc accuracy, assuming 0% is a random-guess at an iid z-score normalized latent data
-                let acc = crate::loss::mdn::acc(f32_loss);
+                // ad-hoc accuracy vs a uniform-over-codes baseline (nll = ln K): 0% is a
+                // random guess over the codebook, 100% is a perfect (zero-CE) prediction.
+                let acc = crate::loss::categorical::acc(f32_loss, (k as f32).ln());
                 let acc_perc = acc * 100.;
                 let mini_epoch_progress =
                     (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;

@@ -45,9 +45,9 @@ pub fn outer() -> OuterConfig {
 pub fn model_config() -> AutoRegressiveConfig {
     let outer = outer();
     AutoRegressiveConfig::new(
-        InnerConfig::new()
-            .with_gaussians_per_latent(1)
-            .with_latents_per_channel(outer.latent_dim),
+        // `latents_per_channel` (input) and `codebook_size` (output vocab) are both
+        // re-sourced from the trained AE at runtime in `ar_launch`; these are placeholders.
+        InnerConfig::new().with_latents_per_channel(outer.latent_dim),
         12, // layers
         block_config(),
     )

@@ -89,6 +89,9 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         let ae_training_config: auto_encoder::train::TrainingConfig = app_args
             .load_ae_training_config()
             .expect("no auto-encoder ae-training_config.json found in the AE artifacts directory");
+        let ae_model_config: auto_encoder::SoftVqVaeConfig = app_args
+            .load_ae_model_config()
+            .expect("no auto-encoder ae-model_config.json found in the AE artifacts directory");
         let outer = ae_training_config
             .outer_io
             // Free AR-side knob: the per-tick codec makes the encoder patch_dim-agnostic
@@ -96,15 +99,22 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
             // chunks), so the AR can use the smallest possible patch to minimise the
             // per-forward tick count `inner_patch_dim * patch_dim`.
             .with_patch_dim(1);
-        // The AR feature width and the MDN head must track the AE latent dim.
+        // The AR input width tracks the AE latent dim, and its per-channel categorical
+        // head tracks the AE codebook size — both sourced from the trained AE.
         model_config.inner_io = model_config
             .inner_io
             .clone()
-            .with_latents_per_channel(outer.latent_dim);
+            .with_latents_per_channel(outer.latent_dim)
+            .with_codebook_size(ae_model_config.codebook.codebook_size);
         assert_eq!(
             16 * outer.latent_dim,
             model_config.inner_io.io_dim(),
-            "AR per-tick feature width must equal 16 * AE latent_dim"
+            "AR per-tick input width must equal 16 * AE latent_dim"
+        );
+        assert_eq!(
+            16 * ae_model_config.codebook.codebook_size,
+            model_config.inner_io.early_output_dim(),
+            "AR per-tick output width must equal 16 * AE codebook_size"
         );
         training_config.outer_io = outer;
     }

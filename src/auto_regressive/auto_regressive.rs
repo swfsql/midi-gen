@@ -29,92 +29,33 @@ pub struct AutoRegressive {
     pub early_out_proj: Linear,
 }
 
-#[derive(Default)]
-pub struct EarlyOutputChannels {
-    /// Shape: `[16]`.
-    pub channels: [EarlyOutputChannel; 16],
-}
-
-#[derive(Default)]
-pub struct EarlyOutputChannel {
-    /// Shape: [ [`InnerConfig::latents_per_channel`] ].
-    pub latents: Vec<EarlyOutputLatent>,
-}
-
-pub struct EarlyOutputLatent {
-    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    /// `None` for a single gaussian (no mixture-selection weights — see
-    /// [`InnerConfig::has_mixture_weights`]).
-    pub pi_logits: Option<Tensor<3>>,
-    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub mu: Tensor<3>,
-    /// Shape: `[batch_size, sequence,`  [`InnerConfig::gaussians_per_latent`] ].
-    pub logsigma: Tensor<3>,
-}
-
-impl EarlyOutputChannels {
-    /// # Shapes
-    ///   - Input early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
-    pub fn from_early_output(early_output: Tensor<3>, io_config: &InnerConfig) -> Self {
-        let has_pi = io_config.has_mixture_weights();
-        let mut early_output_vec = early_output
-            .split_with_sizes(io_config.early_output_lengths(), 2)
-            .into_iter();
-        let mut channels = EarlyOutputChannels::default();
-        for ch in 0..16 {
-            let mut channel = EarlyOutputChannel::default();
-            for _latent in 0..io_config.latents_per_channel {
-                // each block has io_config.gaussians_per_latent elements; the
-                // pi_logits block is only present for a multi-gaussian mixture.
-                let pi_logits = has_pi.then(|| early_output_vec.next().unwrap());
-                let mu = early_output_vec.next().unwrap();
-                let logsigma = early_output_vec.next().unwrap();
-                channel.latents.push(EarlyOutputLatent {
-                    pi_logits,
-                    mu,
-                    logsigma,
-                });
-            }
-            channels.channels[ch] = channel;
-        }
-        assert!(early_output_vec.next().is_none());
-        channels
-    }
-}
-
-/// Vectorized mixture-density NLL over the entire AR output in a handful of ops
-/// (no per-channel / per-latent loop — that builds thousands of tiny tensors and
-/// a backward graph that is enormously expensive to JIT). `early_output` is
-/// reshaped to expose the `[.., latent, component, gaussian]` axes and scored in
-/// bulk; the mixture-weight branch is skipped entirely for a single gaussian.
+/// Soft-target cross-entropy of the per-channel code categorical against the AE's
+/// soft assignment `probs` — the Regime-B AR loss. One categorical per channel over
+/// `codebook_size`; minimizing it is equivalent (up to the constant target entropy)
+/// to minimizing `KL(probs_target ‖ softmax(logits))`. Vectorized over the whole
+/// output (no per-channel loop).
 ///
 /// # Shapes
-///   - early_output `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
-///   - targets `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
+///   - logits `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ] (`16 * codebook_size`)
+///   - target_probs `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
 ///   - Output loss `[1]`
-pub fn mdn_loss(early_output: Tensor<3>, targets: Tensor<3>, io_config: &InnerConfig) -> Tensor<1> {
-    let [b, s, _early] = early_output.dims();
-    let l = 16 * io_config.latents_per_channel; // latents across all 16 channels
-    let g = io_config.gaussians_per_latent;
-    let has_pi = io_config.has_mixture_weights();
-    let k = if has_pi { 3 } else { 2 }; // per-latent blocks: [pi?], mu, logsigma
+pub fn codebook_ce_loss(
+    logits: Tensor<3>,
+    target_probs: Tensor<3>,
+    io_config: &InnerConfig,
+) -> Tensor<1> {
+    let [b, s, early] = logits.dims();
+    let k = io_config.codebook_size;
+    assert_eq!(early, 16 * k);
+    assert_eq!([b, s, early], target_probs.dims());
 
-    // [b, s, L*k*G] -> [b, s, L, k, G]; the `k` axis indexes (pi?), mu, logsigma.
-    let early_output: Tensor<5> = early_output.reshape([b, s, l, k, g]);
-    let target: Tensor<4> = targets.reshape([b, s, l, 1]);
+    // [b, s, 16*K] -> [b, s, 16, K]: one categorical per channel, normalized over K.
+    let logits = logits.reshape([b, s, 16, k]);
+    let target_probs = target_probs.reshape([b, s, 16, k]);
+    let log_probs = burn::tensor::activation::log_softmax(logits, 3);
 
-    let (pi, mu, logsigma) = if has_pi {
-        let pi = early_output.clone().narrow(3, 0, 1).reshape([b, s, l, g]);
-        let mu = early_output.clone().narrow(3, 1, 1).reshape([b, s, l, g]);
-        let logsigma = early_output.narrow(3, 2, 1).reshape([b, s, l, g]);
-        (Some(pi), mu, logsigma)
-    } else {
-        let mu = early_output.clone().narrow(3, 0, 1).reshape([b, s, l, g]);
-        let logsigma = early_output.narrow(3, 1, 1).reshape([b, s, l, g]);
-        (None, mu, logsigma)
-    };
-
-    crate::loss::mdn::nll_loss_vectorized(pi, mu, logsigma, target)
+    // mean cross-entropy per (batch, tick, channel).
+    -(target_probs * log_probs).sum() / (b * s * 16) as f32
 }
 
 impl AutoRegressiveConfig {
@@ -180,24 +121,28 @@ impl AutoRegressive {
 }
 
 impl AutoRegressive {
+    /// Teacher-forced next-tick prediction. `inputs` are the continuous latents `z`
+    /// (the AR's input language); `target_probs` are the AE's soft code distributions
+    /// for the *same* ticks. The next-tick shift pairs `z[0..T-1]` (input) with
+    /// `probs[1..T]` (target), and the loss is the per-channel soft cross-entropy.
+    ///
     /// # Shapes
-    ///   - Input inputs `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
+    ///   - inputs `[batch_size, sequence,`  [`InnerConfig::io_dim`] ] (latents `z`)
+    ///   - target_probs `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ] (AE `probs`)
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
+        target_probs: Tensor<3>,
         caches: Mamba3Caches,
         io_config: InnerConfig,
         chunk_size: Option<usize>,
     ) -> (RegressionOutput2, Mamba3Caches) {
-        // let device = self.pre_out_proj.weight.device();
         let [batch, sequence, _io_dim] = inputs.dims();
-        // let [_io_channels, _d_model] = self.in_proj.weight.dims();
-
-        assert!(sequence > 0);
+        assert!(sequence > 1);
         let sequence_narrow = sequence - 1;
-        let inputs_narrow = inputs.clone().narrow(1, 0, sequence_narrow);
-        let targets_narrow = inputs.clone().narrow(1, 1, sequence_narrow);
-        drop(inputs);
+        // input: z at ticks 0..T-1; target: code distribution at the next tick 1..T.
+        let inputs_narrow = inputs.narrow(1, 0, sequence_narrow);
+        let targets_narrow = target_probs.narrow(1, 1, sequence_narrow);
 
         let early_output_dim = io_config.early_output_dim();
         let (early_output, caches) = self.forward_with_caches(inputs_narrow, caches, chunk_size);
@@ -206,8 +151,7 @@ impl AutoRegressive {
             early_output.dims()
         );
 
-        // vectorized mixture-density NLL over the whole output at once.
-        let loss = mdn_loss(early_output, targets_narrow, &io_config);
+        let loss = codebook_ce_loss(early_output, targets_narrow, &io_config);
 
         (RegressionOutput2::new(loss), caches)
     }

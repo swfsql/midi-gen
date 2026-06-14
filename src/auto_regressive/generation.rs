@@ -3,7 +3,7 @@ use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
-use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig, EarlyOutputChannels};
+use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
 use crate::utils::quantization::quantization;
 use burn::optim::AdamWConfig;
@@ -560,70 +560,18 @@ pub fn generation_step(
         early_output.dims()
     );
 
-    // 5. Samples from the early prediction `źₜ`, getting `zₜ` latent values -- this is done independently for each channel.
-    let early_output = early_output.unsqueeze_dim::<3>(1); // unsqueeze sequence
-    assert_eq!(
-        [
-            1,
-            1,
-            config.auto_regressive_model.inner_io.early_output_dim()
-        ],
-        early_output.dims()
-    );
-    let early_output = EarlyOutputChannels::from_early_output(
-        early_output,
-        &config.auto_regressive_model.inner_io,
-    );
-    let mut channels_latents = vec![];
-    for channel in early_output.channels {
-        // 16 channels
-        let mut channel_latents = vec![];
-        for latent in channel.latents {
-            // note: sequence=1
-            let g = config.auto_regressive_model.inner_io.gaussians_per_latent;
-            assert_eq!([config.batch_size, 1, g], latent.mu.dims());
-            assert_eq!(latent.mu.dims(), latent.logsigma.dims());
-            // single gaussian → no selection logits; a uniform (single-entry) weight
-            // recovers the lone component after softmax.
-            let pi_logits: Tensor<1> = match latent.pi_logits {
-                Some(pi) => {
-                    assert_eq!([config.batch_size, 1, g], pi.dims());
-                    pi.squeeze_dims(&[0, 1])
-                }
-                None => Tensor::zeros([g], &device),
-            };
-            // TODO: maybe conversion into CPU values can be avoided
-            let latent_sample = crate::sampling::mdn::mdn(
-                pi_logits,
-                latent.mu.squeeze_dims(&[0, 1]),
-                latent.logsigma.squeeze_dims(&[0, 1]),
-                rng,
-            );
-            let single_latent_sample: Tensor<1> = Tensor::from_floats([latent_sample], &device);
-            assert_eq!([1], single_latent_sample.dims());
-            channel_latents.push(single_latent_sample);
-        }
-        let channel_latents = Tensor::cat(channel_latents, 0);
-        assert_eq!(
-            [config.auto_regressive_model.inner_io.latents_per_channel],
-            channel_latents.dims()
-        );
-        channels_latents.push(channel_latents);
-    }
-    let channels_latents = Tensor::cat(channels_latents, 0).unsqueeze_dim(0);
-    assert_eq!(
-        [
-            config.batch_size,
-            config.auto_regressive_model.inner_io.io_dim()
-        ],
-        channels_latents.dims()
-    );
-
+    // 5. Turn the predicted per-channel code distribution into the next latent `zₜ`:
+    //    softmax over the codebook, then blend it back through the codebook
+    //    (`z = probs·codebook_z`). The blend stays on the convex hull of code
+    //    directions, so `zₜ` is always in-distribution for the decoder.
+    let k = config.auto_regressive_model.inner_io.codebook_size;
     let bsz = config.batch_size * 16;
-    // one latent per channel → one decoded tick.
-    let channels_latents = channels_latents
-        .reshape([bsz, config.outer_io.latent_dim])
-        .unsqueeze_dim::<3>(1); // [batch*16, 1, latent]
+    // [b, 16*K] -> [b*16, 1, K] (one categorical per channel).
+    let logits = early_output.reshape([bsz, 1, k]);
+    // TODO: temperature / sampling for diversity; deterministic soft-blend for now.
+    let probs = burn::tensor::activation::softmax(logits, 2);
+    let channels_latents = codebook_model.dequantize(probs); // [b*16, 1, latent]
+    assert_eq!([bsz, 1, config.outer_io.latent_dim], channels_latents.dims());
 
     // 6. Decode the sampled next-step `zₜ` into one quantized tick.
     let (decoded, decoder_caches_) =

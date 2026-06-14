@@ -620,6 +620,31 @@ impl Codebook {
         (probs, z)
     }
 
+    /// Reverse of the soft assignment: blend a code distribution back into a latent
+    /// `z = probs · codebook_z`, using the *same* (L2-normalized when unit-norm)
+    /// codebook the forward distances are computed against. The result is a convex
+    /// combination of code directions, so it lies on the same manifold the decoder
+    /// was trained on — used by the Regime-B AR to turn a predicted code categorical
+    /// back into a decodable latent.
+    ///
+    /// # Shapes
+    ///   - Input probs `[batch_size, sequence, codebook_size]`.
+    ///   - Output z `[batch_size, sequence, latent_dim]`.
+    pub fn dequantize(&self, probs: Tensor<3>) -> Tensor<3> {
+        let [b, seq, codebook_size] = probs.dims();
+        let codebook = self.codebook.val();
+        let [cb_size, latent_dim] = codebook.dims();
+        assert_eq!(codebook_size, cb_size);
+        let dtype = codebook.dtype();
+        let codebook_z = if self.is_unit_norm {
+            l2_normalize_rows(codebook, dtype)
+        } else {
+            codebook
+        };
+        let z = probs.reshape([b * seq, codebook_size]).matmul(codebook_z);
+        z.reshape([b, seq, latent_dim])
+    }
+
     /// Single-tick variant of [`Self::forward`]. The codebook is stateless (no SSM),
     /// so this just wraps the rank-3 path with an implicit length-1 sequence.
     ///

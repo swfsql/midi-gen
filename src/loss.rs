@@ -562,9 +562,9 @@ pub mod fingers {
     }
 }
 
-/// The minimum standard deviation allowed.
 pub mod mdn {
     use super::*;
+    /// The minimum standard deviation allowed.
     pub const MIN_STDDEV: f32 = 0.001;
 
     /// Computes log_probs.exp().sum().log() along the specified dimension.
