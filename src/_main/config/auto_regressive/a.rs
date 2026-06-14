@@ -74,5 +74,7 @@ pub fn training_config() -> TrainingConfig {
         .with_batch_size(1)
         .with_active_channel_loss_weight(1.)
         .with_transition_loss_weight(1.)
+        .with_sample_seed_ticks(32) // initial ticks from original song
+        .with_sample_max_steps(32) // how many ticks to generate during sampling
         .with_lr(lr)
 }

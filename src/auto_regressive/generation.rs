@@ -696,9 +696,14 @@ pub fn generate_songs(
             .expand([config.batch_size * 16, 1, config.outer_io.io_dim()]);
 
         // Initial AR input: the song's real null tick when seeding, else the synthetic
-        // null. one generation step = one tick; keep the same total duration.
+        // null. one generation step = one tick. The seed prefix emits `seed_len - 1`
+        // real ticks (seed[0] is only the initial input, never emitted), THEN the AR
+        // free-runs for `max_steps * patch_dim` ticks — so the rollout always renders
+        // the FULL seed regardless of `max_steps`, and `max_steps` is the free-run
+        // length after the prefix. Empty seed → pure free-run of `max_steps` ticks.
         let mut prediction = seed_patches.first().cloned().unwrap_or(null_patch);
-        let total = config.max_steps * config.outer_io.patch_dim;
+        let free_run = config.max_steps * config.outer_io.patch_dim;
+        let total = seed_patches.len().saturating_sub(1) + free_run;
         for j in 0..total {
             // While inside the prefix, emit (and feed forward) the NEXT real tick, so
             // the AR is fed the real `null → instrument → song…` input sequence; once
