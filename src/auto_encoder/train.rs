@@ -397,6 +397,54 @@ impl MiniEpoch {
         channels_seq
     }
 
+    /// Per-(channel, target-tick) AR loss weights over the patch range
+    /// `[start_patch, start_patch + count)`, flattened in time. The AR predicts the
+    /// *next* tick, so the targets are flat ticks `1..T` (`T = count * patch_dim`) and
+    /// the result is `[16, T-1]`. Two multiplicative factors per channel-tick:
+    ///   - `active_channel_weight` on ticks that carry a sounding note
+    ///     ([`SingleTickNotes::has_any_note`]); silent ticks keep weight `1.0` (they
+    ///     are **not** masked — the AR must still learn to predict silence, just not be
+    ///     drowned by it). Mirrors the AE's `note_active_loss_weight`.
+    ///   - `transition_weight` on ticks whose content changed vs the previous tick
+    ///     ([`SingleTickNotes::same_content`] is false: onset / release / instrument
+    ///     change); holds keep weight `1.0`.
+    ///
+    /// With both weights `1.0` the result is all-ones (a no-op); the caller skips this
+    /// build entirely in that case.
+    pub fn patch_range_ar_weights(
+        &self,
+        start_patch: usize,
+        count: usize,
+        active_channel_weight: f32,
+        transition_weight: f32,
+        device: &Device,
+    ) -> Tensor<2> {
+        let mut rows: Vec<f32> = Vec::new();
+        let mut t_targets = 0;
+        for patches in self.channels.iter() {
+            let ticks: Vec<&SingleTickNotes> = patches[start_patch..start_patch + count]
+                .iter()
+                .flat_map(|p| p.patch.iter())
+                .collect();
+            t_targets = ticks.len() - 1;
+            for i in 1..ticks.len() {
+                let active = if ticks[i].has_any_note() {
+                    active_channel_weight
+                } else {
+                    1.0
+                };
+                let transition = if ticks[i].same_content(ticks[i - 1]) {
+                    1.0
+                } else {
+                    transition_weight
+                };
+                rows.push(active * transition);
+            }
+        }
+        let data = burn::tensor::TensorData::new(rows, [16, t_targets]);
+        Tensor::from_data(data, device)
+    }
+
     /// A single MIDI channel's `ith_patch`, as a `[patch_dim, io_dim]` tensor.
     ///
     /// Used by the lane-by-lane training path (one channel at a time), where the

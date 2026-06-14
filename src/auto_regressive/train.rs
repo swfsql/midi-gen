@@ -82,6 +82,22 @@ pub struct TrainingConfig {
     /// Rollout length (outer-patches) for the periodic generated `.mid` samples.
     #[config(default = 8)]
     pub sample_max_steps: usize,
+
+    /// Loss weight on **active** (note-carrying) channel-ticks relative to silent
+    /// ones (weight `1.0`). Silent channel-ticks are deliberately **not** masked —
+    /// the AR must learn to predict silence too — only down-weighted so the abundant
+    /// silence doesn't drown the sounding parts. `1.0` = uniform (no-op). Mirrors the
+    /// AE's `note_active_loss_weight`. See `MiniEpoch::patch_range_ar_weights`.
+    #[config(default = 1.0)]
+    pub active_channel_loss_weight: f32,
+
+    /// Loss weight on **transition** channel-ticks (content changed vs the previous
+    /// tick: onset / release / instrument change) relative to holds (weight `1.0`).
+    /// Focuses gradient on the rare musical changes that the trivial persistence
+    /// ("copy the previous tick") baseline gets for free. `1.0` = uniform (no-op).
+    /// Multiplies with [`Self::active_channel_loss_weight`].
+    #[config(default = 1.0)]
+    pub transition_loss_weight: f32,
 }
 
 pub async fn train(
@@ -294,12 +310,39 @@ pub async fn train(
                 let target_probs: Tensor<3> =
                     Tensor::from_data(target_probs.into_data(), &train_device);
 
+                // Per-(batch, target-tick, channel) loss weights: up-weight active /
+                // transition channel-ticks (silence stays at 1.0, never masked). Built
+                // only when a knob is non-default, since uniform weights are a no-op.
+                let loss_weight: Option<Tensor<3>> = if config.active_channel_loss_weight == 1.0
+                    && config.transition_loss_weight == 1.0
+                {
+                    None
+                } else {
+                    let per_b: Vec<Tensor<3>> = (0..config.batch_size)
+                        .map(|b| {
+                            mini_epochs[b]
+                                .patch_range_ar_weights(
+                                    i * config.inner_patch_dim,
+                                    config.inner_patch_dim,
+                                    config.active_channel_loss_weight,
+                                    config.transition_loss_weight,
+                                    &inference_device,
+                                )
+                                .permute([1, 0]) // [16, T-1] -> [T-1, 16]
+                                .unsqueeze_dim::<3>(0) // [1, T-1, 16]
+                        })
+                        .collect();
+                    let w = Tensor::cat(per_b, 0); // [b, T-1, 16]
+                    Some(Tensor::from_data(w.into_data(), &train_device))
+                };
+
                 if epoch == 1 {
                     log::info!("forward training (first epoch)");
                 }
                 let (output, caches_) = model.forward_regression(
                     patch_latents,
                     target_probs,
+                    loss_weight,
                     caches,
                     model_config.inner_io.clone(),
                     Some(config.chunk_size),

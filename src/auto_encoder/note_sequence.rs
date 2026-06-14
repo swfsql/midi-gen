@@ -548,6 +548,18 @@ impl SingleTickNotes {
         note_on || note_off
     }
 
+    /// Whether two ticks carry the same musical content (note-on, note-off-after,
+    /// instrument), ignoring the precomputed finger-slot bookkeeping. A held note /
+    /// sustained rest keeps identical content across ticks, so this is the signal for
+    /// a "hold"; its negation marks a **transition** tick (onset / release /
+    /// instrument change), where the next-code prediction actually carries new
+    /// information.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.note_on == other.note_on
+            && self.note_off_after == other.note_off_after
+            && self.instrument == other.instrument
+    }
+
     /// Asserts the instance matches the config.
     pub fn check_config(&self, config: &OuterConfig) {
         assert_eq!(self.note_on.len(), config.note_on_bins);

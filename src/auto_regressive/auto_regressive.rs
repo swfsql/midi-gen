@@ -35,13 +35,20 @@ pub struct AutoRegressive {
 /// to minimizing `KL(probs_target ‖ softmax(logits))`. Vectorized over the whole
 /// output (no per-channel loop).
 ///
+/// `weight` is an optional per-(batch, tick, channel) loss weight (e.g. up-weighting
+/// active / transition channel-ticks; see `MiniEpoch::patch_range_ar_weights`). When
+/// present the loss is a **weighted** mean (`Σ w·ce / Σ w`), so a uniform weight
+/// reproduces the plain mean and the loss scale stays comparable across weightings.
+///
 /// # Shapes
 ///   - logits `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ] (`16 * codebook_size`)
 ///   - target_probs `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
+///   - weight `Some([batch_size, sequence, 16])` / `None`
 ///   - Output loss `[1]`
 pub fn codebook_ce_loss(
     logits: Tensor<3>,
     target_probs: Tensor<3>,
+    weight: Option<Tensor<3>>,
     io_config: &InnerConfig,
 ) -> Tensor<1> {
     let [b, s, early] = logits.dims();
@@ -54,8 +61,16 @@ pub fn codebook_ce_loss(
     let target_probs = target_probs.reshape([b, s, 16, k]);
     let log_probs = burn::tensor::activation::log_softmax(logits, 3);
 
-    // mean cross-entropy per (batch, tick, channel).
-    -(target_probs * log_probs).sum() / (b * s * 16) as f32
+    // cross-entropy per (batch, tick, channel): [b, s, 16].
+    let ce = -(target_probs * log_probs).sum_dim(3).squeeze_dim::<3>(3);
+    match weight {
+        Some(w) => {
+            assert_eq!([b, s, 16], w.dims());
+            let dtype = w.dtype();
+            (ce * w.clone()).sum() / (w.sum() + burn_mamba::utils::div_eps(dtype))
+        }
+        None => ce.sum() / (b * s * 16) as f32,
+    }
 }
 
 impl AutoRegressiveConfig {
@@ -133,6 +148,7 @@ impl AutoRegressive {
         &self,
         inputs: Tensor<3>,
         target_probs: Tensor<3>,
+        weight: Option<Tensor<3>>,
         caches: Mamba3Caches,
         io_config: InnerConfig,
         chunk_size: Option<usize>,
@@ -141,6 +157,7 @@ impl AutoRegressive {
         assert!(sequence > 1);
         let sequence_narrow = sequence - 1;
         // input: z at ticks 0..T-1; target: code distribution at the next tick 1..T.
+        // `weight` (if any) is already laid out for the target ticks 1..T → [b, T-1, 16].
         let inputs_narrow = inputs.narrow(1, 0, sequence_narrow);
         let targets_narrow = target_probs.narrow(1, 1, sequence_narrow);
 
@@ -151,7 +168,7 @@ impl AutoRegressive {
             early_output.dims()
         );
 
-        let loss = codebook_ce_loss(early_output, targets_narrow, &io_config);
+        let loss = codebook_ce_loss(early_output, targets_narrow, weight, &io_config);
 
         (RegressionOutput2::new(loss), caches)
     }
