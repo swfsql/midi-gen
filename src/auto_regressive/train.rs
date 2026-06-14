@@ -79,9 +79,18 @@ pub struct TrainingConfig {
     #[config(default = 300)]
     pub checkpoint_secs: u64,
 
-    /// Rollout length (outer-patches) for the periodic generated `.mid` samples.
-    #[config(default = 8)]
+    /// Rollout length (ticks, since `patch_dim == 1`) for the periodic generated
+    /// `.mid` samples.
+    #[config(default = 256)]
     pub sample_max_steps: usize,
+
+    /// How many of the song's real leading ticks to **teacher-force** at the start of
+    /// each periodic sample before the AR free-runs. By data construction the first
+    /// three are `null`, `instrument`, `song0`, so a value `>= 3` primes the AR with
+    /// the instrument selection and the opening note exactly as it was fed during
+    /// training — breaking the cold-start silence fixed-point. `0` = free-run from null.
+    #[config(default = 3)]
+    pub sample_seed_ticks: usize,
 
     /// Loss weight on **active** (note-carrying) channel-ticks relative to silent
     /// ones (weight `1.0`). Silent channel-ticks are deliberately **not** masked —
@@ -454,6 +463,20 @@ pub async fn train(
                             "{}sample-e{epoch}-it{total_batch_iterations}",
                             app_args.prefix()
                         ));
+                    // Teacher-forcing seed: the song's first `sample_seed_ticks` real
+                    // ticks (`[null, instrument, song0, …]` by construction) prime the
+                    // AR before it free-runs, matching how it was fed during training.
+                    let seed_patches: Vec<Tensor<3>> = (0..config
+                        .sample_seed_ticks
+                        .min(mini_epochs[0].channels[0].len()))
+                        .map(|j| {
+                            mini_epochs[0].single_patch_to_tensor(
+                                j,
+                                &config.outer_io,
+                                &inference_device,
+                            )
+                        })
+                        .collect();
                     crate::auto_regressive::generation::generate_songs(
                         &ae_model.encoder,
                         &ae_model.codebook,
@@ -461,6 +484,7 @@ pub async fn train(
                         &model.valid(),
                         &gen_config,
                         &inference_device,
+                        &seed_patches,
                         &sample_dir,
                         &mut rng,
                     );

@@ -519,6 +519,12 @@ pub fn generation_step(
     mut encoder_caches: Mamba3Caches,
     mut decoder_caches: Mamba3Caches,
     iteration: usize,
+    // When `Some`, teacher-force this REAL tick: emit it (exactly, greedily) and feed
+    // it forward instead of the AR's own sampled prediction. All three caches still
+    // advance through encode → AR.step → decode (so positions stay in lock-step), only
+    // the emitted/returned tick is overridden. Used to prime the rollout with the
+    // song's real `null → instrument → song…` prefix. `None` = free-running generation.
+    teacher_tick: Option<Tensor<3>>,
     encoder_model: &Encoder,
     codebook_model: &Codebook,
     decoder_model: &Decoder,
@@ -581,23 +587,41 @@ pub fn generation_step(
         decoded.dims()
     );
 
-    // 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
+    // 7. Emit the tick and produce `inputₜ` for the next step. During the teacher
+    //    -forced prefix we emit the REAL tick exactly (greedy) and feed it forward;
+    //    otherwise we sample the decoded prediction (diversity). `decoded` (the AR's
+    //    decode) was still computed above so the decoder cache/position advanced.
     let apply_activations = true;
-    // generation samples (diversity); only AE reconstruction decodes greedily.
-    let greedy = false;
-    // generation drops note-ons on the seeded null tick (iteration 0).
-    let allow_first_iter_notes = false;
-    let decoded_clean = smfs.clean_decoded_latents(
-        decoded,
-        apply_activations,
-        greedy,
-        allow_first_iter_notes,
-        iteration,
-        config.batch_size,
-        &config.outer_io,
-        config.note_sequence_config.quantization,
-        rng,
-    );
+    let decoded_clean = match teacher_tick {
+        Some(real_tick) => {
+            assert_eq!(
+                [config.batch_size * 16, 1, config.outer_io.io_dim()],
+                real_tick.dims()
+            );
+            smfs.clean_decoded_latents(
+                real_tick,
+                apply_activations,
+                true,  // greedy: reproduce the real tick exactly
+                true,  // the seed prefix is trusted real data (allow its notes)
+                iteration,
+                config.batch_size,
+                &config.outer_io,
+                config.note_sequence_config.quantization,
+                rng,
+            )
+        }
+        None => smfs.clean_decoded_latents(
+            decoded,
+            apply_activations,
+            false, // sample (diversity); only AE reconstruction decodes greedily
+            false, // free-run drops note-ons on the seeded null tick (iteration 0)
+            iteration,
+            config.batch_size,
+            &config.outer_io,
+            config.note_sequence_config.quantization,
+            rng,
+        ),
+    };
     (decoded_clean, caches, encoder_caches_, decoder_caches_)
 }
 
@@ -613,6 +637,11 @@ pub fn generate_songs(
     auto_regressive_model: &AutoRegressive,
     config: &GenerationConfig,
     device: &Device,
+    // Real-tick prefix to teacher-force at the start of each rollout, as the AR
+    // INPUT sequence `[null, instrument, song0, …]` (each `[batch*16, 1, io_dim]`).
+    // Primes the AR with real context (instrument + opening) before free-running, so
+    // the rollout doesn't sit in the silence fixed-point. Empty = free-run from null.
+    seed_patches: &[Tensor<3>],
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
@@ -666,34 +695,22 @@ pub fn generate_songs(
             .reshape([1, 1, config.outer_io.io_dim()])
             .expand([config.batch_size * 16, 1, config.outer_io.io_dim()]);
 
-        let (mut prediction, caches_, encoder_caches_, decoder_caches_) = generation_step(
-            null_patch,
-            caches,
-            encoder_caches,
-            decoder_caches,
-            0,
-            encoder_model,
-            codebook_model,
-            decoder_model,
-            auto_regressive_model,
-            &mut smfs,
-            config,
-            rng,
-            &mut index,
-            &mut indexes,
-        );
-        caches = caches_;
-        encoder_caches = encoder_caches_;
-        decoder_caches = decoder_caches_;
-
-        // one generation step = one tick now; keep the same total duration.
-        for j in 1..config.max_steps * config.outer_io.patch_dim {
+        // Initial AR input: the song's real null tick when seeding, else the synthetic
+        // null. one generation step = one tick; keep the same total duration.
+        let mut prediction = seed_patches.first().cloned().unwrap_or(null_patch);
+        let total = config.max_steps * config.outer_io.patch_dim;
+        for j in 0..total {
+            // While inside the prefix, emit (and feed forward) the NEXT real tick, so
+            // the AR is fed the real `null → instrument → song…` input sequence; once
+            // the prefix is exhausted `teacher` is `None` and the AR free-runs.
+            let teacher = seed_patches.get(j + 1).cloned();
             let (prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
                 prediction,
                 caches,
                 encoder_caches,
                 decoder_caches,
                 j,
+                teacher,
                 encoder_model,
                 codebook_model,
                 decoder_model,
@@ -765,6 +782,7 @@ pub async fn generate(
         .with_seed(seed);
 
         let out_dir = app_args.artifacts_path.join("inference");
+        // standalone generation has no source song to seed from → free-run from null.
         generate_songs(
             &ae_model.encoder,
             &ae_model.codebook,
@@ -772,6 +790,7 @@ pub async fn generate(
             &auto_regressive_model,
             &gen_config,
             &device,
+            &[],
             &out_dir,
             &mut rng,
         );
