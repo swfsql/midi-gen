@@ -70,11 +70,11 @@ pub fn training_config() -> TrainingConfig {
         .with_num_epochs(1_000)
         .with_max_consecutive_inner_patches(2)
         .with_chunk_size(8)
-        .with_inner_patch_dim(128 + 64 + 32) // the sequence-len at the forward call
+        .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
         .with_batch_size(1)
-        .with_active_channel_loss_weight(1.)
-        .with_transition_loss_weight(1.)
+        .with_active_channel_loss_weight(10.)
+        .with_transition_loss_weight(10.)
         .with_sample_seed_ticks(32) // initial ticks from original song
-        .with_sample_max_steps(32) // how many ticks to generate during sampling
+        .with_sample_max_steps(64) // how many ticks (after seed) to generate during sampling
         .with_lr(lr)
 }

@@ -26,28 +26,21 @@ pub struct AutoRegressive {
     pub early_out_proj: Linear,
 }
 
-/// Soft-target cross-entropy of the per-channel code categorical against the AE's
-/// soft assignment `probs` — the Regime-B AR loss. One categorical per channel over
-/// `codebook_size`; minimizing it is equivalent (up to the constant target entropy)
-/// to minimizing `KL(probs_target ‖ softmax(logits))`. Vectorized over the whole
-/// output (no per-channel loop).
-///
-/// `weight` is an optional per-(batch, tick, channel) loss weight (e.g. up-weighting
-/// active / transition channel-ticks; see `MiniEpoch::patch_range_ar_weights`). When
-/// present the loss is a **weighted** mean (`Σ w·ce / Σ w`), so a uniform weight
-/// reproduces the plain mean and the loss scale stays comparable across weightings.
+/// Per-(batch, tick, channel) soft cross-entropy of the per-channel code categorical
+/// against the AE's soft assignment `probs` — the un-reduced building block of the
+/// Regime-B AR loss. One categorical per channel over `codebook_size`; vectorized over
+/// the whole output (no per-channel loop). Reused to log an active/transition-only
+/// accuracy from the same numbers the loss is built on.
 ///
 /// # Shapes
 ///   - logits `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ] (`16 * codebook_size`)
 ///   - target_probs `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
-///   - weight `Some([batch_size, sequence, 16])` / `None`
-///   - Output loss `[1]`
-pub fn codebook_ce_loss(
+///   - Output ce `[batch_size, sequence, 16]`
+pub fn codebook_ce_per_channel(
     logits: Tensor<3>,
     target_probs: Tensor<3>,
-    weight: Option<Tensor<3>>,
     io_config: &InnerConfig,
-) -> Tensor<1> {
+) -> Tensor<3> {
     let [b, s, early] = logits.dims();
     let k = io_config.codebook_size;
     assert_eq!(early, 16 * k);
@@ -59,15 +52,42 @@ pub fn codebook_ce_loss(
     let log_probs = burn::tensor::activation::log_softmax(logits, 3);
 
     // cross-entropy per (batch, tick, channel): [b, s, 16].
-    let ce = -(target_probs * log_probs).sum_dim(3).squeeze_dim::<3>(3);
+    -(target_probs * log_probs).sum_dim(3).squeeze_dim::<3>(3)
+}
+
+/// Reduce a per-(batch, tick, channel) tensor to a scalar: a **weighted** mean
+/// (`Σ w·x / Σ w`) when `weight` is given (e.g. up-weighting active / transition
+/// channel-ticks; see `MiniEpoch::patch_range_ar_weights`), else a plain mean. A
+/// uniform weight reproduces the plain mean, so the scale stays comparable across
+/// weightings.
+///
+/// # Shapes
+///   - x `[batch_size, sequence, 16]`, weight `Some([batch_size, sequence, 16])` / `None`
+///   - Output `[1]`
+pub fn weighted_mean(x: Tensor<3>, weight: Option<Tensor<3>>) -> Tensor<1> {
     match weight {
         Some(w) => {
-            assert_eq!([b, s, 16], w.dims());
+            assert_eq!(x.dims(), w.dims());
             let dtype = w.dtype();
-            (ce * w.clone()).sum() / (w.sum() + burn_mamba::utils::div_eps(dtype))
+            (x * w.clone()).sum() / (w.sum() + burn_mamba::utils::div_eps(dtype))
         }
-        None => ce.sum() / (b * s * 16) as f32,
+        None => {
+            let [b, s, c] = x.dims();
+            x.sum() / (b * s * c) as f32
+        }
     }
+}
+
+/// Soft-target cross-entropy AR loss (the Regime-B objective): the weighted mean of
+/// the per-channel cross-entropy. Minimizing it is equivalent (up to the constant
+/// target entropy) to minimizing `KL(probs_target ‖ softmax(logits))`.
+pub fn codebook_ce_loss(
+    logits: Tensor<3>,
+    target_probs: Tensor<3>,
+    weight: Option<Tensor<3>>,
+    io_config: &InnerConfig,
+) -> Tensor<1> {
+    weighted_mean(codebook_ce_per_channel(logits, target_probs, io_config), weight)
 }
 
 impl AutoRegressiveConfig {
@@ -138,9 +158,14 @@ impl AutoRegressive {
     /// for the *same* ticks. The next-tick shift pairs `z[0..T-1]` (input) with
     /// `probs[1..T]` (target), and the loss is the per-channel soft cross-entropy.
     ///
+    /// Returns the loss, the **detached** per-(batch, target-tick, channel)
+    /// cross-entropy (for the active/transition-only accuracy logged during training),
+    /// and the advanced caches.
+    ///
     /// # Shapes
     ///   - inputs `[batch_size, sequence,`  [`InnerConfig::io_dim`] ] (latents `z`)
     ///   - target_probs `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ] (AE `probs`)
+    ///   - Output.1 ce_per_channel `[batch_size, sequence - 1, 16]`
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
@@ -149,7 +174,7 @@ impl AutoRegressive {
         caches: Mamba3Caches,
         io_config: InnerConfig,
         chunk_size: Option<usize>,
-    ) -> (RegressionOutput2, Mamba3Caches) {
+    ) -> (RegressionOutput2, Tensor<3>, Mamba3Caches) {
         let [batch, sequence, _io_dim] = inputs.dims();
         assert!(sequence > 1);
         let sequence_narrow = sequence - 1;
@@ -165,8 +190,11 @@ impl AutoRegressive {
             early_output.dims()
         );
 
-        let loss = codebook_ce_loss(early_output, targets_narrow, weight, &io_config);
+        // per-(batch, tick, channel) CE; reduced for the loss, and also returned
+        // (detached) so training can log an active/transition-only accuracy.
+        let ce_per_channel = codebook_ce_per_channel(early_output, targets_narrow, &io_config);
+        let loss = weighted_mean(ce_per_channel.clone(), weight);
 
-        (RegressionOutput2::new(loss), caches)
+        (RegressionOutput2::new(loss), ce_per_channel.detach(), caches)
     }
 }

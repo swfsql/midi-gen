@@ -125,7 +125,10 @@ pub async fn train(
         .load_ae_model_config::<SoftVqVaeConfig>()
         .expect("no auto-encoder ae-model_config.json found in the AE artifacts directory");
 
-    let log_dir = app_args.artifacts_path.join("tensorboard");
+    // stage-prefixed (`ar-tensorboard/`) so the AE and AR runs log to separate dirs.
+    let log_dir = app_args
+        .artifacts_path
+        .join(format!("{}tensorboard", app_args.prefix()));
     std::fs::create_dir_all(&log_dir).ok();
 
     let mut inference_device = train_device.clone().inner();
@@ -345,10 +348,44 @@ pub async fn train(
                     Some(Tensor::from_data(w.into_data(), &train_device))
                 };
 
+                // Diagnostics for the active/transition-only accuracy (computed below,
+                // after the forward). The aggregate `acc` is dominated by — and, under
+                // loss weighting, biased by — the abundant silent channel-ticks, so it
+                // barely moves when the AR fails to learn the sparse note dynamics.
+                // Restrict the KL-normalized accuracy to channel-ticks that are active
+                // or a transition. Built from `target_probs` BEFORE it is moved into the
+                // forward, on the target ticks `1..T` (matching `forward_regression`).
+                let active_mask: Tensor<3> = {
+                    let per_b: Vec<Tensor<3>> = (0..config.batch_size)
+                        .map(|b| {
+                            mini_epochs[b]
+                                .patch_range_ar_active_mask(
+                                    i * config.inner_patch_dim,
+                                    config.inner_patch_dim,
+                                    &inference_device,
+                                )
+                                .permute([1, 0]) // [16, T-1] -> [T-1, 16]
+                                .unsqueeze_dim::<3>(0) // [1, T-1, 16]
+                        })
+                        .collect();
+                    let m = Tensor::cat(per_b, 0); // [b, T-1, 16]
+                    Tensor::from_data(m.into_data(), &train_device)
+                };
+                // per-(batch, target-tick, channel) target entropy H (nats): the
+                // irreducible part of the CE, so KL = CE - H per channel-tick.
+                let target_entropy_pc: Tensor<3> = {
+                    let tn = target_probs
+                        .clone()
+                        .narrow(1, 1, t - 1)
+                        .reshape([config.batch_size, t - 1, 16, k]);
+                    let eps = 1e-9f32;
+                    -(tn.clone() * (tn + eps).log()).sum_dim(3).squeeze_dim::<3>(3) // [b, T-1, 16]
+                };
+
                 if epoch == 1 {
                     log::info!("forward training (first epoch)");
                 }
-                let (output, caches_) = model.forward_regression(
+                let (output, ce_per_channel, caches_) = model.forward_regression(
                     patch_latents,
                     target_probs,
                     loss_weight,
@@ -372,10 +409,37 @@ pub async fn train(
                 let ln_k = (k as f32).ln();
                 let kl = (f32_loss - probs_entropy).max(0.0);
                 let acc = 1.0 - kl / (ln_k - probs_entropy).max(1e-6);
+
+
+                // Active/transition-only KL-normalized accuracy: same metric, but the
+                // KL and the reducible budget (`lnK - H`) are summed over ONLY the
+                // active/transition channel-ticks (per `active_mask`). This is the
+                // honest signal for whether the AR is learning the sparse note dynamics
+                // rather than just predicting silence. `NaN` when the patch has no such
+                // channel-ticks (a fully-silent stretch) → not logged for that step.
+                let acc_active_perc = {
+                    let kl_pc = (ce_per_channel.clone() - target_entropy_pc.clone()).clamp_min(0.0);
+                    let masked_kl = (kl_pc * active_mask.clone())
+                        .sum()
+                        .into_scalar::<f32>()
+                        .to_f32();
+                    let sum_masked_h = (target_entropy_pc.clone() * active_mask.clone())
+                        .sum()
+                        .into_scalar::<f32>()
+                        .to_f32();
+                    let active_count = active_mask.clone().sum().into_scalar::<f32>().to_f32();
+                    let masked_budget = active_count * ln_k - sum_masked_h;
+                    if active_count >= 0.5 && masked_budget > 1e-6 {
+                        (1.0 - masked_kl / masked_budget) * 100.0
+                    } else {
+                        f32::NAN
+                    }
+                };
+
                 let acc_perc = acc * 100.;
                 let mini_epoch_progress =
                     (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;
-                if acc_perc >= .95 {
+                if acc_active_perc >= 0.95 || acc_active_perc.is_nan() {
                     max_patch_index += 1;
                 }
 
@@ -396,6 +460,10 @@ pub async fn train(
                     let mut log_write: HashMap<String, f32> = HashMap::new();
                     log_write.insert("loss".into(), f32_loss);
                     log_write.insert("acc".into(), acc_perc);
+                    // active/transition-only accuracy (skip when undefined this step).
+                    if acc_active_perc.is_finite() {
+                        log_write.insert("acc_active".into(), acc_active_perc);
+                    }
                     log_write.insert("lr".into(), lr as f32);
                     // AE per-tick code-distribution peakedness (soft↔hard probe).
                     log_write.insert("probs_ppl".into(), probs_ppl);
@@ -412,7 +480,7 @@ pub async fn train(
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
-                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%); code ppl {probs_ppl:.1}/{k} (top1 {probs_top1:.2}); lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%, active {acc_active_perc:.1}%); code ppl {probs_ppl:.1}/{k} (top1 {probs_top1:.2}); lr {:.2e}; grads {grads_len}; it/s {:.2}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
