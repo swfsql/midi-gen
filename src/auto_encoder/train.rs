@@ -236,13 +236,15 @@ pub struct TrainingConfig {
 
 /// Emits [`SingleSong`]s.
 ///
-/// MIDI channel positions are shuffled, except for the drums channel.
+/// When `sort_channels` is set, MIDI channel positions are placed in a fixed
+/// **canonical** order (no shuffling): the 15 non-drum lanes are sorted by their
+/// instrument program value, and the single drum lane is pinned to channel 9.
 pub async fn midi_reader_worker(
     note_sequence_config: NoteSequenceConfig,
     io_config: OuterConfig,
     mut rng: ChaCha8Rng,
     shuffle_songs: bool,
-    shuffle_channels: bool,
+    sort_channels: bool,
     songs_tx: async_channel::Sender<ChannelsNotes>,
 ) -> Result<(), Error> {
     let mut songs = vec![];
@@ -267,13 +269,35 @@ pub async fn midi_reader_worker(
                 &io_config,
             );
 
-            let mut note_sequence_: Vec<_> =
+            let mut note_sequence_: Vec<(usize, NoteSequence)> =
                 note_sequence.channels.into_iter().enumerate().collect();
-            if shuffle_channels {
-                // shuffle channel positions (except drums at channel 9)
-                let () = note_sequence_.shuffle(&mut rng);
-                let drum_index = note_sequence_.iter().find(|(i, _note)| *i == 9).unwrap().0;
-                note_sequence_.swap(drum_index, 9);
+            if sort_channels {
+                // Canonical, song-independent channel ordering. We sort the
+                // non-drum lanes by their instrument *program value* — an
+                // intrinsic property of the instrument, so the resulting lane
+                // position reveals nothing about the song's dynamics (note
+                // density, onset timing, etc.). The single drum lane stays
+                // pinned to channel 9 (the MIDI drum convention the
+                // note-sequence builder already enforces). Silent (no-instrument)
+                // lanes sort last via a sentinel key; ties break by original
+                // channel index for determinism. No RNG is used here.
+                //
+                // A lane's instrument is its first tick that selects one
+                // (`InstrumentIndex.0` is monotonic in program value, with
+                // drums at the high end — see `instruments.rs`).
+                let lane_key = |ch: &NoteSequence| -> usize {
+                    ch.notes
+                        .iter()
+                        .find_map(|t| t.get_instrument())
+                        .map(|i| i.0)
+                        .unwrap_or(usize::MAX)
+                };
+                // Channel 9 is the canonical drum lane; lift it out, sort the
+                // remaining 15 by (instrument program, original index), then
+                // re-insert the drum lane at position 9.
+                let drum = note_sequence_.remove(9);
+                note_sequence_.sort_by_key(|(orig, ch)| (lane_key(ch), *orig));
+                note_sequence_.insert(9, drum);
             }
 
             let mut channels = core::array::from_fn(|_| NoteSequence::default());
