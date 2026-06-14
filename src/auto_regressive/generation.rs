@@ -109,6 +109,20 @@ pub struct SmfState<'a> {
     prev_all_null: Vec<bool>,
 }
 
+/// Resolves a decoded instrument class (`0` = none, `n` = [`InstrumentIndex`]`(n-1)`)
+/// into an `Option<InstrumentIndex>`, enforcing the channel-9 drum convention: a
+/// non-drum instrument on ch 9, or a drum instrument off ch 9, is rejected (`None`).
+fn resolve_decoded_instrument(instr_class: usize, ichannel: usize) -> Option<InstrumentIndex> {
+    let instr = match instr_class {
+        0 => None,
+        n => Some(InstrumentIndex(n - 1)),
+    };
+    match (instr.map(|i| i.is_drum()), ichannel == 9) {
+        (Some(false), true) | (Some(true), false) => None, // wrong channel for the kind
+        _ => instr,
+    }
+}
+
 impl<'a> SmfState<'a> {
     // TODO: call the following correctly
     // let smf_header = midly::Header::new(midly::Format::SingleTrack, midly::Timing::Metrical(u15::new(config.note_sequence_config.normalized_metrical_timing.unwrap() as u16)));
@@ -255,31 +269,86 @@ impl<'a> SmfState<'a> {
                     rng,
                 );
 
-                // Transparent instrument-(re)set block detection. An all-lanes-null
-                // decoded tick (no note-on/off and no instrument on any channel) is the
-                // marker; the tick after it is the instrument tick. Both add no duration
-                // and emit no note events (held notes survive); only the program changes
-                // are emitted, at the instrument tick. See `insert_instrument_change_ticks`.
-                let all_null = {
-                    let on_silent = channels_notes_on
-                        .chunks_exact(outer_io.note_on_bins)
-                        .all(|ch| ch.iter().skip(1).all(|b| !*b));
-                    let off_silent = channels_notes_off_after
-                        .chunks_exact(outer_io.note_off_bins)
-                        .all(|ch| ch.iter().skip(1).all(|b| !*b));
-                    let no_instr = channels_instr.iter().all(|&i| i == 0);
-                    on_silent && off_silent && no_instr
+                // Per-channel "null" = no note-on, no note-off, and no instrument: the
+                // building block of the transparent instrument-(re)set protocol and of
+                // the robustness heuristics below for imperfect (decoded) data.
+                let is_null: Vec<bool> = (0..16)
+                    .map(|c| {
+                        let on = &channels_notes_on
+                            [c * outer_io.note_on_bins..(c + 1) * outer_io.note_on_bins];
+                        let off = &channels_notes_off_after
+                            [c * outer_io.note_off_bins..(c + 1) * outer_io.note_off_bins];
+                        on.iter().skip(1).all(|b| !*b)
+                            && off.iter().skip(1).all(|b| !*b)
+                            && channels_instr[c] == 0
+                    })
+                    .collect();
+
+                // The tick right after a (forced) all-null tick is the INSTRUMENT TICK of
+                // the block — the one place an instrument may (re)set. Force no notes
+                // (held notes survive), take each channel's decoded instrument (holding
+                // the current one if it decoded null, so an instrument is never lost),
+                // emit the program changes, and add no duration. See `insert_instrument_change_ticks`.
+                if core::mem::take(&mut self.prev_all_null[ibatch]) {
+                    transparent[ibatch] = true;
+                    for ichannel in 0..16 {
+                        let note_clean =
+                            &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
+                        let instr_key = (ibatch, u4::new(ichannel as u8));
+                        let held = self.active_instruments.get(&instr_key).copied().flatten();
+                        let instr = resolve_decoded_instrument(channels_instr[ichannel], ichannel)
+                            .or(held);
+                        note_clean.set_instrument(instr);
+                        let previous = self.active_instruments.insert(instr_key, instr).flatten();
+                        if previous != instr {
+                            if let Some(instr) = instr {
+                                let event = MidiMessage::ProgramChange {
+                                    program: instr
+                                        .non_drum_program()
+                                        .or(instr.drum_program())
+                                        .unwrap(),
+                                };
+                                let event = TrackEventKind::Midi {
+                                    channel: u4::new(ichannel as u8),
+                                    message: event,
+                                };
+                                let event = TrackEvent {
+                                    delta: self.get_and_reset_delta(ibatch),
+                                    kind: event,
+                                };
+                                self.smfs[ibatch].tracks[0].push(event);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Transparent NULL tick detection (the block marker), robust to imperfect
+                // decodes. Vote among the channels that currently HOLD an instrument
+                // (unused/never-played channels are always null, so they're excluded): a
+                // strict all-16-null tick (covers the song start, before any instrument),
+                // or a majority of the instrumented channels dropping to null, is the
+                // block's null tick — force all to null (transparent, no events/duration)
+                // and flag the next tick as the instrument tick. A stray (minority) null
+                // is a glitch, handled per-channel below by the instrument-lock.
+                let block_null = {
+                    let mut instrumented = 0usize;
+                    let mut dropped = 0usize;
+                    for c in 0..16 {
+                        let key = (ibatch, u4::new(c as u8));
+                        if self.active_instruments.get(&key).copied().flatten().is_some() {
+                            instrumented += 1;
+                            if is_null[c] {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    is_null.iter().all(|&n| n) || (instrumented > 0 && dropped * 2 > instrumented)
                 };
-                if all_null {
-                    // transparent null tick: skip events + clock; the decoded_clean for
-                    // this tick stays the pre-initialized null tick (re-encodes to null).
+                if block_null {
                     self.prev_all_null[ibatch] = true;
                     transparent[ibatch] = true;
                     continue;
-                }
-                let instrument_only = core::mem::take(&mut self.prev_all_null[ibatch]);
-                if instrument_only {
-                    transparent[ibatch] = true;
                 }
 
                 // loop over the channel sequence
@@ -333,55 +402,30 @@ impl<'a> SmfState<'a> {
                         }
                     } // note-off loop
 
-                    // instrument
-                    // TODO: consider checking if the instrument is "changing too rapidly"
-                    // - possibly avoid instr change while the channel has note-ons, or close all notes?
-                    // - perhaps allow for a single change per chunk (happens during song transitions)?
-                    //   - but test while letting it change as much as it wants
-                    let mut instr = match instr {
-                        0 => None,
-                        instr => Some(InstrumentIndex(instr - 1)),
-                    };
+                    // instrument-lock / jump suppression: outside the strict block
+                    // protocol an instrument is LOCKED once set — a channel that decodes a
+                    // different instrument (or drops to null) keeps its held one, so notes
+                    // continue and instruments never "jump" unbidden. Only an initial set
+                    // (no instrument yet → some) is allowed here; real (re)sets happen at
+                    // the instrument tick handled above. A consequence is the "notes + no
+                    // instrument" OOD self-heals: with no instrument the note-on loop below
+                    // is skipped (notes dropped).
                     let instr_key = (ibatch, u4::new(ichannel as u8));
-                    // TODO: do something about instruments on invalid channels
-                    // - discard this whole decoded block and try-resampling?
-                    // - assume invalid instruments as no-instrument, and disallow note keys?
-                    // - if on ch 9, assume it's really a drum and resample just the drum-instrument?
-                    //   - must first test and see if the notes for the channel makes sense.
-                    //   - only use drum weights for the class choice?
-                    //   - just fallback to the first drum instrument?
-                    // - if not on ch 9, assume it's really a non-drum and resample just the non-drum instrument?
-                    //   - must first test and see if the notes for the channel makes sense.
-                    //   - only use non-drum weights for the class choice?
-                    match (instr.map(|instr| instr.is_drum()), ichannel == 9) {
-                        (Some(true), true) => {} // ok (drum on ch 9)
-                        (Some(false), true) => {
-                            // not ok (non-drum on ch 9)
-                            log::warn!("non-drum on ch 9");
-                            // placeholder: disable channel
-                            instr = None;
-                        }
-                        (Some(true), false) => {
-                            // not ok (drum on non-ch 9)
-                            log::warn!("drum on non-ch 9");
-                            // placeholder: disable channel
-                            instr = None;
-                        }
-                        (Some(false), false) => {} // ok (non-drum on non-ch 9)
-                        (None, _) => {}            // ok (no-instrument on any channel)
+                    let held = self.active_instruments.get(&instr_key).copied().flatten();
+                    let instr = if held.is_some() {
+                        held
+                    } else {
+                        resolve_decoded_instrument(instr, ichannel)
                     };
-                    let previous = self
-                        .active_instruments
-                        .insert(instr_key, instr.clone())
-                        .flatten();
-                    // The re-encoded feedback carries the (held) instrument on EVERY
-                    // tick, matching the training representation where the instrument is
-                    // set on every tick — so the AR's next input isn't ambiguous about a
-                    // channel's current instrument. The program-change EVENT below is
-                    // still emitted only on an actual change.
+                    let previous = self.active_instruments.insert(instr_key, instr).flatten();
+                    // The re-encoded feedback carries the (held) instrument on EVERY tick,
+                    // matching the training representation where the instrument is set on
+                    // every tick — so the AR's next input isn't ambiguous about a channel's
+                    // current instrument.
                     note_clean.set_instrument(instr);
                     if previous != instr {
-                        // instrument has changed
+                        // only an initial set (None -> Some) reaches here (jumps are locked
+                        // out above); emit its program change.
                         if let Some(instr) = instr {
                             let event = MidiMessage::ProgramChange {
                                 program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
@@ -395,23 +439,8 @@ impl<'a> SmfState<'a> {
                                 kind: event,
                             };
                             self.smfs[ibatch].tracks[0].push(event);
-                        } else {
-                            // if no-instrument is selected, we don't need to emit a program change.
-                            //
-                            // placeholder: unset all active notes note-on
-                            // loop over all possible note-on keys
-                            for key in 0..outer_io.note_on_bins {
-                                self.active_notes.remove(&(
-                                    ibatch,
-                                    u4::new(ichannel as u8),
-                                    u7::new(key as u8),
-                                ));
-                            }
-                            // TODO: consider changing active_notes to map into a vec of all notes
                         }
                     } // instrument
-                    // TODO: if this is the first iteration, maybe have a constant set of activated
-                    // instruments is better.
 
                     // TODO: should some heuristic be taken for unset instruments?
                     // placeholder: only allow note-on events for channels that has some instrument
@@ -423,10 +452,7 @@ impl<'a> SmfState<'a> {
                     // first patch — which holds the song's real opening (after the 2
                     // lead-in ticks). Reconstruction passes `allow_first_iter_notes =
                     // true` to keep those notes.
-                    // `!instrument_only`: the transparent instrument tick emits no note
-                    // events, so held notes (in `active_notes`) survive the block.
-                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) && !instrument_only
-                    {
+                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) {
                         // loop over the note-on keys
                         for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
                             let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
@@ -488,10 +514,7 @@ impl<'a> SmfState<'a> {
                     // unaffected. No-op effect for the discarded reconstruction output;
                     // matters for the generation rollout, whose re-encode feeds the
                     // next AR step. `None` (sticky off) keeps the per-tick pitch sort.
-                    // `!instrument_only`: don't advance sticky state through the
-                    // transparent instrument tick (it carries no notes), so a note held
-                    // across the block keeps its finger rather than being re-sorted.
-                    if outer_io.sticky_fingers && !instrument_only {
+                    if outer_io.sticky_fingers {
                         let key = (ibatch, ichannel);
                         let prev_on = self
                             .sticky_on
@@ -756,6 +779,28 @@ pub fn generate_songs(
         let mut prediction = seed_patches.first().cloned().unwrap_or(null_patch);
         let free_run = config.max_steps * config.outer_io.patch_dim;
         let total = seed_patches.len().saturating_sub(1) + free_run;
+
+        // Render seed[0] (the start-null lead-in) through emission so the START block is
+        // transparent like mid-song ones: the null tick sets `prev_all_null` (nothing
+        // emitted, no duration), so the next emitted tick (the start instrument tick) is
+        // rendered as the transparent instrument tick rather than adding a stray lead-in
+        // tick. seed[0] is otherwise only an AR input (never emitted by the loop, which
+        // starts at seed[1]). Skipped for free-run (no seed), where the model itself
+        // decides when to emit a bootstrap block.
+        if !seed_patches.is_empty() {
+            let _ = smfs.clean_decoded_latents(
+                prediction.clone(),
+                true, // apply_activations
+                true, // greedy (real seed tick)
+                true, // allow_first_iter_notes
+                0,    // iteration
+                config.batch_size,
+                &config.outer_io,
+                config.note_sequence_config.quantization,
+                rng,
+            );
+        }
+
         for j in 0..total {
             // While inside the prefix, emit (and feed forward) the NEXT real tick, so
             // the AR is fed the real `null → instrument → song…` input sequence; once
