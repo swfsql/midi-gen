@@ -225,6 +225,21 @@ pub struct TrainingConfig {
     /// persistent optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
     #[config(default = 500)]
     pub wide_silence_phase_warmup_steps: usize,
+
+    /// Skip the synthetic instrument phases (b set-phase ×2, d1 wide-silence) for a
+    /// growing run of epochs once they sit at their accuracy targets, instead of
+    /// paying a full optimizer step every epoch to re-confirm health.
+    ///
+    /// At the top of each epoch a phase is first checked with a cheap **forward-only
+    /// `valid`-backend probe** (no autograd graph, no step). If the probe is at/above
+    /// the phase's target, the phase is skipped for `1, 2, 4, …` epochs (doubling,
+    /// capped at this value) before the next probe; a probe below target resets it to
+    /// running every epoch until it recovers. Within an epoch, if an earlier phase
+    /// actually ran (and thus perturbed the shared weights), the later phases are
+    /// forced to probe rather than blind-skip, preserving the set→silence→set repair
+    /// chain. `0` disables skipping entirely (every phase runs every epoch, as before).
+    #[config(default = 8)]
+    pub phase_skip_max_epochs: usize,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -687,6 +702,62 @@ fn warmup_lr(base_lr: f64, step: usize, warmup_steps: usize) -> f64 {
     base_lr * ((step + 1) as f64 / warmup_steps as f64).min(1.0)
 }
 
+/// Per-phase skip scheduler for the synthetic instrument phases (see
+/// [`TrainingConfig::phase_skip_max_epochs`]). While a phase sits at its accuracy
+/// target, a cheap forward-only probe confirms health and the phase is then skipped
+/// for a doubling run of epochs (`1, 2, 4, …` up to `max_skip`) before the next
+/// probe; a probe below target resets it to running (probing) every epoch.
+/// `max_skip == 0` disables skipping (the phase always probes/runs).
+struct PhaseGate {
+    /// Epochs still to skip — with no probe and no work — before the next probe.
+    skip_remaining: usize,
+    /// Length of the current skip window; doubles per consecutive healthy probe.
+    window: usize,
+    max_skip: usize,
+}
+
+impl PhaseGate {
+    fn new(max_skip: usize) -> Self {
+        Self {
+            skip_remaining: 0,
+            window: 0,
+            max_skip,
+        }
+    }
+
+    /// At the top of a phase: consume one blind-skip if the window allows it.
+    /// Returns `true` when the phase should be skipped this epoch without probing.
+    fn take_skip(&mut self) -> bool {
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a probe outcome and schedule the next skip window.
+    fn record(&mut self, healthy: bool) {
+        if !healthy || self.max_skip == 0 {
+            self.window = 0;
+            self.skip_remaining = 0;
+            return;
+        }
+        self.window = if self.window == 0 {
+            1
+        } else {
+            (self.window * 2).min(self.max_skip)
+        };
+        self.skip_remaining = self.window;
+    }
+
+    /// Force the next check to probe instead of blind-skipping — used when an earlier
+    /// phase in the same epoch actually ran and perturbed the model.
+    fn force_probe(&mut self) {
+        self.skip_remaining = 0;
+    }
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: SoftVqVaeConfig,
@@ -802,6 +873,26 @@ pub async fn train(
             .init(&train_device)
             .into()
         };
+        // Non-autodiff (`valid`-device) twins of the cache builders, for the
+        // forward-only synthetic-phase health probes (`probe_wide_acc`).
+        let make_encoder_caches_valid = |batch: usize| -> Mamba3Caches {
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.encoder.n_layer,
+                batch,
+                model_config.encoder.mamba_block.clone(),
+            )
+            .init(&valid_device)
+            .into()
+        };
+        let make_decoder_caches_valid = |batch: usize| -> Mamba3Caches {
+            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+                model_config.decoder.n_layer,
+                batch,
+                model_config.decoder.mamba_block.clone(),
+            )
+            .init(&valid_device)
+            .into()
+        };
 
         // Pool of independent lane-sequences (one MIDI channel of one song each)
         // waiting to be batched. Lanes are treated as fully independent — a batch
@@ -827,32 +918,46 @@ pub async fn train(
         // `[1, io_dim]` and the all-instruments batch `[instrument_bins, io_dim]`.
         // Shared by the (b) set-phase AND the (d1) wide-silence phase (same null +
         // all-instruments eye), so build them when *either* is enabled.
+        // CPU (non-autodiff) tensor data for the constant inputs, built once and then
+        // materialized on both the autodiff `train_device` (the gradient phases) and
+        // the `valid_device` (the forward-only health probes).
+        let set_phase_inputs_data = if config.instrument_pretrain_max_iters > 0
+            || (config.wide_silence_phase && config.wide_silence_phase_max_iters > 0)
+        {
+            let n_instr = config.outer_io.instrument_bins;
+            let io_dim = config.outer_io.io_dim();
+            let note_width = io_dim - n_instr;
+
+            let null_vec: Tensor<1> =
+                SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
+            let null_input_cpu = null_vec.clone().reshape([1, io_dim]);
+            let notes_part = null_vec.narrow(0, 0, note_width); // [note_width]
+            let notes_b = notes_part.unsqueeze_dim::<2>(0).repeat_dim(0, n_instr); // [n_instr, note_width]
+            let instr_eye: Tensor<2> = Tensor::eye(n_instr, &device);
+            let instr_eye = instr_eye.cast(notes_b.dtype()); // [n_instr, n_instr]
+            let instr_input_cpu = Tensor::cat(vec![notes_b, instr_eye], 1); // [n_instr, io_dim]
+
+            // `device` is flex/CPU (non-autodiff), so `into_data` is allowed here.
+            Some((null_input_cpu.into_data(), instr_input_cpu.into_data()))
+        } else {
+            None
+        };
+        // Inputs on the autodiff train device (gradient phases).
         let set_phase_inputs: Option<(Tensor<2>, Tensor<2>)> =
-            if config.instrument_pretrain_max_iters > 0
-                || (config.wide_silence_phase && config.wide_silence_phase_max_iters > 0)
-            {
-                let n_instr = config.outer_io.instrument_bins;
-                let io_dim = config.outer_io.io_dim();
-                let note_width = io_dim - n_instr;
-
-                let null_vec: Tensor<1> =
-                    SingleTickNotes::new(&config.outer_io).to_tensor(&device, &config.outer_io);
-                let null_input_cpu = null_vec.clone().reshape([1, io_dim]);
-                let notes_part = null_vec.narrow(0, 0, note_width); // [note_width]
-                let notes_b = notes_part.unsqueeze_dim::<2>(0).repeat_dim(0, n_instr); // [n_instr, note_width]
-                let instr_eye: Tensor<2> = Tensor::eye(n_instr, &device);
-                let instr_eye = instr_eye.cast(notes_b.dtype()); // [n_instr, n_instr]
-                let instr_input_cpu = Tensor::cat(vec![notes_b, instr_eye], 1); // [n_instr, io_dim]
-
-                // move the (constant) inputs onto the autodiff train device.
-                let null_input: Tensor<2> =
-                    Tensor::from_data(null_input_cpu.into_data(), &train_device);
-                let instr_input: Tensor<2> =
-                    Tensor::from_data(instr_input_cpu.into_data(), &train_device);
-                Some((null_input, instr_input))
-            } else {
-                None
-            };
+            set_phase_inputs_data.as_ref().map(|(null, instr)| {
+                (
+                    Tensor::from_data(null.clone(), &train_device),
+                    Tensor::from_data(instr.clone(), &train_device),
+                )
+            });
+        // Same inputs on the non-autodiff valid device (cheap health probes).
+        let set_phase_inputs_valid: Option<(Tensor<2>, Tensor<2>)> =
+            set_phase_inputs_data.as_ref().map(|(null, instr)| {
+                (
+                    Tensor::from_data(null.clone(), &valid_device),
+                    Tensor::from_data(instr.clone(), &valid_device),
+                )
+            });
 
         // Per-phase warmup step counters: GLOBAL — they persist across batches and
         // are never reset, so each phase pays its warmup once (early) and then runs
@@ -1062,6 +1167,71 @@ pub async fn train(
             (model, total_loss, acc_sum)
         };
 
+        // Cheap forward-only HEALTH PROBE for the synthetic instrument phases, run on
+        // the non-autodiff `valid` backend (`model.valid()`) so it builds no autograd
+        // graph and applies no optimizer step. Mirrors `wide_phase_step`'s two grad
+        // ticks (null → broadcast → instrument-select → hold), returning the per-tick
+        // `[note_on, note_off, instrument]` accuracies; each caller reduces against its
+        // own target. `note_loss_scale` / `tick3_infinite` select set-phase (0., false)
+        // vs wide-silence (1., true), matching the trained phase exactly.
+        let probe_wide_acc = |model: &SoftVqVaeModel,
+                              null_input_v: &Tensor<2>,
+                              instr_input_v: &Tensor<2>,
+                              note_loss_scale: f32,
+                              tick3_infinite: bool|
+         -> [[f32; 3]; 2] {
+            let model_v = model.valid();
+            let m = instr_input_v.dims()[0];
+
+            let enc = make_encoder_caches_valid(1);
+            let dec = make_decoder_caches_valid(1);
+            let (.., enc, dec) = model_v.step(null_input_v.clone(), enc, dec);
+            let enc = crate::utils::cache::broadcast_batch(enc, m);
+            let dec = crate::utils::cache::broadcast_batch(dec, m);
+
+            let (out2, enc2, dec2) = model_v.step_regression(
+                instr_input_v.clone(),
+                None,
+                config.neg_kl,
+                note_loss_scale,
+                enc,
+                dec,
+                &config.outer_io,
+            );
+            let out3 = if tick3_infinite {
+                model_v.step_infinite_regression(
+                    instr_input_v.clone(),
+                    None,
+                    config.neg_kl,
+                    note_loss_scale,
+                    &config.outer_io,
+                )
+            } else {
+                let (out3, _enc, _dec) = model_v.step_regression(
+                    instr_input_v.clone(),
+                    None,
+                    config.neg_kl,
+                    note_loss_scale,
+                    enc2,
+                    dec2,
+                    &config.outer_io,
+                );
+                out3
+            };
+            [
+                [
+                    out2.notes_on_acc.into_scalar::<f32>().to_f32(),
+                    out2.notes_off_acc.into_scalar::<f32>().to_f32(),
+                    out2.instruments_acc.into_scalar::<f32>().to_f32(),
+                ],
+                [
+                    out3.notes_on_acc.into_scalar::<f32>().to_f32(),
+                    out3.notes_off_acc.into_scalar::<f32>().to_f32(),
+                    out3.instruments_acc.into_scalar::<f32>().to_f32(),
+                ],
+            ]
+        };
+
         // ===== (b) synthetic instrument "set"-phase — run before EVERY cache reset.
         //
         // Re-sharpen the synthetic null→instrument transition until instrument acc ≥
@@ -1142,6 +1312,13 @@ pub async fn train(
             model
         };
 
+        // Per-phase skip schedulers (persist across epochs). One per call site so the
+        // set→silence→set repair chain stays coherent: a healthy phase backs off on its
+        // own cadence, and an earlier phase running forces the later ones to re-probe.
+        let mut gate_set_pre_silence = PhaseGate::new(config.phase_skip_max_epochs);
+        let mut gate_wide_silence = PhaseGate::new(config.phase_skip_max_epochs);
+        let mut gate_set_pre_main = PhaseGate::new(config.phase_skip_max_epochs);
+
         log::info!("starting training loop");
         'outer: loop {
             epoch += 1;
@@ -1159,17 +1336,62 @@ pub async fn train(
             wide_instr_shuffle.shuffle(&mut rng);
             let mut wide_instr_cursor: usize = 0;
 
+            // Set true once any synthetic phase actually runs this epoch, so the later
+            // phases re-probe (rather than blind-skip) the weights it just perturbed.
+            let mut phase_perturbed = false;
+
             // (b) set-phase #1 — re-sharpen the null→instrument transition before the
-            // (d1) wide-silence phase resets the caches to a fresh null state.
-            model = run_set_phase(
-                model,
-                &mut optim,
-                &mut set_phase_step,
-                &wide_instr_shuffle,
-                &mut wide_instr_cursor,
-                epoch,
-                "pre-silence",
-            );
+            // (d1) wide-silence phase resets the caches to a fresh null state. Skipped
+            // while a valid-backend probe finds the instrument transition at target
+            // (unless skipping is disabled, then it runs every epoch as before).
+            if config.instrument_pretrain_max_iters > 0 {
+                let run = match &set_phase_inputs_valid {
+                    _ if config.phase_skip_max_epochs == 0 => true,
+                    None => true,
+                    Some((null_v, instr_v)) => {
+                        if gate_set_pre_silence.take_skip() {
+                            log::info!(
+                                "e {epoch}: set-phase (pre-silence): skipped (healthy; {} more before re-probe)",
+                                gate_set_pre_silence.skip_remaining,
+                            );
+                            false
+                        } else {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &wide_instr_shuffle,
+                                &mut wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false);
+                            let acc = (accs[0][2] + accs[1][2]) / 2.;
+                            if acc >= config.instrument_pretrain_acc_target {
+                                gate_set_pre_silence.record(true);
+                                log::info!(
+                                    "e {epoch}: set-phase (pre-silence): probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                    acc * 100.,
+                                    gate_set_pre_silence.skip_remaining,
+                                );
+                                false
+                            } else {
+                                gate_set_pre_silence.record(false);
+                                true
+                            }
+                        }
+                    }
+                };
+                if run {
+                    model = run_set_phase(
+                        model,
+                        &mut optim,
+                        &mut set_phase_step,
+                        &wide_instr_shuffle,
+                        &mut wide_instr_cursor,
+                        epoch,
+                        "pre-silence",
+                    );
+                    phase_perturbed = true;
+                }
+            }
 
             // ===== (d1) synthetic "wide-silence"-phase — re-run each epoch =====
             //
@@ -1187,88 +1409,178 @@ pub async fn train(
             // until the avg (note-on/off/instr) acc over both ticks ≥ target. The
             // infinite-hold tick is the true silence-limit that replaced the separate
             // time-deep "deep-silence" phase.
-            if let Some((null_input, instr_input)) = &set_phase_inputs {
+            if let (Some((null_input, instr_input)), Some((null_v, instr_v))) =
+                (&set_phase_inputs, &set_phase_inputs_valid)
+            {
                 if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
                     let target = config.wide_silence_phase_acc_target;
-                    let mut last_acc = 0.0f32;
-                    let mut iters_done = 0usize;
-                    for it in 0..config.wide_silence_phase_max_iters {
-                        iters_done = it + 1;
-                        // per-phase warmup on a global counter (never reset per batch).
-                        let lr = warmup_lr(
-                            config.learning_rate,
-                            wide_silence_phase_step,
-                            config.wide_silence_phase_warmup_steps,
+                    // If set-phase #1 ran this epoch it perturbed the weights → re-probe.
+                    if phase_perturbed {
+                        gate_wide_silence.force_probe();
+                    }
+                    let run = if config.phase_skip_max_epochs == 0 {
+                        true
+                    } else if gate_wide_silence.take_skip() {
+                        log::info!(
+                            "e {epoch}: wide-silence-phase: skipped (healthy; {} more before re-probe)",
+                            gate_wide_silence.skip_remaining,
                         );
-                        // this iteration's instrument batch (full set, or a capped unique
-                        // subset drawn circularly from the per-epoch shuffle — same cursor
-                        // the set-phase advanced).
-                        let iter_instr = select_instr_batch(
-                            instr_input,
+                        false
+                    } else {
+                        let instr_probe = select_instr_batch(
+                            instr_v,
                             &wide_instr_shuffle,
                             &mut wide_instr_cursor,
                             config.wide_phase_max_batch,
                         );
-                        // wide-silence trains the silent notes too (note_loss_scale = 1);
-                        // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
-                        // silence is data-coherent and gets a cacheless shortcut.
-                        let (model_, f32_loss, accs) = wide_phase_step(
-                            model,
-                            &mut optim,
-                            null_input,
-                            &iter_instr,
-                            1.,
-                            true,
-                            lr,
-                        );
-                        model = model_;
-                        wide_silence_phase_step += 1;
-
-                        // avg (note-on/off/instr) acc over both ticks.
+                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 1., true);
                         let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
                         let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
-                        last_acc = (a2 + a3) / 2.;
-
-                        if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
+                        let acc = (a2 + a3) / 2.;
+                        if acc >= target {
+                            gate_wide_silence.record(true);
                             log::info!(
-                                "  wide-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
-                                last_acc * 100.,
-                                a2 * 100.,
-                                a3 * 100.,
+                                "e {epoch}: wide-silence-phase: probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                acc * 100.,
+                                gate_wide_silence.skip_remaining,
+                            );
+                            false
+                        } else {
+                            gate_wide_silence.record(false);
+                            true
+                        }
+                    };
+                    if run {
+                        let mut last_acc = 0.0f32;
+                        let mut iters_done = 0usize;
+                        for it in 0..config.wide_silence_phase_max_iters {
+                            iters_done = it + 1;
+                            // per-phase warmup on a global counter (never reset per batch).
+                            let lr = warmup_lr(
+                                config.learning_rate,
+                                wide_silence_phase_step,
+                                config.wide_silence_phase_warmup_steps,
+                            );
+                            // this iteration's instrument batch (full set, or a capped unique
+                            // subset drawn circularly from the per-epoch shuffle — same cursor
+                            // the set-phase advanced).
+                            let iter_instr = select_instr_batch(
+                                instr_input,
+                                &wide_instr_shuffle,
+                                &mut wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            // wide-silence trains the silent notes too (note_loss_scale = 1);
+                            // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
+                            // silence is data-coherent and gets a cacheless shortcut.
+                            let (model_, f32_loss, accs) = wide_phase_step(
+                                model,
+                                &mut optim,
+                                null_input,
+                                &iter_instr,
+                                1.,
+                                true,
+                                lr,
+                            );
+                            model = model_;
+                            wide_silence_phase_step += 1;
+
+                            // avg (note-on/off/instr) acc over both ticks.
+                            let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
+                            let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
+                            last_acc = (a2 + a3) / 2.;
+
+                            if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
+                                log::info!(
+                                    "  wide-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
+                                    last_acc * 100.,
+                                    a2 * 100.,
+                                    a3 * 100.,
+                                );
+                            }
+                            if last_acc >= target {
+                                break;
+                            }
+                        }
+                        {
+                            let mut log_w: HashMap<String, f32> = HashMap::new();
+                            log_w.insert("acc".into(), last_acc * 100.);
+                            log_acc_writer.add_scalars(
+                                "wide_silence",
+                                &log_w,
+                                total_batch_iterations,
                             );
                         }
-                        if last_acc >= target {
-                            break;
+                        log::info!(
+                            "e {epoch}: wide-silence-phase: {iters_done} iters → acc {:.2}%",
+                            last_acc * 100.,
+                        );
+                        phase_perturbed = true;
+                    }
+                }
+            }
+
+            // (b) set-phase #2 — when the wide-silence phase ran it perturbed the
+            // null→instrument transition; re-sharpen it again before the main phase
+            // creates its own fresh null caches and must reconstruct the instrument.
+            // Skipped while a valid-backend probe finds it already at target (forced to
+            // re-probe if an earlier phase ran this epoch).
+            if config.instrument_pretrain_max_iters > 0 {
+                let run = match &set_phase_inputs_valid {
+                    _ if config.phase_skip_max_epochs == 0 => true,
+                    None => true,
+                    Some((null_v, instr_v)) => {
+                        // An earlier phase running this epoch perturbed the weights →
+                        // force a re-probe instead of a blind skip.
+                        if phase_perturbed {
+                            gate_set_pre_main.force_probe();
+                        }
+                        if gate_set_pre_main.take_skip() {
+                            log::info!(
+                                "e {epoch}: set-phase (pre-main): skipped (healthy; {} more before re-probe)",
+                                gate_set_pre_main.skip_remaining,
+                            );
+                            false
+                        } else {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &wide_instr_shuffle,
+                                &mut wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false);
+                            let acc = (accs[0][2] + accs[1][2]) / 2.;
+                            if acc >= config.instrument_pretrain_acc_target {
+                                gate_set_pre_main.record(true);
+                                log::info!(
+                                    "e {epoch}: set-phase (pre-main): probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                    acc * 100.,
+                                    gate_set_pre_main.skip_remaining,
+                                );
+                                false
+                            } else {
+                                gate_set_pre_main.record(false);
+                                true
+                            }
                         }
                     }
-                    {
-                        let mut log_w: HashMap<String, f32> = HashMap::new();
-                        log_w.insert("acc".into(), last_acc * 100.);
-                        log_acc_writer.add_scalars("wide_silence", &log_w, total_batch_iterations);
-                    }
-                    log::info!(
-                        "e {epoch}: wide-silence-phase: {iters_done} iters → acc {:.2}%",
-                        last_acc * 100.,
+                };
+                if run {
+                    model = run_set_phase(
+                        model,
+                        &mut optim,
+                        &mut set_phase_step,
+                        &wide_instr_shuffle,
+                        &mut wide_instr_cursor,
+                        epoch,
+                        "pre-main",
                     );
                 }
             }
 
-            // (b) set-phase #2 — the wide-silence phase just perturbed the
-            // null→instrument transition; re-sharpen it again before the main phase
-            // creates its own fresh null caches and must reconstruct the instrument.
-            model = run_set_phase(
-                model,
-                &mut optim,
-                &mut set_phase_step,
-                &wide_instr_shuffle,
-                &mut wide_instr_cursor,
-                epoch,
-                "pre-main",
-            );
-
             // TODO: adapt the ceiling. Formula changed, now only depends on the accuracy,
             // and the max_consecutive_patches. But perhaps this works well anyway.
-            // 
+            //
             // The main phase reads at most this many patches per lane this epoch:
             // `max_patch_index` resets to 4 each batch and grows up to
             // `4 + (epoch·batch·20)/341` (see the in-loop cap below), further bounded
