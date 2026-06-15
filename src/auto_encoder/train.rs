@@ -240,6 +240,26 @@ pub struct TrainingConfig {
     /// chain. `0` disables skipping entirely (every phase runs every epoch, as before).
     #[config(default = 8)]
     pub phase_skip_max_epochs: usize,
+
+    /// Cross-song lane interleaving depth — the minimum number of independent lanes
+    /// (each a single MIDI channel of a single song) kept buffered before a batch is
+    /// drawn. The pool is refilled to this floor by pulling whole songs, then the
+    /// batch's lanes are drawn at **random** from the pool, so consecutive optimizer
+    /// steps mix *different* songs instead of draining one song's ~16 channels
+    /// back-to-back (which left a long run of correlated, same-song gradients). Higher
+    /// = more per-step / per-window diversity — the AE's main quality driver — at the
+    /// cost of a little host RAM (whole channels held in the pool). Should sit
+    /// comfortably above `batch_size`; the effective floor is `max(this, batch_size)`.
+    /// `0`/`1` collapses to the old single-song-at-a-time behaviour.
+    #[config(default = 32)]
+    pub lane_pool_min: usize,
+
+    /// Optional path to a specific `.mid` file to use as the held-out
+    /// **reconstruction sample** (decoded to MIDI at every checkpoint). When set, that
+    /// exact song is loaded once at startup and reconstructed every checkpoint, so the
+    /// sample is stable and comparable across runs. When `None` (the default), the
+    /// first song that happens to stream is captured instead (the original behaviour).
+    pub sample_song_path: Option<String>,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -280,54 +300,73 @@ pub async fn midi_reader_worker(
         }
         for song in songs.iter() {
             log::info!("sending song {}", song.0);
-            let note_sequence = crate::auto_encoder::note_sequence::notes_sequence(
+            let channels_notes = smf_to_channels_notes(
                 song.1.clone(),
                 &note_sequence_config,
                 &io_config,
+                sort_channels,
             );
-
-            let mut note_sequence_: Vec<(usize, NoteSequence)> =
-                note_sequence.channels.into_iter().enumerate().collect();
-            if sort_channels {
-                // Canonical, song-independent channel ordering. We sort the
-                // non-drum lanes by their instrument *program value* — an
-                // intrinsic property of the instrument, so the resulting lane
-                // position reveals nothing about the song's dynamics (note
-                // density, onset timing, etc.). The single drum lane stays
-                // pinned to channel 9 (the MIDI drum convention the
-                // note-sequence builder already enforces). Silent (no-instrument)
-                // lanes sort last via a sentinel key; ties break by original
-                // channel index for determinism. No RNG is used here.
-                //
-                // A lane's instrument is its first tick that selects one
-                // (`InstrumentIndex.0` is monotonic in program value, with
-                // drums at the high end — see `instruments.rs`).
-                let lane_key = |ch: &NoteSequence| -> usize {
-                    ch.notes
-                        .iter()
-                        .find_map(|t| t.get_instrument())
-                        .map(|i| i.0)
-                        .unwrap_or(usize::MAX)
-                };
-                // Channel 9 is the canonical drum lane; lift it out, sort the
-                // remaining 15 by (instrument program, original index), then
-                // re-insert the drum lane at position 9.
-                let drum = note_sequence_.remove(9);
-                note_sequence_.sort_by_key(|(orig, ch)| (lane_key(ch), *orig));
-                note_sequence_.insert(9, drum);
-            }
-
-            let mut channels = core::array::from_fn(|_| NoteSequence::default());
-            for i in 0..16 {
-                let notes = core::mem::take(&mut note_sequence_[i].1);
-                channels[i] = notes;
-            }
-            if let Err(_err) = songs_tx.send(ChannelsNotes { channels }).await {
+            if let Err(_err) = songs_tx.send(channels_notes).await {
                 break 'outer;
             }
         }
     }
     Ok(())
+}
+
+/// Parse one (already-loaded) SMF into the 16-lane [`ChannelsNotes`] the trainer
+/// consumes. Shared by [`midi_reader_worker`] and the optional fixed sample-song
+/// loader (`TrainingConfig::sample_song_path`) so both honour the same
+/// channel-ordering convention.
+///
+/// When `sort_channels` is set the channel positions are placed in a fixed
+/// **canonical** order (no shuffling): the 15 non-drum lanes are sorted by their
+/// instrument program value, and the single drum lane is pinned to channel 9.
+pub fn smf_to_channels_notes(
+    smf: Smf<'static>,
+    note_sequence_config: &NoteSequenceConfig,
+    io_config: &OuterConfig,
+    sort_channels: bool,
+) -> ChannelsNotes {
+    let note_sequence =
+        crate::auto_encoder::note_sequence::notes_sequence(smf, note_sequence_config, io_config);
+
+    let mut note_sequence_: Vec<(usize, NoteSequence)> =
+        note_sequence.channels.into_iter().enumerate().collect();
+    if sort_channels {
+        // Canonical, song-independent channel ordering. We sort the non-drum lanes
+        // by their instrument *program value* — an intrinsic property of the
+        // instrument, so the resulting lane position reveals nothing about the
+        // song's dynamics (note density, onset timing, etc.). The single drum lane
+        // stays pinned to channel 9 (the MIDI drum convention the note-sequence
+        // builder already enforces). Silent (no-instrument) lanes sort last via a
+        // sentinel key; ties break by original channel index for determinism. No RNG
+        // is used here.
+        //
+        // A lane's instrument is its first tick that selects one
+        // (`InstrumentIndex.0` is monotonic in program value, with drums at the high
+        // end — see `instruments.rs`).
+        let lane_key = |ch: &NoteSequence| -> usize {
+            ch.notes
+                .iter()
+                .find_map(|t| t.get_instrument())
+                .map(|i| i.0)
+                .unwrap_or(usize::MAX)
+        };
+        // Channel 9 is the canonical drum lane; lift it out, sort the remaining 15
+        // by (instrument program, original index), then re-insert the drum lane at
+        // position 9.
+        let drum = note_sequence_.remove(9);
+        note_sequence_.sort_by_key(|(orig, ch)| (lane_key(ch), *orig));
+        note_sequence_.insert(9, drum);
+    }
+
+    let mut channels = core::array::from_fn(|_| NoteSequence::default());
+    for i in 0..16 {
+        let notes = core::mem::take(&mut note_sequence_[i].1);
+        channels[i] = notes;
+    }
+    ChannelsNotes { channels }
 }
 
 // TODO: when the batch_size is implemented, the layer0 won't have only a size of 16
@@ -901,9 +940,27 @@ pub async fn train(
         // pushing their non-empty lanes, holding any remainder for later batches.
         let mut lane_buffer: std::collections::VecDeque<Vec<NotesPatch>> =
             std::collections::VecDeque::new();
-        // A held-out full song (all 16 channels), captured once from the stream,
-        // reconstructed at each checkpoint.
+        // A held-out full song (all 16 channels), reconstructed at each checkpoint.
+        // When `sample_song_path` is set we load that exact file once here, so the
+        // sample is fixed and comparable across runs; otherwise it stays `None` and the
+        // refill loop below captures whatever song streams first (original behaviour).
         let mut sample_mini_epoch: Option<MiniEpoch> = None;
+        if let Some(sample_path) = &config.sample_song_path {
+            let bytes = std::fs::read(sample_path)
+                .unwrap_or_else(|e| panic!("sample_song_path {sample_path:?}: {e}"));
+            let smf = Smf::parse(&bytes)
+                .unwrap_or_else(|e| panic!("sample_song_path {sample_path:?}: parse failed: {e}"))
+                .make_static();
+            // Match the AE reader's channel convention (unsorted, like the streamed
+            // samples) so the fixed sample renders the same way they would.
+            let channels_notes =
+                smf_to_channels_notes(smf, &config.note_sequence_config, &config.outer_io, false);
+            sample_mini_epoch = Some(MiniEpoch::from_single_song(
+                &channels_notes,
+                &config.outer_io,
+            ));
+            log::info!("using fixed reconstruction sample song: {sample_path}");
+        }
 
         // ===== (b) synthetic instrument "set"-phase — constant inputs =====
         //
@@ -1592,13 +1649,18 @@ pub async fn train(
                 .min(config.max_consecutive_patches)
                 .max(1);
 
-            // Refill the lane pool to a full batch, pushing only each song's
+            // Refill the lane pool up to the cross-song interleave floor
+            // (`lane_pool_min`, but at least `batch_size`), pushing only each song's
             // non-empty lanes that ALSO have a note within `read_ceiling` (filtered
-            // before cloning, so note-silent lanes cost nothing). Fallback: after a
-            // run of songs that yield no qualifying lane, relax to any non-empty lane
-            // so a corpus that is mostly silent at this ceiling can't stall the batch.
+            // before cloning, so note-silent lanes cost nothing). Pulling to a floor
+            // ABOVE the batch keeps several songs' lanes in the pool at once, so the
+            // random draw below mixes songs instead of replaying one song's channels.
+            // Fallback: after a run of songs that yield no qualifying lane, relax to any
+            // non-empty lane so a corpus that is mostly silent at this ceiling can't
+            // stall the batch.
+            let lane_floor = config.lane_pool_min.max(config.batch_size);
             let mut empty_songs = 0usize;
-            while lane_buffer.len() < config.batch_size {
+            while lane_buffer.len() < lane_floor {
                 match tokio::runtime::Handle::current()
                     .block_on(async { mini_epoch_rx.clone().recv().await })
                 {
@@ -1625,15 +1687,29 @@ pub async fn train(
                             empty_songs = 0;
                         }
                     }
-                    Err(_e) => break 'outer,
+                    // Stream ended: drain what we have if it's at least a batch,
+                    // otherwise stop training.
+                    Err(_e) => {
+                        if lane_buffer.len() >= config.batch_size {
+                            break;
+                        } else {
+                            break 'outer;
+                        }
+                    }
                 }
             }
 
-            // Drain exactly `batch_size` independent lanes for this batch; any extra
-            // lanes stay buffered (the "remainder") for the next batch. All buffered
-            // lanes already passed the `read_ceiling` note filter above.
+            // Draw `batch_size` independent lanes for this batch at RANDOM from the
+            // multi-song pool (cross-song interleaving — see `lane_pool_min`); the
+            // remainder stays buffered for later batches. `swap_remove_back` is O(1):
+            // it fills the hole with the pool's tail, which only reshuffles order (all
+            // lanes are independent, so order carries no meaning). Every pooled lane
+            // already passed the `read_ceiling` note filter above.
             let batch_lanes: Vec<Vec<NotesPatch>> = (0..config.batch_size)
-                .map(|_| lane_buffer.pop_front().unwrap())
+                .map(|_| {
+                    let idx = rng.random_range(0..lane_buffer.len());
+                    lane_buffer.swap_remove_back(idx).unwrap()
+                })
                 .collect();
 
             // Caches live for the whole batch: created here, detached per patch
