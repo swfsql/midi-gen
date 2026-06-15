@@ -343,28 +343,150 @@ impl AppArgs {
 
     /// Save model weights into the artifacts directory under a custom base name
     /// (e.g. a per-checkpoint `model-e{epoch}-it{step}`), stage-prefixed like the
-    /// canonical [`MODEL_NAME`] file but kept separate from it.
+    /// canonical [`MODEL_NAME`] file but kept separate from it. The written file is
+    /// marked **read-only** — history checkpoints are immutable snapshots (only
+    /// `prune_checkpoints` removes them; unlinking is unaffected by file perms).
     pub fn save_model_as(&self, name: &str, model: &impl Module) {
-        save_model(
-            &self.artifacts_path,
-            &format!("{}{name}", self.prefix()),
-            model,
-        )
+        let base = format!("{}{name}", self.prefix());
+        save_model(&self.artifacts_path, &base, model);
+        set_readonly(&record_path(&self.artifacts_path.join(&base)));
     }
 
     /// Save optimizer state into the artifacts directory under a custom base name
     /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), stage-prefixed like the
-    /// canonical [`OPTIM_NAME`] file but kept separate from it.
+    /// canonical [`OPTIM_NAME`] file but kept separate from it. Written read-only
+    /// (see [`Self::save_model_as`]).
     pub fn save_optim_as<M: AutodiffModule>(
         &self,
         name: &str,
         optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
     ) {
-        save_optim(
-            &self.artifacts_path,
-            &format!("{}{name}", self.prefix()),
-            optim,
-        )
+        let base = format!("{}{name}", self.prefix());
+        save_optim(&self.artifacts_path, &base, optim);
+        set_readonly(&record_path(&self.artifacts_path.join(&base)));
+    }
+
+    /// Keep at most `limit` historical checkpoint pairs in the artifacts dir,
+    /// deleting the oldest (by file mtime). History files are the per-step
+    /// `{prefix}model-*` / `{prefix}optim-*` binaries written by
+    /// [`Self::save_model_as`] / [`Self::save_optim_as`]; the canonical
+    /// `{prefix}model` / `{prefix}optim` files are **never** touched. `limit == 0`
+    /// disables pruning (keep all history). Scans the directory each call, so it
+    /// also reclaims history left by an earlier (resumed) run.
+    pub fn prune_checkpoints(&self, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        let ext = <RecorderTy as FileRecorder>::file_extension();
+        let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
+        let suffix = format!(".{ext}");
+
+        // Collect history model files as (ckpt_name, mtime). The trailing `-` in
+        // `model_prefix` excludes the canonical `{prefix}model.{ext}` (a separate
+        // copy, not a history file) and the `{prefix}model_config.json` files.
+        let read = match std::fs::read_dir(&self.artifacts_path) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!(
+                    "prune_checkpoints: cannot read {:?}: {e}",
+                    self.artifacts_path
+                );
+                return;
+            }
+        };
+        let mut ckpts: Vec<(String, std::time::SystemTime)> = Vec::new();
+        for entry in read.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(rest) = name.strip_prefix(&model_prefix) else {
+                continue;
+            };
+            let Some(ckpt) = rest.strip_suffix(&suffix) else {
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            ckpts.push((ckpt.to_string(), mtime));
+        }
+        if ckpts.len() <= limit {
+            return;
+        }
+        // Oldest first; drop everything beyond the newest `limit`. The newest
+        // (the one mirrored into the canonical files) is always within `limit`
+        // (>= 1 here), so it is never removed.
+        ckpts.sort_by_key(|(_, mtime)| *mtime);
+        let remove_count = ckpts.len() - limit;
+        for (ckpt, _) in ckpts.into_iter().take(remove_count) {
+            let model = self
+                .artifacts_path
+                .join(format!("{}{MODEL_NAME}-{ckpt}{suffix}", self.prefix()));
+            let optim = self
+                .artifacts_path
+                .join(format!("{}{OPTIM_NAME}-{ckpt}{suffix}", self.prefix()));
+            log::info!("pruning old checkpoint {ckpt:?}: {model:?}, {optim:?}");
+            std::fs::remove_file(&model).ok();
+            std::fs::remove_file(&optim).ok();
+        }
+    }
+
+    /// Mirror the newest checkpoint pair `{prefix}model-{ckpt}` /
+    /// `{prefix}optim-{ckpt}` into the canonical `{prefix}model` / `{prefix}optim`
+    /// files, so loading the canonical name always yields the newest weights.
+    ///
+    /// Implemented as a plain **file copy** (not a symlink) to stay portable:
+    /// Windows symlink creation needs a special privilege, whereas a copy works
+    /// everywhere and keeps the canonical files self-contained. The canonical
+    /// files are the mutable "latest" pointer; the history snapshots stay
+    /// read-only and immutable.
+    pub fn update_canonical(&self, ckpt: &str) {
+        let ext = <RecorderTy as FileRecorder>::file_extension();
+        for base in [MODEL_NAME, OPTIM_NAME] {
+            let src = self
+                .artifacts_path
+                .join(format!("{}{base}-{ckpt}.{ext}", self.prefix()));
+            let dst = self
+                .artifacts_path
+                .join(format!("{}{base}.{ext}", self.prefix()));
+            // Remove any existing canonical first: a prior copy may have inherited
+            // the source's read-only bit, which would make `copy` fail to truncate
+            // it (unlinking ignores the read-only bit).
+            std::fs::remove_file(&dst).ok();
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                log::warn!("update_canonical: copy {src:?} -> {dst:?} failed: {e}");
+                continue;
+            }
+            // Keep the canonical writable — only the history snapshots are frozen.
+            set_writable(&dst);
+        }
+    }
+
+    /// Scan the artifacts dir for per-step history checkpoints
+    /// `{prefix}model-e{epoch}-it{step}.{ext}` and return the `(epoch, step)` of
+    /// the newest (largest `step`), or `None` when there is no history to resume
+    /// from. Used to continue a run started against a pre-existing directory.
+    pub fn latest_checkpoint(&self) -> Option<(usize, usize)> {
+        let ext = <RecorderTy as FileRecorder>::file_extension();
+        let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
+        let suffix = format!(".{ext}");
+        let mut best: Option<(usize, usize)> = None;
+        for entry in std::fs::read_dir(&self.artifacts_path).ok()?.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(ckpt) = name
+                .strip_prefix(&model_prefix)
+                .and_then(|r| r.strip_suffix(&suffix))
+            else {
+                continue;
+            };
+            if let Some((epoch, step)) = parse_ckpt(ckpt) {
+                if best.map_or(true, |(_, s)| step > s) {
+                    best = Some((epoch, step));
+                }
+            }
+        }
+        best
     }
 
     /// Persist the current global training step (the optimizer-step counter that
@@ -416,8 +538,17 @@ pub fn parse_path(s: &std::ffi::OsStr) -> Result<std::path::PathBuf, &'static st
     Ok(s.into())
 }
 
+/// Parse a checkpoint stem `e{epoch}-it{step}` (as written by the training loops)
+/// into `(epoch, step)`. Returns `None` for any other shape.
+fn parse_ckpt(ckpt: &str) -> Option<(usize, usize)> {
+    let (epoch, step) = ckpt.strip_prefix('e')?.split_once("-it")?;
+    Some((epoch.parse().ok()?, step.parse().ok()?))
+}
+
 /// Create the artifacts directory; when `delete` is set, remove any existing
-/// (stage-`prefix`ed) `model`/`optim`/`training_state` files first.
+/// (stage-`prefix`ed) `model`/`optim`/`training_state` files first — including
+/// the per-step checkpoint history (`model-*`/`optim-*`), so a wiped run does
+/// not accidentally resume from a stale epoch.
 pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
     if delete {
         let model = record_path(&artifact_dir.join(format!("{prefix}{MODEL_NAME}")));
@@ -427,6 +558,20 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
         std::fs::remove_file(&model).ok();
         std::fs::remove_file(&optim).ok();
         std::fs::remove_file(&state).ok();
+
+        // Also clear the history pairs so `latest_checkpoint` finds nothing.
+        let model_hist = format!("{prefix}{MODEL_NAME}-");
+        let optim_hist = format!("{prefix}{OPTIM_NAME}-");
+        if let Ok(read) = std::fs::read_dir(artifact_dir) {
+            for entry in read.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&model_hist) || name.starts_with(&optim_hist) {
+                    println!("removing history {:?}", entry.path());
+                    std::fs::remove_file(entry.path()).ok();
+                }
+            }
+        }
     }
     std::fs::create_dir_all(artifact_dir).ok();
 }
@@ -461,6 +606,33 @@ fn record_path(base: &Path) -> PathBuf {
     s.push(".");
     s.push(<RecorderTy as FileRecorder>::file_extension());
     PathBuf::from(s)
+}
+
+/// Mark a file read-only (best-effort; logs a warning on failure). Used for the
+/// immutable per-step history checkpoints. Note unlinking the file later (e.g. in
+/// `prune_checkpoints`) is governed by directory write permission, not this bit.
+/// `set_readonly`/`set_writable` are cross-platform (std maps the bit per OS).
+fn set_readonly(path: &Path) {
+    set_perms_readonly(path, true);
+}
+
+/// Clear the read-only bit (best-effort). Used for the canonical "latest" copies,
+/// which `update_canonical` overwrites each checkpoint.
+fn set_writable(path: &Path) {
+    set_perms_readonly(path, false);
+}
+
+fn set_perms_readonly(path: &Path, readonly: bool) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mut perms = meta.permissions();
+            perms.set_readonly(readonly);
+            if let Err(e) = std::fs::set_permissions(path, perms) {
+                log::warn!("set_permissions({readonly}) {path:?} failed: {e}");
+            }
+        }
+        Err(e) => log::warn!("set_permissions: cannot stat {path:?}: {e}"),
+    }
 }
 
 /// Save a config as JSON to `path`.

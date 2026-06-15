@@ -111,6 +111,12 @@ pub struct TrainingConfig {
     #[config(default = 300)]
     pub checkpoint_secs: u64,
 
+    /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
+    /// keep on disk; older ones are pruned after each save. The canonical
+    /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
+    #[config(default = 5)]
+    pub checkpoint_history_limit: usize,
+
     /// (b) synthetic instrument "set"-phase — target instrument accuracy (0..1).
     ///
     /// Before the main loop, a pre-training phase trains *only* the synthetic
@@ -760,8 +766,16 @@ pub async fn train(
             lr: Some(config.lr.get_lr(0)),
         };
 
-        let mut epoch = 0;
-        let mut total_batch_iterations = 0;
+        // Resume counters from the newest on-disk checkpoint, if the artifacts dir
+        // already holds history (the canonical model/optim were loaded above from
+        // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
+        let (mut epoch, mut total_batch_iterations) = match app_args.latest_checkpoint() {
+            Some((e, s)) => {
+                log::info!("resuming AE from checkpoint e{e}-it{s} (continuing at epoch {})", e + 1);
+                (e, s)
+            }
+            None => (0, 0),
+        };
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
@@ -1694,6 +1708,11 @@ pub async fn train(
                     app_args.save_model_as(&format!("model-{ckpt}"), &model);
                     app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
                     app_args.save_step(total_batch_iterations);
+                    // Mirror this newest checkpoint into the canonical model/optim,
+                    // then drop the oldest history beyond the configured limit (the
+                    // newest, just copied, is never pruned).
+                    app_args.update_canonical(&ckpt);
+                    app_args.prune_checkpoints(config.checkpoint_history_limit);
 
                     // On the very first checkpoint, also emit the ground-truth
                     // quantized song so the reconstructions can be compared
@@ -1816,9 +1835,12 @@ pub async fn train(
         log::info!("finished training");
 
         log::info!("saving final checkpoint");
-        app_args.save_model(&model);
-        app_args.save_optim(&optim);
+        let ckpt = format!("e{epoch}-it{total_batch_iterations}");
+        app_args.save_model_as(&format!("model-{ckpt}"), &model);
+        app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
         app_args.save_step(total_batch_iterations);
+        app_args.update_canonical(&ckpt);
+        app_args.prune_checkpoints(config.checkpoint_history_limit);
         log::info!("checkpoint saved");
 
         ()

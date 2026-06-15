@@ -76,6 +76,12 @@ pub struct TrainingConfig {
     #[config(default = 300)]
     pub checkpoint_secs: u64,
 
+    /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
+    /// keep on disk; older ones are pruned after each save. The canonical
+    /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
+    #[config(default = 5)]
+    pub checkpoint_history_limit: usize,
+
     /// Rollout length (ticks, since `patch_dim == 1`) for the periodic generated
     /// `.mid` samples.
     #[config(default = 256)]
@@ -185,8 +191,16 @@ pub async fn train(
             lr: Some(config.lr.get_lr(0)),
         };
 
-        let mut epoch = 0;
-        let mut total_batch_iterations = 0;
+        // Resume counters from the newest on-disk checkpoint, if the artifacts dir
+        // already holds history (the canonical model/optim were loaded above from
+        // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
+        let (mut epoch, mut total_batch_iterations) = match app_args.latest_checkpoint() {
+            Some((e, s)) => {
+                log::info!("resuming AR from checkpoint e{e}-it{s} (continuing at epoch {})", e + 1);
+                (e, s)
+            }
+            None => (0, 0),
+        };
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut mini_epochs = Vec::with_capacity(config.batch_size);
@@ -500,8 +514,15 @@ pub async fn train(
                     || total_batch_iterations == 0
                 {
                     checkpoint_timing = tokio::time::Instant::now();
-                    app_args.save_model(&model);
-                    app_args.save_optim(&optim);
+                    // Save a per-step history binary, mirror it into the canonical
+                    // model/optim files (latest, for resume), then prune the oldest
+                    // beyond the limit (the newest, just copied, is never pruned).
+                    let ckpt = format!("e{epoch}-it{total_batch_iterations}");
+                    app_args.save_model_as(&format!("model-{ckpt}"), &model);
+                    app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
+                    app_args.save_step(total_batch_iterations);
+                    app_args.update_canonical(&ckpt);
+                    app_args.prune_checkpoints(config.checkpoint_history_limit);
 
                     let gen_config = GenerationConfig::new(
                         model_config.clone(),
@@ -565,8 +586,12 @@ pub async fn train(
         log::info!("finished training");
 
         log::info!("saving final checkpoint");
-        app_args.save_model(&model);
-        app_args.save_optim(&optim);
+        let ckpt = format!("e{epoch}-it{total_batch_iterations}");
+        app_args.save_model_as(&format!("model-{ckpt}"), &model);
+        app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
+        app_args.save_step(total_batch_iterations);
+        app_args.update_canonical(&ckpt);
+        app_args.prune_checkpoints(config.checkpoint_history_limit);
         log::info!("checkpoint saved");
 
         ()
