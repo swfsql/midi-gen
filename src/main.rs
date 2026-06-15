@@ -28,15 +28,32 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// If `randomize` is set, replace `seed` with a fresh thread-random value and clear the
+/// flag. Called by both launchers BEFORE the seed touches the model-init device, so the
+/// resolved value drives the whole run and is what `train` persists to the config (a
+/// resume then reads back a concrete seed with `randomize_seed = false` and reproduces).
+fn resolve_random_seed(seed: &mut u64, randomize: &bool) {
+    if *randomize {
+        let s = rand::random::<u64>();
+        info!("randomize_seed: drew thread-random seed {s}");
+        *seed = s;
+    }
+}
+
 /// Auto-encoder stage: `--training` trains the VQ-VAE; `--inference` reconstructs
 /// songs to `.mid`.
 async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
-    let training_config = app_args
+    let mut training_config = app_args
         .load_training_config()
         .unwrap_or_else(config::auto_encoder::a::training_config);
     let model_config = app_args
         .load_model_config()
         .unwrap_or_else(config::auto_encoder::a::model_config);
+
+    // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
+    // pin it back into the config (clearing `randomize_seed`) so `train` persists the
+    // actual value used and a resume reproduces this exact run.
+    resolve_random_seed(&mut training_config.seed, &training_config.randomize_seed);
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
@@ -118,6 +135,11 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         );
         training_config.outer_io = outer;
     }
+
+    // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
+    // pin it back into the config (clearing `randomize_seed`) so `train` persists the
+    // actual value used and a resume reproduces this exact run.
+    resolve_random_seed(&mut training_config.seed, &training_config.randomize_seed);
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);

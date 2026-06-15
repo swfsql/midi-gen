@@ -260,6 +260,13 @@ pub struct TrainingConfig {
     /// sample is stable and comparable across runs. When `None` (the default), the
     /// first song that happens to stream is captured instead (the original behaviour).
     pub sample_song_path: Option<String>,
+
+    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
+    /// startup instead (logged so a run can still be reproduced by pinning it back into
+    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
+    /// the config. `false` (default) keeps the deterministic `seed`.
+    #[config(default = false)]
+    pub randomize_seed: bool,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
