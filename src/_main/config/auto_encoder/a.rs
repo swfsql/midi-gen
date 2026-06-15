@@ -114,7 +114,7 @@ pub fn training_config() -> TrainingConfig {
         .with_tau_anneal(true)
         .with_tau_inv_start(2.0) // soft start
         .with_tau_inv_end(30.0)
-        .with_tau_anneal_steps(4000) // geometric ramp over global steps, then held
+        .with_tau_anneal_steps(N_SONGS * 10 * 2) // geometric ramp over global steps, then held
         .with_lr(lr)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
