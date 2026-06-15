@@ -299,7 +299,7 @@ pub async fn midi_reader_worker(
             let mut channels = core::array::from_fn(|_| NoteSequence::default());
             for i in 0..16 {
                 let notes = core::mem::take(&mut note_sequence_[i].1);
-                core::mem::replace(&mut channels[i], notes);
+                channels[i] = notes;
             }
             if let Err(_err) = songs_tx.send(ChannelsNotes { channels }).await {
                 break 'outer;

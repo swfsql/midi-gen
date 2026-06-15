@@ -951,7 +951,7 @@ pub fn notes_sequence<'a>(
     let mut channels = core::array::from_fn(|_| NoteSequence::default());
     for i in 0..16 {
         let notes = core::mem::take(&mut channels_notes[i]);
-        core::mem::replace(&mut channels[i], NoteSequence { notes });
+        channels[i] = NoteSequence { notes };
     }
     ChannelsNotes { channels }
 }
