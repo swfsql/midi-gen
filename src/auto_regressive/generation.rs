@@ -1,12 +1,10 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, notes_sequence};
-use crate::auto_encoder::train::{MiniEpoch, NotesPatch, midi_reader_worker};
+use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes};
+use crate::auto_encoder::train::{MiniEpoch, NotesPatch};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
-use crate::utils::quantization::quantization;
-use burn::optim::AdamWConfig;
 use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
@@ -16,9 +14,6 @@ use midly::{MidiMessage, TrackEvent, TrackEventKind};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use tensorboard_rs::summary_writer::SummaryWriter;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Config, Debug)]
 pub struct GenerationConfig {
@@ -372,16 +367,6 @@ impl<'a> SmfState<'a> {
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
-                    let notes_off_sum = notes_off_after
-                        .iter()
-                        .map(|b| if *b { 1.0 } else { 0. })
-                        .sum::<f32>();
-                    let notes_on_sum = notes_on
-                        .iter()
-                        .map(|b| if *b { 1.0 } else { 0. })
-                        .sum::<f32>();
-                    let instr_cp = instr.clone();
-
                     // loop over the note-off keys
                     for (key, _note_off_after) in notes_off_after
                         .into_iter()
@@ -603,8 +588,8 @@ impl<'a> SmfState<'a> {
 pub fn generation_step(
     input_patch: Tensor<3>,
     mut caches: Mamba3Caches,
-    mut encoder_caches: Mamba3Caches,
-    mut decoder_caches: Mamba3Caches,
+    encoder_caches: Mamba3Caches,
+    decoder_caches: Mamba3Caches,
     iteration: usize,
     // When `Some`, teacher-force this REAL tick: emit it (exactly, greedily) and feed
     // it forward instead of the AR's own sampled prediction. All three caches still
@@ -622,11 +607,9 @@ pub fn generation_step(
     index: &mut usize,
     indexes: &mut Vec<usize>
 ) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
-    let device = input_patch.device();
-
     // 1. Encode the previous tick `inputₜ₋₁` → `ẑₜ₋₁` (one latent per channel).
     let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-        encoder_model.forward_with_caches(input_patch, encoder_caches, None);
+        encoder_model.forward_with_caches(input_patch, encoder_caches);
     // 2. Quantize `ẑₜ₋₁` → `zₜ₋₁`.
     let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
     assert_eq!(
@@ -668,7 +651,7 @@ pub fn generation_step(
 
     // 6. Decode the sampled next-step `zₜ` into one quantized tick.
     let (decoded, decoder_caches_) =
-        decoder_model.forward_with_caches(channels_latents, decoder_caches, None);
+        decoder_model.forward_with_caches(channels_latents, decoder_caches);
     assert_eq!(
         [config.batch_size * 16, 1, config.outer_io.io_dim()],
         decoded.dims()

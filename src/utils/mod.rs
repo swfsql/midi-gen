@@ -6,9 +6,6 @@ pub mod note_sequence;
 pub mod quantization;
 pub mod sanity;
 
-use burn::prelude::*;
-use burn::tensor::DType;
-use burn_mamba::prelude::*;
 use log::info;
 use std::path::{Path, PathBuf};
 

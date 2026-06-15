@@ -1,4 +1,3 @@
-use burn::module::Module;
 use burn::prelude::*;
 use burn_mamba::utils::div_eps;
 

@@ -1,5 +1,4 @@
 use burn::prelude::*;
-use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCache;
 use burn_mamba::prelude::*;
 
 // pub trait CacheExt {

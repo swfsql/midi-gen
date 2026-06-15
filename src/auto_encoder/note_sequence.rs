@@ -1,7 +1,6 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_regressive::generation::{Batch, Channel, GenerationConfig, Key, SmfState};
-use crate::utils::quantization::quantization;
+use crate::auto_regressive::generation::{SmfState};
 use burn::config::Config;
 use burn::prelude::*;
 use midly::num::*;
@@ -117,7 +116,7 @@ pub struct NoteSequenceConfig {
 }
 
 impl ChannelsNotes {
-    pub fn to_smf(&self, config: &NoteSequenceConfig) -> Smf {
+    pub fn to_smf(&self, config: &NoteSequenceConfig) -> Smf<'_> {
         let ibatch = 0;
         let mut state = SmfState::new(ibatch + 1, config);
 
@@ -503,7 +502,7 @@ impl SingleTickNotes {
             .instrument
             .iter()
             .enumerate()
-            .find(|(i, v)| **v == 1.)
+            .find(|(_i, v)| **v == 1.)
             .unwrap()
             .0;
         if idx == 0 {
@@ -732,22 +731,22 @@ fn insert_instrument_change_ticks(
 ///
 /// The tracks are merged and then each channel is considered separately.
 pub fn notes_sequence<'a>(
-    mut smf: Smf<'a>,
+    smf: Smf<'a>,
     sequence_config: &NoteSequenceConfig,
     io_config: &OuterConfig,
 ) -> ChannelsNotes {
     let normalized_tempo = 60_000_000f64 / sequence_config.tempo_bpm;
-    let mut normalized_us_per_tick: f64 = normalized_tempo / sequence_config.metrical_timing as f64;
-    let mut quantized_us_per_tick: f64 =
+    let normalized_us_per_tick: f64 = normalized_tempo / sequence_config.metrical_timing as f64;
+    let quantized_us_per_tick: f64 =
         normalized_us_per_tick * sequence_config.quantization as f64;
     // log::info!("norm tempo: {normalized_tempo}us/qn (config)");
     // log::info!("quantized_us_per_tick: {quantized_us_per_tick} (config)");
 
     let mut merged_events = merge_events(smf);
-    let mut last_abs_tick = merged_events.last().unwrap().abs_tick_after_delta;
-    let mut last_abs_us = merged_events.last().unwrap().abs_us_after_delta;
+    let last_abs_tick = merged_events.last().unwrap().abs_tick_after_delta;
+    // let last_abs_us = merged_events.last().unwrap().abs_us_after_delta;
 
-    let expected_duration = core::time::Duration::from_micros(last_abs_us as u64);
+    // let expected_duration = core::time::Duration::from_micros(last_abs_us as u64);
     // log::info!(
     //     "expected duration after merge: {:.3}s",
     //     expected_duration.as_secs_f64()
@@ -1000,7 +999,7 @@ fn next_event<'a>(
         let next_delta = next_event.delta;
         if next_delta == 0 {
             // no advances needed for the next events of other tracks
-            return (next);
+            return next;
         }
 
         for jtrack in 0..track_indexes.len() {
@@ -1047,10 +1046,8 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
     let mut global_tick = u28::new(0); // global tick
     let mut global_us = 0f64; // global tick (micro-seconds)
     let mut res = vec![]; // mapped values
-    let mut i = 0;
     let mut ended_tracks = HashSet::new();
     while let Some((itrack, event)) = next_event(&mut track_indexes, &mut smf) {
-        i += 1;
         let delta = event.delta; // delta away from global tick
         let delta_us = delta.as_int() as f64 * current_us_per_tick;
         global_tick += delta; // global tick advances
@@ -1076,12 +1073,12 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         };
 
         match event.kind {
-            TrackEventKind::Midi { channel, message } => {
+            TrackEventKind::Midi { channel: _channel, message } => {
                 match message {
-                    MidiMessage::NoteOff { key, vel } => {
+                    MidiMessage::NoteOff { key: _key, vel: _vel } => {
                         // log::info!("tick {global_tick}; note-off key: {key}");
                     }
-                    MidiMessage::NoteOn { key, vel } => {
+                    MidiMessage::NoteOn { key: _key, vel: _vel } => {
                         // log::info!("tick {global_tick}; note-on key: {key}");
                     }
                     MidiMessage::ProgramChange { .. } => {}
@@ -1106,9 +1103,9 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
             abs_us_after_delta: global_us,
         });
     }
-    let last_valid_event_global_tick = res.last().unwrap().abs_tick_after_delta;
+    // let last_valid_event_global_tick = res.last().unwrap().abs_tick_after_delta;
     // log::info!("last_valid_event_global_tick: {last_valid_event_global_tick}");
-    let last_valid_event_tick_abs_us = res.last().unwrap().abs_us_after_delta;
+    // let last_valid_event_tick_abs_us = res.last().unwrap().abs_us_after_delta;
     // log::info!("last_valid_event_tick_abs_us: {last_valid_event_tick_abs_us}");
 
     res

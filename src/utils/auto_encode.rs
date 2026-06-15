@@ -111,7 +111,7 @@ pub fn reconstruct_mini_epoch(
             );
 
             let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-                model.encoder.forward_with_caches(ipatch, encoder_caches, None);
+                model.encoder.forward_with_caches(ipatch, encoder_caches);
             encoder_caches = encoder_caches_;
             let (_probs, z): (_, Tensor<3>) = model.codebook.forward(z_hat);
             assert_eq!(
@@ -119,7 +119,7 @@ pub fn reconstruct_mini_epoch(
                 z.dims()
             );
             let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) =
-                model.decoder.forward_with_caches(z, decoder_caches, None);
+                model.decoder.forward_with_caches(z, decoder_caches);
             decoder_caches = decoder_caches_;
 
             // move this lane's decoded tick to the CPU; the GPU tensor is freed.

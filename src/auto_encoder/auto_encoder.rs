@@ -1,7 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::loss;
 use crate::utils::sanity::sanity as san;
-use burn::module::{AutodiffModule, Initializer, Module, Param};
+use burn::module::{Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
 use burn::tensor::DType;
@@ -324,12 +324,11 @@ impl SoftVqVaeModel {
         x: Tensor<3>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
-        chunk_size: Option<usize>,
     ) -> Output {
         // per-tick latent: one `z` per input timestep (no temporal compression).
         let (z_hat, encoder_caches) =
             self.encoder
-                .forward_with_caches(x, encoder_caches, chunk_size.clone());
+                .forward_with_caches(x, encoder_caches);
 
         // codebook (per tick)
         let (probabilities, z) = self.codebook.forward(z_hat);
@@ -337,7 +336,7 @@ impl SoftVqVaeModel {
         // decode (per tick)
         let (reconstructed, decoder_caches) =
             self.decoder
-                .forward_with_caches(z.clone(), decoder_caches, chunk_size);
+                .forward_with_caches(z.clone(), decoder_caches);
 
         Output {
             reconstructed,
@@ -360,7 +359,6 @@ impl Encoder {
         &self,
         x: Tensor<3>,
         caches: Mamba3Caches,
-        _chunk_size: Option<usize>,
     ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, sequence_len, _input_dim] = x.dims();
         let [_input_dim, d_model] = self.in_proj.weight.dims();
@@ -386,7 +384,7 @@ impl Encoder {
             return (z_hat, caches);
         }
 
-        let mut x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
         san(&x);
 
@@ -437,7 +435,7 @@ impl Encoder {
             return (z_hat, caches);
         }
 
-        let mut x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(x);
         san(&x);
 
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
@@ -482,7 +480,7 @@ impl Encoder {
             return z_hat;
         }
 
-        let mut x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(x);
         san(&x);
 
         let x = self.layers.step_infinite(x);
@@ -531,7 +529,6 @@ impl Codebook {
             return (Tensor::zeros([b, seq, codebook_size], &device), z_hat.clone());
         }
         
-        let z_hat_copy = z_hat.clone();
         assert_eq!(latent_dim, _latent_dim);
         // flatten the (batch, tick) pairs into independent rows for the assignment.
         let batch_size = b * seq;
@@ -662,7 +659,6 @@ impl Decoder {
         &self,
         z: Tensor<3>,
         caches: Mamba3Caches,
-        _chunk_size: Option<usize>,
     ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, sequence_len, _latent_dim] = z.dims();
         let [_d_model, input_dim] = self.out_proj.weight.dims();
@@ -686,7 +682,7 @@ impl Decoder {
         // bypassing the temporal Mamba state (see `DecoderConfig::z_skip`).
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
-        let mut x = self.z_in_proj.forward(z); // [batch, seq, d_model]
+        let x = self.z_in_proj.forward(z); // [batch, seq, d_model]
         san(&x);
 
         // causal SSM refinement (state carried across patches via `caches`)
@@ -733,7 +729,7 @@ impl Decoder {
         // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
-        let mut x = self.z_in_proj.forward(z); // [batch, d_model]
+        let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
 
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
@@ -775,7 +771,7 @@ impl Decoder {
         // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
-        let mut x = self.z_in_proj.forward(z); // [batch, d_model]
+        let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
 
         let x = self.layers.step_infinite(x);
@@ -810,12 +806,11 @@ impl SoftVqVaeModel {
         note_loss_scale: f32,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
-        chunk_size: Option<usize>,
         config: &OuterConfig,
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
         let output =
-            self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches, chunk_size);
+            self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches);
         san(&output.z);
         let regression = self.regression_loss(
             inputs,
@@ -987,7 +982,7 @@ impl SoftVqVaeModel {
 
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
-        let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
+        // let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
         let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
         // log::info!(
         //     "^instr loss: {}; null target mean: {}",

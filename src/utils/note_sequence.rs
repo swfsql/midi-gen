@@ -1,10 +1,8 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::{note_sequence::ChannelsNotes, train::MiniEpoch};
-use crate::auto_regressive::generation::{GenerationConfig, SmfState};
+use crate::auto_regressive::generation::{SmfState};
 use burn::prelude::*;
-use burn::record::CompactRecorder;
-use burn_mamba::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
@@ -47,7 +45,7 @@ pub async fn note_sequence(
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
     // a channel for each song, each with 16 parallel streams
-    let (songs_tx, mut songs_rx): (
+    let (songs_tx, songs_rx): (
         async_channel::Sender<ChannelsNotes>,
         async_channel::Receiver<ChannelsNotes>,
     ) = async_channel::bounded::<ChannelsNotes>(1);
@@ -122,14 +120,14 @@ pub async fn note_sequence(
                     &mut rng,
                 );
 
-                for (s, smf) in smfs.smfs.iter().enumerate() {
+                for (_s, smf) in smfs.smfs.iter().enumerate() {
                     smf.save(artifact_sub_dir.join(&format!("sanity-note-sequence-{i}-{j}.mid")))
                         .unwrap();
                 }
             }
 
             log::info!("saving songs {i}-{}", i + batch_size);
-            for (s, smf) in smfs.smfs.into_iter().enumerate() {
+            for (_s, smf) in smfs.smfs.into_iter().enumerate() {
                 smf.save(artifact_sub_dir.join(&format!("sanity-auto-encode-{i}.mid")))
                     .unwrap();
             }
@@ -139,6 +137,7 @@ pub async fn note_sequence(
         ()
     });
     let () = midi_reader_handle.await??;
+    let () = mini_epoch_builder_handle.await??;
 
     Ok(())
 }

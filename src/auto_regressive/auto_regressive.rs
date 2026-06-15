@@ -111,21 +111,15 @@ impl AutoRegressiveConfig {
 }
 
 impl AutoRegressive {
-    /// `chunk_size` defaults to 256.
-    ///
     /// # Shapes
     ///   - Input x `[batch_size, sequence,`  [`InnerConfig::io_dim`] ]
     ///   - Output.0 early_y `[batch_size, sequence,`  [`InnerConfig::early_output_dim`] ]
     pub fn forward_with_caches(
         &self,
         x: Tensor<3>,
-        mut caches: Mamba3Caches,
-        chunk_size: Option<usize>,
+        caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
-        let [batch_size, _sequence, _io_dim] = x.dims();
-        let chunk_size = chunk_size.unwrap_or(256);
-
-        let mut x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(x);
 
         let (x, caches) =
             self.layers
@@ -138,11 +132,10 @@ impl AutoRegressive {
 
     /// # Shapes
     ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
-    pub fn step(&self, x: Tensor<2>, mut caches: Mamba3Caches, index: &mut usize, indexes: &mut Vec<usize>) -> (Tensor<2>, Mamba3Caches) {
-        let [batch_size, _d_model_1] = x.dims();
+    pub fn step(&self, x: Tensor<2>, caches: Mamba3Caches, index: &mut usize, indexes: &mut Vec<usize>) -> (Tensor<2>, Mamba3Caches) {
         let x = x.unsqueeze();
 
-        let mut x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(x);
 
         let (x, caches) = self.layers.step(x, Some(caches), Some(index), Some(indexes));
         let x = self.norm_f.forward(x);
@@ -173,7 +166,6 @@ impl AutoRegressive {
         weight: Option<Tensor<3>>,
         caches: Mamba3Caches,
         io_config: InnerConfig,
-        chunk_size: Option<usize>,
     ) -> (RegressionOutput2, Tensor<3>, Mamba3Caches) {
         let [batch, sequence, _io_dim] = inputs.dims();
         assert!(sequence > 1);
@@ -184,7 +176,7 @@ impl AutoRegressive {
         let targets_narrow = target_probs.narrow(1, 1, sequence_narrow);
 
         let early_output_dim = io_config.early_output_dim();
-        let (early_output, caches) = self.forward_with_caches(inputs_narrow, caches, chunk_size);
+        let (early_output, caches) = self.forward_with_caches(inputs_narrow, caches);
         assert_eq!(
             [batch, sequence_narrow, early_output_dim],
             early_output.dims()

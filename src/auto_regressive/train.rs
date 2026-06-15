@@ -2,7 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{MiniEpoch, midi_reader_worker, mini_epoch_builder_worker};
-use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
+use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::GenerationConfig;
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
@@ -57,9 +57,6 @@ pub struct TrainingConfig {
     /// Each mini-batch sequentially follows from the previous one.
     #[config(default = 1)]
     pub max_consecutive_inner_patches: usize,
-
-    #[config(default = 32)]
-    pub chunk_size: usize,
 
     #[config(default = 0)]
     pub seed: u64,
@@ -272,7 +269,7 @@ pub async fn train(
                 // then a single codebook quantization. Keep BOTH the latent `z` (the
                 // AR input) and the soft code distribution `probs` (the AR target).
                 let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-                    encoder_model.forward_with_caches(channels_seqs, encoder_caches, None);
+                    encoder_model.forward_with_caches(channels_seqs, encoder_caches);
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 let latent_dim = config.outer_io.latent_dim;
                 let k = model_config.inner_io.codebook_size;
@@ -391,7 +388,6 @@ pub async fn train(
                     loss_weight,
                     caches,
                     model_config.inner_io.clone(),
-                    Some(config.chunk_size),
                 );
                 caches = unset_grad_and_detach(caches_);
 
@@ -437,8 +433,6 @@ pub async fn train(
                 };
 
                 let acc_perc = acc * 100.;
-                let mini_epoch_progress =
-                    (i * config.inner_patch_dim) as f32 / patches_maxlen as f32;
                 if acc_active_perc >= 0.95 || acc_active_perc.is_nan() {
                     max_patch_index += 1;
                 }

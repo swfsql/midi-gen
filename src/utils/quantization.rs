@@ -35,7 +35,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
     // a channel for each song, each with 16 parallel streams
-    let (songs_tx, mut songs_rx): (
+    let (songs_tx, songs_rx): (
         async_channel::Sender<ChannelsNotes>,
         async_channel::Receiver<ChannelsNotes>,
     ) = async_channel::bounded::<ChannelsNotes>(1);

@@ -14,7 +14,7 @@ use burn::module::AutodiffModule;
 use burn::prelude::*;
 use burn::{
     data::dataloader::Progress,
-    optim::{AdamW, AdamWConfig, Optimizer, adaptor::OptimizerAdaptor},
+    optim::{AdamWConfig, Optimizer, adaptor::OptimizerAdaptor},
     train::metric::{IterationSpeedMetric, LossInput, LossMetric, Metric, MetricMetadata, Numeric},
 };
 use burn_mamba::mamba3::single_ssd::cache;
@@ -24,7 +24,6 @@ use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use tensorboard_rs::summary_writer::SummaryWriter;
 
 // TODO: allow appending multiple songs as a single training sequence
@@ -43,9 +42,6 @@ pub struct TrainingConfig {
     pub outer_io: OuterConfig,
 
     pub optimizer: AdamWConfig,
-
-    #[config(default = 32)]
-    pub chunk_size: usize,
 
     #[config(default = 1)]
     pub batch_size: usize,
@@ -263,7 +259,7 @@ pub async fn midi_reader_worker(
         }
         for song in songs.iter() {
             log::info!("sending song {}", song.0);
-            let mut note_sequence = crate::auto_encoder::note_sequence::notes_sequence(
+            let note_sequence = crate::auto_encoder::note_sequence::notes_sequence(
                 song.1.clone(),
                 &note_sequence_config,
                 &io_config,
@@ -583,7 +579,7 @@ impl NotesPatch {
 /// Reads [`ChannelsNotes`]s, emits [`MiniEpoch`]s.
 pub async fn mini_epoch_builder_worker(
     io_config: OuterConfig,
-    mut songs_rx: async_channel::Receiver<ChannelsNotes>,
+    songs_rx: async_channel::Receiver<ChannelsNotes>,
     mini_epoch_tx: async_channel::Sender<MiniEpoch>,
 ) -> Result<(), Error> {
     while let Ok(song) = songs_rx.recv().await {
@@ -612,9 +608,9 @@ fn pick_changed_instrument(
     let n_drum = DRUM_PROGRAMS.len(); // 7
     loop {
         let cand = if is_drum {
-            InstrumentIndex(n_non_drum + rng.gen_range(0..n_drum))
+            InstrumentIndex(n_non_drum + rng.random_range(0..n_drum))
         } else {
-            InstrumentIndex(rng.gen_range(0..n_non_drum))
+            InstrumentIndex(rng.random_range(0..n_non_drum))
         };
         if Some(cand) != current {
             return cand;
@@ -1404,7 +1400,6 @@ pub async fn train(
                     1.,            // note_loss_scale: main training trains the notes
                     encoder_caches,
                     decoder_caches,
-                    Some(config.chunk_size),
                     &config.outer_io,
                 );
                 // Truncate BPTT at the patch boundary: each patch is itself the

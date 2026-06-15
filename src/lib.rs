@@ -1,4 +1,4 @@
-#![allow(warnings)]
+// #![allow(warnings)]
 
 use burn::tensor::DType;
 pub mod auto_encoder;
