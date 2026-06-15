@@ -518,7 +518,6 @@ pub async fn train(
                     || epoch == initial_epoch + 1
                     || epoch == config.num_epochs
                 {
-                    checkpoint_timing = tokio::time::Instant::now();
                     // Save a per-step history binary, mirror it into the canonical
                     // model/optim files (latest, for resume), then prune the oldest
                     // beyond the limit (the newest, just copied, is never pruned).
@@ -571,6 +570,7 @@ pub async fn train(
                         &mut rng,
                     );
                     log::info!("e: {epoch}; checkpoint + generated sample saved to {sample_dir:?}");
+                    checkpoint_timing = tokio::time::Instant::now();
                 }
                 total_batch_iterations += 1;
 

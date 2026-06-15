@@ -1266,6 +1266,9 @@ pub async fn train(
                 "pre-main",
             );
 
+            // TODO: adapt the ceiling. Formula changed, now only depends on the accuracy,
+            // and the max_consecutive_patches. But perhaps this works well anyway.
+            // 
             // The main phase reads at most this many patches per lane this epoch:
             // `max_patch_index` resets to 4 each batch and grows up to
             // `4 + (epoch·batch·20)/341` (see the in-loop cap below), further bounded
@@ -1473,7 +1476,7 @@ pub async fn train(
                 } else {
                     1.
                 };
-                if (f32_acc_note_on_active_ * f32_acc_note_on_rest_) >= 0.95 {
+                if (f32_acc_note_on_active_ * f32_acc_note_on_rest_) >= 0.85 {
                     max_patch_index += 1;
                 }
 
@@ -1790,7 +1793,6 @@ pub async fn train(
                 || epoch == initial_epoch + 1
                 || epoch == config.num_epochs
             {
-                checkpoint_timing = tokio::time::Instant::now();
                 // Re-sharpen the null→instrument transition right before
                 // persisting, so the saved checkpoint (and the reconstruction
                 // sample below) always reflect a freshly-run set-phase. Reuses
@@ -1845,6 +1847,7 @@ pub async fn train(
                     &mut rng,
                 );
                 log::info!("saved reconstruction sample to {sample_dir:?}");
+                checkpoint_timing = tokio::time::Instant::now();
             }
             // end of batch
             // log_writer.flush();
