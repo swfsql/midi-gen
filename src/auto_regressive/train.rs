@@ -196,11 +196,15 @@ pub async fn train(
         // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
         let (mut epoch, mut total_batch_iterations) = match app_args.latest_checkpoint() {
             Some((e, s)) => {
-                log::info!("resuming AR from checkpoint e{e}-it{s} (continuing at epoch {})", e + 1);
+                log::info!(
+                    "resuming AR from checkpoint e{e}-it{s} (continuing at epoch {})",
+                    e + 1
+                );
                 (e, s)
             }
             None => (0, 0),
         };
+        let initial_epoch = epoch;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         let mut mini_epochs = Vec::with_capacity(config.batch_size);
@@ -511,7 +515,8 @@ pub async fn train(
                 // `.mid` sample so quality can be watched over time.
                 if checkpoint_timing.elapsed()
                     > std::time::Duration::from_secs(config.checkpoint_secs)
-                    || total_batch_iterations == 0
+                    || epoch == initial_epoch + 1
+                    || epoch == config.num_epochs
                 {
                     checkpoint_timing = tokio::time::Instant::now();
                     // Save a per-step history binary, mirror it into the canonical
@@ -584,15 +589,6 @@ pub async fn train(
             // log::debug!("e: {epoch}; end of epoch");
         }
         log::info!("finished training");
-
-        log::info!("saving final checkpoint");
-        let ckpt = format!("e{epoch}-it{total_batch_iterations}");
-        app_args.save_model_as(&format!("model-{ckpt}"), &model);
-        app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
-        app_args.save_step(total_batch_iterations);
-        app_args.update_canonical(&ckpt);
-        app_args.prune_checkpoints(config.checkpoint_history_limit);
-        log::info!("checkpoint saved");
 
         ()
     });

@@ -771,11 +771,15 @@ pub async fn train(
         // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
         let (mut epoch, mut total_batch_iterations) = match app_args.latest_checkpoint() {
             Some((e, s)) => {
-                log::info!("resuming AE from checkpoint e{e}-it{s} (continuing at epoch {})", e + 1);
+                log::info!(
+                    "resuming AE from checkpoint e{e}-it{s} (continuing at epoch {})",
+                    e + 1
+                );
                 (e, s)
             }
             None => (0, 0),
         };
+        let initial_epoch = epoch;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
 
@@ -1694,54 +1698,6 @@ pub async fn train(
                     san(&in_proj);
                 }
 
-                // Periodically checkpoint model + optimizer and emit a
-                // reconstruction sample (.mid) so quality can be watched.
-                if checkpoint_timing.elapsed()
-                    > std::time::Duration::from_secs(config.checkpoint_secs)
-                    || total_batch_iterations == 0
-                {
-                    checkpoint_timing = tokio::time::Instant::now();
-                    // checkpoint into fresh per-step binaries (kept as history)
-                    // rather than overwriting the fixed model/optim files, and
-                    // persist the step that drives the LR schedule (resume).
-                    let ckpt = format!("e{epoch}-it{total_batch_iterations}");
-                    app_args.save_model_as(&format!("model-{ckpt}"), &model);
-                    app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
-                    app_args.save_step(total_batch_iterations);
-                    // Mirror this newest checkpoint into the canonical model/optim,
-                    // then drop the oldest history beyond the configured limit (the
-                    // newest, just copied, is never pruned).
-                    app_args.update_canonical(&ckpt);
-                    app_args.prune_checkpoints(config.checkpoint_history_limit);
-
-                    // On the very first checkpoint, also emit the ground-truth
-                    // quantized song so the reconstructions can be compared
-                    // side-by-side against the actual (quantized) input.
-                    if total_batch_iterations == 0 {
-                        crate::utils::auto_encode::emit_quantized_song(
-                            sample_mini_epoch.as_ref().unwrap(),
-                            &config.note_sequence_config,
-                            &app_args
-                                .artifacts_path
-                                .join(format!("{}quantized-song", app_args.prefix())),
-                        );
-                    }
-
-                    let sample_dir = app_args
-                        .artifacts_path
-                        .join(format!("{}sample-{ckpt}", app_args.prefix()));
-                    crate::utils::auto_encode::reconstruct_mini_epoch(
-                        &model.valid(),
-                        &model_config,
-                        sample_mini_epoch.as_ref().unwrap(),
-                        &config.outer_io,
-                        &config.note_sequence_config,
-                        &valid_device,
-                        &sample_dir,
-                        &mut rng,
-                    );
-                    log::info!("saved reconstruction sample to {sample_dir:?}");
-                }
                 total_batch_iterations += 1;
 
                 drop(loss);
@@ -1827,21 +1783,75 @@ pub async fn train(
                     f32_acc * 100.,
                 );
             }
+
+            // Periodically checkpoint model + optimizer and emit a
+            // reconstruction sample (.mid) so quality can be watched.
+            if checkpoint_timing.elapsed() > std::time::Duration::from_secs(config.checkpoint_secs)
+                || epoch == initial_epoch + 1
+                || epoch == config.num_epochs
+            {
+                checkpoint_timing = tokio::time::Instant::now();
+                // Re-sharpen the null→instrument transition right before
+                // persisting, so the saved checkpoint (and the reconstruction
+                // sample below) always reflect a freshly-run set-phase. Reuses
+                // this epoch's instrument rotation; the global `set_phase_step`
+                // makes it a quick top-up (converges early once acc ≥ target).
+                model = run_set_phase(
+                    model,
+                    &mut optim,
+                    &mut set_phase_step,
+                    &wide_instr_shuffle,
+                    &mut wide_instr_cursor,
+                    epoch,
+                    "checkpoint",
+                );
+                // checkpoint into fresh per-step binaries (kept as history)
+                // rather than overwriting the fixed model/optim files, and
+                // persist the step that drives the LR schedule (resume).
+                let ckpt = format!("e{epoch}-it{total_batch_iterations}");
+                app_args.save_model_as(&format!("model-{ckpt}"), &model);
+                app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
+                app_args.save_step(total_batch_iterations);
+                // Mirror this newest checkpoint into the canonical model/optim,
+                // then drop the oldest history beyond the configured limit (the
+                // newest, just copied, is never pruned).
+                app_args.update_canonical(&ckpt);
+                app_args.prune_checkpoints(config.checkpoint_history_limit);
+
+                // On the very first checkpoint, also emit the ground-truth
+                // quantized song so the reconstructions can be compared
+                // side-by-side against the actual (quantized) input.
+                if epoch == initial_epoch + 1 {
+                    crate::utils::auto_encode::emit_quantized_song(
+                        sample_mini_epoch.as_ref().unwrap(),
+                        &config.note_sequence_config,
+                        &app_args
+                            .artifacts_path
+                            .join(format!("{}quantized-song", app_args.prefix())),
+                    );
+                }
+
+                let sample_dir = app_args
+                    .artifacts_path
+                    .join(format!("{}sample-{ckpt}", app_args.prefix()));
+                crate::utils::auto_encode::reconstruct_mini_epoch(
+                    &model.valid(),
+                    &model_config,
+                    sample_mini_epoch.as_ref().unwrap(),
+                    &config.outer_io,
+                    &config.note_sequence_config,
+                    &valid_device,
+                    &sample_dir,
+                    &mut rng,
+                );
+                log::info!("saved reconstruction sample to {sample_dir:?}");
+            }
             // end of batch
             // log_writer.flush();
             // drop(caches);
             // debug!("e: {epoch}; end of epoch");
         }
         log::info!("finished training");
-
-        log::info!("saving final checkpoint");
-        let ckpt = format!("e{epoch}-it{total_batch_iterations}");
-        app_args.save_model_as(&format!("model-{ckpt}"), &model);
-        app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
-        app_args.save_step(total_batch_iterations);
-        app_args.update_canonical(&ckpt);
-        app_args.prune_checkpoints(config.checkpoint_history_limit);
-        log::info!("checkpoint saved");
 
         ()
     });
