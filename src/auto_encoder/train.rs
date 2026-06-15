@@ -1323,7 +1323,7 @@ pub async fn train(
                 .map(|lane| lane.len())
                 .min()
                 .unwrap();
-            let mut max_patch_index = 4;
+            let mut max_patch_index = 1;
             for i in 0.. {
                 // log::info!("i: {i}");
                 // `i` represents patch advancement
@@ -1463,15 +1463,10 @@ pub async fn train(
                 // TODO: this will be different when patches are read sequentially
                 let avg_acc = (f32_acc_note_on + f32_acc_note_off + f32_acc_instr) / 3.;
                 let avg_acc_perc = avg_acc * 100.;
-                let mini_epoch_progress = i as f32 / patches_maxlen as f32;
-                let mini_epoch_progress_perc = mini_epoch_progress * 100.;
-                // required_acc_perc grows from ~60% to ~100%.
-                let required_acc_perc =
-                    f32::sqrt(256. * (2. * mini_epoch_progress_perc + 20.)) * 0.245 + 42.;
-                if avg_acc_perc >= required_acc_perc.clamp(60., 100.) {
+                let f32_acc_note_on_active_ = if f32_active_on_count > 0. { f32_acc_note_on_active } else {1.};
+                let f32_acc_note_on_rest_ = if f32_rest_on_count > 0. { f32_acc_note_on_rest } else {1.};
+                if (f32_acc_note_on_active_ * f32_acc_note_on_rest_) >= 0.95 {
                     max_patch_index += 1;
-                    max_patch_index =
-                        max_patch_index.min(4 + (epoch * config.batch_size * 20) / 341);
                 }
 
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; calculating gradients");

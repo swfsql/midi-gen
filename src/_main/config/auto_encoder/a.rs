@@ -55,10 +55,19 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_normalize_latent(false)
         .with_bypass(false)
         ;
-    // unit-norm (cosine) soft-VQ: makes the soft assignment input-dependent from
-    // init (see Codebook::forward), the key fix for the latent actually carrying
-    // information (e.g. the per-channel instrument identity) into the decoder.
     let codebook = CodebookConfig::new(common.clone(), 256)
+    // Keep this TRUE. Unit-norm (cosine) soft-VQ puts both `ẑ` and the codes on the
+    // unit sphere, so the assignment depends only on DIRECTION (angle), not magnitude.
+    // Conclusions:
+    // - true:  discriminative from init (random directions are already spread) → trains
+    //          fast; ppl is governed by `tau` alone → smooth, and you anneal it down to
+    //          the AR-friendly range. Magnitude is the nuisance axis; the decoder's
+    //          in-proj re-expands it, so nothing useful is lost.
+    // - false: distances scale with uncontrolled magnitudes → slow plateau out of a
+    //          near-uniform start, and ppl is noisy (effective temperature floats). Its
+    //          lower-looking ppl is magnitude-driven (partial collapse / dead codes), an
+    //          unstable target for the AR — not a win. With the bottleneck on it fully
+    //          re-collapses to an input-independent `z`.
         .with_is_unit_norm(true)
         .with_bypass(false);
     // Per-tick causal SSM decoder (no FiLM/positional queries). Residuals default
