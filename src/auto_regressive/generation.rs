@@ -110,16 +110,22 @@ pub struct SmfState<'a> {
 }
 
 /// Resolves a decoded instrument class (`0` = none, `n` = [`InstrumentIndex`]`(n-1)`)
-/// into an `Option<InstrumentIndex>`, enforcing the channel-9 drum convention: a
-/// non-drum instrument on ch 9, or a drum instrument off ch 9, is rejected (`None`).
+/// into an `Option<InstrumentIndex>` under the channel-9 drum convention. The drum
+/// channel (ch 9) is **fixed and trusted**, so it takes priority over the decoded kind:
+/// a non-drum decoded ON ch 9 is UPGRADED to the standard drum program. A drum decoded
+/// on a NON-drum channel is an invalid selection that is simply IGNORED (`None`, the
+/// same as "no instrument selected") — the caller then holds the channel's current
+/// instrument (or leaves it unset), so a melodic lane is never forced into drums and a
+/// valid channel is never destroyed by a stray decode.
 fn resolve_decoded_instrument(instr_class: usize, ichannel: usize) -> Option<InstrumentIndex> {
     let instr = match instr_class {
-        0 => None,
-        n => Some(InstrumentIndex(n - 1)),
+        0 => return None,
+        n => InstrumentIndex(n - 1),
     };
-    match (instr.map(|i| i.is_drum()), ichannel == 9) {
-        (Some(false), true) | (Some(true), false) => None, // wrong channel for the kind
-        _ => instr,
+    match (instr.is_drum(), ichannel == 9) {
+        (true, true) | (false, false) => Some(instr), // right kind for the channel
+        (false, true) => Some(InstrumentIndex::from_drum_program(u7::new(0))), // upgrade to drums
+        (true, false) => None, // drum on a non-drum channel: ignore (hold previous / stay unset)
     }
 }
 
@@ -296,8 +302,11 @@ impl<'a> SmfState<'a> {
                             &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
                         let instr_key = (ibatch, u4::new(ichannel as u8));
                         let held = self.active_instruments.get(&instr_key).copied().flatten();
-                        let instr = resolve_decoded_instrument(channels_instr[ichannel], ichannel)
-                            .or(held);
+                        // hold the current instrument on a null / invalid (ignored) decode
+                        // so an instrument is never lost, else take the (possibly upgraded)
+                        // decoded one.
+                        let instr =
+                            resolve_decoded_instrument(channels_instr[ichannel], ichannel).or(held);
                         note_clean.set_instrument(instr);
                         let previous = self.active_instruments.insert(instr_key, instr).flatten();
                         if previous != instr {
@@ -412,6 +421,9 @@ impl<'a> SmfState<'a> {
                     // is skipped (notes dropped).
                     let instr_key = (ibatch, u4::new(ichannel as u8));
                     let held = self.active_instruments.get(&instr_key).copied().flatten();
+                    // locked once set; otherwise an initial set is accepted, while a null
+                    // or invalid (ignored) decode leaves it unset (notes then drop, since
+                    // the note-on loop needs an instrument).
                     let instr = if held.is_some() {
                         held
                     } else {
