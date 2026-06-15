@@ -389,8 +389,6 @@ impl Encoder {
         let mut x = self.in_proj.forward(x);
         assert_eq!([batch_size, sequence_len, d_model], x.dims());
         san(&x);
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
-        san(&x);
 
         let (x, caches) =
             self.layers
@@ -401,7 +399,6 @@ impl Encoder {
         // summarizes `x_{≤t}`).
         let mut z_hat = self.latent.forward(x);
         assert_eq!([batch_size, sequence_len, latent_dim], z_hat.dims());
-        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
         san(&z_hat);
         // Optional RmsNorm just before the codebook: stable unit-RMS latent scale.
         // Skipped (per `EncoderConfig::normalize_latent`) to let `ẑ` be "more free".
@@ -441,7 +438,6 @@ impl Encoder {
         }
 
         let mut x = self.in_proj.forward(x);
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
@@ -449,7 +445,6 @@ impl Encoder {
 
         let mut z_hat = self.latent.forward(x);
         assert_eq!([batch_size, latent_dim], z_hat.dims());
-        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
         san(&z_hat);
         if let Some(latent_norm) = &self.latent_norm {
             z_hat = latent_norm.forward(z_hat);
@@ -488,7 +483,6 @@ impl Encoder {
         }
 
         let mut x = self.in_proj.forward(x);
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         let x = self.layers.step_infinite(x);
@@ -496,7 +490,6 @@ impl Encoder {
 
         let mut z_hat = self.latent.forward(x);
         assert_eq!([batch_size, latent_dim], z_hat.dims());
-        z_hat = burn::tensor::activation::leaky_relu(z_hat, -0.01);
         san(&z_hat);
         if let Some(latent_norm) = &self.latent_norm {
             z_hat = latent_norm.forward(z_hat);
@@ -694,7 +687,6 @@ impl Decoder {
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
         let mut x = self.z_in_proj.forward(z); // [batch, seq, d_model]
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         // causal SSM refinement (state carried across patches via `caches`)
@@ -742,7 +734,6 @@ impl Decoder {
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
         let mut x = self.z_in_proj.forward(z); // [batch, d_model]
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
@@ -785,7 +776,6 @@ impl Decoder {
         let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
 
         let mut x = self.z_in_proj.forward(z); // [batch, d_model]
-        x = burn::tensor::activation::leaky_relu(x, -0.01);
         san(&x);
 
         let x = self.layers.step_infinite(x);
