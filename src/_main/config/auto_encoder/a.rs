@@ -47,14 +47,12 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_has_proj_bias(true)
         .with_has_outproj_norm(true)
         .with_rotation(RotationKind::Complex2D)
-        .with_dt_limit((0., 10.))
-    ;
+        .with_dt_limit((0., 10.));
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
-        .with_bypass(false)
-        ;
+        .with_bypass(false);
     let codebook = CodebookConfig::new(common.clone(), 256)
         // Keep this TRUE. Unit-norm (cosine) soft-VQ puts both `ẑ` and the codes on the
         // unit sphere, so the assignment depends only on DIRECTION (angle), not magnitude.
@@ -85,7 +83,7 @@ pub fn model_config() -> SoftVqVaeConfig {
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {
     let warmup = 50;
-    
+
     // Learning-rate schedule: linear warmup → cosine decay.
     //
     // The warmup eases the now-active decoder in gently (once the unit-norm
@@ -111,8 +109,8 @@ pub fn training_config() -> TrainingConfig {
         .with_num_epochs(1_000)
         .with_max_consecutive_patches(2)
         .with_tau_anneal(true)
-        .with_tau_inv_start(2.0)     // soft start (= the learned default), explore / avoid collapse
-        .with_tau_inv_end(20.0)      // sharpened target — sweep this
+        .with_tau_inv_start(2.0) // soft start (= the learned default), explore / avoid collapse
+        .with_tau_inv_end(20.0) // sharpened target — sweep this
         .with_tau_anneal_steps(1000) // geometric ramp over global steps, then held
         .with_lr(lr)
         .with_set_phase_warmup_steps(warmup)

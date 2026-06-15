@@ -1,6 +1,6 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_regressive::generation::{SmfState};
+use crate::auto_regressive::generation::SmfState;
 use burn::config::Config;
 use burn::prelude::*;
 use midly::num::*;
@@ -737,8 +737,7 @@ pub fn notes_sequence<'a>(
 ) -> ChannelsNotes {
     let normalized_tempo = 60_000_000f64 / sequence_config.tempo_bpm;
     let normalized_us_per_tick: f64 = normalized_tempo / sequence_config.metrical_timing as f64;
-    let quantized_us_per_tick: f64 =
-        normalized_us_per_tick * sequence_config.quantization as f64;
+    let quantized_us_per_tick: f64 = normalized_us_per_tick * sequence_config.quantization as f64;
     // log::info!("norm tempo: {normalized_tempo}us/qn (config)");
     // log::info!("quantized_us_per_tick: {quantized_us_per_tick} (config)");
 
@@ -1073,12 +1072,21 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         };
 
         match event.kind {
-            TrackEventKind::Midi { channel: _channel, message } => {
+            TrackEventKind::Midi {
+                channel: _channel,
+                message,
+            } => {
                 match message {
-                    MidiMessage::NoteOff { key: _key, vel: _vel } => {
+                    MidiMessage::NoteOff {
+                        key: _key,
+                        vel: _vel,
+                    } => {
                         // log::info!("tick {global_tick}; note-off key: {key}");
                     }
-                    MidiMessage::NoteOn { key: _key, vel: _vel } => {
+                    MidiMessage::NoteOn {
+                        key: _key,
+                        vel: _vel,
+                    } => {
                         // log::info!("tick {global_tick}; note-on key: {key}");
                     }
                     MidiMessage::ProgramChange { .. } => {}

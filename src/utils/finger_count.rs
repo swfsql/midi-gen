@@ -99,7 +99,9 @@ fn report(name: &str, hist: &[u64], current_fingers: usize) {
             .map(|(k, c)| k.min(f) as u64 * c)
             .sum();
         let notes_cov = notes_cap as f64 / total_notes.max(1) as f64 * 100.;
-        log::info!("  fingers={f:>3}: {tick_cov:7.3}% of active ticks fully covered, {notes_cov:7.3}% of notes kept");
+        log::info!(
+            "  fingers={f:>3}: {tick_cov:7.3}% of active ticks fully covered, {notes_cov:7.3}% of notes kept"
+        );
     }
 
     // smallest finger count whose cumulative active-tick coverage reaches `pct`.

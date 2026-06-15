@@ -6,13 +6,13 @@
 //! and optimizer state. All on-disk state uses [`RecorderTy`]
 //! ([`NamedMpkFileRecorder`](burn::record::NamedMpkFileRecorder)).
 
+use crate::utils::device::RecorderTy;
 use burn::optim::AdamWConfig;
+use burn::optim::Optimizer;
 use burn::optim::adaptor::OptimizerAdaptor;
 use burn::prelude::*;
 use burn::record::{FileRecorder, Recorder};
-use burn::optim::Optimizer;
 use burn::{module::AutodiffModule, module::Module};
-use crate::utils::device::RecorderTy;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 

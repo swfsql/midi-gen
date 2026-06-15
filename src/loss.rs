@@ -380,14 +380,16 @@ pub mod fingers {
             }
         }
         // index over the predicted-finger dim (dim 1): [N, 1, F].
-        let assign = Tensor::<1, Int>::from_data(TensorData::new(assign_flat, [n * fingers]), &device)
-            .reshape([n, 1, fingers]);
+        let assign =
+            Tensor::<1, Int>::from_data(TensorData::new(assign_flat, [n * fingers]), &device)
+                .reshape([n, 1, fingers]);
 
         // matched (unweighted) NLL per (tick, target j) = cost[n, assign, j]. [N, F]
         let matched_nll = cost.gather(1, assign.clone()).reshape([n, fingers]);
         let weight_nf = weight_n1f.reshape([n, fingers]);
         let dtype = weight_nf.dtype();
-        let loss = (matched_nll * weight_nf.clone()).sum() / (weight_nf.clone().sum() + div_eps(dtype));
+        let loss =
+            (matched_nll * weight_nf.clone()).sum() / (weight_nf.clone().sum() + div_eps(dtype));
         assert_eq!([1], loss.dims());
 
         // matching-consistent accuracies (detached): reorder the predicted fingers'

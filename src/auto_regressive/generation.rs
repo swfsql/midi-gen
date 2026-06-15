@@ -340,7 +340,13 @@ impl<'a> SmfState<'a> {
                     let mut dropped = 0usize;
                     for c in 0..16 {
                         let key = (ibatch, u4::new(c as u8));
-                        if self.active_instruments.get(&key).copied().flatten().is_some() {
+                        if self
+                            .active_instruments
+                            .get(&key)
+                            .copied()
+                            .flatten()
+                            .is_some()
+                        {
                             instrumented += 1;
                             if is_null[c] {
                                 dropped += 1;
@@ -562,7 +568,10 @@ impl<'a> SmfState<'a> {
             })
             .collect();
         let decoded_clean = Tensor::stack::<4>(decoded_clean, 0);
-        assert_eq!([batch_size, 16, seq, outer_io.io_dim()], decoded_clean.dims());
+        assert_eq!(
+            [batch_size, 16, seq, outer_io.io_dim()],
+            decoded_clean.dims()
+        );
         let decoded_clean = decoded_clean.reshape([batch_size * 16, seq, outer_io.io_dim()]);
 
         decoded_clean
@@ -605,7 +614,7 @@ pub fn generation_step(
     config: &GenerationConfig,
     rng: &mut ChaCha8Rng,
     index: &mut usize,
-    indexes: &mut Vec<usize>
+    indexes: &mut Vec<usize>,
 ) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
     // 1. Encode the previous tick `inputₜ₋₁` → `ẑₜ₋₁` (one latent per channel).
     let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
@@ -647,7 +656,10 @@ pub fn generation_step(
     // TODO: temperature / sampling for diversity; deterministic soft-blend for now.
     let probs = burn::tensor::activation::softmax(logits, 2);
     let channels_latents = codebook_model.dequantize(probs); // [b*16, 1, latent]
-    assert_eq!([bsz, 1, config.outer_io.latent_dim], channels_latents.dims());
+    assert_eq!(
+        [bsz, 1, config.outer_io.latent_dim],
+        channels_latents.dims()
+    );
 
     // 6. Decode the sampled next-step `zₜ` into one quantized tick.
     let (decoded, decoder_caches_) =
@@ -671,8 +683,8 @@ pub fn generation_step(
             smfs.clean_decoded_latents(
                 real_tick,
                 apply_activations,
-                true,  // greedy: reproduce the real tick exactly
-                true,  // the seed prefix is trusted real data (allow its notes)
+                true, // greedy: reproduce the real tick exactly
+                true, // the seed prefix is trusted real data (allow its notes)
                 iteration,
                 config.batch_size,
                 &config.outer_io,
@@ -761,9 +773,11 @@ pub fn generate_songs(
         // standard starting point for the per-tick generation rollout.
         let null_tick: Tensor<1> =
             SingleTickNotes::new(&config.outer_io).to_tensor(device, &config.outer_io);
-        let null_patch: Tensor<3> = null_tick
-            .reshape([1, 1, config.outer_io.io_dim()])
-            .expand([config.batch_size * 16, 1, config.outer_io.io_dim()]);
+        let null_patch: Tensor<3> = null_tick.reshape([1, 1, config.outer_io.io_dim()]).expand([
+            config.batch_size * 16,
+            1,
+            config.outer_io.io_dim(),
+        ]);
 
         // Initial AR input: the song's real null tick when seeding, else the synthetic
         // null. one generation step = one tick. The seed prefix emits `seed_len - 1`

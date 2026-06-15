@@ -893,10 +893,7 @@ pub async fn train(
         // wide-silence (1.). Takes `model` by value and `optim` by `&mut` so it can be
         // driven from multiple call sites.
         let wide_phase_step = |mut model: SoftVqVaeModel,
-                               optim: &mut OptimizerAdaptor<
-            burn::optim::AdamW,
-            SoftVqVaeModel,
-        >,
+                               optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
                                null_input: &Tensor<2>,
                                instr_input: &Tensor<2>,
                                note_loss_scale: f32,
@@ -999,21 +996,17 @@ pub async fn train(
                 let (loss, a2, a3) = forward_slice(&model, 0, n);
                 let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
-                    panic!(
-                        "wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss"
-                    );
+                    panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
                 }
                 let mut grads = loss.backward();
-                let grads_params =
-                    burn::optim::GradientsParams::from_module(&mut grads, &model);
+                let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
                 model = optim.step(lr, model, grads_params);
                 return (model, f32_loss, [a2, a3]);
             }
 
             // Accumulation path: micro-batch the instruments, weight each by its share
             // of `n`, accumulate, and apply a single optimizer step.
-            let mut accumulator =
-                burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
+            let mut accumulator = burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
             let mut total_loss = 0f32;
             // [tick][on/off/instr], summed weighted by slot count, /n at the end.
             let mut acc_sum = [[0f32; 3]; 2];
@@ -1027,9 +1020,7 @@ pub async fn train(
                 let loss = loss_raw * w;
                 let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
-                    panic!(
-                        "wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss"
-                    );
+                    panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
                 }
                 total_loss += f32_loss;
                 for k in 0..3 {
@@ -1038,8 +1029,7 @@ pub async fn train(
                 }
 
                 let mut grads = loss.backward();
-                let grads_params =
-                    burn::optim::GradientsParams::from_module(&mut grads, &model);
+                let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
                 accumulator.accumulate(&model, grads_params);
                 start += m;
             }
@@ -1147,8 +1137,7 @@ pub async fn train(
             // both all-instruments phases this epoch, so successive iterations draw
             // unique, rotating subsets. No-instrument (index 0) is added separately by
             // `select_instr_batch`, so the pool is just `1..instrument_bins`.
-            let mut wide_instr_shuffle: Vec<usize> =
-                (1..config.outer_io.instrument_bins).collect();
+            let mut wide_instr_shuffle: Vec<usize> = (1..config.outer_io.instrument_bins).collect();
             wide_instr_shuffle.shuffle(&mut rng);
             let mut wide_instr_cursor: usize = 0;
 
@@ -1205,8 +1194,15 @@ pub async fn train(
                         // wide-silence trains the silent notes too (note_loss_scale = 1);
                         // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
                         // silence is data-coherent and gets a cacheless shortcut.
-                        let (model_, f32_loss, accs) =
-                            wide_phase_step(model, &mut optim, null_input, &iter_instr, 1., true, lr);
+                        let (model_, f32_loss, accs) = wide_phase_step(
+                            model,
+                            &mut optim,
+                            null_input,
+                            &iter_instr,
+                            1.,
+                            true,
+                            lr,
+                        );
                         model = model_;
                         wide_silence_phase_step += 1;
 
@@ -1314,11 +1310,7 @@ pub async fn train(
 
             // Lanes differ in length; truncate every lane to the shortest in the
             // batch so each patch index is present for all of them.
-            let patches_maxlen: usize = batch_lanes
-                .iter()
-                .map(|lane| lane.len())
-                .min()
-                .unwrap();
+            let patches_maxlen: usize = batch_lanes.iter().map(|lane| lane.len()).min().unwrap();
             let mut max_patch_index = 1;
             for i in 0.. {
                 // log::info!("i: {i}");
@@ -1379,11 +1371,10 @@ pub async fn train(
                 // the AR prior. `tau_logit` is set as a frozen constant (the schedule, not
                 // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`.
                 if config.tau_anneal {
-                    let t = (total_batch_iterations as f32
-                        / config.tau_anneal_steps.max(1) as f32)
+                    let t = (total_batch_iterations as f32 / config.tau_anneal_steps.max(1) as f32)
                         .clamp(0.0, 1.0);
-                    let tau_inv = config.tau_inv_start
-                        * (config.tau_inv_end / config.tau_inv_start).powf(t);
+                    let tau_inv =
+                        config.tau_inv_start * (config.tau_inv_end / config.tau_inv_start).powf(t);
                     let tau_logit = -((tau_inv - 1.0).max(1e-6)).ln();
                     model.codebook.tau_logit = burn::module::Param::from_tensor(
                         Tensor::from_floats([tau_logit], &train_device).set_require_grad(false),
@@ -1431,14 +1422,10 @@ pub async fn train(
                 let f32_active_off_count =
                     output.notes_off_active_count.into_scalar::<f32>().to_f32();
                 // silence accuracy: complement of the active metric (rest fingers).
-                let f32_acc_note_on_rest =
-                    output.notes_on_rest_acc.into_scalar::<f32>().to_f32();
-                let f32_acc_note_off_rest =
-                    output.notes_off_rest_acc.into_scalar::<f32>().to_f32();
-                let f32_rest_on_count =
-                    output.notes_on_rest_count.into_scalar::<f32>().to_f32();
-                let f32_rest_off_count =
-                    output.notes_off_rest_count.into_scalar::<f32>().to_f32();
+                let f32_acc_note_on_rest = output.notes_on_rest_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_note_off_rest = output.notes_off_rest_acc.into_scalar::<f32>().to_f32();
+                let f32_rest_on_count = output.notes_on_rest_count.into_scalar::<f32>().to_f32();
+                let f32_rest_off_count = output.notes_off_rest_count.into_scalar::<f32>().to_f32();
                 let f32_codebook_perplexity =
                     output.codebook_perplexity.into_scalar::<f32>().to_f32();
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
@@ -1458,8 +1445,16 @@ pub async fn train(
                 // TODO: this will be different when patches are read sequentially
                 let avg_acc = (f32_acc_note_on + f32_acc_note_off + f32_acc_instr) / 3.;
                 let avg_acc_perc = avg_acc * 100.;
-                let f32_acc_note_on_active_ = if f32_active_on_count > 0. { f32_acc_note_on_active } else {1.};
-                let f32_acc_note_on_rest_ = if f32_rest_on_count > 0. { f32_acc_note_on_rest } else {1.};
+                let f32_acc_note_on_active_ = if f32_active_on_count > 0. {
+                    f32_acc_note_on_active
+                } else {
+                    1.
+                };
+                let f32_acc_note_on_rest_ = if f32_rest_on_count > 0. {
+                    f32_acc_note_on_rest
+                } else {
+                    1.
+                };
                 if (f32_acc_note_on_active_ * f32_acc_note_on_rest_) >= 0.95 {
                     max_patch_index += 1;
                 }
@@ -1806,11 +1801,7 @@ pub async fn train(
                     let mut log_change_write: HashMap<String, f32> = HashMap::new();
                     log_change_write.insert("loss_instr".into(), f32_loss);
                     log_change_write.insert("acc_instr".into(), f32_acc * 100.);
-                    log_acc_writer.add_scalars(
-                        "change",
-                        &log_change_write,
-                        total_batch_iterations,
-                    );
+                    log_acc_writer.add_scalars("change", &log_change_write, total_batch_iterations);
                 }
                 log::info!(
                     "e {epoch}: instrument change-phase: loss {f32_loss:.4}; instr acc {:.2}%",

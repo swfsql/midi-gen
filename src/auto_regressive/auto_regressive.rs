@@ -87,7 +87,10 @@ pub fn codebook_ce_loss(
     weight: Option<Tensor<3>>,
     io_config: &InnerConfig,
 ) -> Tensor<1> {
-    weighted_mean(codebook_ce_per_channel(logits, target_probs, io_config), weight)
+    weighted_mean(
+        codebook_ce_per_channel(logits, target_probs, io_config),
+        weight,
+    )
 }
 
 impl AutoRegressiveConfig {
@@ -132,12 +135,20 @@ impl AutoRegressive {
 
     /// # Shapes
     ///   - Output.0 early_y `[batch_size,`  [`InnerConfig::early_output_dim`] ]
-    pub fn step(&self, x: Tensor<2>, caches: Mamba3Caches, index: &mut usize, indexes: &mut Vec<usize>) -> (Tensor<2>, Mamba3Caches) {
+    pub fn step(
+        &self,
+        x: Tensor<2>,
+        caches: Mamba3Caches,
+        index: &mut usize,
+        indexes: &mut Vec<usize>,
+    ) -> (Tensor<2>, Mamba3Caches) {
         let x = x.unsqueeze();
 
         let x = self.in_proj.forward(x);
 
-        let (x, caches) = self.layers.step(x, Some(caches), Some(index), Some(indexes));
+        let (x, caches) = self
+            .layers
+            .step(x, Some(caches), Some(index), Some(indexes));
         let x = self.norm_f.forward(x);
 
         let early_output = self.early_out_proj.forward(x);
@@ -187,6 +198,10 @@ impl AutoRegressive {
         let ce_per_channel = codebook_ce_per_channel(early_output, targets_narrow, &io_config);
         let loss = weighted_mean(ce_per_channel.clone(), weight);
 
-        (RegressionOutput2::new(loss), ce_per_channel.detach(), caches)
+        (
+            RegressionOutput2::new(loss),
+            ce_per_channel.detach(),
+            caches,
+        )
     }
 }

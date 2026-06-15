@@ -215,11 +215,10 @@ impl EncoderConfig {
         } else {
             ResidualsConfig::Standard
         };
-        let layers =
-            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
-                .with_residuals(residuals)
-                .with_ignore_last_residual(true) // z comes from the last layer's state
-                .init(device);
+        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
+            .with_residuals(residuals)
+            .with_ignore_last_residual(true) // z comes from the last layer's state
+            .init(device);
         let latent = LinearConfig::new(d_model, self.common.latent_dim)
             .with_bias(true)
             .init(device);
@@ -278,10 +277,9 @@ impl DecoderConfig {
         } else {
             ResidualsConfig::Standard
         };
-        let layers =
-            LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
-                .with_residuals(residuals)
-                .init(device);
+        let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
+            .with_residuals(residuals)
+            .init(device);
         let out_proj = LinearConfig::new(d_model, self.common.input_dim)
             .with_bias(true)
             .init(device);
@@ -326,17 +324,14 @@ impl SoftVqVaeModel {
         decoder_caches: Mamba3Caches,
     ) -> Output {
         // per-tick latent: one `z` per input timestep (no temporal compression).
-        let (z_hat, encoder_caches) =
-            self.encoder
-                .forward_with_caches(x, encoder_caches);
+        let (z_hat, encoder_caches) = self.encoder.forward_with_caches(x, encoder_caches);
 
         // codebook (per tick)
         let (probabilities, z) = self.codebook.forward(z_hat);
 
         // decode (per tick)
         let (reconstructed, decoder_caches) =
-            self.decoder
-                .forward_with_caches(z.clone(), decoder_caches);
+            self.decoder.forward_with_caches(z.clone(), decoder_caches);
 
         Output {
             reconstructed,
@@ -521,14 +516,17 @@ impl Codebook {
     pub fn forward(&self, z_hat: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
         let [b, seq, latent_dim] = z_hat.dims();
         let [codebook_size, _latent_dim] = self.codebook.dims();
-        
+
         // When `bypass`, return `ẑ` unchanged (`z = ẑ`, grad flows straight through),
         // skipping the VQ bottleneck entirely; otherwise return the quantized latent.
         if self.bypass {
             let device = z_hat.device();
-            return (Tensor::zeros([b, seq, codebook_size], &device), z_hat.clone());
+            return (
+                Tensor::zeros([b, seq, codebook_size], &device),
+                z_hat.clone(),
+            );
         }
-        
+
         assert_eq!(latent_dim, _latent_dim);
         // flatten the (batch, tick) pairs into independent rows for the assignment.
         let batch_size = b * seq;
@@ -565,13 +563,15 @@ impl Codebook {
         };
 
         // squared Euclidean distances (on the normalized vectors when unit-norm).
-        let z_hat_e = z_hat_dist
-            .unsqueeze_dim::<3>(1)
-            .expand([batch_size, codebook_size, latent_dim]);
-        let codebook_e = codebook_z
-            .clone()
-            .unsqueeze_dim::<3>(0)
-            .expand([batch_size, codebook_size, latent_dim]);
+        let z_hat_e =
+            z_hat_dist
+                .unsqueeze_dim::<3>(1)
+                .expand([batch_size, codebook_size, latent_dim]);
+        let codebook_e = codebook_z.clone().unsqueeze_dim::<3>(0).expand([
+            batch_size,
+            codebook_size,
+            latent_dim,
+        ]);
         let dist = (z_hat_e - codebook_e).square().sum_dim(2).squeeze_dim(2);
         assert_eq!([batch_size, codebook_size], dist.dims());
         san(&dist);
@@ -809,8 +809,7 @@ impl SoftVqVaeModel {
         config: &OuterConfig,
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
-        let output =
-            self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches);
+        let output = self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches);
         san(&output.z);
         let regression = self.regression_loss(
             inputs,
@@ -844,7 +843,10 @@ impl SoftVqVaeModel {
         assert_eq!(config.latent_dim, latent_dim);
         assert!(sequence_len > 0);
         assert_eq!([batch_size, sequence_len, input_dim], reconstructed.dims());
-        assert_eq!([batch_size, sequence_len, codebook_size], probabilities.dims());
+        assert_eq!(
+            [batch_size, sequence_len, codebook_size],
+            probabilities.dims()
+        );
         san(&reconstructed);
         san(&probabilities);
 
@@ -872,7 +874,10 @@ impl SoftVqVaeModel {
         //   - **matched**: a per-tick min-cost assignment frees finger identity (right
         //     key / wrong finger isn't punished); the accuracies are computed under the
         //     SAME assignment so they stay honest. See `loss::fingers`.
-        let note_head = |logits: Tensor<3>, targets: Tensor<3>, n_fingers: usize| -> (
+        let note_head = |logits: Tensor<3>,
+                         targets: Tensor<3>,
+                         n_fingers: usize|
+         -> (
             Tensor<1>,
             Tensor<1>,
             Tensor<1>,
@@ -935,7 +940,11 @@ impl SoftVqVaeModel {
             notes_off_active_count,
             notes_off_rest_acc,
             notes_off_rest_count,
-        ) = note_head(notes_off_after, targets_notes_off_after, config.note_off_fingers);
+        ) = note_head(
+            notes_off_after,
+            targets_notes_off_after,
+            config.note_off_fingers,
+        );
         let instruments_acc = loss::categorical::acc_target(
             instruments.clone().set_require_grad(false).detach(),
             targets_instruments.clone().set_require_grad(false).detach(),
@@ -1037,7 +1046,13 @@ impl SoftVqVaeModel {
         let (z_hat, encoder_caches) = self.encoder.step(x, encoder_caches);
         let (probabilities, z) = self.codebook.step(z_hat);
         let (reconstructed, decoder_caches) = self.decoder.step(z.clone(), decoder_caches);
-        (reconstructed, probabilities, z, encoder_caches, decoder_caches)
+        (
+            reconstructed,
+            probabilities,
+            z,
+            encoder_caches,
+            decoder_caches,
+        )
     }
 
     /// Single-tick variant of [`Self::forward_regression`] using the recurrent

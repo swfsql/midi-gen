@@ -226,7 +226,11 @@ pub async fn train(
                 .into();
             // debug!("e: {epoch}; RAM MIDI data created");
 
-            let patches_maxlen = mini_epochs.iter().map(|mini_epoch| mini_epoch.channels[0].len()).min().unwrap();
+            let patches_maxlen = mini_epochs
+                .iter()
+                .map(|mini_epoch| mini_epoch.channels[0].len())
+                .min()
+                .unwrap();
             let mut max_patch_index = 1;
             for i in 0.. {
                 if i + 1 > max_patch_index
@@ -371,12 +375,16 @@ pub async fn train(
                 // per-(batch, target-tick, channel) target entropy H (nats): the
                 // irreducible part of the CE, so KL = CE - H per channel-tick.
                 let target_entropy_pc: Tensor<3> = {
-                    let tn = target_probs
-                        .clone()
-                        .narrow(1, 1, t - 1)
-                        .reshape([config.batch_size, t - 1, 16, k]);
+                    let tn = target_probs.clone().narrow(1, 1, t - 1).reshape([
+                        config.batch_size,
+                        t - 1,
+                        16,
+                        k,
+                    ]);
                     let eps = 1e-9f32;
-                    -(tn.clone() * (tn + eps).log()).sum_dim(3).squeeze_dim::<3>(3) // [b, T-1, 16]
+                    -(tn.clone() * (tn + eps).log())
+                        .sum_dim(3)
+                        .squeeze_dim::<3>(3) // [b, T-1, 16]
                 };
 
                 if epoch == 1 {
@@ -405,7 +413,6 @@ pub async fn train(
                 let ln_k = (k as f32).ln();
                 let kl = (f32_loss - probs_entropy).max(0.0);
                 let acc = 1.0 - kl / (ln_k - probs_entropy).max(1e-6);
-
 
                 // Active/transition-only KL-normalized accuracy: same metric, but the
                 // KL and the reducible budget (`lnK - H`) are summed over ONLY the
@@ -508,12 +515,10 @@ pub async fn train(
                     .with_max_steps(config.sample_max_steps)
                     .with_items(1)
                     .with_seed(config.seed);
-                    let sample_dir = app_args
-                        .artifacts_path
-                        .join(format!(
-                            "{}sample-e{epoch}-it{total_batch_iterations}",
-                            app_args.prefix()
-                        ));
+                    let sample_dir = app_args.artifacts_path.join(format!(
+                        "{}sample-e{epoch}-it{total_batch_iterations}",
+                        app_args.prefix()
+                    ));
                     // Teacher-forcing seed: the song's first `sample_seed_ticks` real
                     // ticks (`[null, instrument, song0, …]` by construction) prime the
                     // AR before it free-runs, matching how it was fed during training.

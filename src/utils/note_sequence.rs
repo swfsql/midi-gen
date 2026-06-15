@@ -1,7 +1,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::{note_sequence::ChannelsNotes, train::MiniEpoch};
-use crate::auto_regressive::generation::{SmfState};
+use crate::auto_regressive::generation::SmfState;
 use burn::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
