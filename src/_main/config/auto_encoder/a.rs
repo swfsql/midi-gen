@@ -53,7 +53,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
         .with_bypass(false);
-    let codebook = CodebookConfig::new(common.clone(), 256)
+    let codebook = CodebookConfig::new(common.clone(), 512)
         // Keep this TRUE. Unit-norm (cosine) soft-VQ puts both `ẑ` and the codes on the
         // unit sphere, so the assignment depends only on DIRECTION (angle), not magnitude.
         // Conclusions:
@@ -80,9 +80,11 @@ pub fn model_config() -> SoftVqVaeConfig {
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 
+const N_SONGS: usize = 415;
+
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {
-    let warmup = 50;
+    let warmup = N_SONGS;
 
     // Learning-rate schedule: linear warmup → cosine decay.
     //
@@ -106,12 +108,13 @@ pub fn training_config() -> TrainingConfig {
         .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
-        .with_num_epochs(1_000)
-        .with_max_consecutive_patches(2)
+        // with batch==1, each song's instrument consumes one epoch
+        .with_num_epochs(N_SONGS * 10 * 8) // 33200
+        .with_max_consecutive_patches(20)
         .with_tau_anneal(true)
-        .with_tau_inv_start(2.0) // soft start (= the learned default), explore / avoid collapse
-        .with_tau_inv_end(20.0) // sharpened target — sweep this
-        .with_tau_anneal_steps(1000) // geometric ramp over global steps, then held
+        .with_tau_inv_start(2.0) // soft start
+        .with_tau_inv_end(30.0)
+        .with_tau_anneal_steps(4000) // geometric ramp over global steps, then held
         .with_lr(lr)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
