@@ -29,8 +29,11 @@ pub fn outer() -> OuterConfig {
         .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
         .with_note_active_loss_weight(10.)
-        .with_sticky_fingers(true)
-        .with_note_matched_loss(false)
+        // Restrike head (replaces the old note-off head): up-weight the rare re-strike
+        // positives so the model doesn't collapse to all-zero (which would merge
+        // repeated notes / drum rolls). Watch the logged restrike recall.
+        .with_restrike_pos_weight(6.0)
+        .with_restrike_loss_weight(1.0)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).

@@ -1,12 +1,12 @@
-//! Corpus-wide polyphony diagnostic: how many note-on / note-off "fingers" do we
-//! need?
+//! Corpus-wide polyphony diagnostic: how many note-on "fingers" do we need?
 //!
 //! Scans every MIDI file in [`crate::MIDI_FILES_PATTERN`], builds the quantized
-//! note sequence for the given configs, and counts the simultaneous note-on and
-//! note-off keys per quantized tick (per lane). It then reports the maximum and a
-//! coverage table so you can pick `OuterConfig::{note_on_fingers, note_off_fingers}`
-//! that captures (almost) all ticks without over-provisioning — analogous to the
-//! quantization sanity check. No model, no tensors, read-only.
+//! note sequence for the given configs, and counts the simultaneous note-on keys per
+//! quantized tick (per lane). It then reports the maximum and a coverage table so you
+//! can pick `OuterConfig::note_on_fingers` that captures (almost) all ticks without
+//! over-provisioning — analogous to the quantization sanity check. (The restrike head
+//! reuses the same `note_on_fingers`, so it needs no separate sizing.) No model, no
+//! tensors, read-only.
 
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, notes_sequence};
@@ -19,9 +19,8 @@ pub async fn finger_count(
     io_config: &OuterConfig,
 ) -> crate::Result<()> {
     // hist[k] = number of ticks (over all lanes and songs) with exactly `k`
-    // simultaneous note-on (resp. note-off) keys.
+    // simultaneous note-on keys.
     let mut on_hist: Vec<u64> = vec![];
-    let mut off_hist: Vec<u64> = vec![];
     let mut song_count = 0usize;
 
     let () = tokio::task::block_in_place(|| -> crate::Result<()> {
@@ -34,39 +33,24 @@ pub async fn finger_count(
             song_count += 1;
 
             let mut song_max_on = 0usize;
-            let mut song_max_off = 0usize;
             for channel in channels.channels.iter() {
                 for tick in channel.notes.iter() {
                     // skip(1): index 0 is the "no note" rest sentinel.
                     let on = tick.note_on.iter().skip(1).filter(|v| **v != 0.).count();
-                    let off = tick
-                        .note_off_after
-                        .iter()
-                        .skip(1)
-                        .filter(|v| **v != 0.)
-                        .count();
                     if on >= on_hist.len() {
                         on_hist.resize(on + 1, 0);
                     }
-                    if off >= off_hist.len() {
-                        off_hist.resize(off + 1, 0);
-                    }
                     on_hist[on] += 1;
-                    off_hist[off] += 1;
                     song_max_on = song_max_on.max(on);
-                    song_max_off = song_max_off.max(off);
                 }
             }
-            log::info!(
-                "song {song_count} {filename}: max simultaneous on={song_max_on}, off={song_max_off}"
-            );
+            log::info!("song {song_count} {filename}: max simultaneous on={song_max_on}");
         }
         Ok(())
     })?;
 
     log::info!("scanned {song_count} songs");
     report("note_on", &on_hist, io_config.note_on_fingers);
-    report("note_off", &off_hist, io_config.note_off_fingers);
     Ok(())
 }
 

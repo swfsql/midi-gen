@@ -90,13 +90,13 @@ pub struct SmfState<'a> {
     ///
     /// See [`Self::inc_delta`] and [`Self::get_and_reset_delta`].
     delta_acc: Vec<usize>,
-    /// Per-`(batch, channel)` previous-tick sticky finger assignment (class indices,
-    /// `0` = rest) for the note-on / note-off heads, carried across the streaming
-    /// `clean_decoded_latents` calls so the re-encoded feedback matches how the model
-    /// was trained under [`OuterConfig::sticky_fingers`]. Empty / unused when sticky
-    /// is off. See [`SingleTickNotes::assign_sticky_fingers_streaming`].
+    /// Per-`(batch, channel)` previous-tick sticky **note-on** finger assignment (class
+    /// indices, `0` = rest), carried across the streaming `clean_decoded_latents` calls
+    /// so the re-encoded feedback lays fingers out the way the model was trained (sticky
+    /// is the only supported layout). The restrike bits are derived off these slots +
+    /// `note_off_after` in [`SingleTickNotes::to_tensor`]. See
+    /// [`SingleTickNotes::assign_sticky_fingers_streaming`].
     sticky_on: HashMap<(Batch, usize), Vec<usize>>,
-    sticky_off: HashMap<(Batch, usize), Vec<usize>>,
     /// Per-batch flag: the previous decoded tick was a fully-null (all-lanes-silent,
     /// no-instrument) tick — the marker that the current tick is the **instrument
     /// tick** of a transparent instrument-(re)set block. Carried across the per-tick
@@ -157,7 +157,6 @@ impl<'a> SmfState<'a> {
             active_instruments: HashMap::new(),
             delta_acc: vec![0; batch_size],
             sticky_on: HashMap::new(),
-            sticky_off: HashMap::new(),
             prev_all_null: vec![false; batch_size],
         }
     }
@@ -228,41 +227,34 @@ impl<'a> SmfState<'a> {
                 // let smf = &mut smfs.smfs[ibatch];
                 let [
                     channels_notes_on,
-                    channels_notes_off_after,
+                    channels_restrike,
                     channels_instruments,
                 ] = outer_io.split(single_batch_decoded_tick);
                 assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
                 assert_eq!(
-                    [16, 1, outer_io.note_off_width()],
-                    channels_notes_off_after.dims()
+                    [16, 1, outer_io.restrike_width()],
+                    channels_restrike.dims()
                 );
                 assert_eq!(
                     [16, 1, outer_io.instrument_bins],
                     channels_instruments.dims()
                 );
 
-                // sample each finger and collapse to a flat per-channel multi-hot
-                // (`16 * note_*_bins`), so the MIDI-emission logic below is unchanged.
-                let channels_notes_on = crate::sampling::fingers::sample_to_multihot(
-                    channels_notes_on.reshape([
-                        16,
-                        outer_io.note_on_fingers,
-                        outer_io.note_on_bins,
-                    ]),
-                    apply_activations,
-                    greedy,
-                    rng,
-                );
-                let channels_notes_off_after = crate::sampling::fingers::sample_to_multihot(
-                    channels_notes_off_after.reshape([
-                        16,
-                        outer_io.note_off_fingers,
-                        outer_io.note_off_bins,
-                    ]),
-                    apply_activations,
-                    greedy,
-                    rng,
-                );
+                // sample each note-on finger to a key and its restrike bit together,
+                // collapsing both to flat per-channel multi-hots (`16 * note_on_bins`)
+                // that stay key-aligned, so the MIDI-emission logic below is unchanged.
+                let (channels_notes_on, channels_restrike) =
+                    crate::sampling::fingers::sample_on_and_restrike(
+                        channels_notes_on.reshape([
+                            16,
+                            outer_io.note_on_fingers,
+                            outer_io.note_on_bins,
+                        ]),
+                        channels_restrike.reshape([16, outer_io.note_on_fingers]),
+                        apply_activations,
+                        greedy,
+                        rng,
+                    );
                 let channels_instr = crate::sampling::categorical::multinomial_class_batch(
                     channels_instruments.reshape([16, outer_io.instrument_bins]),
                     apply_activations,
@@ -270,18 +262,15 @@ impl<'a> SmfState<'a> {
                     rng,
                 );
 
-                // Per-channel "null" = no note-on, no note-off, and no instrument: the
-                // building block of the transparent instrument-(re)set protocol and of
-                // the robustness heuristics below for imperfect (decoded) data.
+                // Per-channel "null" = no note-on and no instrument: the building block
+                // of the transparent instrument-(re)set protocol and of the robustness
+                // heuristics below for imperfect (decoded) data. (Restrike is a subset of
+                // note-on, so it adds nothing to the null test.)
                 let is_null: Vec<bool> = (0..16)
                     .map(|c| {
                         let on = &channels_notes_on
                             [c * outer_io.note_on_bins..(c + 1) * outer_io.note_on_bins];
-                        let off = &channels_notes_off_after
-                            [c * outer_io.note_off_bins..(c + 1) * outer_io.note_off_bins];
-                        on.iter().skip(1).all(|b| !*b)
-                            && off.iter().skip(1).all(|b| !*b)
-                            && channels_instr[c] == 0
+                        on.iter().skip(1).all(|b| !*b) && channels_instr[c] == 0
                     })
                     .collect();
 
@@ -362,45 +351,21 @@ impl<'a> SmfState<'a> {
                 }
 
                 // loop over the channel sequence
-                for (ichannel, ((notes_on, notes_off_after), instr)) in channels_notes_on
+                for (ichannel, ((notes_on, restrike), instr)) in channels_notes_on
                     .chunks_exact(outer_io.note_on_bins)
-                    .zip(channels_notes_off_after.chunks_exact(outer_io.note_off_bins))
+                    .zip(channels_restrike.chunks_exact(outer_io.note_on_bins))
                     .zip(channels_instr.into_iter())
                     .enumerate()
                 {
                     assert_eq!(outer_io.note_on_bins, notes_on.len());
-                    assert_eq!(outer_io.note_off_bins, notes_off_after.len());
+                    assert_eq!(outer_io.note_on_bins, restrike.len());
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
-                    // loop over the note-off keys
-                    for (key, _note_off_after) in notes_off_after
-                        .into_iter()
-                        .skip(1)
-                        .enumerate()
-                        .filter(|(_key, off)| **off)
-                    {
-                        let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
-                        if self.active_notes.contains(&set_key) {
-                            note_clean.set_off(u7::new(key as u8));
-                            self.active_notes.remove(&set_key);
-                            let event = MidiMessage::NoteOff {
-                                key: u7::new(key as u8),
-                                vel: u7::new(64),
-                            };
-                            let event = TrackEventKind::Midi {
-                                channel: u4::new(ichannel as u8),
-                                message: event,
-                            };
-                            let event = TrackEvent {
-                                delta: self.get_and_reset_delta(ibatch),
-                                kind: event,
-                            };
-                            self.smfs[ibatch].tracks[0].push(event);
-                        } else {
-                            // ignore this note-off as the key's note-on wasn't active
-                        }
-                    } // note-off loop
+                    // Genuine note-ends and re-strikes are both handled in the note-on
+                    // loop below (the note-on falling edge closes ended notes; the
+                    // restrike bit closes+reopens a still-sounding key), so there is no
+                    // separate note-off pass.
 
                     // instrument-lock / jump suppression: outside the strict block
                     // protocol an instrument is LOCKED once set — a channel that decodes a
@@ -499,35 +464,58 @@ impl<'a> SmfState<'a> {
                                     self.smfs[ibatch].tracks[0].push(event);
                                 }
                                 (true, true) => {
-                                    // keep note-on
+                                    // note still sounding. `restrike` is key-aligned
+                                    // (class index = key + 1, 0 = rest sentinel): if set,
+                                    // the note is re-articulated NOW → close then reopen
+                                    // (a fresh strike); otherwise hold (no event).
                                     note_clean.set_on(u7::new(key as u8));
-                                    // note: no need to emit any new MIDI event
+                                    if restrike[key + 1] {
+                                        // mark the restrike on the re-encoded feedback so
+                                        // `to_tensor` reproduces the bit for the next AR step.
+                                        note_clean.set_off(u7::new(key as u8));
+                                        for message in [
+                                            MidiMessage::NoteOff {
+                                                key: u7::new(key as u8),
+                                                vel: u7::new(64),
+                                            },
+                                            MidiMessage::NoteOn {
+                                                key: u7::new(key as u8),
+                                                vel: u7::new(64),
+                                            },
+                                        ] {
+                                            let event = TrackEventKind::Midi {
+                                                channel: u4::new(ichannel as u8),
+                                                message,
+                                            };
+                                            let event = TrackEvent {
+                                                delta: self.get_and_reset_delta(ibatch),
+                                                kind: event,
+                                            };
+                                            self.smfs[ibatch].tracks[0].push(event);
+                                        }
+                                    }
                                 }
                             }
                         }
                     } // note-on loop
 
                     // keep the re-encoded feedback consistent with sticky training:
-                    // assign this tick's note-on AND note-off finger slots from the
-                    // channel's carried previous-tick assignment, so the re-encode
-                    // (below) lays fingers out the same way the model was trained
-                    // under `sticky_fingers` (a held key keeps its finger instead of
-                    // re-sorting). The slots are read by `to_tensor`; the decode above
-                    // already collapsed fingers→flat keys, so MIDI emission is
+                    // assign this tick's note-on finger slots from the channel's carried
+                    // previous-tick assignment, so the re-encode (below) lays fingers out
+                    // the same way the model was trained (a held key keeps its finger
+                    // instead of re-sorting). The slots are read by `to_tensor` (which
+                    // derives the restrike bits off them + `note_off_after`); the decode
+                    // above already collapsed fingers→flat keys, so MIDI emission is
                     // unaffected. No-op effect for the discarded reconstruction output;
-                    // matters for the generation rollout, whose re-encode feeds the
-                    // next AR step. `None` (sticky off) keeps the per-tick pitch sort.
-                    if outer_io.sticky_fingers {
+                    // matters for the generation rollout, whose re-encode feeds the next
+                    // AR step.
+                    {
                         let key = (ibatch, ichannel);
                         let prev_on = self
                             .sticky_on
                             .entry(key)
                             .or_insert_with(|| vec![0usize; outer_io.note_on_fingers]);
-                        let prev_off = self
-                            .sticky_off
-                            .entry(key)
-                            .or_insert_with(|| vec![0usize; outer_io.note_off_fingers]);
-                        note_clean.assign_sticky_fingers_streaming(prev_on, prev_off, outer_io);
+                        note_clean.assign_sticky_fingers_streaming(prev_on, outer_io);
                     }
 
                     // TODO: other effects (CC, etc) should continue from here

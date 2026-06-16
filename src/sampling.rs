@@ -172,4 +172,65 @@ pub mod fingers {
         }
         out
     }
+
+    /// Samples the per-finger note-on key categorical AND its per-finger **restrike**
+    /// sigmoid bit together, collapsing both to flat per-channel multi-hots that stay
+    /// **key-aligned** (so the MIDI-emitting decode can read "is key `k` re-struck this
+    /// tick?" without finger bookkeeping). A finger's restrike bit applies to the key
+    /// that finger picked; rest fingers (key 0) emit nothing. Two fingers landing on
+    /// the same key collapse to a single note, OR-ing their restrike bits.
+    ///
+    /// `greedy = true` (faithful reconstruction): argmax per note-on finger, restrike
+    /// bit thresholded at 0.5. `greedy = false` (generation): sample both.
+    ///
+    /// # Shapes
+    ///   - on_logits `[channels, fingers, classes]`
+    ///   - restrike_logits `[channels, fingers]`
+    ///   - output.0 note-on `[channels * classes]`, output.1 restrike `[channels * classes]`
+    pub fn sample_on_and_restrike<R: Rng + ?Sized>(
+        on_logits: Tensor<3>,
+        restrike_logits: Tensor<2>,
+        apply_activations: bool,
+        greedy: bool,
+        rng: &mut R,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let [channels, fingers, classes] = on_logits.dims();
+        assert_eq!([channels, fingers], restrike_logits.dims());
+
+        let on_picks = super::categorical::multinomial_class_batch(
+            on_logits.reshape([channels * fingers, classes]),
+            apply_activations,
+            greedy,
+            rng,
+        );
+        let restrike_p = if apply_activations {
+            burn::tensor::activation::sigmoid(restrike_logits)
+        } else {
+            restrike_logits
+        };
+        let restrike_p = restrike_p
+            .reshape([channels * fingers])
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+
+        let mut on = vec![false; channels * classes];
+        let mut restrike = vec![false; channels * classes];
+        for (idx, class) in on_picks.into_iter().enumerate() {
+            if class != 0 {
+                let channel = idx / fingers;
+                on[channel * classes + class] = true;
+                let p = restrike_p[idx];
+                let strike = if greedy {
+                    p >= 0.5
+                } else {
+                    rng.random_bool(p.to_f64().clamp(0., 1.))
+                };
+                if strike {
+                    restrike[channel * classes + class] = true;
+                }
+            }
+        }
+        (on, restrike)
+    }
 }

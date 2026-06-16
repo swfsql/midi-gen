@@ -219,7 +219,7 @@ pub struct TrainingConfig {
     #[config(default = true)]
     pub wide_silence_phase: bool,
 
-    /// (d1) wide-silence target accuracy (0..1), averaged over note-on / note-off /
+    /// (d1) wide-silence target accuracy (0..1), averaged over note-on / note-on-silence /
     /// instrument across the select + infinite-hold ticks. Converge-to-target cadence.
     #[config(default = 0.99)]
     pub wide_silence_phase_acc_target: f32,
@@ -1075,7 +1075,7 @@ pub async fn train(
         );
 
         // Returns (model, summed-loss, [tick2_accs, tick3_accs]) where each accs is
-        // `[note_on, note_off, instrument]` averaged over all instruments. Applies one
+        // `[note_on, note_on_silence, instrument]` averaged over all instruments. Applies one
         // optimizer step at `lr`. `note_loss_scale` selects set-phase (0.) vs
         // wide-silence (1.). Takes `model` by value and `optim` by `&mut` so it can be
         // driven from multiple call sites.
@@ -1090,7 +1090,7 @@ pub async fn train(
             // Run the two grad ticks (instrument-select + hold) for the instrument
             // slice `[start, start+m)`. `tick3_infinite` selects the hold flavour (see
             // the tick-3 comment below). Returns the (unweighted) loss and the per-tick
-            // `[note_on, note_off, instrument]` accuracies. Borrows `&model` (the
+            // `[note_on, note_on_silence, instrument]` accuracies. Borrows `&model` (the
             // forward needs no ownership), so the caller keeps it for the step.
             let forward_slice = |model: &SoftVqVaeModel,
                                  start: usize,
@@ -1151,12 +1151,12 @@ pub async fn train(
                 let loss = out2.loss.clone() + out3.loss.clone();
                 let a2 = [
                     out2.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
-                    out2.notes_off_acc.clone().into_scalar::<f32>().to_f32(),
+                    out2.notes_on_rest_acc.clone().into_scalar::<f32>().to_f32(),
                     out2.instruments_acc.clone().into_scalar::<f32>().to_f32(),
                 ];
                 let a3 = [
                     out3.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
-                    out3.notes_off_acc.clone().into_scalar::<f32>().to_f32(),
+                    out3.notes_on_rest_acc.clone().into_scalar::<f32>().to_f32(),
                     out3.instruments_acc.clone().into_scalar::<f32>().to_f32(),
                 ];
                 (loss, a2, a3)
@@ -1235,7 +1235,7 @@ pub async fn train(
         // the non-autodiff `valid` backend (`model.valid()`) so it builds no autograd
         // graph and applies no optimizer step. Mirrors `wide_phase_step`'s two grad
         // ticks (null → broadcast → instrument-select → hold), returning the per-tick
-        // `[note_on, note_off, instrument]` accuracies; each caller reduces against its
+        // `[note_on, note_on_silence, instrument]` accuracies; each caller reduces against its
         // own target. `note_loss_scale` / `tick3_infinite` select set-phase (0., false)
         // vs wide-silence (1., true), matching the trained phase exactly.
         let probe_wide_acc = |model: &SoftVqVaeModel,
@@ -1285,12 +1285,12 @@ pub async fn train(
             [
                 [
                     out2.notes_on_acc.into_scalar::<f32>().to_f32(),
-                    out2.notes_off_acc.into_scalar::<f32>().to_f32(),
+                    out2.notes_on_rest_acc.into_scalar::<f32>().to_f32(),
                     out2.instruments_acc.into_scalar::<f32>().to_f32(),
                 ],
                 [
                     out3.notes_on_acc.into_scalar::<f32>().to_f32(),
-                    out3.notes_off_acc.into_scalar::<f32>().to_f32(),
+                    out3.notes_on_rest_acc.into_scalar::<f32>().to_f32(),
                     out3.instruments_acc.into_scalar::<f32>().to_f32(),
                 ],
             ]
@@ -1819,29 +1819,33 @@ pub async fn train(
                 let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
                 let f32_kl_loss = output.kl_loss.into_scalar::<f32>().to_f32();
                 let f32_notes_on_loss = output.notes_on_loss.into_scalar::<f32>().to_f32();
-                let f32_notes_off_loss = output.notes_off_loss.into_scalar::<f32>().to_f32();
+                let f32_restrike_loss = output.restrike_loss.into_scalar::<f32>().to_f32();
                 let f32_instr_loss = output.instruments_loss.into_scalar::<f32>().to_f32();
                 let f32_acc_note_on = output.notes_on_acc.into_scalar::<f32>().to_f32();
-                let f32_acc_note_off = output.notes_off_acc.into_scalar::<f32>().to_f32();
                 let f32_acc_instr = output.instruments_acc.into_scalar::<f32>().to_f32();
                 // melodic accuracy on sounding keys only (rest fingers excluded) —
-                // the honest signal behind the rest-dominated note accuracies above.
+                // the honest signal behind the rest-dominated note accuracy above.
                 let f32_acc_note_on_active =
                     output.notes_on_active_acc.into_scalar::<f32>().to_f32();
-                let f32_acc_note_off_active =
-                    output.notes_off_active_acc.into_scalar::<f32>().to_f32();
-                // active-finger counts: when 0 (an all-rest batch), the active-acc
+                // active-finger count: when 0 (an all-rest batch), the active-acc
                 // above is undefined and must NOT be logged as 0% (it would pollute
                 // the trend with spurious zeros).
                 let f32_active_on_count =
                     output.notes_on_active_count.into_scalar::<f32>().to_f32();
-                let f32_active_off_count =
-                    output.notes_off_active_count.into_scalar::<f32>().to_f32();
                 // silence accuracy: complement of the active metric (rest fingers).
                 let f32_acc_note_on_rest = output.notes_on_rest_acc.into_scalar::<f32>().to_f32();
-                let f32_acc_note_off_rest = output.notes_off_rest_acc.into_scalar::<f32>().to_f32();
                 let f32_rest_on_count = output.notes_on_rest_count.into_scalar::<f32>().to_f32();
-                let f32_rest_off_count = output.notes_off_rest_count.into_scalar::<f32>().to_f32();
+                // restrike head: recall (of true re-strikes, the fraction predicted —
+                // the honest #4 collapse guard) and specificity, each over active
+                // fingers. The *_count == 0 cases (no active re-strike / no active
+                // sustain in the batch) leave the metric undefined → skip when logging.
+                let f32_restrike_recall = output.restrike_recall.into_scalar::<f32>().to_f32();
+                let f32_restrike_recall_count =
+                    output.restrike_recall_count.into_scalar::<f32>().to_f32();
+                let f32_restrike_specificity =
+                    output.restrike_specificity.into_scalar::<f32>().to_f32();
+                let f32_restrike_specificity_count =
+                    output.restrike_specificity_count.into_scalar::<f32>().to_f32();
                 let f32_codebook_perplexity =
                     output.codebook_perplexity.into_scalar::<f32>().to_f32();
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
@@ -1859,7 +1863,7 @@ pub async fn train(
                 assert_eq!([1], loss.dims());
 
                 // TODO: this will be different when patches are read sequentially
-                let avg_acc = (f32_acc_note_on + f32_acc_note_off + f32_acc_instr) / 3.;
+                let avg_acc = (f32_acc_note_on + f32_acc_instr) / 2.;
                 let avg_acc_perc = avg_acc * 100.;
                 let f32_acc_note_on_active_ = if f32_active_on_count > 0. {
                     f32_acc_note_on_active
@@ -2013,28 +2017,31 @@ pub async fn train(
                     log_loss_write.insert("loss".into(), f32_loss);
                     log_loss_write.insert("loss_kl".into(), f32_kl_loss);
                     log_loss_write.insert("loss_notes_on".into(), f32_notes_on_loss);
-                    log_loss_write.insert("loss_notes_ff".into(), f32_notes_off_loss);
+                    log_loss_write.insert("loss_restrike".into(), f32_restrike_loss);
                     log_loss_write.insert("loss_instr".into(), f32_instr_loss);
                     log_acc_write.insert("acc_avg".into(), avg_acc_perc);
                     log_acc_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
-                    log_acc_write.insert("acc_note_off".into(), f32_acc_note_off * 100.);
                     log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
-                    // skip count==0 batches so the active/silence-acc trends aren't polluted.
+                    // skip count==0 batches so the active/silence/restrike trends aren't polluted.
                     if f32_active_on_count > 0. {
                         log_acc_write
                             .insert("acc_note_on_active".into(), f32_acc_note_on_active * 100.);
-                    }
-                    if f32_active_off_count > 0. {
-                        log_acc_write
-                            .insert("acc_note_off_active".into(), f32_acc_note_off_active * 100.);
                     }
                     if f32_rest_on_count > 0. {
                         log_acc_write
                             .insert("acc_note_on_silence".into(), f32_acc_note_on_rest * 100.);
                     }
-                    if f32_rest_off_count > 0. {
+                    // restrike recall is the honest #4 collapse guard (mostly-zeros target);
+                    // specificity is its complement. Both only over active fingers.
+                    if f32_restrike_recall_count > 0. {
                         log_acc_write
-                            .insert("acc_note_off_silence".into(), f32_acc_note_off_rest * 100.);
+                            .insert("acc_restrike_recall".into(), f32_restrike_recall * 100.);
+                    }
+                    if f32_restrike_specificity_count > 0. {
+                        log_acc_write.insert(
+                            "acc_restrike_specificity".into(),
+                            f32_restrike_specificity * 100.,
+                        );
                     }
 
                     let mut log_codebook_write: HashMap<String, f32> = HashMap::new();

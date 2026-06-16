@@ -853,97 +853,72 @@ impl SoftVqVaeModel {
         let targets_detached = inputs.set_require_grad(false).detach();
         let [
             targets_notes_on,
-            targets_notes_off_after,
+            targets_restrike,
             targets_instruments,
         ] = config.split(targets_detached);
 
-        let [notes_on, notes_off_after, instruments] = config.split(reconstructed);
+        let [notes_on, restrike_logits, instruments] = config.split(reconstructed);
 
         // acc + note loss
-        // Notes are modelled as a small set of polyphonic "fingers", each a
-        // softmax over `{rest, key0..key127}` (see `OuterConfig::note_on_fingers`
-        // and `note_sequence::encode_fingers`). So the note heads use *per-finger
-        // categorical* accuracy/loss, focused on the few sounding keys, rather than
-        // a 129-way multi-hot whose loss is swamped by the off bins. The instrument
-        // stays a single one-hot categorical.
-        //
-        // Each note head yields, in one shot, `(loss, acc, active_acc, active_count,
-        // rest_acc, rest_count)`. Two regimes (selected by `note_matched_loss`):
-        //   - **fixed** (default): finger *i* supervised against target finger *i*
-        //     (`nll_loss_active_weighted` + the three fixed-assignment acc metrics).
-        //   - **matched**: a per-tick min-cost assignment frees finger identity (right
-        //     key / wrong finger isn't punished); the accuracies are computed under the
-        //     SAME assignment so they stay honest. See `loss::fingers`.
-        let note_head = |logits: Tensor<3>,
-                         targets: Tensor<3>,
-                         n_fingers: usize|
-         -> (
-            Tensor<1>,
-            Tensor<1>,
-            Tensor<1>,
-            Tensor<1>,
-            Tensor<1>,
-            Tensor<1>,
-        ) {
-            if config.note_matched_loss {
-                let e = loss::fingers::nll_loss_matched_eval(
-                    logits,
-                    targets,
-                    n_fingers,
-                    config.note_active_loss_weight,
-                );
-                (
-                    e.loss,
-                    e.acc,
-                    e.active_acc,
-                    e.active_count,
-                    e.rest_acc,
-                    e.rest_count,
-                )
-            } else {
-                let acc = loss::fingers::acc_target(
-                    logits.clone().set_require_grad(false).detach(),
-                    targets.clone().set_require_grad(false).detach(),
-                    n_fingers,
-                );
-                let (active_acc, active_count) = loss::fingers::active_acc_target(
-                    logits.clone().set_require_grad(false).detach(),
-                    targets.clone().set_require_grad(false).detach(),
-                    n_fingers,
-                );
-                let (rest_acc, rest_count) = loss::fingers::rest_acc_target(
-                    logits.clone().set_require_grad(false).detach(),
-                    targets.clone().set_require_grad(false).detach(),
-                    n_fingers,
-                );
-                let loss = loss::fingers::nll_loss_active_weighted(
-                    logits,
-                    targets,
-                    n_fingers,
-                    config.note_active_loss_weight,
-                );
-                (loss, acc, active_acc, active_count, rest_acc, rest_count)
-            }
+        // Notes are modelled as a small set of polyphonic "fingers", each a softmax
+        // over `{rest, key0..key127}` (see `OuterConfig::note_on_fingers` and
+        // `note_sequence::sorted_finger_slots`). So the note-on head uses *per-finger
+        // categorical* accuracy/loss, focused on the few sounding keys via
+        // `note_active_loss_weight`, rather than a 129-way multi-hot swamped by silence.
+        // Finger *i* is supervised against target finger *i* (the sticky layout keeps
+        // that pairing stable across ticks). The instrument stays a single one-hot.
+        let notes_on_acc = loss::fingers::acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
+        );
+        let (notes_on_active_acc, notes_on_active_count) = loss::fingers::active_acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
+        );
+        let (notes_on_rest_acc, notes_on_rest_count) = loss::fingers::rest_acc_target(
+            notes_on.clone().set_require_grad(false).detach(),
+            targets_notes_on.clone().set_require_grad(false).detach(),
+            config.note_on_fingers,
+        );
+        let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
+            notes_on,
+            targets_notes_on.clone(),
+            config.note_on_fingers,
+            config.note_active_loss_weight,
+        );
+
+        // Restrike head: one sigmoid bit per note-on finger ("the note in this finger
+        // is re-articulated now"). Supervised by a masked, positive-weighted BCE over
+        // the ACTIVE fingers only — the restrike bit is meaningless on rest fingers. The
+        // active mask is the one-hot note-on target's non-rest (1 − class-0) mass per
+        // finger; `restrike_pos_weight` fights the all-zero collapse, and the masked
+        // positive recall (below) is the honest guard. See `loss::restrike`.
+        let restrike_active_mask = {
+            let f = config.note_on_fingers;
+            let bins = config.note_on_bins;
+            let rest = targets_notes_on
+                .reshape([batch_size, sequence_len, f, bins])
+                .narrow(3, 0, 1)
+                .reshape([batch_size, sequence_len, f]); // 1.0 where finger is rest
+            rest.neg() + 1. // 1.0 on active fingers, 0.0 on rest
         };
+        let restrike_loss = loss::restrike::bce_loss_masked_pos_weighted(
+            restrike_logits.clone(),
+            targets_restrike.clone(),
+            restrike_active_mask.clone(),
+            config.restrike_pos_weight,
+        );
         let (
-            notes_on_bce_loss,
-            notes_on_acc,
-            notes_on_active_acc,
-            notes_on_active_count,
-            notes_on_rest_acc,
-            notes_on_rest_count,
-        ) = note_head(notes_on, targets_notes_on, config.note_on_fingers);
-        let (
-            notes_off_after_bce_loss,
-            notes_off_acc,
-            notes_off_active_acc,
-            notes_off_active_count,
-            notes_off_rest_acc,
-            notes_off_rest_count,
-        ) = note_head(
-            notes_off_after,
-            targets_notes_off_after,
-            config.note_off_fingers,
+            restrike_recall,
+            restrike_recall_count,
+            restrike_specificity,
+            restrike_specificity_count,
+        ) = loss::restrike::recall_specificity(
+            restrike_logits.set_require_grad(false).detach(),
+            targets_restrike.set_require_grad(false).detach(),
+            restrike_active_mask.set_require_grad(false).detach(),
         );
         let instruments_acc = loss::categorical::acc_target(
             instruments.clone().set_require_grad(false).detach(),
@@ -985,29 +960,18 @@ impl SoftVqVaeModel {
             kl_loss = kl_loss.neg();
         }
         kl_loss = kl_loss * lambda_kl;
-        // note-head NLL (`notes_on_bce_loss` / `notes_off_after_bce_loss`) was already
-        // computed above by `note_head` (fixed or prediction-matched per
-        // `note_matched_loss`), alongside its accuracies.
+        // note-on NLL (`notes_on_bce_loss`) and the restrike BCE (`restrike_loss`) were
+        // already computed above, alongside their accuracies / recall.
 
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
         // let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
         let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
-        // log::info!(
-        //     "^instr loss: {}; null target mean: {}",
-        //     instrument_loss.clone().into_scalar::<f32>().to_f32(),
-        //     instr_target_null.into_scalar::<f32>().to_f32()
-        // );
-        // TODO: get acc
-        // log::info!("losses: notes-on: {}, notes-off: {}, instr: {}",
-        //     notes_on_bce_loss.clone().into_scalar().to_f32(),
-        //     notes_off_after_bce_loss.clone().into_scalar().to_f32(),
-        //     instrument_loss.clone().into_scalar().to_f32(),
-        // );
 
-        // total loss: notes (scaled by `note_loss_scale`) + instrument + KL.
+        // total loss: note-on NLL (scaled by `note_loss_scale`) + restrike BCE (scaled
+        // by `restrike_loss_weight`) + instrument NLL + KL.
         let loss: Tensor<1> = notes_on_bce_loss.clone() * note_loss_scale
-            + notes_off_after_bce_loss.clone() * note_loss_scale
+            + restrike_loss.clone() * config.restrike_loss_weight
             + instrument_loss.clone()
             + kl_loss.clone();
         san(&loss);
@@ -1016,19 +980,18 @@ impl SoftVqVaeModel {
             loss,
             kl_loss: kl_loss.set_require_grad(false).detach(),
             notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
-            notes_off_loss: notes_off_after_bce_loss.set_require_grad(false).detach(),
+            restrike_loss: restrike_loss.set_require_grad(false).detach(),
             instruments_loss: instrument_loss.set_require_grad(false).detach(),
             notes_on_acc,
-            notes_off_acc,
             instruments_acc,
             notes_on_active_acc,
-            notes_off_active_acc,
             notes_on_active_count,
-            notes_off_active_count,
             notes_on_rest_acc,
-            notes_off_rest_acc,
             notes_on_rest_count,
-            notes_off_rest_count,
+            restrike_recall,
+            restrike_recall_count,
+            restrike_specificity,
+            restrike_specificity_count,
             codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
         }
     }
@@ -1131,28 +1094,33 @@ pub struct RegressionOutputVae {
     pub loss: Tensor<1>,
     pub kl_loss: Tensor<1>,
     pub notes_on_loss: Tensor<1>,
-    pub notes_off_loss: Tensor<1>,
+    /// Masked, positive-weighted BCE of the per-finger restrike head. See [`loss::restrike`].
+    pub restrike_loss: Tensor<1>,
     pub instruments_loss: Tensor<1>,
     pub notes_on_acc: Tensor<1>,
-    pub notes_off_acc: Tensor<1>,
     pub instruments_acc: Tensor<1>,
-    /// Note accuracy over *active* fingers only (target ≠ rest) — the true melodic
+    /// Note-on accuracy over *active* fingers only (target ≠ rest) — the true melodic
     /// accuracy, undiluted by the many rest fingers. See [`loss::fingers::active_acc_target`].
     pub notes_on_active_acc: Tensor<1>,
-    pub notes_off_active_acc: Tensor<1>,
     /// Number of active fingers (target ≠ rest) the accuracy above was averaged
     /// over. `0` means the metric is undefined for this batch (all-rest, e.g. the
     /// silence phase) — callers should skip logging it rather than read it as 0%.
     pub notes_on_active_count: Tensor<1>,
-    pub notes_off_active_count: Tensor<1>,
-    /// Silence accuracy: the exact complement of the active accs above, over the
+    /// Silence accuracy: the exact complement of the active acc above, over the
     /// *rest* fingers (target == rest). Measures how well the model reconstructs
     /// silence. See [`loss::fingers::rest_acc_target`].
     pub notes_on_rest_acc: Tensor<1>,
-    pub notes_off_rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging, a fully-active batch).
     pub notes_on_rest_count: Tensor<1>,
-    pub notes_off_rest_count: Tensor<1>,
+    /// Restrike **recall**: mean predicted prob over active fingers whose target is
+    /// restrike=1 (of true re-strikes, the fraction predicted) — the honest guard
+    /// against the all-zero collapse. `restrike_recall_count == 0` ⇒ skip logging.
+    pub restrike_recall: Tensor<1>,
+    pub restrike_recall_count: Tensor<1>,
+    /// Restrike **specificity**: mean predicted (1 − prob) over active fingers whose
+    /// target is restrike=0 (sustains/onsets correctly left un-restruck).
+    pub restrike_specificity: Tensor<1>,
+    pub restrike_specificity_count: Tensor<1>,
     /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
     pub codebook_perplexity: Tensor<1>,
     // /// The targets.

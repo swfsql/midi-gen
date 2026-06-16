@@ -28,7 +28,8 @@ pub struct SingleTickNotes {
     /// then the `note_off_after` closes a previously opened `note_on` (from time=T-1 and earlier),
     /// and the current `note_on` opens a new note.
     ///
-    /// Shape: [ [`OuterConfig::note_off_bins`] ].
+    /// Shape: [ [`OuterConfig::note_on_bins`] ] (shares the note-on 129-key space).
+    /// No longer an IO head — the restrike bit ([`Self::to_tensor`]) is derived from it.
     pub note_off_after: Vec<f32>,
 
     /// Either 0. or 1.
@@ -41,15 +42,12 @@ pub struct SingleTickNotes {
     pub instrument: Vec<f32>,
 
     /// Precomputed **sticky** per-finger assignment for the note-on head: class
-    /// indices (`0` = rest), length [`OuterConfig::note_on_fingers`]. `Some` only
-    /// when [`OuterConfig::sticky_fingers`] is on and the lane was passed through
-    /// [`assign_sticky_fingers`]; then [`Self::to_tensor`] writes these slots instead
-    /// of the per-tick pitch sort. `None` → fall back to [`encode_fingers`].
+    /// indices (`0` = rest), length [`OuterConfig::note_on_fingers`]. `Some` once the
+    /// lane was passed through [`assign_sticky_fingers`]; then [`Self::to_tensor`]
+    /// writes these slots (and derives the restrike bits off them) instead of the
+    /// per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the parse path)
+    /// → fall back to the per-tick pitch sort (`sorted_finger_slots`).
     pub note_on_finger_slots: Option<Vec<usize>>,
-
-    /// Sticky per-finger assignment for the note-off head. See
-    /// [`Self::note_on_finger_slots`].
-    pub note_off_finger_slots: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -311,18 +309,16 @@ impl ChannelsNotes {
     }
 }
 
-/// Encodes a 129-class multi-hot (index 0 = "no note" rest sentinel, indices
-/// `1..=128` = MIDI key `k-1`) into `fingers` consecutive one-hot blocks of
-/// `classes` entries each, written into `out` (`fingers * classes` long).
+/// Per-tick **pitch-sorted** finger assignment of a 129-class multi-hot (index 0 =
+/// "no note" rest sentinel, indices `1..=128` = MIDI key `k-1`): returns `fingers`
+/// class indices (`0` = rest).
 ///
 /// Active key-classes are sorted ascending and assigned to successive fingers;
-/// fingers beyond the number of active keys select the rest class (index 0). If
-/// there are more active keys than fingers, the highest-pitched overflow is
-/// dropped. This canonical (pitch-sorted) layout turns the imbalanced multi-hot
-/// into a few well-posed categoricals focused on the keys actually sounding.
-fn encode_fingers(multi_hot: &[f32], fingers: usize, classes: usize, out: &mut [f32]) {
-    debug_assert_eq!(multi_hot.len(), classes);
-    debug_assert_eq!(out.len(), fingers * classes);
+/// fingers beyond the number of active keys get the rest class (index 0). If there
+/// are more active keys than fingers, the highest-pitched overflow is dropped. The
+/// non-sticky fallback used by ad-hoc null/seed ticks (the parse path uses
+/// [`assign_sticky_fingers`] instead).
+fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
     // active key-classes (skip the rest sentinel at 0), sorted ascending by index.
     let mut active: Vec<usize> = multi_hot
         .iter()
@@ -332,16 +328,17 @@ fn encode_fingers(multi_hot: &[f32], fingers: usize, classes: usize, out: &mut [
         .map(|(i, _v)| i)
         .collect();
     active.sort_unstable();
+    let mut slots = vec![0usize; fingers];
     for f in 0..fingers {
         // unused fingers fall back to the rest class (index 0).
-        let class = active.get(f).copied().unwrap_or(0);
-        out[f * classes + class] = 1.;
+        slots[f] = active.get(f).copied().unwrap_or(0);
     }
+    slots
 }
 
 /// Writes a precomputed per-finger slot assignment (class indices, `0` = rest) as
 /// consecutive one-hot blocks of `classes` into `out` (`slots.len() * classes`
-/// long) — the sticky counterpart of [`encode_fingers`]'s output.
+/// long) — the sticky counterpart of [`sorted_finger_slots`]'s output.
 fn write_finger_slots(slots: &[usize], classes: usize, out: &mut [f32]) {
     debug_assert_eq!(out.len(), slots.len() * classes);
     for (f, &class) in slots.iter().enumerate() {
@@ -367,7 +364,7 @@ fn active_keys(multi_hot: &[f32]) -> std::collections::BTreeSet<usize> {
 /// per-finger class assignment (`0` = rest). A key that was on the previous tick
 /// keeps its finger; remaining active keys fill the free fingers in ascending
 /// order; overflow (more keys than fingers) drops the highest-pitched unassigned
-/// keys (matching [`encode_fingers`]). Returns the new per-finger assignment.
+/// keys (matching [`sorted_finger_slots`]). Returns the new per-finger assignment.
 fn step_sticky_fingers(
     active: &std::collections::BTreeSet<usize>,
     prev: &[usize],
@@ -400,20 +397,17 @@ fn step_sticky_fingers(
     slots
 }
 
-/// Assigns **sticky** note-on/note-off finger slots across a lane's ticks, in place
-/// (see [`OuterConfig::sticky_fingers`] and
+/// Assigns **sticky** note-on finger slots across a lane's ticks, in place (see
 /// [`SingleTickNotes::assign_sticky_fingers_streaming`]). Must run after the lane's
 /// notes are fully populated; the resulting per-tick slots then drive
 /// [`SingleTickNotes::to_tensor`] instead of the per-tick pitch sort. Run per channel
 /// over the whole contiguous lane, so a note held across a patch boundary keeps its
-/// finger. Both heads are made sticky: a key re-struck every tick (max-frequency
-/// spam) stays continuous in the note-on *and* note-off-after heads, and each keeps
-/// its finger independently.
+/// finger. A key re-struck every tick (max-frequency spam) stays continuous in the
+/// note-on head and keeps its finger; the re-strike shows up as the restrike bit.
 pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &OuterConfig) {
     let mut prev_on = vec![0usize; config.note_on_fingers];
-    let mut prev_off = vec![0usize; config.note_off_fingers];
     for tick in notes.iter_mut() {
-        tick.assign_sticky_fingers_streaming(&mut prev_on, &mut prev_off, config);
+        tick.assign_sticky_fingers_streaming(&mut prev_on, config);
     }
 }
 
@@ -425,10 +419,10 @@ impl SingleTickNotes {
     pub fn new(config: &OuterConfig) -> Self {
         let mut _self = Self {
             note_on: vec![0.; config.note_on_bins],
-            note_off_after: vec![0.; config.note_off_bins],
+            // note-off shares the note-on 129-key space (rest sentinel + key0..127).
+            note_off_after: vec![0.; config.note_on_bins],
             instrument: vec![0.; config.instrument_bins],
             note_on_finger_slots: None,
-            note_off_finger_slots: None,
         };
         _self.note_on[0] = 1.;
         _self.note_off_after[0] = 1.;
@@ -521,7 +515,6 @@ impl SingleTickNotes {
         // any precomputed sticky slots refer to the now-cleared notes; drop them so
         // `to_tensor` re-encodes this (all-rest) tick from scratch.
         self.note_on_finger_slots = None;
-        self.note_off_finger_slots = None;
         self
     }
 
@@ -580,85 +573,75 @@ impl SingleTickNotes {
     /// Asserts the instance matches the config.
     pub fn check_config(&self, config: &OuterConfig) {
         assert_eq!(self.note_on.len(), config.note_on_bins);
-        assert_eq!(self.note_off_after.len(), config.note_off_bins);
+        assert_eq!(self.note_off_after.len(), config.note_on_bins);
         assert_eq!(self.instrument.len(), config.instrument_bins);
     }
 
     /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
     ///
-    /// The internal note-on / note-off multi-hots are re-encoded into per-finger
-    /// one-hot blocks (see [`encode_fingers`] and [`OuterConfig::note_on_fingers`]);
-    /// the instrument stays a single one-hot.
+    /// The note-on multi-hot is re-encoded into per-finger one-hot blocks (see
+    /// [`OuterConfig::note_on_fingers`]); the **restrike** segment is one sigmoid bit
+    /// per note-on finger, set iff that finger's key has a note-off-after this tick (a
+    /// re-strike: an off coincident with the on); the instrument stays a single
+    /// one-hot. Genuine note-ends carry no IO bit — they are recovered at render from
+    /// the note-on falling edge.
     pub fn to_tensor(&self, device: &Device, config: &OuterConfig) -> Tensor<1> {
         self.check_config(config);
         let mut tensor = vec![0.; config.io_dim()];
         let mut skip = 0;
-        // sticky slots (precomputed per lane) take precedence over the per-tick
-        // pitch sort; `None` (non-sticky, or a synthetic/cleared tick) re-encodes.
-        match &self.note_on_finger_slots {
+        // per-finger note-on key assignment: sticky slots (precomputed per lane) if
+        // present, else the per-tick pitch sort (ad-hoc null/seed ticks built off the
+        // parse path). Both the note-on one-hots and the restrike bits read from it, so
+        // they stay finger-aligned.
+        let slots: Vec<usize> = match &self.note_on_finger_slots {
             Some(slots) => {
                 assert_eq!(slots.len(), config.note_on_fingers);
-                write_finger_slots(
-                    slots,
-                    config.note_on_bins,
-                    &mut tensor[skip..skip + config.note_on_width()],
-                );
+                slots.clone()
             }
-            None => encode_fingers(
-                &self.note_on,
-                config.note_on_fingers,
-                config.note_on_bins,
-                &mut tensor[skip..skip + config.note_on_width()],
-            ),
-        }
+            None => sorted_finger_slots(&self.note_on, config.note_on_fingers),
+        };
+        // note-on head: one-hot per finger.
+        write_finger_slots(
+            &slots,
+            config.note_on_bins,
+            &mut tensor[skip..skip + config.note_on_width()],
+        );
         skip += config.note_on_width();
-        match &self.note_off_finger_slots {
-            Some(slots) => {
-                assert_eq!(slots.len(), config.note_off_fingers);
-                write_finger_slots(
-                    slots,
-                    config.note_off_bins,
-                    &mut tensor[skip..skip + config.note_off_width()],
-                );
+        // restrike head: one sigmoid bit per note-on finger, set iff the finger's key
+        // `k` (a real key, not the rest sentinel) has a note-off-after this tick — i.e.
+        // the note in this finger is being re-articulated *now*. Rest fingers stay 0.
+        {
+            let restrike = &mut tensor[skip..skip + config.restrike_width()];
+            for (f, &k) in slots.iter().enumerate() {
+                if k != 0 && self.note_off_after[k] != 0. {
+                    restrike[f] = 1.;
+                }
             }
-            None => encode_fingers(
-                &self.note_off_after,
-                config.note_off_fingers,
-                config.note_off_bins,
-                &mut tensor[skip..skip + config.note_off_width()],
-            ),
         }
-        skip += config.note_off_width();
+        skip += config.restrike_width();
         tensor[skip..skip + config.instrument_bins].copy_from_slice(&self.instrument);
         skip += config.instrument_bins;
         assert_eq!(skip, config.io_dim());
         Tensor::from_floats(tensor.as_slice(), device)
     }
 
-    /// Streaming (one-tick-at-a-time) **sticky** finger assignment: computes this
-    /// tick's note-on/note-off finger slots from the previous tick's per-finger
-    /// assignment (`prev_on`/`prev_off`, `0` = rest), stores them on `self`, and
-    /// advances `prev_*` in place for the next tick. The per-lane
-    /// [`assign_sticky_fingers`] batch pass is just this applied down a contiguous
-    /// lane; the generation/reconstruction re-encode (`SmfState::clean_decoded_latents`)
-    /// uses it directly, since there ticks arrive one at a time and the channel's
-    /// finger state must carry across calls. Both heads are sticky independently — a
-    /// key re-struck every tick is continuous in note-on *and* note-off-after.
+    /// Streaming (one-tick-at-a-time) **sticky** note-on finger assignment: computes
+    /// this tick's note-on finger slots from the previous tick's per-finger assignment
+    /// (`prev_on`, `0` = rest), stores them on `self`, and advances `prev_on` in place
+    /// for the next tick. The per-lane [`assign_sticky_fingers`] batch pass is just this
+    /// applied down a contiguous lane; the generation/reconstruction re-encode
+    /// (`SmfState::clean_decoded_latents`) uses it directly, since there ticks arrive
+    /// one at a time and the channel's finger state must carry across calls. The
+    /// restrike bits are derived from these slots + `note_off_after` in [`Self::to_tensor`].
     pub fn assign_sticky_fingers_streaming(
         &mut self,
         prev_on: &mut Vec<usize>,
-        prev_off: &mut Vec<usize>,
         config: &OuterConfig,
     ) {
         let active_on = active_keys(&self.note_on);
         let slots_on = step_sticky_fingers(&active_on, prev_on, config.note_on_fingers);
         prev_on.clone_from(&slots_on);
         self.note_on_finger_slots = Some(slots_on);
-
-        let active_off = active_keys(&self.note_off_after);
-        let slots_off = step_sticky_fingers(&active_off, prev_off, config.note_off_fingers);
-        prev_off.clone_from(&slots_off);
-        self.note_off_finger_slots = Some(slots_off);
     }
 }
 
@@ -941,11 +924,11 @@ pub fn notes_sequence<'a>(
 
     // sticky finger assignment is a per-lane, sequential pass — do it here, where
     // each channel's ticks are whole and contiguous, so a held note keeps its finger
-    // across the whole lane (and thus across later patch boundaries).
-    if io_config.sticky_fingers {
-        for ch in 0..16 {
-            assign_sticky_fingers(&mut channels_notes[ch], io_config);
-        }
+    // across the whole lane (and thus across later patch boundaries). Always run:
+    // sticky is the only supported finger layout (the restrike bit requires the stable
+    // finger↔key binding it provides).
+    for ch in 0..16 {
+        assign_sticky_fingers(&mut channels_notes[ch], io_config);
     }
 
     let mut channels = core::array::from_fn(|_| NoteSequence::default());
