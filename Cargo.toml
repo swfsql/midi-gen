@@ -96,7 +96,9 @@ features = ["safetensors", "std"]
 
 # machine learning architecture
 [dependencies.burn-mamba]
-path = "../burn-mamba"
+# path = "../burn-mamba"
+git = "https://github.com/swfsql/burn-mamba.git"
+rev = "454be70701981ecf244030d6357dd24b561a7128"
 default-features = false
 # features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]

@@ -58,6 +58,13 @@ pub struct TrainingConfig {
     #[config(default = 0)]
     pub seed: u64,
 
+    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
+    /// startup instead (logged so a run can still be reproduced by pinning it back into
+    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
+    /// the config. `false` (default) keeps the deterministic `seed`.
+    #[config(default = false)]
+    pub randomize_seed: bool,
+
     /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
     /// for the actual per-step rate; kept for back-compat of persisted configs.
     #[config(default = 1.0e-4)]
@@ -108,7 +115,7 @@ pub struct TrainingConfig {
 
     /// How often (seconds) to checkpoint model+optim and emit a reconstruction
     /// sample during training.
-    #[config(default = 300)]
+    #[config(default = 600)]
     pub checkpoint_secs: u64,
 
     /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
@@ -260,13 +267,6 @@ pub struct TrainingConfig {
     /// sample is stable and comparable across runs. When `None` (the default), the
     /// first song that happens to stream is captured instead (the original behaviour).
     pub sample_song_path: Option<String>,
-
-    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
-    /// startup instead (logged so a run can still be reproduced by pinning it back into
-    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
-    /// the config. `false` (default) keeps the deterministic `seed`.
-    #[config(default = false)]
-    pub randomize_seed: bool,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.

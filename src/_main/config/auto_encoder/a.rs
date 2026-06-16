@@ -116,6 +116,7 @@ pub fn training_config() -> TrainingConfig {
         .with_tau_inv_end(30.0)
         .with_tau_anneal_steps(N_SONGS * 10 * 2) // geometric ramp over global steps, then held
         .with_lr(lr)
+        .with_randomize_seed(true)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
         .with_wide_silence_phase_warmup_steps(warmup)
@@ -123,4 +124,5 @@ pub fn training_config() -> TrainingConfig {
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)
         .with_instrument_change_phase(false)
+        .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into()))
 }

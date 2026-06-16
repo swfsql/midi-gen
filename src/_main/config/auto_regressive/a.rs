@@ -76,4 +76,6 @@ pub fn training_config() -> TrainingConfig {
         .with_sample_seed_ticks(32) // initial ticks from original song
         .with_sample_max_steps(64) // how many ticks (after seed) to generate during sampling
         .with_lr(lr)
+        .with_randomize_seed(true)
+        .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into()))
 }

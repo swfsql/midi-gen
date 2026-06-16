@@ -64,6 +64,13 @@ pub struct TrainingConfig {
     #[config(default = 0)]
     pub seed: u64,
 
+    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
+    /// startup instead (logged so a run can still be reproduced by pinning it back into
+    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
+    /// the config. `false` (default) keeps the deterministic `seed`.
+    #[config(default = false)]
+    pub randomize_seed: bool,
+
     /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
     /// for the actual per-step rate; kept for back-compat of persisted configs.
     #[config(default = 1.0e-4)]
@@ -121,13 +128,6 @@ pub struct TrainingConfig {
     /// first song that streams is captured once and reused for every sample (matching
     /// the AE's held-out reconstruction sample), rather than the current batch's song.
     pub sample_song_path: Option<String>,
-
-    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
-    /// startup instead (logged so a run can still be reproduced by pinning it back into
-    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
-    /// the config. `false` (default) keeps the deterministic `seed`.
-    #[config(default = false)]
-    pub randomize_seed: bool,
 }
 
 pub async fn train(

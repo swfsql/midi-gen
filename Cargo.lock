@@ -621,6 +621,7 @@ dependencies = [
 [[package]]
 name = "burn-mamba"
 version = "0.28.0"
+source = "git+https://github.com/swfsql/burn-mamba.git?rev=454be70701981ecf244030d6357dd24b561a7128#454be70701981ecf244030d6357dd24b561a7128"
 dependencies = [
  "burn",
  "burn-cubecl",
