@@ -1,0 +1,331 @@
+//! Loss-hunting lane sampler (AE "Phase 2").
+//!
+//! The default loader streams whole songs (shuffled) and the trainer draws lanes
+//! **uniformly** from whatever streamed. This sampler **inverts that control**: it
+//! *hunts specific lanes* across the whole corpus, biased toward the high-loss tail
+//! (per [`LaneScores`]), and the MIDI loading is merely a *consequence* of which lane
+//! was chosen. The aim is to focus compute on lanes that are still wrong — spending
+//! less on silence and on songs that share already-learned patterns — to speed up
+//! `on*` accuracy.
+//!
+//! It runs **in the train loop** (synchronous): parsing a song to a note-sequence is
+//! far cheaper than a multi-patch GPU lane-train, so a bounded LRU of parsed songs +
+//! parse-on-miss is plenty (no background worker). The lane **catalog** (the global
+//! lane universe) is persisted next to the scores so a restart — e.g. the 2h RAM-leak
+//! relaunch — resumes without re-parsing the corpus.
+//!
+//! Selection is **pure score-greedy** (no recency/refresh floor): a learned lane just
+//! drops in score and stops being drawn. `beta` controls greediness. Forgetting of
+//! song-idiosyncratic easy lanes is an accepted risk; watch `codebook/perplexity`.
+
+use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::lane_score::{LaneId, LaneScores};
+use crate::auto_encoder::note_sequence::NoteSequenceConfig;
+use crate::auto_encoder::train::{
+    MiniEpoch, NotesPatch, lane_has_note_within, smf_to_channels_notes,
+};
+use midly::Smf;
+use rand::prelude::*;
+use rand_chacha::ChaCha8Rng;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// A retry budget for the silence filter: if a weighted pick lands on a lane whose
+/// readable window is pure silence, repick up to this many times before accepting it.
+const SILENCE_RETRIES: usize = 8;
+
+/// One corpus song held resident (SMF bytes only — the expensive note-sequence parse
+/// is done lazily and cached).
+struct SongEntry {
+    song_id: u64,
+    smf: Smf<'static>,
+}
+
+/// A catalogued non-empty lane: where to find it and how deep it goes.
+#[derive(Clone, Copy)]
+struct CatalogEntry {
+    /// Index into [`LaneHunter::songs`].
+    song_idx: usize,
+    /// The lane's length in patches (persisted in the catalog for reference / resume).
+    len_patches: usize,
+}
+
+/// Bounded LRU of parsed songs (one parse serves all of a song's lanes). Evicts the
+/// least-recently-used entry on overflow. No `lru` crate is available, so this is a
+/// tiny hand-rolled version keyed by song index with a monotonic recency clock.
+struct SongCache {
+    cap: usize,
+    map: HashMap<usize, (u64, MiniEpoch)>,
+    clock: u64,
+}
+
+impl SongCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    /// Touch + fetch a cached song, bumping its recency. `None` on miss.
+    fn get(&mut self, idx: usize) -> Option<&MiniEpoch> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.map.get_mut(&idx)?;
+        entry.0 = clock;
+        Some(&entry.1)
+    }
+
+    /// Insert a freshly-parsed song, evicting the least-recently-used if at capacity.
+    fn insert(&mut self, idx: usize, song: MiniEpoch) {
+        self.clock += 1;
+        if !self.map.contains_key(&idx) && self.map.len() >= self.cap {
+            if let Some((&lru, _)) = self.map.iter().min_by_key(|(_, (r, _))| *r) {
+                self.map.remove(&lru);
+            }
+        }
+        self.map.insert(idx, (self.clock, song));
+    }
+}
+
+/// Ensure song `idx` is parsed and cached, returning it. Free function (not a method)
+/// so the borrows of the immutable corpus fields and the mutable cache stay disjoint.
+fn ensure_song<'a>(
+    songs: &[SongEntry],
+    note_cfg: &NoteSequenceConfig,
+    io: &OuterConfig,
+    cache: &'a mut SongCache,
+    idx: usize,
+) -> &'a MiniEpoch {
+    if cache.get(idx).is_none() {
+        let channels = smf_to_channels_notes(songs[idx].smf.clone(), note_cfg, io, false);
+        cache.insert(idx, MiniEpoch::from_single_song(&channels, io));
+    }
+    cache.get(idx).expect("just inserted")
+}
+
+/// The loss-hunting lane sampler. See the module docs.
+pub struct LaneHunter {
+    songs: Vec<SongEntry>,
+    /// Discovered non-empty lanes (the global lane universe).
+    catalog: HashMap<LaneId, CatalogEntry>,
+    /// Per-song "already parsed/discovered" flag (parallel to `songs`).
+    parsed: Vec<bool>,
+    /// Song indices not yet parsed — drives discovery of new lanes.
+    unexplored: VecDeque<usize>,
+    cache: SongCache,
+    note_cfg: NoteSequenceConfig,
+    io: OuterConfig,
+    /// Probability of parsing one new song (discovery) before a pick.
+    explore_eps: f32,
+    /// Exploit sharpness: `weight = score^beta` (1 = proportional, larger = greedier).
+    score_beta: f32,
+}
+
+impl LaneHunter {
+    /// Glob + load every song's SMF, then seed the catalog from a persisted file (if
+    /// any) so the lane universe is known on restart without re-parsing the corpus.
+    /// Songs absent from the persisted catalog remain `unexplored` (discovered lazily).
+    pub fn new(
+        glob_pattern: &str,
+        note_cfg: NoteSequenceConfig,
+        io: OuterConfig,
+        explore_eps: f32,
+        score_beta: f32,
+        cache_cap: usize,
+        persisted_catalog: &Path,
+    ) -> crate::Result<Self> {
+        let mut songs: Vec<SongEntry> = Vec::new();
+        let mut song_id_to_idx: HashMap<u64, usize> = HashMap::new();
+        for entry in glob::glob(glob_pattern)? {
+            let path = entry?;
+            let filename = path.file_name().unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(&path)?;
+            let smf = Smf::parse(&bytes)?.make_static();
+            let song_id = LaneId::song_hash(&filename);
+            song_id_to_idx.insert(song_id, songs.len());
+            songs.push(SongEntry { song_id, smf });
+        }
+
+        let mut parsed = vec![false; songs.len()];
+        let mut catalog: HashMap<LaneId, CatalogEntry> = HashMap::new();
+        if let Ok(content) = std::fs::read_to_string(persisted_catalog) {
+            for line in content.lines() {
+                let mut it = line.split_whitespace();
+                let parsed_line = (|| {
+                    let song = it.next()?.parse::<u64>().ok()?;
+                    let channel = it.next()?.parse::<u8>().ok()?;
+                    let len = it.next()?.parse::<usize>().ok()?;
+                    Some((song, channel, len))
+                })();
+                if let Some((song, channel, len)) = parsed_line {
+                    // Map the persisted song id onto the current glob; skip lanes whose
+                    // song is no longer in the corpus.
+                    if let Some(&idx) = song_id_to_idx.get(&song) {
+                        catalog.insert(
+                            LaneId { song, channel },
+                            CatalogEntry {
+                                song_idx: idx,
+                                len_patches: len,
+                            },
+                        );
+                        parsed[idx] = true;
+                    }
+                }
+            }
+        }
+        let unexplored: VecDeque<usize> =
+            (0..songs.len()).filter(|&i| !parsed[i]).collect();
+
+        log::info!(
+            "lane hunter: {} songs, {} lanes pre-catalogued, {} songs to discover (eps {explore_eps}, beta {score_beta}, cache {cache_cap})",
+            songs.len(),
+            catalog.len(),
+            unexplored.len(),
+        );
+
+        Ok(Self {
+            songs,
+            catalog,
+            parsed,
+            unexplored,
+            cache: SongCache::new(cache_cap),
+            note_cfg,
+            io,
+            explore_eps,
+            score_beta,
+        })
+    }
+
+    /// Parse the next unexplored song, register its non-empty lanes into the catalog,
+    /// and cache it. Skips fully-empty songs. No-op once everything is discovered.
+    fn discover_one(&mut self) {
+        while let Some(idx) = self.unexplored.pop_front() {
+            if self.parsed[idx] {
+                continue;
+            }
+            self.parsed[idx] = true;
+            let song_id = self.songs[idx].song_id;
+            let channels =
+                smf_to_channels_notes(self.songs[idx].smf.clone(), &self.note_cfg, &self.io, false);
+            let mini = MiniEpoch::from_single_song(&channels, &self.io);
+            let mut any = false;
+            for ch in 0..16 {
+                if !mini.lane_is_empty(ch) {
+                    self.catalog.insert(
+                        LaneId {
+                            song: song_id,
+                            channel: ch as u8,
+                        },
+                        CatalogEntry {
+                            song_idx: idx,
+                            len_patches: mini.channels[ch].len(),
+                        },
+                    );
+                    any = true;
+                }
+            }
+            self.cache.insert(idx, mini);
+            if any {
+                return;
+            }
+            // fully-empty song: keep popping
+        }
+    }
+
+    /// Weighted pick over the catalog: `weight = base^beta`, where `base` is the lane's
+    /// score, or the optimistic max-score for not-yet-scored lanes (so they're drawn
+    /// first → coverage). Pure greedy — no recency boost.
+    fn weighted_pick(&self, scores: &LaneScores, rng: &mut ChaCha8Rng) -> LaneId {
+        let optimistic = scores.max_score().max(1e-3);
+        let mut total = 0.0f32;
+        let mut weights: Vec<(LaneId, f32)> = Vec::with_capacity(self.catalog.len());
+        for &lane_id in self.catalog.keys() {
+            let base = scores.score(&lane_id).unwrap_or(optimistic).max(1e-6);
+            let w = base.powf(self.score_beta);
+            total += w;
+            weights.push((lane_id, w));
+        }
+        let mut t = rng.random::<f32>() * total;
+        for (lane_id, w) in &weights {
+            t -= w;
+            if t <= 0.0 {
+                return *lane_id;
+            }
+        }
+        // floating-point fallthrough → last candidate.
+        weights.last().expect("catalog is non-empty").0
+    }
+
+    /// Select the next lane to train: optionally discover a new song, then weighted-pick
+    /// a lane (retrying past pure-silence windows), and materialize it.
+    ///
+    /// # Returns
+    ///   `(LaneId, lane patches)` — the same shape the uniform draw yields.
+    pub fn next_lane(
+        &mut self,
+        scores: &LaneScores,
+        read_ceiling: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> (LaneId, Vec<NotesPatch>) {
+        // Guarantee at least one lane to pick from (first calls of a fresh run).
+        while self.catalog.is_empty() && !self.unexplored.is_empty() {
+            self.discover_one();
+        }
+        assert!(
+            !self.catalog.is_empty(),
+            "lane hunter: corpus has no non-empty lanes"
+        );
+        // Occasionally grow the universe by discovering a new song.
+        if !self.unexplored.is_empty() && rng.random::<f32>() < self.explore_eps {
+            self.discover_one();
+        }
+
+        let mut chosen: Option<(LaneId, Vec<NotesPatch>)> = None;
+        for attempt in 0..SILENCE_RETRIES {
+            let lane_id = self.weighted_pick(scores, rng);
+            let song_idx = self.catalog[&lane_id].song_idx;
+            let lane = {
+                let mini = ensure_song(
+                    &self.songs,
+                    &self.note_cfg,
+                    &self.io,
+                    &mut self.cache,
+                    song_idx,
+                );
+                mini.channels[lane_id.channel as usize].clone()
+            };
+            let has_note = lane_has_note_within(&lane, read_ceiling);
+            chosen = Some((lane_id, lane));
+            if has_note || attempt + 1 == SILENCE_RETRIES {
+                break;
+            }
+        }
+        chosen.expect("lane hunter: a pick was made")
+    }
+
+    /// Select `batch_size` lanes (each an independent hunt).
+    pub fn next_batch(
+        &mut self,
+        batch_size: usize,
+        scores: &LaneScores,
+        read_ceiling: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<(LaneId, Vec<NotesPatch>)> {
+        (0..batch_size)
+            .map(|_| self.next_lane(scores, read_ceiling, rng))
+            .collect()
+    }
+
+    /// Persist the lane catalog (`song_id channel len_patches` per line) so a restart
+    /// knows the lane universe without re-parsing the corpus. Best-effort.
+    pub fn save_catalog(&self, path: &Path) -> std::io::Result<()> {
+        let mut s = String::with_capacity(self.catalog.len() * 24);
+        for (id, e) in &self.catalog {
+            let _ = writeln!(s, "{} {} {}", id.song, id.channel, e.len_patches);
+        }
+        std::fs::write(path, s)
+    }
+}

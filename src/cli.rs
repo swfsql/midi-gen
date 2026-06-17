@@ -554,10 +554,17 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
         let model = record_path(&artifact_dir.join(format!("{prefix}{MODEL_NAME}")));
         let optim = record_path(&artifact_dir.join(format!("{prefix}{OPTIM_NAME}")));
         let state = artifact_dir.join(format!("{prefix}{TRAINING_STATE_FILE}"));
+        // AE lane-sampler state (plain text, persists across restarts): wipe it too so a
+        // reused dir can't resume the hunter from a stale catalog/scores against a fresh
+        // model. Harmless no-ops when the files are absent (e.g. the AR stage).
+        let lane_scores = artifact_dir.join(format!("{prefix}{LANE_SCORES_FILE}"));
+        let lane_catalog = artifact_dir.join(format!("{prefix}{LANE_CATALOG_FILE}"));
         println!("removing {model:?}, {optim:?} and {state:?}");
         std::fs::remove_file(&model).ok();
         std::fs::remove_file(&optim).ok();
         std::fs::remove_file(&state).ok();
+        std::fs::remove_file(&lane_scores).ok();
+        std::fs::remove_file(&lane_catalog).ok();
 
         // Also clear the history pairs so `latest_checkpoint` finds nothing.
         let model_hist = format!("{prefix}{MODEL_NAME}-");
@@ -583,6 +590,14 @@ pub const MODEL_CONFIG_FILE: &str = "model_config.json";
 /// Filename for the persisted mutable training state (the global optimizer-step
 /// counter that drives the LR schedule), enabling schedule-resume.
 pub const TRAINING_STATE_FILE: &str = "training_state.json";
+/// Filename for the AE per-lane loss "ceiling" scores
+/// ([`crate::auto_encoder::lane_score::LaneScores`]) — mutable training state that
+/// persists across the periodic restart, wiped on `-r` alongside model/optim/state.
+pub const LANE_SCORES_FILE: &str = "lane_scores.txt";
+/// Filename for the AE loss-hunting sampler's lane catalog
+/// ([`crate::auto_encoder::lane_hunter::LaneHunter`]) — same lifecycle as
+/// [`LANE_SCORES_FILE`].
+pub const LANE_CATALOG_FILE: &str = "lane_catalog.txt";
 
 /// Mutable training state persisted alongside the model checkpoints.
 ///

@@ -127,6 +127,10 @@ pub fn training_config() -> TrainingConfig {
         // an outer `while` loop relaunches a fresh process; all state resumes from the
         // latest checkpoint + persisted lane scores. checkpoint_secs (600) < this.
         .with_max_runtime_secs(Some(7200))
+        // Loss-hunting lane sampler (default off = uniform). Uncomment for an opt-in run
+        // (e.g. ALL-04) to focus compute on the high-loss tail. Tunables:
+        // `hunt_score_beta` (greediness), `hunt_explore_eps` (discovery), `hunt_song_cache`.
+        // .with_loss_hunt_sampling(true)
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)

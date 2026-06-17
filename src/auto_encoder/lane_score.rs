@@ -80,6 +80,19 @@ impl LaneScores {
         e.visits += 1;
     }
 
+    /// This lane's current sampling score (`mean_loss * max_iters`), or `None` if it has
+    /// never been visited. Used by the loss-hunting sampler to weight selection.
+    pub fn score(&self, id: &LaneId) -> Option<f32> {
+        self.stats.get(id).map(|s| s.score)
+    }
+
+    /// The maximum score over all lanes seen — the **optimistic** value the hunter
+    /// assigns to not-yet-scored lanes so they are explored before the known tail.
+    /// `0.` when nothing has been seen yet.
+    pub fn max_score(&self) -> f32 {
+        self.stats.values().map(|s| s.score).fold(0., f32::max)
+    }
+
     /// Distinct lanes seen so far.
     pub fn len(&self) -> usize {
         self.stats.len()
