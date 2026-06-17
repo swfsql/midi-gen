@@ -12,13 +12,11 @@ sibling crate [`burn-mamba`](../burn-mamba/CLAUDE.md) (a **path dependency** at
 RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib.rs`,
 `/shared/data/runescape/*.mid`).
 
-## Check & Run Commands
+## Check Command
 
 ```bash
-cargo check                      # default features = flex (CPU) backend
-cargo run --release              # runs src/main.rs (edit it to pick what runs)
-cargo run --release --features backend-cuda   # CUDA backend
-cargo doc --no-deps --document-private-items --features backend-flex
+# default features = flex (CPU) backend
+cargo check
 ```
 
 - **Manual runs**: Runs are slow and are always be executed by the user.
@@ -99,12 +97,17 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   `ẑ`; `Codebook` does **soft** vector quantization (softmax over squared distances to
   codebook entries, learnable temperature `tau_logit`) → `z`; `Decoder`
   (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs. Output splits into note-on /
-  note-off / instrument heads (see `OuterConfig::split`). The note heads are **polyphony
-  "fingers"**: each is `note_on_fingers`/`note_off_fingers` independent softmaxes over
-  `{rest, key0..key127}` (pitch-sorted assignment, see `note_sequence::encode_fingers`),
-  so the loss is per-finger categorical NLL focused on the few sounding keys rather than a
-  124-of-129-off multi-hot BCE. Loss = note-on NLL + note-off NLL + instrument NLL + a KL
-  term toward a uniform codebook prior (`forward_regression`).
+  restrike / instrument heads (see `OuterConfig::split`). The note-on head is **polyphony
+  "fingers"**: `note_on_fingers` independent softmaxes over `{rest, key0..key127}` (sticky
+  finger↔key assignment, see `note_sequence::assign_sticky_fingers`), so the loss is
+  per-finger categorical NLL focused on the few sounding keys rather than a 124-of-129-off
+  multi-hot BCE. The **restrike** head is one sigmoid bit per note-on finger ("the note in
+  this finger is re-articulated *now*" — a legato re-strike while note-on stays high); it
+  replaced the former note-off head, whose genuine note-ends are already recoverable from
+  the note-on falling edge (only the re-strike bit was non-redundant). Loss = note-on NLL +
+  restrike masked pos-weighted BCE (`loss::restrike`, guarded against all-zero collapse by
+  `restrike_pos_weight` + a logged recall) + instrument NLL + a KL term toward a uniform
+  codebook prior (`forward_regression`).
 - **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
   `Layers<Mamba3>` → `RmsNorm` → out-proj, a **discrete code prior over the soft-VQ
   codebook ("Regime B")**. Its **input** is the previous tick's continuous latent `z`
@@ -118,9 +121,10 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   the AR model, blends each predicted categorical back through the codebook
   (`z = softmax(logits)·codebook` via `Codebook::dequantize`, always on the convex hull of
   code directions so the decoder never sees off-manifold input), feeds `z` through the VAE
-  decoder, samples discrete note/instrument events (`sampling::{fingers,
-  multinomial_class}` — the per-finger note categoricals collapse back to a flat
-  per-channel key set), and writes an SMF. A teacher-forced **seed** (`sample_seed_ticks`)
+  decoder, samples discrete note/instrument events (`sampling::fingers::sample_on_and_restrike`
+  collapses the per-finger note-on categoricals + restrike bits back to a flat per-channel
+  key set, re-strikes rendered as NoteOff+NoteOn), and writes an SMF. A teacher-forced
+  **seed** (`sample_seed_ticks`)
   feeds the song's first real ticks — null tick, instrument-selection tick, then the first
   actual song tick — into the AR before free-running, to escape the silence fixed-point.
 
@@ -137,11 +141,13 @@ between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals and `../bu
 
 MIDI is turned into a **quantized note sequence** (`auto_encoder/note_sequence.rs`):
 per quantized tick, per each of **16 channels**, a `SingleTickNotes` holding the active
-note-on keys, note-off-after keys, and a one-hot instrument class. Internally the notes
-are 129-wide multi-hots, but `to_tensor` re-encodes each into `note_*_fingers` pitch-sorted
-one-hot blocks (the polyphony "fingers"; overflow beyond the finger count is dropped). Run
-`--stage sanity` to print the corpus-wide max simultaneous note-on/off counts that size
-`note_*_fingers` (`utils/finger_count.rs`). `NoteSequenceConfig` sets tick
+note-on keys, note-off-after keys (kept **internally only** — derives the restrike bit, no
+longer an IO head), and a one-hot instrument class. Internally the notes are 129-wide
+multi-hots, but `to_tensor` re-encodes the note-on into `note_on_fingers` **sticky** one-hot
+blocks (the polyphony "fingers"; overflow beyond the finger count is dropped) plus a
+per-finger restrike bit (`restrike = note_off_after AND note_on`). Sticky is the only finger
+layout. Run `--stage sanity` to print the corpus-wide max simultaneous note-on count that
+sizes `note_on_fingers` (`utils/finger_count.rs`). `NoteSequenceConfig` sets tick
 quantization / TPQN / tempo (controls ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`)
 sets the bin/finger counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
 are mapped through fixed tables in `auto_encoder/instruments.rs` (114 non-drum + 7 drum).
