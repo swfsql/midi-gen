@@ -28,7 +28,7 @@ pub fn outer() -> OuterConfig {
     OuterConfig::new()
         .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
-        .with_note_active_loss_weight(10.)
+        .with_note_active_loss_weight(20.)
         // Restrike head (replaces the old note-off head): up-weight the rare re-strike
         // positives so the model doesn't collapse to all-zero (which would merge
         // repeated notes / drum rolls). Watch the logged restrike recall.
@@ -114,15 +114,19 @@ pub fn training_config() -> TrainingConfig {
         // with batch==1, each song's instrument consumes one epoch
         .with_num_epochs(N_SONGS * 10 * 8) // 33200
         .with_max_consecutive_patches(20)
-        .with_tau_anneal(true)
-        .with_tau_inv_start(2.0) // soft start
-        .with_tau_inv_end(30.0)
+        .with_tau_anneal(false)
+        // .with_tau_inv_start(2.0) // soft start
+        // .with_tau_inv_end(30.0)
         .with_tau_anneal_steps(N_SONGS * 10 * 2) // geometric ramp over global steps, then held
         .with_lr(lr)
         .with_randomize_seed(true)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
         .with_wide_silence_phase_warmup_steps(warmup)
+        // RAM-leak mitigation: finalize gracefully every 2h (right after a checkpoint) so
+        // an outer `while` loop relaunches a fresh process; all state resumes from the
+        // latest checkpoint + persisted lane scores. checkpoint_secs (600) < this.
+        .with_max_runtime_secs(Some(7200))
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)

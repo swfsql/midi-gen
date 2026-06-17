@@ -77,5 +77,9 @@ pub fn training_config() -> TrainingConfig {
         .with_sample_max_steps(64) // how many ticks (after seed) to generate during sampling
         .with_lr(lr)
         .with_randomize_seed(true)
+        // RAM-leak mitigation: finalize gracefully every 2h (right after a checkpoint) so
+        // an outer `while` loop relaunches a fresh process; state resumes from the latest
+        // checkpoint. checkpoint_secs (300) < this. Mirrors the AE config.
+        .with_max_runtime_secs(Some(7200))
         .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into()))
 }

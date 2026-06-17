@@ -12,6 +12,7 @@
 //! low-score lanes less often), using the same `score` computed here.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Canonical identity of a single training lane.
 ///
@@ -99,6 +100,56 @@ impl LaneScores {
     /// key, logged so the two views can be compared against the ceiling.
     pub fn score_percentiles(&self, qs: &[f32]) -> Vec<f32> {
         Self::percentiles(self.stats.values().map(|s| s.score), qs)
+    }
+
+    /// Persist to a flat text file (one `song channel mean_loss score last_seen visits`
+    /// line per lane) so the accumulated ceiling survives the **periodic restart** used
+    /// to shed the long-run RAM leak. Saved at each checkpoint; best-effort.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(self.stats.len() * 48);
+        for (id, st) in &self.stats {
+            let _ = writeln!(
+                s,
+                "{} {} {} {} {} {}",
+                id.song, id.channel, st.mean_loss, st.score, st.last_seen_step, st.visits,
+            );
+        }
+        std::fs::write(path, s)
+    }
+
+    /// Reload a [`Self::save`] file; a missing file → empty (fresh start) and malformed
+    /// lines are skipped rather than failing the run. Called once at startup so a
+    /// restarted process resumes the same ceiling accumulation.
+    pub fn load(path: &Path) -> Self {
+        let mut scores = Self::default();
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return scores;
+        };
+        for line in content.lines() {
+            let mut it = line.split_whitespace();
+            let parsed = (|| {
+                let song = it.next()?.parse::<u64>().ok()?;
+                let channel = it.next()?.parse::<u8>().ok()?;
+                let mean_loss = it.next()?.parse::<f32>().ok()?;
+                let score = it.next()?.parse::<f32>().ok()?;
+                let last_seen_step = it.next()?.parse::<usize>().ok()?;
+                let visits = it.next()?.parse::<usize>().ok()?;
+                Some((
+                    LaneId { song, channel },
+                    LaneStat {
+                        mean_loss,
+                        score,
+                        last_seen_step,
+                        visits,
+                    },
+                ))
+            })();
+            if let Some((id, st)) = parsed {
+                scores.stats.insert(id, st);
+            }
+        }
+        scores
     }
 
     /// Nearest-rank percentiles of an unsorted value stream. NaN values (none are

@@ -268,6 +268,18 @@ pub struct TrainingConfig {
     /// sample is stable and comparable across runs. When `None` (the default), the
     /// first song that happens to stream is captured instead (the original behaviour).
     pub sample_song_path: Option<String>,
+
+    /// Optional **wall-clock runtime cap** for a single process, in seconds. When set,
+    /// the training loop finalizes gracefully (right after a checkpoint save) once this
+    /// many seconds have elapsed since the process started, returning `Ok` so an outer
+    /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
+    /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
+    /// memory, and all run state — model/optim, the global step / LR / tau schedule, and
+    /// the per-lane ceiling (persisted to `lane_scores.txt`) — resumes from the latest
+    /// checkpoint, so the restart is seamless. The cap is checked at the end of each
+    /// checkpoint, so it fires within one `checkpoint_secs` of the limit (keep
+    /// `checkpoint_secs` ≤ this). `None` (default) = no cap (run to `num_epochs`).
+    pub max_runtime_secs: Option<u64>,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -916,6 +928,9 @@ pub async fn train(
         let initial_epoch = epoch;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
+        // Wall-clock start of THIS process, for the `max_runtime_secs` graceful-restart
+        // cap (the RAM-leak mitigation). Resets per process; resume state lives on disk.
+        let train_start = tokio::time::Instant::now();
 
         // Fresh SSM caches (batch = the independent lanes in the batch), per batch.
         let make_encoder_caches = |batch: usize| -> Mamba3Caches {
@@ -966,8 +981,22 @@ pub async fn train(
             std::collections::VecDeque::new();
         // Per-lane loss "ceiling" tracker, keyed canonically by `(song, channel)`.
         // Phase 1: measurement only — records each lane visit and the checkpoint block
-        // plots its high percentiles; selection below stays uniform.
-        let mut lane_scores = LaneScores::default();
+        // plots its high percentiles; selection below stays uniform. Loaded from (and
+        // saved to) `lane_scores.txt` so the accumulation survives the periodic restart.
+        let lane_scores_path = app_args
+            .artifacts_path
+            .join(format!("{}lane_scores.txt", app_args.prefix()));
+        let mut lane_scores = LaneScores::load(&lane_scores_path);
+
+        // Completion sentinel for the restart loop: written only when the run finishes
+        // ALL `num_epochs` (not on a time-limited finalize), so an outer `while` loop can
+        // tell "relaunch me" (time finalize, exit 0, no sentinel) from "done" (sentinel
+        // present) and stop instead of tight-restarting. Clear any stale one at startup
+        // so it reflects only this run.
+        let complete_path = app_args
+            .artifacts_path
+            .join(format!("{}COMPLETE", app_args.prefix()));
+        let _ = std::fs::remove_file(&complete_path);
         // emit the "batch_size > 1 disables per-lane tracking" warning at most once.
         let mut warned_lane_score_batch = false;
         // A held-out full song (all 16 channels), reconstructed at each checkpoint.
@@ -1410,6 +1439,9 @@ pub async fn train(
         'outer: loop {
             epoch += 1;
             if epoch > config.num_epochs {
+                // Natural completion (all epochs done) — drop the sentinel so the outer
+                // restart loop stops instead of relaunching a finished run.
+                let _ = std::fs::write(&complete_path, b"done\n");
                 break;
             }
 
@@ -2339,8 +2371,26 @@ pub async fn train(
                         lane_scores.len(),
                     );
                 }
+                // Persist the ceiling accumulation so the periodic restart resumes it.
+                if let Err(e) = lane_scores.save(&lane_scores_path) {
+                    log::warn!("failed to save lane scores to {lane_scores_path:?}: {e}");
+                }
 
                 checkpoint_timing = tokio::time::Instant::now();
+
+                // Graceful finalize for the RAM-leak mitigation: now that a fresh
+                // checkpoint (model/optim/step + lane scores) is on disk, exit if this
+                // process has run past its wall-clock cap. The outer `while` loop
+                // relaunches and resumes seamlessly from the just-saved state.
+                if let Some(limit) = config.max_runtime_secs {
+                    let elapsed = train_start.elapsed().as_secs();
+                    if elapsed >= limit {
+                        log::info!(
+                            "max_runtime_secs reached ({elapsed}s ≥ {limit}s) at e {epoch}/it {total_batch_iterations} — finalizing for restart",
+                        );
+                        break 'outer;
+                    }
+                }
             }
             // end of batch
             // log_writer.flush();
