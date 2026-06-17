@@ -308,7 +308,7 @@ pub struct TrainingConfig {
     /// Hunt: capacity (in songs) of the parsed-song LRU cache. One parse serves all of a
     /// song's lanes; the working set is the currently-hunted high-loss songs. Only used
     /// when [`Self::loss_hunt_sampling`].
-    #[config(default = 64)]
+    #[config(default = 8)]
     pub hunt_song_cache: usize,
 }
 

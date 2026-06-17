@@ -85,6 +85,51 @@ src/
 
 ## Architecture
 
+### The blocks are STATEFUL — past state is an input, future state is an output
+
+Read this before reasoning about any I/O layout, head design, or "what does this block
+need to represent." **The stateful blocks here (`Encoder`, `Decoder`, the AR) are each a
+Mamba-3 SSM with a carried recurrent state, not a memoryless function.** It is a standing trap
+to reason as if it were stateless — to picture the encoder as `notes ↦ ẑ` and the decoder as
+`z ↦ output`. That picture is *false*, and reasoning from it has cost us real ideas.
+
+(The one **exception is the `Codebook`**: soft-VQ is a genuinely memoryless per-tick map
+`ẑ_t ↦ (z_t, probs_t)` — no carried state in, none out. So the stateful reasoning below applies
+to the `Encoder`, `Decoder`, and AR; the codebook sits *between* the stateful encoder and
+stateful decoder but is not itself stateful.)
+
+The true signatures are:
+
+```text
+Encoder:  (notes_t , state_{t-1})  ↦  (ẑ_t , state_t)
+Codebook: ẑ_t                      ↦  (z_t , probs_t)          # stateless
+Decoder:  (z_t     , state_{t-1})  ↦  (output_t , state_t)
+AR:       (z_{t-1} , state_{t-1})  ↦  (code_dist_t , state_t)
+```
+
+Consequences to keep fresh in mind:
+
+- **The carried state is *also* an input** — and a much larger, richer one than the raw
+  per-tick input. The encoder at tick `t` sees all prior ticks through `state_{t-1}`; the
+  decoder reconstructs `output_t` from `z_t` *and* everything `z_{<t}` deposited in its state.
+  A head's per-tick input is the *small* part of what it conditions on.
+- **The state is *also* an output** — each block emits its own next state, which it (and only
+  it) consumes. Choosing a representation is choosing what gets latched into that state, not
+  just what fits in the visible I/O width.
+- **So "minimal / sufficient to represent the combinations" is the wrong yardstick.** A
+  layout that looks redundant or non-minimal to a stateless counter can be far *easier* for a
+  stateful block, because inertia and continuity across ticks do the work. This is exactly why
+  **sticky-fingers** beat **sorted-fingers** empirically: sorted is minimal over the *set* of
+  simultaneous-note combinations, but sticky keeps each finger↔key assignment *stable across
+  ticks*, which is cheap and natural for an SSM to track and predict (low state churn), whereas
+  sorted forces the state to absorb a re-sort every time the chord changes. We nearly dismissed
+  sticky on minimality grounds and only gave it a chance after remembering the blocks are
+  stateful. Treat that as the cautionary tale: **when a design "feels redundant," check whether
+  it's actually buying state continuity before rejecting it.**
+- The AR rarely needs this reminder (autoregressive statefulness is standard practice), but the
+  same logic applies — its `z_{t-1}` input is the small part; the rolled state is the rest, and
+  the seed exists precisely to put that state somewhere useful before free-running.
+
 ### Two-stage pipeline
 
 ```text
