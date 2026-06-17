@@ -44,7 +44,10 @@ pub fn emit_quantized_song(
         }
         NoteSequence { notes }
     });
-    let channels_notes = ChannelsNotes { channels };
+    let channels_notes = ChannelsNotes {
+        channels,
+        song_id: 0,
+    };
     let smf = channels_notes.to_smf(note_sequence_config);
     smf.save(out_dir.join("quantized-song.mid"))
         .expect("failed to save the quantized ground-truth song");

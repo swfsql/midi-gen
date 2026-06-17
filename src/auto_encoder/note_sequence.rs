@@ -11,6 +11,13 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelsNotes {
     pub channels: [NoteSequence; 16],
+
+    /// Canonical per-song id (filename hash), stamped by `midi_reader_worker` so the
+    /// AE's lane-by-lane training can key per-lane loss scores by `(song, channel)`
+    /// (see [`crate::auto_encoder::lane_score::LaneId`]). Defaults to `0` at the
+    /// content-only construction sites (reconstruction / sanity dumps) that never
+    /// score lanes; only the training reader sets the real hash.
+    pub song_id: u64,
 }
 
 /// Overall note information of a single quantized tick.
@@ -936,7 +943,10 @@ pub fn notes_sequence<'a>(
         let notes = core::mem::take(&mut channels_notes[i]);
         channels[i] = NoteSequence { notes };
     }
-    ChannelsNotes { channels }
+    ChannelsNotes {
+        channels,
+        song_id: 0,
+    }
 }
 
 #[derive(Debug)]

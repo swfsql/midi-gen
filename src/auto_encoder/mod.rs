@@ -1,6 +1,7 @@
 mod auto_encoder;
 pub mod data;
 pub mod instruments;
+pub mod lane_score;
 pub mod note_sequence;
 pub mod train;
 

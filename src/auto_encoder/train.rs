@@ -2,6 +2,7 @@ use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::SoftVqVaeModel;
 use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::lane_score::{LaneId, LaneScores};
 use crate::auto_encoder::instruments::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS};
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
@@ -307,12 +308,16 @@ pub async fn midi_reader_worker(
         }
         for song in songs.iter() {
             log::info!("sending song {}", song.0);
-            let channels_notes = smf_to_channels_notes(
+            let mut channels_notes = smf_to_channels_notes(
                 song.1.clone(),
                 &note_sequence_config,
                 &io_config,
                 sort_channels,
             );
+            // Stamp the canonical per-song id so the AE trainer can key per-lane
+            // loss scores by `(song, original_channel)`.
+            channels_notes.song_id =
+                crate::auto_encoder::lane_score::LaneId::song_hash(&song.0);
             if let Err(_err) = songs_tx.send(channels_notes).await {
                 break 'outer;
             }
@@ -373,7 +378,12 @@ pub fn smf_to_channels_notes(
         let notes = core::mem::take(&mut note_sequence_[i].1);
         channels[i] = notes;
     }
-    ChannelsNotes { channels }
+    // `song_id` defaults to 0 here; the training reader stamps the real per-song
+    // hash after this call (the only path that scores lanes).
+    ChannelsNotes {
+        channels,
+        song_id: 0,
+    }
 }
 
 // TODO: when the batch_size is implemented, the layer0 won't have only a size of 16
@@ -387,6 +397,11 @@ pub struct MiniEpoch {
     ///
     /// All channels have the same length of note patches.
     pub channels: [Vec<NotesPatch>; 16],
+
+    /// Canonical per-song id, copied from the source [`ChannelsNotes::song_id`] so the
+    /// trainer can build a [`crate::auto_encoder::lane_score::LaneId`] when pushing a
+    /// lane into the pool. `0` for the content-only constructors that never score lanes.
+    pub song_id: u64,
 }
 
 impl MiniEpoch {
@@ -395,6 +410,7 @@ impl MiniEpoch {
     pub fn from_single_notes_patch(notes_patch: NotesPatch) -> Self {
         Self {
             channels: core::array::from_fn(|_i| vec![notes_patch.clone()]),
+            song_id: 0,
         }
     }
 
@@ -402,7 +418,8 @@ impl MiniEpoch {
         let lanes = song;
 
         // split each lane into chunks of exactly `patch_dim` ticks.
-        let mut level0_lanes: MiniEpoch = MiniEpoch::new(core::array::from_fn(|_i| Vec::new()));
+        let mut level0_lanes: MiniEpoch =
+            MiniEpoch::new(core::array::from_fn(|_i| Vec::new()), song.song_id);
 
         for i in 0..16 {
             assert!(lanes.channels.len() > i);
@@ -945,8 +962,14 @@ pub async fn train(
         // freely mixes lanes from different channels and different songs — so we
         // keep this buffer topped up to `batch_size` by reading new songs and
         // pushing their non-empty lanes, holding any remainder for later batches.
-        let mut lane_buffer: std::collections::VecDeque<Vec<NotesPatch>> =
+        let mut lane_buffer: std::collections::VecDeque<(LaneId, Vec<NotesPatch>)> =
             std::collections::VecDeque::new();
+        // Per-lane loss "ceiling" tracker, keyed canonically by `(song, channel)`.
+        // Phase 1: measurement only — records each lane visit and the checkpoint block
+        // plots its high percentiles; selection below stays uniform.
+        let mut lane_scores = LaneScores::default();
+        // emit the "batch_size > 1 disables per-lane tracking" warning at most once.
+        let mut warned_lane_score_batch = false;
         // A held-out full song (all 16 channels), reconstructed at each checkpoint.
         // When `sample_song_path` is set we load that exact file once here, so the
         // sample is fixed and comparable across runs; otherwise it stays `None` and the
@@ -1684,7 +1707,12 @@ pub async fn train(
                             if relax
                                 || lane_has_note_within(&mini_epoch.channels[lane], read_ceiling)
                             {
-                                lane_buffer.push_back(mini_epoch.channels[lane].clone());
+                                let lane_id = LaneId {
+                                    song: mini_epoch.song_id,
+                                    channel: lane as u8,
+                                };
+                                lane_buffer
+                                    .push_back((lane_id, mini_epoch.channels[lane].clone()));
                                 added += 1;
                             }
                         }
@@ -1712,7 +1740,7 @@ pub async fn train(
             // it fills the hole with the pool's tail, which only reshuffles order (all
             // lanes are independent, so order carries no meaning). Every pooled lane
             // already passed the `read_ceiling` note filter above.
-            let batch_lanes: Vec<Vec<NotesPatch>> = (0..config.batch_size)
+            let batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = (0..config.batch_size)
                 .map(|_| {
                     let idx = rng.random_range(0..lane_buffer.len());
                     lane_buffer.swap_remove_back(idx).unwrap()
@@ -1726,8 +1754,14 @@ pub async fn train(
 
             // Lanes differ in length; truncate every lane to the shortest in the
             // batch so each patch index is present for all of them.
-            let patches_maxlen: usize = batch_lanes.iter().map(|lane| lane.len()).min().unwrap();
+            let patches_maxlen: usize =
+                batch_lanes.iter().map(|(_, lane)| lane.len()).min().unwrap();
             let mut max_patch_index = 1;
+            // accumulate this lane-batch's per-iteration loss for the per-lane score
+            // (mean over iterations run × the lane's reachable depth). Exact only at
+            // `batch_size == 1`, where the batch loss IS the single lane's loss.
+            let mut lane_loss_sum = 0f32;
+            let mut lane_iters = 0usize;
             for i in 0.. {
                 // log::info!("i: {i}");
                 // `i` represents patch advancement
@@ -1741,7 +1775,7 @@ pub async fn train(
 
                 let channels_ipatch: Vec<_> = batch_lanes
                     .iter()
-                    .map(|lane| lane[i].to_tensor(&config.outer_io, &device))
+                    .map(|(_, lane)| lane[i].to_tensor(&config.outer_io, &device))
                     .collect();
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
@@ -1817,6 +1851,8 @@ pub async fn train(
 
                 // TODO: make a transaction
                 let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                lane_loss_sum += f32_loss;
+                lane_iters += 1;
                 let f32_kl_loss = output.kl_loss.into_scalar::<f32>().to_f32();
                 let f32_notes_on_loss = output.notes_on_loss.into_scalar::<f32>().to_f32();
                 let f32_restrike_loss = output.restrike_loss.into_scalar::<f32>().to_f32();
@@ -2117,6 +2153,27 @@ pub async fn train(
                 }
             }
 
+            // Record this lane-batch's per-lane loss score (canonical `(song, channel)`
+            // key). Attribution is exact only when `batch_size == 1` (the batch loss is
+            // the single lane's loss); for larger batches the forward returns one
+            // batch-mean, so per-lane disaggregation would be needed — skip with a
+            // one-time warning instead of mis-attributing.
+            if lane_iters > 0 {
+                if config.batch_size == 1 {
+                    let max_iters = patches_maxlen.min(config.max_consecutive_patches);
+                    let mean_loss = lane_loss_sum / lane_iters as f32;
+                    let (lane_id, _) = &batch_lanes[0];
+                    lane_scores.record(*lane_id, mean_loss, max_iters, total_batch_iterations);
+                } else if !warned_lane_score_batch {
+                    warned_lane_score_batch = true;
+                    log::warn!(
+                        "per-lane loss tracking is disabled at batch_size {} (>1): the forward \
+                         returns a single batch-mean loss; per-lane disaggregation is needed",
+                        config.batch_size,
+                    );
+                }
+            }
+
             // ===== (c) synthetic instrument "change"-phase (end of batch) =====
             //
             // Start from the just-computed end-of-batch SSM state (each slot holds
@@ -2135,7 +2192,7 @@ pub async fn train(
                 // of the same family, as a no-notes tick.
                 let change_rows: Vec<Tensor<1>> = batch_lanes
                     .iter()
-                    .map(|lane| {
+                    .map(|(_, lane)| {
                         let current = lane
                             .iter()
                             .flat_map(|patch| patch.patch.iter())
@@ -2249,6 +2306,40 @@ pub async fn train(
                     &mut rng,
                 );
                 log::info!("saved reconstruction sample to {sample_dir:?}");
+
+                // Per-lane loss "ceiling" curve: high percentiles of per-lane mean loss
+                // across every lane seen so far (the accuracy floor ↔ loss ceiling). An
+                // old lane's score reflects an older model, so this lags by up to ~one
+                // corpus pass — it's a trend indicator, not an instantaneous snapshot.
+                // Also logs the score (mean_loss × reachable depth) percentiles, the
+                // Phase-2 sampling key, for comparison.
+                if !lane_scores.is_empty() {
+                    let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
+                    let labels = ["p50", "p90", "p95", "p99", "max"];
+                    let loss_pcts = lane_scores.mean_loss_percentiles(&qs);
+                    let score_pcts = lane_scores.score_percentiles(&qs);
+                    let mut ceil_w: HashMap<String, f32> = HashMap::new();
+                    for (l, v) in labels.iter().zip(loss_pcts.iter()) {
+                        ceil_w.insert((*l).to_string(), *v);
+                    }
+                    ceil_w.insert("lanes_seen".into(), lane_scores.len() as f32);
+                    log_acc_writer.add_scalars("lane_ceiling", &ceil_w, total_batch_iterations);
+                    let mut score_w: HashMap<String, f32> = HashMap::new();
+                    for (l, v) in labels.iter().zip(score_pcts.iter()) {
+                        score_w.insert((*l).to_string(), *v);
+                    }
+                    log_acc_writer.add_scalars("lane_score", &score_w, total_batch_iterations);
+                    log::info!(
+                        "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}/{:.3} over {} lanes",
+                        loss_pcts[0],
+                        loss_pcts[1],
+                        loss_pcts[2],
+                        loss_pcts[3],
+                        loss_pcts[4],
+                        lane_scores.len(),
+                    );
+                }
+
                 checkpoint_timing = tokio::time::Instant::now();
             }
             // end of batch
