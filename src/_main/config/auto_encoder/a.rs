@@ -169,6 +169,12 @@ pub fn training_config() -> TrainingConfig {
         // learned lane back toward the ~1.0 floor neighbourhood. Tune against how fast you
         // want buried lanes revived; 0 disables.
         .with_hunt_recency_rate(5e-5)
+        // Unknown-iteration bonus: `score += weight × (max_iters − reached)`, funding the
+        // locked tail of lanes stalled at the 85% accuracy frontier (a curriculum push to
+        // each lane's first unlearned patch; self-extinguishing as it unlocks, 0 on the
+        // sweep). Fixed 1.0/iter (not p50-scaled): at step ~24k ~all lanes score <10, so a
+        // max +~19 lifts stuck lanes meaningfully without a dynamic-threshold feedback loop.
+        .with_hunt_unknown_iter_weight(1.0)
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)

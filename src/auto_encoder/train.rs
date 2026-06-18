@@ -326,6 +326,15 @@ pub struct TrainingConfig {
     #[config(default = 0.0)]
     pub hunt_recency_rate: f32,
 
+    /// Hunt: weight on the **unknown-iteration bonus** (`score += weight × unreached`,
+    /// where `unreached = max_iters − reached` is the lane's locked tail at the 85%
+    /// frontier; see [`crate::auto_encoder::lane_score::LaneScores::effective_score`]).
+    /// A curriculum push toward each lane's first unlearned patch; self-extinguishing as
+    /// the frontier unlocks, and `0` on the full-depth sweep. Sampler-time only (not
+    /// stored). `0` disables. Only used when [`Self::loss_hunt_sampling`].
+    #[config(default = 1.0)]
+    pub hunt_unknown_iter_weight: f32,
+
     /// Batch size of the **unconditional startup lane sweep** (forward-only, on the
     /// non-autodiff `valid` backend, so it builds no autograd graph and uses far less
     /// VRAM than a training step — a larger batch than `batch_size` is fine). The sweep
@@ -1228,6 +1237,7 @@ pub async fn train(
                     config.hunt_score_beta,
                     config.hunt_starvation_floor,
                     config.hunt_recency_rate,
+                    config.hunt_unknown_iter_weight,
                     config.hunt_song_cache,
                     &lane_catalog_path,
                 )
@@ -2548,7 +2558,15 @@ pub async fn train(
                     let max_iters = patches_maxlen.min(config.max_consecutive_patches);
                     let mean_loss = lane_loss_sum / lane_iters as f32;
                     let (lane_id, _) = &batch_lanes[0];
-                    lane_scores.record(*lane_id, mean_loss, max_iters, total_batch_iterations);
+                    // `lane_iters` = patches actually run this visit (the 85%-gated reach);
+                    // `max_iters − lane_iters` = the locked tail the unknown-iter bonus funds.
+                    lane_scores.record(
+                        *lane_id,
+                        mean_loss,
+                        max_iters,
+                        lane_iters,
+                        total_batch_iterations,
+                    );
                 } else if !warned_lane_score_batch {
                     warned_lane_score_batch = true;
                     log::warn!(

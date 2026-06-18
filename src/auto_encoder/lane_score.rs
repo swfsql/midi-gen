@@ -17,7 +17,7 @@ use std::path::Path;
 /// CSV header line for the [`LaneScores`] save file. Written first on save and skipped
 /// on load (it fails the `u64` parse of the first column, so the generic malformed-line
 /// skip already drops it).
-const LANE_SCORES_HEADER: &str = "song,channel,mean_loss,score,last_seen_step,visits";
+const LANE_SCORES_HEADER: &str = "song,channel,mean_loss,score,last_seen_step,visits,unreached";
 /// CSV header line for the [`LaneCatalog`] save file (same skip-on-load mechanism).
 /// `pub(crate)` so the loss-hunting sampler, which writes a byte-compatible catalog from
 /// its own internal map, emits the identical header.
@@ -58,6 +58,13 @@ pub struct LaneStat {
     /// toward long, still-stuck lanes. Computed here for the Phase-2 sampler; Phase 1
     /// only logs its percentiles, it does not select on it.
     pub score: f32,
+    /// Reachable-but-**not-run** patches at the last visit (`max_iters − reached`): how
+    /// many patches the 85%-accuracy ratchet (`train.rs`) left locked because the lane
+    /// stalled at its frontier. The "unknown-iteration" bonus in
+    /// [`LaneScores::effective_score`] funds these — it's a curriculum push toward each
+    /// lane's first unlearned patch. `0` for fully-unlocked lanes and for the
+    /// (ungated, full-depth) sweep, so the bonus is self-extinguishing.
+    pub unreached: u32,
     /// Global optimizer step at which the lane was last visited (staleness / future
     /// recency-floor key).
     pub last_seen_step: usize,
@@ -74,17 +81,29 @@ pub struct LaneScores {
 impl LaneScores {
     /// Record one lane visit. `mean_loss` is the mean of the visit's per-iteration
     /// losses; `max_iters` is the lane's **reachable** patch depth
-    /// (`min(lane_len, max_consecutive_patches)`), not the gated count actually run —
-    /// matching the `score = mean_loss * max_iters` spec.
-    pub fn record(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, step: usize) {
+    /// (`min(lane_len, max_consecutive_patches)`), matching the `score = mean_loss *
+    /// max_iters` spec. `reached` is the count of patches **actually run** this visit
+    /// (the gated `lane_iters`); `max_iters − reached` becomes [`LaneStat::unreached`],
+    /// the locked tail the unknown-iteration bonus funds. The full-depth sweep passes
+    /// `reached == max_iters` ⇒ no bonus.
+    pub fn record(
+        &mut self,
+        id: LaneId,
+        mean_loss: f32,
+        max_iters: usize,
+        reached: usize,
+        step: usize,
+    ) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,
+            unreached: 0,
             last_seen_step: step,
             visits: 0,
         });
         e.mean_loss = mean_loss;
         e.score = mean_loss * max_iters as f32;
+        e.unreached = max_iters.saturating_sub(reached) as u32;
         e.last_seen_step = step;
         e.visits += 1;
     }
@@ -95,20 +114,32 @@ impl LaneScores {
         self.stats.get(id).map(|s| s.score)
     }
 
-    /// Sampling base for a lane: its raw [`Self::score`] plus a **per-lane staleness
-    /// bonus** `recency_rate × (current_step − last_seen_step)`. `None` if the lane has
+    /// Sampling base for a lane: its raw [`Self::score`] plus two sampler-time bonuses —
+    /// a **per-lane staleness bonus** `recency_rate × (current_step − last_seen_step)` and
+    /// an **unknown-iteration bonus** `unknown_weight × unreached`. `None` if the lane has
     /// never been visited (the hunter then falls back to its optimistic max).
     ///
-    /// This is the targeted fix for the "a learned lane just drops in score and stops
-    /// being drawn" gap: a low-score lane that goes a long time unvisited slowly climbs
-    /// back into contention, scaled by how stale it actually is (so it revives the
-    /// *specific* buried lanes, unlike a uniform bump). Sampler-time only — never stored,
-    /// and derived from the already-persisted `last_seen_step`, so it's restart-safe for
-    /// free. `recency_rate == 0` disables it (base == raw score).
-    pub fn effective_score(&self, id: &LaneId, current_step: usize, recency_rate: f32) -> Option<f32> {
+    /// - Staleness fixes the "a learned lane just drops in score and stops being drawn"
+    ///   gap: a low-score lane unvisited for a long time slowly climbs back into
+    ///   contention, scaled by how stale it actually is (revives the *specific* buried
+    ///   lanes, unlike a uniform bump).
+    /// - Unknown-iteration funds the locked tail of lanes stalled at the 85% frontier
+    ///   ([`LaneStat::unreached`]): a curriculum push toward each lane's first unlearned
+    ///   patch. Self-extinguishing as the frontier unlocks; `0` for the full-depth sweep.
+    ///
+    /// Both are sampler-time only (never stored — `score` stays the honest
+    /// `mean_loss × max_iters`) and derived from already-persisted fields, so they're
+    /// restart-safe for free. A `0` weight disables the corresponding term.
+    pub fn effective_score(
+        &self,
+        id: &LaneId,
+        current_step: usize,
+        recency_rate: f32,
+        unknown_weight: f32,
+    ) -> Option<f32> {
         self.stats.get(id).map(|s| {
             let age = current_step.saturating_sub(s.last_seen_step) as f32;
-            s.score + recency_rate * age
+            s.score + recency_rate * age + unknown_weight * s.unreached as f32
         })
     }
 
@@ -170,8 +201,14 @@ impl LaneScores {
         for (id, st) in &self.stats {
             let _ = writeln!(
                 s,
-                "{},{},{},{},{},{}",
-                id.song, id.channel, st.mean_loss, st.score, st.last_seen_step, st.visits,
+                "{},{},{},{},{},{},{}",
+                id.song,
+                id.channel,
+                st.mean_loss,
+                st.score,
+                st.last_seen_step,
+                st.visits,
+                st.unreached,
             );
         }
         std::fs::write(path, s)
@@ -194,11 +231,14 @@ impl LaneScores {
                 let score = it.next()?.parse::<f32>().ok()?;
                 let last_seen_step = it.next()?.parse::<usize>().ok()?;
                 let visits = it.next()?.parse::<usize>().ok()?;
+                // `unreached` was added later; tolerate older 6-column files (default 0).
+                let unreached = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0);
                 Some((
                     LaneId { song, channel },
                     LaneStat {
                         mean_loss,
                         score,
+                        unreached,
                         last_seen_step,
                         visits,
                     },

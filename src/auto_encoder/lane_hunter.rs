@@ -137,6 +137,9 @@ pub struct LaneHunter {
     /// Per-step per-lane staleness bonus (see [`LaneScores::effective_score`]): revives
     /// lanes that have gone a long time unvisited. `0` disables it.
     recency_rate: f32,
+    /// Weight on the unknown-iteration bonus (`× unreached`, see
+    /// [`LaneScores::effective_score`]): funds lanes stalled at the 85% frontier. `0` off.
+    unknown_weight: f32,
 }
 
 impl LaneHunter {
@@ -151,6 +154,7 @@ impl LaneHunter {
         score_beta: f32,
         starvation_floor: f32,
         recency_rate: f32,
+        unknown_weight: f32,
         cache_cap: usize,
         persisted_catalog: &Path,
     ) -> crate::Result<Self> {
@@ -215,6 +219,7 @@ impl LaneHunter {
             score_beta,
             starvation_floor,
             recency_rate,
+            unknown_weight,
         })
     }
 
@@ -266,7 +271,7 @@ impl LaneHunter {
         let mut weights: Vec<(LaneId, f32)> = Vec::with_capacity(self.catalog.len());
         for &lane_id in self.catalog.keys() {
             let base = scores
-                .effective_score(&lane_id, current_step, self.recency_rate)
+                .effective_score(&lane_id, current_step, self.recency_rate, self.unknown_weight)
                 .unwrap_or(optimistic);
             let w = (base + self.starvation_floor).max(1e-6).powf(self.score_beta);
             total += w;
@@ -427,7 +432,9 @@ fn score_lane_batch(
     }
     for j in 0..b {
         let mean_loss = loss_sum[j] / lens[j].max(1) as f32;
-        scores.record(batch[j].0, mean_loss, lens[j], step);
+        // The sweep reads the full reachable depth ungated ⇒ `reached == max_iters`, so it
+        // records `unreached = 0` (no unknown-iteration bonus — it's the honest snapshot).
+        scores.record(batch[j].0, mean_loss, lens[j], lens[j], step);
     }
 }
 
