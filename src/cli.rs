@@ -593,11 +593,11 @@ pub const TRAINING_STATE_FILE: &str = "training_state.json";
 /// Filename for the AE per-lane loss "ceiling" scores
 /// ([`crate::auto_encoder::lane_score::LaneScores`]) — mutable training state that
 /// persists across the periodic restart, wiped on `-r` alongside model/optim/state.
-pub const LANE_SCORES_FILE: &str = "lane_scores.txt";
+pub const LANE_SCORES_FILE: &str = "lane_scores.csv";
 /// Filename for the AE loss-hunting sampler's lane catalog
 /// ([`crate::auto_encoder::lane_hunter::LaneHunter`]) — same lifecycle as
 /// [`LANE_SCORES_FILE`].
-pub const LANE_CATALOG_FILE: &str = "lane_catalog.txt";
+pub const LANE_CATALOG_FILE: &str = "lane_catalog.csv";
 
 /// Mutable training state persisted alongside the model checkpoints.
 ///

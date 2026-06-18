@@ -14,8 +14,12 @@
 //! lane universe) is persisted next to the scores so a restart — e.g. the 2h RAM-leak
 //! relaunch — resumes without re-parsing the corpus.
 //!
-//! Selection is **pure score-greedy** (no recency/refresh floor): a learned lane just
-//! drops in score and stops being drawn. `beta` controls greediness. Forgetting of
+//! Selection is score-weighted (`weight = (score + floor)^beta`) with two anti-starvation
+//! terms so a learned lane doesn't just drop in score and stop being drawn: a constant
+//! `starvation_floor` caps the concentration ratio, and a per-lane staleness bonus
+//! (`recency_rate × steps-since-last-visit`, see `LaneScores::effective_score`) revives
+//! long-unvisited lanes. Both default off-effect (`recency_rate = 0`, and the floor is a
+//! configured constant). `beta` controls greediness. Forgetting of
 //! song-idiosyncratic easy lanes is an accepted risk; watch `codebook/perplexity`.
 
 use crate::auto_encoder::clock::{ClockCursor, clock_signals};
@@ -125,8 +129,14 @@ pub struct LaneHunter {
     io: OuterConfig,
     /// Probability of parsing one new song (discovery) before a pick.
     explore_eps: f32,
-    /// Exploit sharpness: `weight = score^beta` (1 = proportional, larger = greedier).
+    /// Exploit sharpness: `weight = base^beta` (1 = proportional, larger = greedier).
     score_beta: f32,
+    /// Constant added to every lane's base before `^beta` (anti-starvation floor): caps
+    /// the concentration ratio so a fully-learned (score≈0) lane never decays to weight≈0.
+    starvation_floor: f32,
+    /// Per-step per-lane staleness bonus (see [`LaneScores::effective_score`]): revives
+    /// lanes that have gone a long time unvisited. `0` disables it.
+    recency_rate: f32,
 }
 
 impl LaneHunter {
@@ -139,6 +149,8 @@ impl LaneHunter {
         io: OuterConfig,
         explore_eps: f32,
         score_beta: f32,
+        starvation_floor: f32,
+        recency_rate: f32,
         cache_cap: usize,
         persisted_catalog: &Path,
     ) -> crate::Result<Self> {
@@ -158,7 +170,7 @@ impl LaneHunter {
         let mut catalog: HashMap<LaneId, CatalogEntry> = HashMap::new();
         if let Ok(content) = std::fs::read_to_string(persisted_catalog) {
             for line in content.lines() {
-                let mut it = line.split_whitespace();
+                let mut it = line.split(',').map(str::trim);
                 let parsed_line = (|| {
                     let song = it.next()?.parse::<u64>().ok()?;
                     let channel = it.next()?.parse::<u8>().ok()?;
@@ -201,6 +213,8 @@ impl LaneHunter {
             io,
             explore_eps,
             score_beta,
+            starvation_floor,
+            recency_rate,
         })
     }
 
@@ -241,16 +255,20 @@ impl LaneHunter {
         }
     }
 
-    /// Weighted pick over the catalog: `weight = base^beta`, where `base` is the lane's
-    /// score, or the optimistic max-score for not-yet-scored lanes (so they're drawn
-    /// first → coverage). Pure greedy — no recency boost.
-    fn weighted_pick(&self, scores: &LaneScores, rng: &mut ChaCha8Rng) -> LaneId {
+    /// Weighted pick over the catalog: `weight = (base + floor)^beta`, where `base` is the
+    /// lane's [`LaneScores::effective_score`] (raw score + staleness bonus), or the
+    /// optimistic max-score for not-yet-scored lanes (so they're drawn first → coverage).
+    /// The `starvation_floor` keeps learned (score≈0) lanes from decaying to weight≈0; the
+    /// staleness term inside `effective_score` revives long-unvisited lanes.
+    fn weighted_pick(&self, scores: &LaneScores, current_step: usize, rng: &mut ChaCha8Rng) -> LaneId {
         let optimistic = scores.max_score().max(1e-3);
         let mut total = 0.0f32;
         let mut weights: Vec<(LaneId, f32)> = Vec::with_capacity(self.catalog.len());
         for &lane_id in self.catalog.keys() {
-            let base = scores.score(&lane_id).unwrap_or(optimistic).max(1e-6);
-            let w = base.powf(self.score_beta);
+            let base = scores
+                .effective_score(&lane_id, current_step, self.recency_rate)
+                .unwrap_or(optimistic);
+            let w = (base + self.starvation_floor).max(1e-6).powf(self.score_beta);
             total += w;
             weights.push((lane_id, w));
         }
@@ -273,6 +291,7 @@ impl LaneHunter {
     pub fn next_lane(
         &mut self,
         scores: &LaneScores,
+        current_step: usize,
         read_ceiling: usize,
         rng: &mut ChaCha8Rng,
     ) -> (LaneId, Vec<NotesPatch>) {
@@ -291,7 +310,7 @@ impl LaneHunter {
 
         let mut chosen: Option<(LaneId, Vec<NotesPatch>)> = None;
         for attempt in 0..SILENCE_RETRIES {
-            let lane_id = self.weighted_pick(scores, rng);
+            let lane_id = self.weighted_pick(scores, current_step, rng);
             let song_idx = self.catalog[&lane_id].song_idx;
             let lane = {
                 let mini = ensure_song(
@@ -317,20 +336,24 @@ impl LaneHunter {
         &mut self,
         batch_size: usize,
         scores: &LaneScores,
+        current_step: usize,
         read_ceiling: usize,
         rng: &mut ChaCha8Rng,
     ) -> Vec<(LaneId, Vec<NotesPatch>)> {
         (0..batch_size)
-            .map(|_| self.next_lane(scores, read_ceiling, rng))
+            .map(|_| self.next_lane(scores, current_step, read_ceiling, rng))
             .collect()
     }
 
-    /// Persist the lane catalog (`song_id channel len_patches` per line) so a restart
-    /// knows the lane universe without re-parsing the corpus. Best-effort.
+    /// Persist the lane catalog as CSV (a header row, then `song_id,channel,len_patches`
+    /// per line — byte-compatible with [`LaneCatalog`]) so a restart knows the lane
+    /// universe without re-parsing the corpus. Best-effort.
     pub fn save_catalog(&self, path: &Path) -> std::io::Result<()> {
-        let mut s = String::with_capacity(self.catalog.len() * 24);
+        use crate::auto_encoder::lane_score::LANE_CATALOG_HEADER;
+        let mut s = String::with_capacity(self.catalog.len() * 24 + LANE_CATALOG_HEADER.len() + 1);
+        let _ = writeln!(s, "{LANE_CATALOG_HEADER}");
         for (id, e) in &self.catalog {
-            let _ = writeln!(s, "{} {} {}", id.song, id.channel, e.len_patches);
+            let _ = writeln!(s, "{},{},{}", id.song, id.channel, e.len_patches);
         }
         std::fs::write(path, s)
     }

@@ -158,6 +158,17 @@ pub fn training_config() -> TrainingConfig {
         .with_hunt_explore_eps(0.15)
         .with_hunt_score_beta(2.0)
         .with_hunt_song_cache(32)
+        // Anti-starvation floor (`weight = (score + floor)^beta`): keeps fully-learned
+        // (score≈0) lanes from decaying to weight≈0 so they're still occasionally
+        // re-checked. At step ~24k nearly all lanes score <10, so a floor of 1.0 is a
+        // meaningful but non-dominant baseline.
+        .with_hunt_starvation_floor(1.0)
+        // Per-lane staleness bonus: `score += rate × steps-since-last-visit`. Revives the
+        // specific lanes that have gone long unvisited. Units are score-per-optimizer-step;
+        // 5e-5 adds ~+0.75 over ~15k stale steps (≈ one corpus pass), enough to lift a
+        // learned lane back toward the ~1.0 floor neighbourhood. Tune against how fast you
+        // want buried lanes revived; 0 disables.
+        .with_hunt_recency_rate(5e-5)
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)

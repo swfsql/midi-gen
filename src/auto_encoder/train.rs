@@ -275,7 +275,7 @@ pub struct TrainingConfig {
     /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
     /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
     /// memory, and all run state — model/optim, the global step / LR / tau schedule, and
-    /// the per-lane ceiling (persisted to `lane_scores.txt`) — resumes from the latest
+    /// the per-lane ceiling (persisted to `lane_scores.csv`) — resumes from the latest
     /// checkpoint, so the restart is seamless. The cap is checked at the end of each
     /// checkpoint, so it fires within one `checkpoint_secs` of the limit (keep
     /// `checkpoint_secs` ≤ this). `None` (default) = no cap (run to `num_epochs`).
@@ -308,8 +308,23 @@ pub struct TrainingConfig {
     /// Hunt: capacity (in songs) of the parsed-song LRU cache. One parse serves all of a
     /// song's lanes; the working set is the currently-hunted high-loss songs. Only used
     /// when [`Self::loss_hunt_sampling`].
-    #[config(default = 8)]
+    #[config(default = 4)]
     pub hunt_song_cache: usize,
+
+    /// Hunt: constant added to every lane's base before `^beta` (anti-starvation floor).
+    /// Caps the sampling concentration ratio so a fully-learned (score≈0) lane never
+    /// decays to weight≈0 and stops being re-checked. Sampler-time only (not stored).
+    /// Only used when [`Self::loss_hunt_sampling`].
+    #[config(default = 1.0)]
+    pub hunt_starvation_floor: f32,
+
+    /// Hunt: per-step per-lane staleness bonus (`score += rate × steps-since-last-visit`,
+    /// see [`crate::auto_encoder::lane_score::LaneScores::effective_score`]). Revives the
+    /// *specific* lanes that have gone a long time unvisited, scaled by how stale they
+    /// are. `0` disables it. Derived from the persisted `last_seen_step`, so it's
+    /// restart-safe and never stored. Only used when [`Self::loss_hunt_sampling`].
+    #[config(default = 0.0)]
+    pub hunt_recency_rate: f32,
 
     /// Batch size of the **unconditional startup lane sweep** (forward-only, on the
     /// non-autodiff `valid` backend, so it builds no autograd graph and uses far less
@@ -317,7 +332,7 @@ pub struct TrainingConfig {
     /// runs at every training start (≈ every restart) for *both* loaders to (re)build the
     /// full lane catalog from step 0 and refresh every lane's loss score, de-staling the
     /// selection-biased during-training samples. Bigger = faster sweep, more VRAM.
-    #[config(default = 12)]
+    #[config(default = 6)]
     pub lane_sweep_batch_size: usize,
 
     /// Run the forward-only lane sweep **at training start** (so, once per restart under
@@ -329,11 +344,11 @@ pub struct TrainingConfig {
     pub lane_sweep_initial: bool,
 
     /// Also run the lane sweep **at every checkpoint** (in addition to / instead of the
-    /// startup one). `false` (default) sweeps only at start. Enable to keep the unbiased
+    /// startup one). `false` sweeps only at start. Enable to keep the unbiased
     /// `lane_sweep_*` ceiling fresh during a long single process, at the cost of one
     /// forward-only corpus pass per checkpoint — usually only worth it with a
     /// [`Self::lane_sweep_limit`] so each pass is cheap.
-    #[config(default = false)]
+    #[config(default = true)]
     pub lane_sweep_at_checkpoint: bool,
 
     /// Cap on how many **songs** a single sweep reads/processes. `None` (default) sweeps
@@ -1140,7 +1155,7 @@ pub async fn train(
         // Per-lane loss "ceiling" tracker, keyed canonically by `(song, channel)`.
         // Phase 1: measurement only — records each lane visit and the checkpoint block
         // plots its high percentiles; selection below stays uniform. Loaded from (and
-        // saved to) `lane_scores.txt` so the accumulation survives the periodic restart.
+        // saved to) `lane_scores.csv` so the accumulation survives the periodic restart.
         let lane_scores_path = app_args.artifacts_path.join(format!(
             "{}{}",
             app_args.prefix(),
@@ -1211,6 +1226,8 @@ pub async fn train(
                     config.outer_io.clone(),
                     config.hunt_explore_eps,
                     config.hunt_score_beta,
+                    config.hunt_starvation_floor,
+                    config.hunt_recency_rate,
                     config.hunt_song_cache,
                     &lane_catalog_path,
                 )
@@ -1973,7 +1990,13 @@ pub async fn train(
                 // whole corpus (loading whatever songs those lanes need), biased toward
                 // the tail by the per-lane scores. `read_ceiling` filters pure-silence
                 // windows; the held-out sample comes from `sample_song_path`, not here.
-                hunter.next_batch(config.batch_size, &lane_scores, read_ceiling, &mut rng)
+                hunter.next_batch(
+                    config.batch_size,
+                    &lane_scores,
+                    total_batch_iterations,
+                    read_ceiling,
+                    &mut rng,
+                )
             } else {
                 // Uniform loader (default). Refill the lane pool up to the cross-song
                 // interleave floor (`lane_pool_min`, but at least `batch_size`), pushing

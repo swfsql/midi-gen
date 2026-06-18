@@ -14,6 +14,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+/// CSV header line for the [`LaneScores`] save file. Written first on save and skipped
+/// on load (it fails the `u64` parse of the first column, so the generic malformed-line
+/// skip already drops it).
+const LANE_SCORES_HEADER: &str = "song,channel,mean_loss,score,last_seen_step,visits";
+/// CSV header line for the [`LaneCatalog`] save file (same skip-on-load mechanism).
+/// `pub(crate)` so the loss-hunting sampler, which writes a byte-compatible catalog from
+/// its own internal map, emits the identical header.
+pub(crate) const LANE_CATALOG_HEADER: &str = "song,channel,len_patches";
+
 /// Canonical identity of a single training lane.
 ///
 /// `song` is a stable hash of the song's filename — it survives glob reordering and
@@ -86,6 +95,23 @@ impl LaneScores {
         self.stats.get(id).map(|s| s.score)
     }
 
+    /// Sampling base for a lane: its raw [`Self::score`] plus a **per-lane staleness
+    /// bonus** `recency_rate × (current_step − last_seen_step)`. `None` if the lane has
+    /// never been visited (the hunter then falls back to its optimistic max).
+    ///
+    /// This is the targeted fix for the "a learned lane just drops in score and stops
+    /// being drawn" gap: a low-score lane that goes a long time unvisited slowly climbs
+    /// back into contention, scaled by how stale it actually is (so it revives the
+    /// *specific* buried lanes, unlike a uniform bump). Sampler-time only — never stored,
+    /// and derived from the already-persisted `last_seen_step`, so it's restart-safe for
+    /// free. `recency_rate == 0` disables it (base == raw score).
+    pub fn effective_score(&self, id: &LaneId, current_step: usize, recency_rate: f32) -> Option<f32> {
+        self.stats.get(id).map(|s| {
+            let age = current_step.saturating_sub(s.last_seen_step) as f32;
+            s.score + recency_rate * age
+        })
+    }
+
     /// The maximum score over all lanes seen — the **optimistic** value the hunter
     /// assigns to not-yet-scored lanes so they are explored before the known tail.
     /// `0.` when nothing has been seen yet.
@@ -133,16 +159,18 @@ impl LaneScores {
         Self::percentiles(self.stats.values().map(|s| s.score), qs)
     }
 
-    /// Persist to a flat text file (one `song channel mean_loss score last_seen visits`
-    /// line per lane) so the accumulated ceiling survives the **periodic restart** used
-    /// to shed the long-run RAM leak. Saved at each checkpoint; best-effort.
+    /// Persist to a CSV file (a header row, then one
+    /// `song,channel,mean_loss,score,last_seen_step,visits` line per lane) so the
+    /// accumulated ceiling survives the **periodic restart** used to shed the long-run
+    /// RAM leak. Saved at each checkpoint; best-effort.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::fmt::Write as _;
-        let mut s = String::with_capacity(self.stats.len() * 48);
+        let mut s = String::with_capacity(self.stats.len() * 48 + LANE_SCORES_HEADER.len() + 1);
+        let _ = writeln!(s, "{LANE_SCORES_HEADER}");
         for (id, st) in &self.stats {
             let _ = writeln!(
                 s,
-                "{} {} {} {} {} {}",
+                "{},{},{},{},{},{}",
                 id.song, id.channel, st.mean_loss, st.score, st.last_seen_step, st.visits,
             );
         }
@@ -158,7 +186,7 @@ impl LaneScores {
             return scores;
         };
         for line in content.lines() {
-            let mut it = line.split_whitespace();
+            let mut it = line.split(',').map(str::trim);
             let parsed = (|| {
                 let song = it.next()?.parse::<u64>().ok()?;
                 let channel = it.next()?.parse::<u8>().ok()?;
@@ -202,8 +230,8 @@ impl LaneScores {
 }
 
 /// The **lane universe**: every catalogued non-empty `(song, channel)` lane and its
-/// length in patches. Persisted next to [`LaneScores`] (`lane_catalog.txt`, one
-/// `song channel len_patches` line) so the set of trainable lanes is known on restart
+/// length in patches. Persisted next to [`LaneScores`] (`lane_catalog.csv`, one
+/// `song,channel,len_patches` line) so the set of trainable lanes is known on restart
 /// without re-parsing the corpus.
 ///
 /// Maintained by **both** loaders now (it used to live only inside the loss-hunting
@@ -237,12 +265,14 @@ impl LaneCatalog {
         self.entries.is_empty()
     }
 
-    /// Persist to a flat text file (`song channel len_patches` per line). Best-effort.
+    /// Persist to a CSV file (a header row, then `song,channel,len_patches` per line).
+    /// Best-effort.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::fmt::Write as _;
-        let mut s = String::with_capacity(self.entries.len() * 24);
+        let mut s = String::with_capacity(self.entries.len() * 24 + LANE_CATALOG_HEADER.len() + 1);
+        let _ = writeln!(s, "{LANE_CATALOG_HEADER}");
         for (id, len) in &self.entries {
-            let _ = writeln!(s, "{} {} {}", id.song, id.channel, len);
+            let _ = writeln!(s, "{},{},{}", id.song, id.channel, len);
         }
         std::fs::write(path, s)
     }
@@ -255,7 +285,7 @@ impl LaneCatalog {
             return catalog;
         };
         for line in content.lines() {
-            let mut it = line.split_whitespace();
+            let mut it = line.split(',').map(str::trim);
             let parsed = (|| {
                 let song = it.next()?.parse::<u64>().ok()?;
                 let channel = it.next()?.parse::<u8>().ok()?;
