@@ -1883,7 +1883,7 @@ pub async fn train(
                 .max(1);
 
             // Assemble this batch's lanes. Two loaders, selected by `loss_hunt_sampling`:
-            let batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = if let Some(hunter) =
+            let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = if let Some(hunter) =
                 lane_hunter.as_mut()
             {
                 // Loss-hunting sampler: pick `batch_size` high-loss lanes from across the
@@ -1964,15 +1964,25 @@ pub async fn train(
                     .collect()
             };
 
+            // Sort the batch's lanes by length (descending) so that, as shorter lanes
+            // finish, the still-running lanes are always a contiguous PREFIX. We then run
+            // to the LONGEST lane, padding the shorter ones up to it (constant batch width ⇒
+            // the per-lane caches stay aligned) and excluding the padding rows from the loss
+            // via the valid-prefix count (`forward_regression_prefix`) — instead of
+            // truncating every lane to the shortest, which dropped the longer lanes' tails.
+            // No-op at `batch_size == 1`.
+            batch_lanes.sort_by_key(|(_, lane)| std::cmp::Reverse(lane.len()));
+
             // Caches live for the whole batch: created here, detached per patch
             // (truncated BPTT over each `patch_dim`-tick window).
             let mut encoder_caches: Mamba3Caches = make_encoder_caches(config.batch_size);
             let mut decoder_caches: Mamba3Caches = make_decoder_caches(config.batch_size);
 
-            // Lanes differ in length; truncate every lane to the shortest in the
-            // batch so each patch index is present for all of them.
+            // Run to the LONGEST lane in the batch; shorter lanes are padded with their last
+            // patch and masked out of the loss (sorted descending above, so the valid lanes
+            // at patch `i` are the prefix `[0, n_valid)`).
             let patches_maxlen: usize =
-                batch_lanes.iter().map(|(_, lane)| lane.len()).min().unwrap();
+                batch_lanes.iter().map(|(_, lane)| lane.len()).max().unwrap();
             let mut max_patch_index = 1;
             // accumulate this lane-batch's per-iteration loss for the per-lane score
             // (mean over iterations run × the lane's reachable depth). Exact only at
@@ -1997,7 +2007,11 @@ pub async fn train(
 
                 let channels_ipatch: Vec<_> = batch_lanes
                     .iter()
-                    .map(|(_, lane)| lane[i].to_tensor(&config.outer_io, &device))
+                    // pad lanes shorter than `i` with their final patch (masked out of the
+                    // loss below via `n_valid`); valid lanes use their real patch `i`.
+                    .map(|(_, lane)| {
+                        lane[i.min(lane.len() - 1)].to_tensor(&config.outer_io, &device)
+                    })
                     .collect();
                 let channels_ipatch = Tensor::stack(channels_ipatch, 0);
                 assert_eq!(
@@ -2045,7 +2059,8 @@ pub async fn train(
                         .iter()
                         .enumerate()
                         .map(|(b, (_, lane))| {
-                            let positions = clock_cursors[b].positions_ticks(&lane[i].patch);
+                            let positions = clock_cursors[b]
+                                .positions_ticks(&lane[i.min(lane.len() - 1)].patch);
                             crate::auto_encoder::clock::clock_signals(
                                 &clock_periods,
                                 &positions,
@@ -2072,8 +2087,16 @@ pub async fn train(
                     );
                 }
 
+                // Valid (non-padding) lanes at this patch step: those still within their own
+                // length. Sorted descending above, so they are the prefix `[0, n_valid)`; the
+                // padded suffix is excluded from the loss / metrics.
+                let n_valid = batch_lanes
+                    .iter()
+                    .filter(|(_, lane)| i < lane.len())
+                    .count();
+
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
-                let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
+                let (output, encoder_caches_, decoder_caches_) = model.forward_regression_prefix(
                     channels_ipatch,
                     clock_3,
                     // Some(0.00003),
@@ -2081,6 +2104,7 @@ pub async fn train(
                     None,
                     config.neg_kl, // neg_kl
                     1.,            // note_loss_scale: main training trains the notes
+                    n_valid,
                     encoder_caches,
                     decoder_caches,
                     &config.outer_io,

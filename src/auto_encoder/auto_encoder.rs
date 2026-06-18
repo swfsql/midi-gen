@@ -834,14 +834,58 @@ impl SoftVqVaeModel {
         decoder_caches: Mamba3Caches,
         config: &OuterConfig,
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
+        let n = inputs.dims()[0];
+        self.forward_regression_prefix(
+            inputs,
+            clock,
+            lambda_kl,
+            neg_kl,
+            note_loss_scale,
+            n,
+            encoder_caches,
+            decoder_caches,
+            config,
+        )
+    }
+
+    /// Like [`Self::forward_regression`], but the loss + metrics are computed over only
+    /// the **first `n_valid` batch rows** (the valid lanes), while the SSM forward — and
+    /// thus the returned caches — still cover the full (padded) batch.
+    ///
+    /// The lane-batch training loop sorts a batch's lanes by length (descending) and pads
+    /// the shorter ones up to the longest, so the batch width is constant (the per-lane
+    /// caches stay aligned across patch steps) and a padded row only ever appears in the
+    /// suffix `[n_valid..]` at the patch steps past its own length. This narrow drops those
+    /// padding rows from the loss — replacing the old "truncate every lane to the shortest
+    /// in the batch" policy, so no information from the longer lanes is lost. `n_valid ==
+    /// batch` reduces to plain [`Self::forward_regression`].
+    pub fn forward_regression_prefix(
+        &self,
+        inputs: Tensor<3>,
+        clock: Option<Tensor<3>>,
+        lambda_kl: Option<f32>,
+        neg_kl: bool,
+        note_loss_scale: f32,
+        n_valid: usize,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
+        config: &OuterConfig,
+    ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
+        let batch = inputs.dims()[0];
+        let n_valid = n_valid.clamp(1, batch);
         let output =
             self.forward_with_caches(inputs.clone(), clock, encoder_caches, decoder_caches);
         san(&output.z);
+        // Keep only the valid (non-padding) prefix for the loss/metrics. The caches above
+        // already advanced over the full padded batch, so they remain aligned per lane.
+        let inputs = inputs.narrow(0, 0, n_valid);
+        let reconstructed = output.reconstructed.narrow(0, 0, n_valid);
+        let probabilities = output.probabilities.narrow(0, 0, n_valid);
         let regression = self.regression_loss(
             inputs,
-            output.reconstructed,
-            output.probabilities,
+            reconstructed,
+            probabilities,
             lambda_kl,
             neg_kl,
             note_loss_scale,
