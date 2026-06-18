@@ -151,10 +151,9 @@ pub fn training_config() -> TrainingConfig {
         // Seed for the sweep's song-order shuffle, reset every sweep — so a limited sweep
         // always hits the same subset in the same order across restarts.
         .with_lane_sweep_seed(0)
-        // Loss-hunting lane sampler (default off = uniform). Uncomment for an opt-in run
-        // (e.g. ALL-04) to focus compute on the high-loss tail. Tunables:
-        // `hunt_score_beta` (greediness), `hunt_explore_eps` (discovery), `hunt_song_cache`.
-        .with_loss_hunt_sampling(true)
+        // Lane sampler (the AE's sole loader): hunts the high-loss tail. Tunables:
+        // `hunt_score_beta` (greediness; **0 = uniform** random access over lanes — the
+        // neutral baseline), `hunt_explore_eps` (discovery), `hunt_song_cache`.
         .with_hunt_explore_eps(0.15)
         .with_hunt_score_beta(2.0)
         .with_hunt_song_cache(32)

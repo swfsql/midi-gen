@@ -249,19 +249,6 @@ pub struct TrainingConfig {
     #[config(default = 8)]
     pub phase_skip_max_epochs: usize,
 
-    /// Cross-song lane interleaving depth — the minimum number of independent lanes
-    /// (each a single MIDI channel of a single song) kept buffered before a batch is
-    /// drawn. The pool is refilled to this floor by pulling whole songs, then the
-    /// batch's lanes are drawn at **random** from the pool, so consecutive optimizer
-    /// steps mix *different* songs instead of draining one song's ~16 channels
-    /// back-to-back (which left a long run of correlated, same-song gradients). Higher
-    /// = more per-step / per-window diversity — the AE's main quality driver — at the
-    /// cost of a little host RAM (whole channels held in the pool). Should sit
-    /// comfortably above `batch_size`; the effective floor is `max(this, batch_size)`.
-    /// `0`/`1` collapses to the old single-song-at-a-time behaviour.
-    #[config(default = 32)]
-    pub lane_pool_min: usize,
-
     /// Optional path to a specific `.mid` file to use as the held-out
     /// **reconstruction sample** (decoded to MIDI at every checkpoint). When set, that
     /// exact song is loaded once at startup and reconstructed every checkpoint, so the
@@ -281,40 +268,26 @@ pub struct TrainingConfig {
     /// `checkpoint_secs` ≤ this). `None` (default) = no cap (run to `num_epochs`).
     pub max_runtime_secs: Option<u64>,
 
-    /// Use the **loss-hunting lane sampler** instead of the default uniform loader.
-    ///
-    /// `false` (default) keeps the uniform behaviour: stream shuffled songs, push all
-    /// qualifying lanes into the pool, draw lanes at random. `true` switches to
-    /// [`crate::auto_encoder::lane_hunter::LaneHunter`], which *hunts* specific lanes
-    /// across the whole corpus biased toward the high-loss tail (per the per-lane
-    /// scores), loading the song each chosen lane needs. Focuses compute on lanes that
-    /// are still wrong (less time on silence / shared-pattern songs). The uniform
-    /// reader/builder workers are not spawned in this mode.
-    #[config(default = false)]
-    pub loss_hunt_sampling: bool,
-
     /// Hunt: probability of parsing one **new** song (discovering its lanes) before a
-    /// pick. Governs how fast the lane universe is covered. Only used when
-    /// [`Self::loss_hunt_sampling`].
+    /// pick. Governs how fast the lane universe is covered.
     #[config(default = 0.15)]
     pub hunt_explore_eps: f32,
 
-    /// Hunt: exploit sharpness — selection `weight = score^beta` (`0` = uniform, `1` =
-    /// proportional to loss-score, larger = greedier toward the worst lanes). The main
-    /// tail-focus lever. Only used when [`Self::loss_hunt_sampling`].
+    /// Hunt: exploit sharpness — selection `weight = (base)^beta`. **`0` = uniform**
+    /// random access over lanes (the neutral baseline — strictly better than the old
+    /// song-blocked uniform loader, which this replaced); `1` = proportional to
+    /// loss-score; larger = greedier toward the worst lanes. The main tail-focus lever.
     #[config(default = 2.0)]
     pub hunt_score_beta: f32,
 
     /// Hunt: capacity (in songs) of the parsed-song LRU cache. One parse serves all of a
-    /// song's lanes; the working set is the currently-hunted high-loss songs. Only used
-    /// when [`Self::loss_hunt_sampling`].
+    /// song's lanes; the working set is the currently-hunted high-loss songs.
     #[config(default = 4)]
     pub hunt_song_cache: usize,
 
     /// Hunt: constant added to every lane's base before `^beta` (anti-starvation floor).
     /// Caps the sampling concentration ratio so a fully-learned (score≈0) lane never
     /// decays to weight≈0 and stops being re-checked. Sampler-time only (not stored).
-    /// Only used when [`Self::loss_hunt_sampling`].
     #[config(default = 1.0)]
     pub hunt_starvation_floor: f32,
 
@@ -322,7 +295,7 @@ pub struct TrainingConfig {
     /// see [`crate::auto_encoder::lane_score::LaneScores::effective_score`]). Revives the
     /// *specific* lanes that have gone a long time unvisited, scaled by how stale they
     /// are. `0` disables it. Derived from the persisted `last_seen_step`, so it's
-    /// restart-safe and never stored. Only used when [`Self::loss_hunt_sampling`].
+    /// restart-safe and never stored.
     #[config(default = 0.0)]
     pub hunt_recency_rate: f32,
 
@@ -331,7 +304,7 @@ pub struct TrainingConfig {
     /// frontier; see [`crate::auto_encoder::lane_score::LaneScores::effective_score`]).
     /// A curriculum push toward each lane's first unlearned patch; self-extinguishing as
     /// the frontier unlocks, and `0` on the full-depth sweep. Sampler-time only (not
-    /// stored). `0` disables. Only used when [`Self::loss_hunt_sampling`].
+    /// stored). `0` disables.
     #[config(default = 1.0)]
     pub hunt_unknown_iter_weight: f32,
 
@@ -1032,44 +1005,13 @@ pub async fn train(
     device.seed(config.seed);
     let rng = ChaCha8Rng::seed_from_u64(config.seed);
 
-    // Small prefetch buffers (a few whole songs each). The batch is assembled
-    // incrementally from `lane_buffer` (one mini-epoch `recv` at a time), so these
-    // do NOT need to hold a full `batch_size` worth of songs — keeping the depth a
-    // small constant bounds host RAM (each buffered item is an entire song).
-    const SONG_PREFETCH: usize = 4;
-
-    // a channel for each song, each with 16 parallel streams
-    let (songs_tx, songs_rx): (
-        async_channel::Sender<ChannelsNotes>,
-        async_channel::Receiver<ChannelsNotes>,
-    ) = async_channel::bounded::<ChannelsNotes>(SONG_PREFETCH);
-    // a channel for each mini-epoch (a single or a couple of songs)
-    let (mini_epoch_tx, mini_epoch_rx): (
-        async_channel::Sender<MiniEpoch>,
-        async_channel::Receiver<MiniEpoch>,
-    ) = async_channel::bounded::<MiniEpoch>(SONG_PREFETCH);
-
-    // The uniform loader's background workers (reader → builder). Skipped entirely when
-    // the loss-hunting sampler is on (it loads songs itself, in-loop), so we don't
-    // double-load the corpus SMFs.
-    let (midi_reader_handle, mini_epoch_builder_handle) = if config.loss_hunt_sampling {
-        (None, None)
-    } else {
-        let reader = tokio::spawn(midi_reader_worker(
-            config.note_sequence_config.clone(),
-            config.outer_io.clone(),
-            rng.clone(),
-            true,
-            false,
-            songs_tx,
-        ));
-        let builder = tokio::spawn(mini_epoch_builder_worker(
-            config.outer_io.clone(),
-            songs_rx,
-            mini_epoch_tx,
-        ));
-        (Some(reader), Some(builder))
-    };
+    // The AE's sole lane loader is the loss-hunting `LaneHunter` (constructed below): it
+    // selects individual lanes across the whole corpus and parses the songs they need
+    // in-loop (LRU-cached). `hunt_score_beta = 0` recovers uniform-over-lanes selection,
+    // so the old song-streaming uniform loader (background reader/builder workers) is
+    // gone — no async corpus pipeline is needed here. (The shared `midi_reader_worker` /
+    // `mini_epoch_builder_worker` live on for the AR trainer, `infer`, and the sanity
+    // dumps.)
 
     // actual training code
     let () = tokio::task::block_in_place(move || {
@@ -1154,13 +1096,6 @@ pub async fn train(
             .into()
         };
 
-        // Pool of independent lane-sequences (one MIDI channel of one song each)
-        // waiting to be batched. Lanes are treated as fully independent — a batch
-        // freely mixes lanes from different channels and different songs — so we
-        // keep this buffer topped up to `batch_size` by reading new songs and
-        // pushing their non-empty lanes, holding any remainder for later batches.
-        let mut lane_buffer: std::collections::VecDeque<(LaneId, Vec<NotesPatch>)> =
-            std::collections::VecDeque::new();
         // Per-lane loss "ceiling" tracker, keyed canonically by `(song, channel)`.
         // Phase 1: measurement only — records each lane visit and the checkpoint block
         // plots its high percentiles; selection below stays uniform. Loaded from (and
@@ -1184,9 +1119,9 @@ pub async fn train(
         // emit the "batch_size > 1 disables per-lane tracking" warning at most once.
         let mut warned_lane_score_batch = false;
 
-        // Loss-hunting lane sampler (`loss_hunt_sampling`): when on, it replaces the
-        // uniform refill+draw below, hunting high-loss lanes across the corpus. Its lane
-        // catalog persists next to the scores so a restart resumes without re-parsing.
+        // Loss-hunting lane sampler (the AE's sole lane loader): hunts high-loss lanes
+        // across the corpus (`hunt_score_beta = 0` ⇒ uniform). Its lane catalog persists
+        // next to the scores so a restart resumes without re-parsing.
         let lane_catalog_path = app_args.artifacts_path.join(format!(
             "{}{}",
             app_args.prefix(),
@@ -1227,29 +1162,23 @@ pub async fn train(
             log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
         }
 
-        let mut lane_hunter = if config.loss_hunt_sampling {
-            Some(
-                crate::auto_encoder::lane_hunter::LaneHunter::new(
-                    crate::MIDI_FILES_PATTERN,
-                    config.note_sequence_config.clone(),
-                    config.outer_io.clone(),
-                    config.hunt_explore_eps,
-                    config.hunt_score_beta,
-                    config.hunt_starvation_floor,
-                    config.hunt_recency_rate,
-                    config.hunt_unknown_iter_weight,
-                    config.hunt_song_cache,
-                    &lane_catalog_path,
-                )
-                .expect("failed to initialize the loss-hunting lane sampler"),
-            )
-        } else {
-            None
-        };
-        // A held-out full song (all 16 channels), reconstructed at each checkpoint.
-        // When `sample_song_path` is set we load that exact file once here, so the
-        // sample is fixed and comparable across runs; otherwise it stays `None` and the
-        // refill loop below captures whatever song streams first (original behaviour).
+        let mut lane_hunter = crate::auto_encoder::lane_hunter::LaneHunter::new(
+            crate::MIDI_FILES_PATTERN,
+            config.note_sequence_config.clone(),
+            config.outer_io.clone(),
+            config.hunt_explore_eps,
+            config.hunt_score_beta,
+            config.hunt_starvation_floor,
+            config.hunt_recency_rate,
+            config.hunt_unknown_iter_weight,
+            config.hunt_song_cache,
+            &lane_catalog_path,
+        )
+        .expect("failed to initialize the lane sampler");
+        // A held-out full song (all 16 channels), reconstructed at each checkpoint. The
+        // hunter doesn't stream songs, so `sample_song_path` is REQUIRED: it's loaded
+        // once here (fixed & comparable across runs); there's no "first streamed song"
+        // fallback any more.
         let mut sample_mini_epoch: Option<MiniEpoch> = None;
         if let Some(sample_path) = &config.sample_song_path {
             let bytes = std::fs::read(sample_path)
@@ -1266,6 +1195,12 @@ pub async fn train(
                 &config.outer_io,
             ));
             log::info!("using fixed reconstruction sample song: {sample_path}");
+        } else {
+            panic!(
+                "AE training requires `sample_song_path` (the held-out reconstruction sample): \
+                 the uniform-loader fallback that captured the first streamed song was removed \
+                 when the lane hunter became the sole loader"
+            );
         }
 
         // ===== (b) synthetic instrument "set"-phase — constant inputs =====
@@ -1992,106 +1927,18 @@ pub async fn train(
                 .min(config.max_consecutive_patches)
                 .max(1);
 
-            // Assemble this batch's lanes. Two loaders, selected by `loss_hunt_sampling`:
-            let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = if let Some(hunter) =
-                lane_hunter.as_mut()
-            {
-                // Loss-hunting sampler: pick `batch_size` high-loss lanes from across the
-                // whole corpus (loading whatever songs those lanes need), biased toward
-                // the tail by the per-lane scores. `read_ceiling` filters pure-silence
-                // windows; the held-out sample comes from `sample_song_path`, not here.
-                hunter.next_batch(
-                    config.batch_size,
-                    &lane_scores,
-                    total_batch_iterations,
-                    read_ceiling,
-                    &mut rng,
-                )
-            } else {
-                // Uniform loader (default). Refill the lane pool up to the cross-song
-                // interleave floor (`lane_pool_min`, but at least `batch_size`), pushing
-                // only each song's non-empty lanes that ALSO have a note within
-                // `read_ceiling` (filtered before cloning, so note-silent lanes cost
-                // nothing). Pulling to a floor ABOVE the batch keeps several songs' lanes
-                // in the pool at once, so the random draw below mixes songs instead of
-                // replaying one song's channels. Fallback: after a run of songs that yield
-                // no qualifying lane, relax to any non-empty lane so a corpus that is
-                // mostly silent at this ceiling can't stall the batch.
-                let lane_floor = config.lane_pool_min.max(config.batch_size);
-                let mut empty_songs = 0usize;
-                while lane_buffer.len() < lane_floor {
-                    match tokio::runtime::Handle::current()
-                        .block_on(async { mini_epoch_rx.clone().recv().await })
-                    {
-                        Ok(mini_epoch) => {
-                            if sample_mini_epoch.is_none() {
-                                sample_mini_epoch = Some(mini_epoch.clone());
-                            }
-                            let relax = empty_songs >= 8;
-                            let mut added = 0usize;
-                            for lane in 0..16 {
-                                // Skip lanes that never sound a note (fully silent OR
-                                // instrument-only) — they carry no note information.
-                                if !mini_epoch.lane_has_any_note(lane) {
-                                    continue;
-                                }
-                                // Register every note-bearing lane into the shared catalog
-                                // (the lane universe), mirroring the sweep's gate — so even
-                                // with the sweep limited/disabled, streaming the corpus
-                                // converges the catalog to the full set.
-                                lane_catalog.insert(
-                                    LaneId {
-                                        song: mini_epoch.song_id,
-                                        channel: lane as u8,
-                                    },
-                                    mini_epoch.channels[lane].len(),
-                                );
-                                if relax
-                                    || lane_has_note_within(
-                                        &mini_epoch.channels[lane],
-                                        read_ceiling,
-                                    )
-                                {
-                                    let lane_id = LaneId {
-                                        song: mini_epoch.song_id,
-                                        channel: lane as u8,
-                                    };
-                                    lane_buffer
-                                        .push_back((lane_id, mini_epoch.channels[lane].clone()));
-                                    added += 1;
-                                }
-                            }
-                            if added == 0 {
-                                empty_songs += 1;
-                            } else {
-                                empty_songs = 0;
-                            }
-                        }
-                        // Stream ended: drain what we have if it's at least a batch,
-                        // otherwise stop training.
-                        Err(_e) => {
-                            if lane_buffer.len() >= config.batch_size {
-                                break;
-                            } else {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-
-                // Draw `batch_size` independent lanes for this batch at RANDOM from the
-                // multi-song pool (cross-song interleaving — see `lane_pool_min`); the
-                // remainder stays buffered for later batches. `swap_remove_back` is O(1):
-                // it fills the hole with the pool's tail, which only reshuffles order (all
-                // lanes are independent, so order carries no meaning). Every pooled lane
-                // already passed the `read_ceiling` note filter above.
-                (0..config.batch_size)
-                    .map(|_| {
-                        let idx = rng.random_range(0..lane_buffer.len());
-                        lane_buffer.swap_remove_back(idx).unwrap()
-                    })
-                    .collect()
-            };
+            // Assemble this batch's lanes with the hunter: pick `batch_size` lanes from
+            // across the whole corpus (loading whatever songs those lanes need, LRU-cached),
+            // biased toward the high-loss tail by the per-lane scores — or uniform when
+            // `hunt_score_beta == 0`. `read_ceiling` filters pure-silence windows; the
+            // held-out sample comes from `sample_song_path`, not here.
+            let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = lane_hunter.next_batch(
+                config.batch_size,
+                &lane_scores,
+                total_batch_iterations,
+                read_ceiling,
+                &mut rng,
+            );
 
             // Sort the batch's lanes by length (descending) so that, as shorter lanes
             // finish, the still-running lanes are always a contiguous PREFIX. We then run
@@ -2765,14 +2612,9 @@ pub async fn train(
                 if let Err(e) = lane_scores.save(&lane_scores_path) {
                     log::warn!("failed to save lane scores to {lane_scores_path:?}: {e}");
                 }
-                // Persist the lane catalog for the same reason. In hunting mode the hunter
-                // owns the authoritative catalog (it grows via lazy discovery); otherwise the
-                // uniform loader's shared `lane_catalog` is the one to save.
-                let catalog_save = match lane_hunter.as_ref() {
-                    Some(hunter) => hunter.save_catalog(&lane_catalog_path),
-                    None => lane_catalog.save(&lane_catalog_path),
-                };
-                if let Err(e) = catalog_save {
+                // Persist the lane catalog for the same reason: the hunter owns the
+                // authoritative catalog (it grows via lazy discovery + the startup sweep).
+                if let Err(e) = lane_hunter.save_catalog(&lane_catalog_path) {
                     log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
                 }
 
@@ -2801,14 +2643,6 @@ pub async fn train(
 
         ()
     });
-    // the data workers loop forever; stop them now that training has finished.
-    // (None when the loss-hunting sampler was used — no workers were spawned.)
-    if let Some(h) = midi_reader_handle {
-        h.abort();
-    }
-    if let Some(h) = mini_epoch_builder_handle {
-        h.abort();
-    }
 
     Ok(())
 }
