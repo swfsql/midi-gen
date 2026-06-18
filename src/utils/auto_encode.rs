@@ -103,6 +103,12 @@ pub fn reconstruct_mini_epoch(
             .init(device)
             .into();
 
+        // Per-lane positional-clock cursor, advanced across this lane's patches
+        // (transparent null/instrument ticks don't advance). `None` when disabled.
+        let mut clock_cursor = crate::auto_encoder::clock::ClockCursor::default();
+        let clock_enabled = model_config.common.clock.enabled;
+        let clock_periods = &model_config.common.clock.periods;
+
         let mut decoded_ticks: Vec<Tensor<3>> = Vec::with_capacity(patches_maxlen);
         for j in 0..patches_maxlen {
             let ipatch: Tensor<3> = mini_epoch
@@ -113,16 +119,31 @@ pub fn reconstruct_mini_epoch(
                 ipatch.dims()
             );
 
-            let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-                model.encoder.forward_with_caches(ipatch, encoder_caches);
+            // Positional clock for this patch (fed to encoder + decoder, bypassing the
+            // codebook), matching the AE training convention exactly.
+            let clock_3: Option<Tensor<3>> = clock_enabled.then(|| {
+                let positions = clock_cursor.positions_ticks(&mini_epoch.channels[lane][j].patch);
+                crate::auto_encoder::clock::clock_signals(clock_periods, &positions, device)
+            });
+
+            let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) = model
+                .encoder
+                .forward_with_caches(
+                    crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3),
+                    encoder_caches,
+                );
             encoder_caches = encoder_caches_;
             let (_probs, z): (_, Tensor<3>) = model.codebook.forward(z_hat);
             assert_eq!(
                 [batch_size, outer_io.patch_dim, outer_io.latent_dim],
                 z.dims()
             );
-            let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) =
-                model.decoder.forward_with_caches(z, decoder_caches);
+            let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) = model
+                .decoder
+                .forward_with_caches(
+                    crate::auto_encoder::clock::cat_clock3(z, &clock_3),
+                    decoder_caches,
+                );
             decoder_caches = decoder_caches_;
 
             // move this lane's decoded tick to the CPU; the GPU tensor is freed.

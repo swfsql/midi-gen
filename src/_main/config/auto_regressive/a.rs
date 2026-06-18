@@ -51,6 +51,10 @@ pub fn model_config() -> AutoRegressiveConfig {
         12, // layers
         block_config(),
     )
+    // The AR has its own independent positional-clock knob (off by default): fed to the
+    // AR input, separate from the AE clock. `{AE on, AR off}` / `{AE off, AR on}` are both
+    // valid; the AR always passes the tick index to the AE regardless. Uncomment to opt in:
+    // .with_clock(midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true))
 }
 
 /// The default auto-regressive training config.

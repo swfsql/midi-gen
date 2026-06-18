@@ -1,3 +1,4 @@
+use crate::auto_encoder::clock::{ClockConfig, cat_clock2, cat_clock3};
 use crate::auto_encoder::data::OuterConfig;
 use crate::loss;
 use crate::utils::sanity::sanity as san;
@@ -19,6 +20,12 @@ pub struct CommonConfig {
     ///
     /// See [`OuterConfig::latent_dim`].
     pub latent_dim: usize,
+
+    /// Synthetic positional clock fed to the encoder input and the decoder's `z`
+    /// input (bypassing the codebook). Adds [`ClockConfig::dim`] columns to both
+    /// in-projections when enabled; default-disabled ⇒ identical to a no-clock build.
+    #[config(default = "ClockConfig::new()")]
+    pub clock: ClockConfig,
 }
 
 #[derive(Config, Debug)]
@@ -203,7 +210,9 @@ impl EncoderConfig {
         //     .with_bias(true)
         //     .init(device);
         let d_model = self.mamba_block.d_model;
-        let in_proj = LinearConfig::new(self.common.input_dim, d_model)
+        // The clock (when enabled) is concatenated onto the encoder input, so the
+        // in-projection reads `input_dim + clock.dim()` features.
+        let in_proj = LinearConfig::new(self.common.input_dim + self.common.clock.dim(), d_model)
             .with_bias(true)
             .init(device);
         let residuals = if self.multi_gate_residual {
@@ -226,9 +235,12 @@ impl EncoderConfig {
             .normalize_latent
             .then(|| RmsNormConfig::new(self.common.latent_dim).init(device));
         let in_to_latent = self.bypass.then(|| {
-            LinearConfig::new(self.common.input_dim, self.common.latent_dim)
-                .with_bias(true)
-                .init(device)
+            LinearConfig::new(
+                self.common.input_dim + self.common.clock.dim(),
+                self.common.latent_dim,
+            )
+            .with_bias(true)
+            .init(device)
         });
         Encoder {
             in_proj,
@@ -265,7 +277,9 @@ impl DecoderConfig {
     /// Returns the initialized model.
     pub fn init(&self, device: &Device) -> Decoder {
         let d_model = self.mamba_block.d_model;
-        let z_in_proj = LinearConfig::new(self.common.latent_dim, d_model)
+        // The clock (when enabled) is concatenated onto the decoder's `z` input
+        // (bypassing the codebook), so the in-projection reads `latent_dim + clock.dim()`.
+        let z_in_proj = LinearConfig::new(self.common.latent_dim + self.common.clock.dim(), d_model)
             .with_bias(true)
             .init(device);
         let residuals = if self.multi_gate_residual {
@@ -285,9 +299,12 @@ impl DecoderConfig {
             .init(device);
         // `bypass` reconstructs from `z_to_out(z)` alone, so it needs the skip too.
         let z_to_out = (self.z_skip || self.bypass).then(|| {
-            LinearConfig::new(self.common.latent_dim, self.common.input_dim)
-                .with_bias(false)
-                .init(device)
+            LinearConfig::new(
+                self.common.latent_dim + self.common.clock.dim(),
+                self.common.input_dim,
+            )
+            .with_bias(false)
+            .init(device)
         });
         Decoder {
             z_in_proj,
@@ -320,18 +337,24 @@ impl SoftVqVaeModel {
     pub fn forward_with_caches(
         &self,
         x: Tensor<3>,
+        // Optional positional clock `[1, seq, 2K]` (see [`crate::auto_encoder::clock`]).
+        // Concatenated onto the encoder input AND the decoder's `z` input, but NOT into
+        // the codebook — so it conditions both halves while bypassing the bottleneck.
+        clock: Option<Tensor<3>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
     ) -> Output {
         // per-tick latent: one `z` per input timestep (no temporal compression).
-        let (z_hat, encoder_caches) = self.encoder.forward_with_caches(x, encoder_caches);
+        let (z_hat, encoder_caches) =
+            self.encoder.forward_with_caches(cat_clock3(x, &clock), encoder_caches);
 
-        // codebook (per tick)
+        // codebook (per tick) — the clock is NOT part of `z_hat`, so it never enters here.
         let (probabilities, z) = self.codebook.forward(z_hat);
 
-        // decode (per tick)
+        // decode (per tick): the clock rejoins on the decoder's `z` input, bypassing the VQ.
         let (reconstructed, decoder_caches) =
-            self.decoder.forward_with_caches(z.clone(), decoder_caches);
+            self.decoder
+                .forward_with_caches(cat_clock3(z.clone(), &clock), decoder_caches);
 
         Output {
             reconstructed,
@@ -796,6 +819,9 @@ impl SoftVqVaeModel {
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
+        // Optional positional clock `[1, seq, 2K]`; fed to the encoder/decoder only,
+        // never to `regression_loss` (the clean `inputs` remain the io_dim targets).
+        clock: Option<Tensor<3>>,
         lambda_kl: Option<f32>,
         neg_kl: bool,
         // Scale applied to the note-on/note-off NLL terms in the *total* loss.
@@ -809,7 +835,8 @@ impl SoftVqVaeModel {
         config: &OuterConfig,
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
-        let output = self.forward_with_caches(inputs.clone(), encoder_caches, decoder_caches);
+        let output =
+            self.forward_with_caches(inputs.clone(), clock, encoder_caches, decoder_caches);
         san(&output.z);
         let regression = self.regression_loss(
             inputs,
@@ -1003,12 +1030,15 @@ impl SoftVqVaeModel {
     pub fn step(
         &self,
         x: Tensor<2>,
+        // Optional positional clock `[1, 2K]` for this single tick (see [`Self::forward_with_caches`]).
+        clock: Option<Tensor<2>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Mamba3Caches, Mamba3Caches) {
-        let (z_hat, encoder_caches) = self.encoder.step(x, encoder_caches);
+        let (z_hat, encoder_caches) = self.encoder.step(cat_clock2(x, &clock), encoder_caches);
         let (probabilities, z) = self.codebook.step(z_hat);
-        let (reconstructed, decoder_caches) = self.decoder.step(z.clone(), decoder_caches);
+        let (reconstructed, decoder_caches) =
+            self.decoder.step(cat_clock2(z.clone(), &clock), decoder_caches);
         (
             reconstructed,
             probabilities,
@@ -1024,6 +1054,7 @@ impl SoftVqVaeModel {
     pub fn step_regression(
         &self,
         inputs: Tensor<2>,
+        clock: Option<Tensor<2>>,
         lambda_kl: Option<f32>,
         neg_kl: bool,
         note_loss_scale: f32,
@@ -1033,7 +1064,7 @@ impl SoftVqVaeModel {
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
         let (reconstructed, probabilities, _z, encoder_caches, decoder_caches) =
-            self.step(inputs.clone(), encoder_caches, decoder_caches);
+            self.step(inputs.clone(), clock, encoder_caches, decoder_caches);
         let regression = self.regression_loss(
             inputs.unsqueeze_dim::<3>(1),
             reconstructed.unsqueeze_dim::<3>(1),
@@ -1053,10 +1084,14 @@ impl SoftVqVaeModel {
     /// codebook assignment. Takes/returns **no cache** (the limit forgets the
     /// starting state). Returns `(reconstructed [b, io], probabilities [b, K],
     /// z [b, latent])`.
-    pub fn step_infinite(&self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
-        let z_hat = self.encoder.step_infinite(x);
+    pub fn step_infinite(
+        &self,
+        x: Tensor<2>,
+        clock: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let z_hat = self.encoder.step_infinite(cat_clock2(x, &clock));
         let (probabilities, z) = self.codebook.step(z_hat);
-        let reconstructed = self.decoder.step_infinite(z.clone());
+        let reconstructed = self.decoder.step_infinite(cat_clock2(z.clone(), &clock));
         (reconstructed, probabilities, z)
     }
 
@@ -1068,13 +1103,14 @@ impl SoftVqVaeModel {
     pub fn step_infinite_regression(
         &self,
         inputs: Tensor<2>,
+        clock: Option<Tensor<2>>,
         lambda_kl: Option<f32>,
         neg_kl: bool,
         note_loss_scale: f32,
         config: &OuterConfig,
     ) -> RegressionOutputVae {
         san(&inputs);
-        let (reconstructed, probabilities, _z) = self.step_infinite(inputs.clone());
+        let (reconstructed, probabilities, _z) = self.step_infinite(inputs.clone(), clock);
         self.regression_loss(
             inputs.unsqueeze_dim::<3>(1),
             reconstructed.unsqueeze_dim::<3>(1),

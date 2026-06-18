@@ -1140,6 +1140,32 @@ pub async fn train(
                 )
             });
 
+        // ===== Positional-clock setup (AE clock; see `auto_encoder::clock`) =====
+        // Default-disabled ⇒ all clocks are `None` and the model is byte-identical to a
+        // no-clock build. When enabled, every encoder/decoder call must feed a
+        // width-correct clock. The synthetic instrument/silence phases are
+        // position-agnostic lead-in/hold ticks, so they take the phase-0 (lead-in) clock;
+        // the main note path advances a per-lane `ClockCursor` (transparent null/instrument
+        // ticks do not advance — matching generation's no-duration skip).
+        let clock_enabled = model_config.common.clock.enabled;
+        let clock_periods = model_config.common.clock.periods.clone();
+        let clock_dim = model_config.common.clock.dim();
+        let clock_step0_train: Option<Tensor<2>> = clock_enabled.then(|| {
+            crate::auto_encoder::clock::clock_signals(&clock_periods, &[0], &train_device)
+                .reshape([1, clock_dim])
+        });
+        let clock_step0_valid: Option<Tensor<2>> = clock_enabled.then(|| {
+            crate::auto_encoder::clock::clock_signals(&clock_periods, &[0], &valid_device)
+                .reshape([1, clock_dim])
+        });
+        // Infinite-hold clock: all-zeros. The `step_infinite` fixed point holds a tick
+        // forever, so the phase sweeps every value uniformly → the marginal sin/cos is 0
+        // for every period (the position-agnostic centroid, NOT phase-0 whose cos is 1).
+        let clock_zeros_train: Option<Tensor<2>> =
+            clock_enabled.then(|| Tensor::<2>::zeros([1, clock_dim], &train_device));
+        let clock_zeros_valid: Option<Tensor<2>> =
+            clock_enabled.then(|| Tensor::<2>::zeros([1, clock_dim], &valid_device));
+
         // Per-phase warmup step counters: GLOBAL — they persist across batches and
         // are never reset, so each phase pays its warmup once (early) and then runs
         // at full rate. See `set_phase_warmup_steps` / `change_phase_warmup_steps`.
@@ -1218,7 +1244,8 @@ pub async fn train(
                 // fresh null step (batch=1, under grad) → broadcast to this slice.
                 let enc = make_encoder_caches(1);
                 let dec = make_decoder_caches(1);
-                let (.., enc, dec) = model.step(null_input.clone(), enc, dec);
+                let (.., enc, dec) =
+                    model.step(null_input.clone(), clock_step0_train.clone(), enc, dec);
                 let enc = crate::utils::cache::broadcast_batch(enc, m);
                 let dec = crate::utils::cache::broadcast_batch(dec, m);
 
@@ -1238,6 +1265,7 @@ pub async fn train(
                 //     silence-limit is what made the time-deep `deep-silence` phase redundant.
                 let (out2, enc2, dec2) = model.step_regression(
                     instr_slice.clone(),
+                    clock_step0_train.clone(),
                     None,
                     config.neg_kl,
                     note_loss_scale,
@@ -1248,6 +1276,7 @@ pub async fn train(
                 let out3 = if tick3_infinite {
                     model.step_infinite_regression(
                         instr_slice.clone(),
+                        clock_zeros_train.clone(),
                         None,
                         config.neg_kl,
                         note_loss_scale,
@@ -1256,6 +1285,7 @@ pub async fn train(
                 } else {
                     let (out3, _enc, _dec) = model.step_regression(
                         instr_slice.clone(),
+                        clock_step0_train.clone(),
                         None,
                         config.neg_kl,
                         note_loss_scale,
@@ -1366,12 +1396,14 @@ pub async fn train(
 
             let enc = make_encoder_caches_valid(1);
             let dec = make_decoder_caches_valid(1);
-            let (.., enc, dec) = model_v.step(null_input_v.clone(), enc, dec);
+            let (.., enc, dec) =
+                model_v.step(null_input_v.clone(), clock_step0_valid.clone(), enc, dec);
             let enc = crate::utils::cache::broadcast_batch(enc, m);
             let dec = crate::utils::cache::broadcast_batch(dec, m);
 
             let (out2, enc2, dec2) = model_v.step_regression(
                 instr_input_v.clone(),
+                clock_step0_valid.clone(),
                 None,
                 config.neg_kl,
                 note_loss_scale,
@@ -1382,6 +1414,7 @@ pub async fn train(
             let out3 = if tick3_infinite {
                 model_v.step_infinite_regression(
                     instr_input_v.clone(),
+                    clock_zeros_valid.clone(),
                     None,
                     config.neg_kl,
                     note_loss_scale,
@@ -1390,6 +1423,7 @@ pub async fn train(
             } else {
                 let (out3, _enc, _dec) = model_v.step_regression(
                     instr_input_v.clone(),
+                    clock_step0_valid.clone(),
                     None,
                     config.neg_kl,
                     note_loss_scale,
@@ -1873,6 +1907,11 @@ pub async fn train(
             // `batch_size == 1`, where the batch loss IS the single lane's loss.
             let mut lane_loss_sum = 0f32;
             let mut lane_iters = 0usize;
+            // Per-lane positional-clock cursors, advanced across patches (transparent
+            // null/instrument ticks don't advance). One per batch element; unused when
+            // the AE clock is disabled.
+            let mut clock_cursors: Vec<crate::auto_encoder::clock::ClockCursor> =
+                vec![Default::default(); batch_lanes.len()];
             for i in 0.. {
                 // log::info!("i: {i}");
                 // `i` represents patch advancement
@@ -1926,6 +1965,25 @@ pub async fn train(
                 );
                 let channels_ipatch = Tensor::from_data(channels_ipatch.into_data(), &train_device);
 
+                // Positional clock `[batch, patch_dim, 2K]` for this patch: per-lane
+                // duration-bearing positions (advancing the carried cursors), stacked over
+                // the batch. `None` (no concat) when the AE clock is disabled.
+                let clock_3: Option<Tensor<3>> = clock_enabled.then(|| {
+                    let per: Vec<Tensor<3>> = batch_lanes
+                        .iter()
+                        .enumerate()
+                        .map(|(b, (_, lane))| {
+                            let positions = clock_cursors[b].positions_ticks(&lane[i].patch);
+                            crate::auto_encoder::clock::clock_signals(
+                                &clock_periods,
+                                &positions,
+                                &train_device,
+                            )
+                        })
+                        .collect();
+                    Tensor::cat(per, 0)
+                });
+
                 // Codebook-temperature anneal: override the learned `tau` with the
                 // scheduled (geometric) inverse temperature, sharpening the per-tick
                 // code assignment so the codebook becomes a more discrete vocabulary for
@@ -1945,6 +2003,7 @@ pub async fn train(
                 // debug!("e: {epoch}; it {i}/{patches_maxlen}; forward regression");
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression(
                     channels_ipatch,
+                    clock_3,
                     // Some(0.00003),
                     // Some(0.003),
                     None,
@@ -2321,6 +2380,7 @@ pub async fn train(
 
                 let (output, _enc, _dec) = model.step_regression(
                     change_input,
+                    clock_step0_train.clone(),
                     None,
                     config.neg_kl,
                     0., // note_loss_scale: change-phase ticks carry no notes (keep instr + kl)

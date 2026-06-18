@@ -2,6 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch};
+use crate::auto_encoder::clock::{ClockCursor, cat_clock3};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
@@ -603,10 +604,51 @@ pub fn generation_step(
     rng: &mut ChaCha8Rng,
     index: &mut usize,
     indexes: &mut Vec<usize>,
+    // Per-song positional-clock cursors (see [`crate::auto_encoder::clock`]).
+    clock_cursors: &mut Vec<ClockCursor>,
 ) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
+    // ===== positional clock =====
+    // The encoder/AR see the INPUT tick `t-1` (position `encoder_pos`); the decoder
+    // renders the OUTPUT tick `t` (`decoder_pos` = `encoder_pos` + whether `t-1`
+    // advances). Transparent null/instrument ticks (all 16 channels null) don't advance,
+    // matching training. Built per song; clock value comes from each stage's own knob.
+    let device = input_patch.device();
+    let ae_clock = &config.auto_encoder_model.common.clock;
+    let ar_clock = &config.auto_regressive_model.clock;
+    let is_null_in =
+        crate::auto_encoder::clock::all_channels_null(input_patch.clone(), config.batch_size, &config.outer_io);
+    let encoder_pos: Vec<usize> = (0..config.batch_size)
+        .map(|b| clock_cursors[b].advance(is_null_in[b]))
+        .collect();
+    let decoder_pos: Vec<usize> = (0..config.batch_size).map(|b| clock_cursors[b].pos).collect();
+    // AE clock `[b*16, 1, 2K]`: each song's single-tick clock repeated over its 16 channels.
+    let build_ae_clock = |positions: &[usize]| -> Option<Tensor<3>> {
+        ae_clock.enabled.then(|| {
+            let per: Vec<Tensor<3>> = (0..config.batch_size)
+                .map(|b| {
+                    crate::auto_encoder::clock::clock_signals(&ae_clock.periods, &[positions[b]], &device)
+                        .repeat_dim(0, 16)
+                })
+                .collect();
+            Tensor::cat(per, 0)
+        })
+    };
+    let enc_clock = build_ae_clock(&encoder_pos);
+    let dec_clock = build_ae_clock(&decoder_pos);
+    // AR clock `[b, 2K]` at the AR input position (the previous tick `t-1`).
+    let ar_step_clock: Option<Tensor<2>> = ar_clock.enabled.then(|| {
+        let per: Vec<Tensor<2>> = (0..config.batch_size)
+            .map(|b| {
+                crate::auto_encoder::clock::clock_signals(&ar_clock.periods, &[encoder_pos[b]], &device)
+                    .reshape([1, ar_clock.dim()])
+            })
+            .collect();
+        Tensor::cat(per, 0)
+    });
+
     // 1. Encode the previous tick `inputₜ₋₁` → `ẑₜ₋₁` (one latent per channel).
     let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-        encoder_model.forward_with_caches(input_patch, encoder_caches);
+        encoder_model.forward_with_caches(cat_clock3(input_patch, &enc_clock), encoder_caches);
     // 2. Quantize `ẑₜ₋₁` → `zₜ₋₁`.
     let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
     assert_eq!(
@@ -623,7 +665,8 @@ pub fn generation_step(
     );
 
     // 4. Predicts the next timestep `źₜ` with the `auto_regressive_model` (early outputs).
-    let (early_output, caches_) = auto_regressive_model.step(chunk_latents, caches, index, indexes);
+    let (early_output, caches_) =
+        auto_regressive_model.step(chunk_latents, ar_step_clock, caches, index, indexes);
     caches = caches_;
     assert_eq!(
         [
@@ -651,7 +694,7 @@ pub fn generation_step(
 
     // 6. Decode the sampled next-step `zₜ` into one quantized tick.
     let (decoded, decoder_caches_) =
-        decoder_model.forward_with_caches(channels_latents, decoder_caches);
+        decoder_model.forward_with_caches(cat_clock3(channels_latents, &dec_clock), decoder_caches);
     assert_eq!(
         [config.batch_size * 16, 1, config.outer_io.io_dim()],
         decoded.dims()
@@ -777,6 +820,11 @@ pub fn generate_songs(
         let free_run = config.max_steps * config.outer_io.patch_dim;
         let total = seed_patches.len().saturating_sub(1) + free_run;
 
+        // Per-song positional-clock cursors (transparent null/instrument ticks don't
+        // advance). `generation_step` reads the input tick (t-1) for the encoder/AR
+        // position and the post-advance position (t) for the decoder.
+        let mut clock_cursors: Vec<ClockCursor> = vec![ClockCursor::default(); config.batch_size];
+
         // Render seed[0] (the start-null lead-in) through emission so the START block is
         // transparent like mid-song ones: the null tick sets `prev_all_null` (nothing
         // emitted, no duration), so the next emitted tick (the start instrument tick) is
@@ -819,6 +867,7 @@ pub fn generate_songs(
                 rng,
                 &mut index,
                 &mut indexes,
+                &mut clock_cursors,
             );
             prediction = prediction_;
             caches = caches_;

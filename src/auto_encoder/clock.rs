@@ -1,0 +1,160 @@
+//! Synthetic positional **clock** conditioning.
+//!
+//! A content-free, deterministically-reproducible positional signal fed to the AE
+//! encoder/decoder (and, independently, to the AR), so the models get metrical
+//! position *without* the codebook having to carry it. Each enabled period `p`
+//! contributes a `[sin, cos]` pair of the integer phase `(t mod p)/p`, where `t`
+//! is the **duration-bearing tick index** — the null and instrument-change ticks
+//! (the MIDI-transparent instrument-(re)set protocol) do NOT advance `t`, mirroring
+//! generation's `inc_delta` skip. The bank of (co-prime, geometrically spread)
+//! periods lets the per-song SSM state lock onto whichever frequencies match that
+//! song's tempo (the grid is fixed wall-clock, so the per-song beat-in-ticks varies).
+//!
+//! The AE and AR each own an independent [`ClockConfig`] (so `{AE on, AR off}` and
+//! `{AE off, AR on}` are both valid). The integer `t mod p` is reduced *before* the
+//! float divide, so the phase never accumulates error over long songs / many patches.
+
+use super::data::OuterConfig;
+use super::note_sequence::SingleTickNotes;
+use burn::config::Config;
+use burn::prelude::*;
+
+/// On/off + period-bank knob for the synthetic positional clock. Independent per
+/// stage (AE vs AR). Disabled ⇒ [`Self::dim`] is `0` and nothing is concatenated,
+/// so the projection widths and behavior are identical to a no-clock build.
+#[derive(Config, Debug, PartialEq)]
+pub struct ClockConfig {
+    #[config(default = false)]
+    pub enabled: bool,
+    /// Periods (in duration-bearing ticks) of the sin/cos bank. The default is a
+    /// geometric prime ladder spanning sub-beat → phrase (~2..160 ticks): the first
+    /// four primes verbatim (fine resolution for fast tempos) then ~1.65× steps.
+    #[config(default = "vec![2, 3, 5, 7, 11, 19, 31, 53, 89, 149]")]
+    pub periods: Vec<usize>,
+}
+
+impl ClockConfig {
+    /// Extra input features when enabled: `sin + cos` per period (else `0`).
+    pub fn dim(&self) -> usize {
+        if self.enabled {
+            2 * self.periods.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// Integer-phase sin/cos clock for a sequence of per-tick absolute positions.
+///
+/// `positions[i]` is the duration-bearing tick index of tick `i` (transparent
+/// null/instrument ticks repeat the previous position — see [`ClockCursor`]).
+/// Returns `[1, positions.len(), 2*periods.len()]`, broadcast-concatenated over the
+/// batch by the caller. Phase is `(t mod p)` (integer) then divided, so it stays in
+/// `[0, 2π)` with no float drift.
+pub fn clock_signals(periods: &[usize], positions: &[usize], device: &Device) -> Tensor<3> {
+    let k = periods.len();
+    let seq = positions.len();
+    let mut data = Vec::with_capacity(seq * 2 * k);
+    for &t in positions {
+        for &p in periods {
+            let ang = core::f32::consts::TAU * (t % p) as f32 / p as f32;
+            data.push(ang.sin());
+            data.push(ang.cos());
+        }
+    }
+    Tensor::<1>::from_floats(data.as_slice(), device).reshape([1, seq, 2 * k])
+}
+
+/// Concatenate a `[1, seq, k]` clock onto a `[b, seq, *]` tensor's feature dim,
+/// broadcasting over the batch. `None` ⇒ returned unchanged.
+pub fn cat_clock3(x: Tensor<3>, clock: &Option<Tensor<3>>) -> Tensor<3> {
+    match clock {
+        Some(c) => {
+            let [b, seq, _] = x.dims();
+            let [_, _, k] = c.dims();
+            let dt = x.dtype();
+            Tensor::cat(vec![x, c.clone().cast(dt).expand([b, seq, k])], 2)
+        }
+        None => x,
+    }
+}
+
+/// Rank-2 (single-tick) variant of [`cat_clock3`]: `[1, k]`/`[b, k]` onto `[b, *]`.
+pub fn cat_clock2(x: Tensor<2>, clock: &Option<Tensor<2>>) -> Tensor<2> {
+    match clock {
+        Some(c) => {
+            let [b, _] = x.dims();
+            let [_, k] = c.dims();
+            let dt = x.dtype();
+            Tensor::cat(vec![x, c.clone().cast(dt).expand([b, k])], 1)
+        }
+        None => x,
+    }
+}
+
+/// Carried clock cursor: the next duration-bearing tick index plus whether the
+/// previous tick was the null marker (so the current one is the transparent
+/// instrument tick). Mirrors generation's `inc_delta` skip + `prev_all_null`, so the
+/// clock position means "duration-bearing ticks elapsed," identical in training and
+/// generation. Carried across patches (like the SSM caches) within one lane/song.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClockCursor {
+    pub pos: usize,
+    pub prev_null: bool,
+}
+
+impl ClockCursor {
+    /// Clock position of the current tick given whether it is the null marker;
+    /// advances the cursor past it **unless** it is transparent (the null tick, or
+    /// the instrument tick immediately after a null). Returns this tick's position
+    /// (transparent ticks share the upcoming real tick's position). In generation,
+    /// the post-call [`Self::pos`] is the *next* tick's position (decoder `t` vs
+    /// encoder `t-1`).
+    pub fn advance(&mut self, is_null: bool) -> usize {
+        let p = self.pos;
+        let transparent = is_null || self.prev_null;
+        if !transparent {
+            self.pos += 1;
+        }
+        self.prev_null = is_null;
+        p
+    }
+
+    /// Per-tick positions for a lane's tick window (AE/AR training, reconstruction).
+    /// A tick is the null marker when [`SingleTickNotes::is_empty`] (no note-on, no
+    /// instrument); the instrument tick is detected as the one right after it.
+    pub fn positions_ticks(&mut self, ticks: &[SingleTickNotes]) -> Vec<usize> {
+        ticks.iter().map(|t| self.advance(t.is_empty())).collect()
+    }
+}
+
+/// Per-batch "is this the all-channels null marker tick?" for a generation input
+/// tick `[batch*16, 1, io_dim]`. A channel is null when it has no note-on beyond the
+/// rest sentinel and the no-instrument class is selected; the marker is all 16
+/// channels null (matches [`SingleTickNotes::is_empty`] / generation's `is_null`).
+pub fn all_channels_null(input: Tensor<3>, batch_size: usize, outer_io: &OuterConfig) -> Vec<bool> {
+    let [b16, one, _io] = input.dims();
+    assert_eq!(one, 1);
+    assert_eq!(b16, batch_size * 16);
+    let [notes_on, _restrike, instruments] = outer_io.split(input);
+    let f = outer_io.note_on_fingers;
+    let bins = outer_io.note_on_bins;
+    // non-rest note-on mass per row (sum over the non-sentinel key bins of every finger).
+    let nonrest_mass = notes_on
+        .reshape([b16, f, bins])
+        .narrow(2, 1, bins - 1)
+        .abs()
+        .sum_dim(2)
+        .sum_dim(1)
+        .reshape([b16]);
+    // mass on the no-instrument sentinel (≈1 when the channel carries no instrument).
+    let no_instr = instruments
+        .reshape([b16, outer_io.instrument_bins])
+        .narrow(1, 0, 1)
+        .reshape([b16]);
+    let nonrest = nonrest_mass.into_data().to_vec::<f32>().unwrap();
+    let no_instr = no_instr.into_data().to_vec::<f32>().unwrap();
+    (0..batch_size)
+        .map(|b| (0..16).all(|c| nonrest[b * 16 + c] < 0.5 && no_instr[b * 16 + c] > 0.5))
+        .collect()
+}

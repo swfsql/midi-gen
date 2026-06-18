@@ -53,6 +53,14 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_dt_limit((0., 10.));
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
+    // Synthetic positional clock (off by default). When enabled, a sin/cos bank of the
+    // configured periods is fed to the encoder AND the decoder's `z` input, bypassing the
+    // codebook — offloading metrical position off `z`/the codebook. Transparent
+    // null/instrument ticks don't advance the clock. Try alternate banks via the `periods`
+    // knob without touching code. Uncomment to opt in (e.g. ALL-05):
+    // let common = common.with_clock(
+    //     midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
+    // );
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
         .with_bypass(false);
@@ -130,7 +138,10 @@ pub fn training_config() -> TrainingConfig {
         // Loss-hunting lane sampler (default off = uniform). Uncomment for an opt-in run
         // (e.g. ALL-04) to focus compute on the high-loss tail. Tunables:
         // `hunt_score_beta` (greediness), `hunt_explore_eps` (discovery), `hunt_song_cache`.
-        // .with_loss_hunt_sampling(true)
+        .with_loss_hunt_sampling(true)
+        .with_hunt_explore_eps(0.15)
+        .with_hunt_score_beta(2.0)
+        .with_hunt_song_cache(32)
         // .with_instrument_pretrain_max_iters(1)
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)

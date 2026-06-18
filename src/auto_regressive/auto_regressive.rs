@@ -1,3 +1,4 @@
+use crate::auto_encoder::clock::{ClockConfig, cat_clock2, cat_clock3};
 use crate::auto_regressive::data::InnerConfig;
 use crate::auto_regressive::regression_output2::RegressionOutput2;
 use burn::module::Module;
@@ -16,6 +17,13 @@ pub struct AutoRegressiveConfig {
 
     /// Configuration for each [`Mamba2Block`].
     pub mamba_block: Mamba3Config,
+
+    /// Synthetic positional clock fed to the AR input (the per-channel `z`). Adds
+    /// [`ClockConfig::dim`] columns to `in_proj` when enabled. **Independent** of the
+    /// AE clock — `{AE on, AR off}` and `{AE off, AR on}` are both valid (the AR always
+    /// passes the tick index to the AE encoder; whether the AE uses it is the AE's knob).
+    #[config(default = "ClockConfig::new()")]
+    pub clock: ClockConfig,
 }
 
 #[derive(Module, Debug)]
@@ -101,7 +109,9 @@ impl AutoRegressiveConfig {
         let d_model = self.mamba_block.d_model;
 
         AutoRegressive {
-            in_proj: LinearConfig::new(self.inner_io.io_dim(), d_model)
+            // The clock (when enabled) is concatenated onto the AR input, so the
+            // in-projection reads `io_dim + clock.dim()` features.
+            in_proj: LinearConfig::new(self.inner_io.io_dim() + self.clock.dim(), d_model)
                 .with_bias(true)
                 .init(device),
             layers,
@@ -120,9 +130,11 @@ impl AutoRegressive {
     pub fn forward_with_caches(
         &self,
         x: Tensor<3>,
+        // Optional AR positional clock `[1, seq, 2K]`, concatenated onto the input.
+        clock: Option<Tensor<3>>,
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
-        let x = self.in_proj.forward(x);
+        let x = self.in_proj.forward(cat_clock3(x, &clock));
 
         let (x, caches) =
             self.layers
@@ -138,11 +150,13 @@ impl AutoRegressive {
     pub fn step(
         &self,
         x: Tensor<2>,
+        // Optional AR positional clock `[1, 2K]`/`[b, 2K]` for this single tick.
+        clock: Option<Tensor<2>>,
         caches: Mamba3Caches,
         index: &mut usize,
         indexes: &mut Vec<usize>,
     ) -> (Tensor<2>, Mamba3Caches) {
-        let x = x.unsqueeze();
+        let x = cat_clock2(x, &clock).unsqueeze();
 
         let x = self.in_proj.forward(x);
 
@@ -173,6 +187,9 @@ impl AutoRegressive {
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
+        // Optional AR positional clock `[b, sequence, 2K]` (same length as `inputs`);
+        // narrowed to the input ticks `0..T-1` alongside `inputs`.
+        clock: Option<Tensor<3>>,
         target_probs: Tensor<3>,
         weight: Option<Tensor<3>>,
         caches: Mamba3Caches,
@@ -184,10 +201,11 @@ impl AutoRegressive {
         // input: z at ticks 0..T-1; target: code distribution at the next tick 1..T.
         // `weight` (if any) is already laid out for the target ticks 1..T → [b, T-1, 16].
         let inputs_narrow = inputs.narrow(1, 0, sequence_narrow);
+        let clock_narrow = clock.map(|c| c.narrow(1, 0, sequence_narrow));
         let targets_narrow = target_probs.narrow(1, 1, sequence_narrow);
 
         let early_output_dim = io_config.early_output_dim();
-        let (early_output, caches) = self.forward_with_caches(inputs_narrow, caches);
+        let (early_output, caches) = self.forward_with_caches(inputs_narrow, clock_narrow, caches);
         assert_eq!(
             [batch, sequence_narrow, early_output_dim],
             early_output.dims()

@@ -321,6 +321,14 @@ pub async fn train(
                 .min()
                 .unwrap();
             let mut max_patch_index = 1;
+            // Per-song positional-clock cursors, carried across inner-patch ranges
+            // (transparent all-channel null/instrument ticks don't advance). Reused for
+            // BOTH the AE-encoder clock (always built when the AE's own knob is on) and
+            // the AR clock (built when the AR's knob is on).
+            let mut clock_cursors: Vec<crate::auto_encoder::clock::ClockCursor> =
+                vec![Default::default(); config.batch_size];
+            let ae_clock_enabled = ae_config.common.clock.enabled;
+            let ar_clock_enabled = model_config.clock.enabled;
             for i in 0.. {
                 if i + 1 > max_patch_index
                     // TODO: check if tail patches are missed?
@@ -358,11 +366,48 @@ pub async fn train(
                     channels_seqs.dims()
                 );
 
+                // Per-song duration-bearing tick positions for this inner-patch range
+                // (global all-channel null detection; transparent ticks don't advance).
+                // Shared by the AE-encoder clock and the AR clock.
+                let song_positions: Vec<Vec<usize>> = (0..config.batch_size)
+                    .map(|b| {
+                        (0..t)
+                            .map(|k| {
+                                let tick = i * config.inner_patch_dim + k;
+                                let global_null = (0..16).all(|ch| {
+                                    mini_epochs[b].channels[ch][tick].patch[0].is_empty()
+                                });
+                                clock_cursors[b].advance(global_null)
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                // AE-encoder clock `[b*16, t, 2K]`: each song's clock repeated over its 16
+                // channels. Always built when the AE's own clock knob is on (the AR "passes
+                // the tick index to the AE" regardless of the AR knob); `None` otherwise.
+                let ae_clock: Option<Tensor<3>> = ae_clock_enabled.then(|| {
+                    let per: Vec<Tensor<3>> = (0..config.batch_size)
+                        .map(|b| {
+                            crate::auto_encoder::clock::clock_signals(
+                                &ae_config.common.clock.periods,
+                                &song_positions[b],
+                                &inference_device,
+                            )
+                            .repeat_dim(0, 16)
+                        })
+                        .collect();
+                    Tensor::cat(per, 0)
+                });
+
                 // Single encoder scan over all T ticks (carry + detach the cache once),
                 // then a single codebook quantization. Keep BOTH the latent `z` (the
                 // AR input) and the soft code distribution `probs` (the AR target).
-                let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-                    encoder_model.forward_with_caches(channels_seqs, encoder_caches);
+                let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) = encoder_model
+                    .forward_with_caches(
+                        crate::auto_encoder::clock::cat_clock3(channels_seqs, &ae_clock),
+                        encoder_caches,
+                    );
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 let latent_dim = config.outer_io.latent_dim;
                 let k = model_config.inner_io.codebook_size;
@@ -479,8 +524,23 @@ pub async fn train(
                 if epoch == 1 {
                     log::info!("forward training (first epoch)");
                 }
+                // AR clock `[b, t, 2K]` (one per song, not per channel); fed to the AR
+                // input. Independent of the AE clock; `None` when the AR knob is off.
+                let ar_clock: Option<Tensor<3>> = ar_clock_enabled.then(|| {
+                    let per: Vec<Tensor<3>> = (0..config.batch_size)
+                        .map(|b| {
+                            crate::auto_encoder::clock::clock_signals(
+                                &model_config.clock.periods,
+                                &song_positions[b],
+                                &train_device,
+                            )
+                        })
+                        .collect();
+                    Tensor::cat(per, 0)
+                });
                 let (output, ce_per_channel, caches_) = model.forward_regression(
                     patch_latents,
+                    ar_clock,
                     target_probs,
                     loss_weight,
                     caches,
