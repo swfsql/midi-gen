@@ -310,6 +310,15 @@ pub struct TrainingConfig {
     /// when [`Self::loss_hunt_sampling`].
     #[config(default = 8)]
     pub hunt_song_cache: usize,
+
+    /// Batch size of the **unconditional startup lane sweep** (forward-only, on the
+    /// non-autodiff `valid` backend, so it builds no autograd graph and uses far less
+    /// VRAM than a training step — a larger batch than `batch_size` is fine). The sweep
+    /// runs at every training start (≈ every restart) for *both* loaders to (re)build the
+    /// full lane catalog from step 0 and refresh every lane's loss score, de-staling the
+    /// selection-biased during-training samples. Bigger = faster sweep, more VRAM.
+    #[config(default = 16)]
+    pub lane_sweep_batch_size: usize,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -1048,6 +1057,69 @@ pub async fn train(
             app_args.prefix(),
             crate::cli::LANE_CATALOG_FILE
         ));
+
+        // ===== Unconditional full-corpus LANE SWEEP (forward-only) =====
+        // At every training start (≈ every 2h with the RAM-leak restart loop), sweep the
+        // whole corpus once on the non-autodiff `valid` backend: (re)build the lane catalog
+        // and refresh EVERY lane's loss score against the current model. This is the
+        // UNBIASED ceiling snapshot — the during-training samples are selection-biased
+        // (hunting) and stale by up to a corpus pass, whereas the sweep scores every lane
+        // now. Runs for both loaders; the catalog it writes is what the hunter (if enabled,
+        // below) loads, so the lane universe is complete from step 0. Plotted under a
+        // separate `lane_sweep_*` namespace so the online (biasing) view stays comparable.
+        {
+            log::info!(
+                "lane sweep: scoring the whole corpus (forward-only, batch {})",
+                config.lane_sweep_batch_size
+            );
+            let n_lanes = crate::auto_encoder::lane_hunter::sweep_lanes(
+                &model.valid(),
+                &model_config,
+                &config.note_sequence_config,
+                &config.outer_io,
+                &valid_device,
+                crate::MIDI_FILES_PATTERN,
+                config.max_consecutive_patches,
+                config.neg_kl,
+                config.lane_sweep_batch_size,
+                &mut lane_scores,
+                total_batch_iterations,
+                &lane_catalog_path,
+            )
+            .expect("lane sweep failed");
+
+            let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
+            let labels = ["p50", "p90", "p95", "p99", "max"];
+            let loss_pcts = lane_scores.mean_loss_percentiles(&qs);
+            let score_pcts = lane_scores.score_percentiles(&qs);
+            let mut ceil_w: HashMap<String, f32> = HashMap::new();
+            for (l, v) in labels.iter().zip(loss_pcts.iter()) {
+                ceil_w.insert((*l).to_string(), *v);
+            }
+            ceil_w.insert("mean".into(), lane_scores.mean_loss());
+            ceil_w.insert("lanes".into(), n_lanes as f32);
+            log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, total_batch_iterations);
+            let mut score_w: HashMap<String, f32> = HashMap::new();
+            for (l, v) in labels.iter().zip(score_pcts.iter()) {
+                score_w.insert((*l).to_string(), *v);
+            }
+            score_w.insert("mean".into(), lane_scores.mean_score());
+            log_acc_writer.add_scalars("lane_sweep_score", &score_w, total_batch_iterations);
+            log_acc_writer.flush();
+            // Persist the freshly-swept scores so the periodic restart resumes them.
+            if let Err(e) = lane_scores.save(&lane_scores_path) {
+                log::warn!("failed to save swept lane scores to {lane_scores_path:?}: {e}");
+            }
+            log::info!(
+                "lane sweep done: {n_lanes} lanes; ceiling(mean-loss) p50/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}, mean {:.3}",
+                loss_pcts[0],
+                loss_pcts[2],
+                loss_pcts[3],
+                loss_pcts[4],
+                lane_scores.mean_loss(),
+            );
+        }
+
         let mut lane_hunter = if config.loss_hunt_sampling {
             Some(
                 crate::auto_encoder::lane_hunter::LaneHunter::new(

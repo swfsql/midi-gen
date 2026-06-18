@@ -135,6 +135,12 @@ pub fn training_config() -> TrainingConfig {
         // an outer `while` loop relaunches a fresh process; all state resumes from the
         // latest checkpoint + persisted lane scores. checkpoint_secs (600) < this.
         .with_max_runtime_secs(Some(7200))
+        // Unconditional forward-only full-corpus lane sweep at every training start (both
+        // loaders): rebuilds the catalog from step 0 and de-stales every lane's loss score,
+        // logged under the `lane_sweep_*` TB namespace. Forward-only ⇒ low VRAM ⇒ a bigger
+        // batch than the (=1) training batch is fine; raise if the sweep is slow / lower if
+        // it OOMs.
+        .with_lane_sweep_batch_size(16)
         // Loss-hunting lane sampler (default off = uniform). Uncomment for an opt-in run
         // (e.g. ALL-04) to focus compute on the high-loss tail. Tunables:
         // `hunt_score_beta` (greediness), `hunt_explore_eps` (discovery), `hunt_song_cache`.

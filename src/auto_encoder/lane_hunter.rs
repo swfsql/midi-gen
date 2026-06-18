@@ -18,12 +18,17 @@
 //! drops in score and stops being drawn. `beta` controls greediness. Forgetting of
 //! song-idiosyncratic easy lanes is an accepted risk; watch `codebook/perplexity`.
 
+use crate::auto_encoder::clock::{ClockCursor, clock_signals};
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::lane_score::{LaneId, LaneScores};
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{
     MiniEpoch, NotesPatch, lane_has_note_within, smf_to_channels_notes,
 };
+use crate::auto_encoder::{SoftVqVaeConfig, SoftVqVaeModel};
+use burn::prelude::*;
+use burn_mamba::mamba3::single_ssd::cache;
+use burn_mamba::prelude::*;
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -328,4 +333,159 @@ impl LaneHunter {
         }
         std::fs::write(path, s)
     }
+}
+
+/// Forward-only scoring of one ragged batch of lanes (each already truncated to its
+/// sweep depth). The SSM forward is batched; shorter lanes are padded with their final
+/// patch (whose loss is masked out by the `i < lens[j]` guard). Each lane's
+/// `score = mean_loss × depth` is recorded into `scores`.
+#[allow(clippy::too_many_arguments)]
+fn score_lane_batch(
+    model: &SoftVqVaeModel,
+    model_config: &SoftVqVaeConfig,
+    io: &OuterConfig,
+    device: &Device,
+    neg_kl: bool,
+    step: usize,
+    batch: &[(LaneId, Vec<NotesPatch>)],
+    scores: &mut LaneScores,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let b = batch.len();
+    let clock_cfg = &model_config.common.clock;
+    let lens: Vec<usize> = batch.iter().map(|(_, p)| p.len()).collect();
+    let lmax = *lens.iter().max().unwrap();
+
+    let mut enc: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        model_config.encoder.n_layer,
+        b,
+        model_config.encoder.mamba_block.clone(),
+    )
+    .init(device)
+    .into();
+    let mut dec: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        model_config.decoder.n_layer,
+        b,
+        model_config.decoder.mamba_block.clone(),
+    )
+    .init(device)
+    .into();
+
+    let mut loss_sum = vec![0f32; b];
+    let mut cursors: Vec<ClockCursor> = vec![ClockCursor::default(); b];
+
+    for i in 0..lmax {
+        // patch `i` of each lane, padding exhausted lanes with their final patch.
+        let patches_i: Vec<&NotesPatch> = batch.iter().map(|(_, p)| &p[i.min(p.len() - 1)]).collect();
+        let stacked: Vec<Tensor<2>> = patches_i.iter().map(|p| p.to_tensor(io, device)).collect();
+        let inputs = Tensor::stack(stacked, 0);
+        // Per-lane positional clock (advancing the carried cursors), when the AE clock is
+        // enabled — mirrors the training inner loop.
+        let clock_3: Option<Tensor<3>> = clock_cfg.enabled.then(|| {
+            let per: Vec<Tensor<3>> = (0..b)
+                .map(|j| {
+                    let positions = cursors[j].positions_ticks(&patches_i[j].patch);
+                    clock_signals(&clock_cfg.periods, &positions, device)
+                })
+                .collect();
+            Tensor::cat(per, 0)
+        });
+        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, neg_kl, enc, dec, io);
+        enc = enc2;
+        dec = dec2;
+        for j in 0..b {
+            if i < lens[j] {
+                loss_sum[j] += losses[j];
+            }
+        }
+    }
+    for j in 0..b {
+        let mean_loss = loss_sum[j] / lens[j].max(1) as f32;
+        scores.record(batch[j].0, mean_loss, lens[j], step);
+    }
+}
+
+/// Run a **forward-only full-corpus lane sweep** at training start (so, every ~2h under
+/// the RAM-leak restart loop). Parses every song once, catalogs every non-empty lane
+/// (written to `catalog_path` as `song_id channel len_patches`), and scores each lane's
+/// reconstruction loss into `scores`, **overwriting** any stale value. Runs for *both*
+/// the uniform and hunting loaders, so the lane universe is complete from step 0 and the
+/// loss-"ceiling" signal is an UNBIASED full-corpus snapshot (unlike the selection-biased,
+/// stale during-training samples).
+///
+/// Forward-only on the passed `valid` model (`model.valid()`): no autograd graph → low
+/// VRAM → it batches `batch_size` lanes per step (see [`SoftVqVaeModel::sweep_losses`]).
+/// Each lane is scored over its first `min(len, max_consecutive_patches)` patches (the same
+/// reachable depth the during-training score uses) with `score = mean_loss × depth`.
+/// Lanes are streamed and flushed in batches, so resident memory stays bounded.
+///
+/// Returns the number of catalogued lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_lanes(
+    model: &SoftVqVaeModel,
+    model_config: &SoftVqVaeConfig,
+    note_cfg: &NoteSequenceConfig,
+    io: &OuterConfig,
+    device: &Device,
+    glob_pattern: &str,
+    max_consecutive_patches: usize,
+    neg_kl: bool,
+    batch_size: usize,
+    scores: &mut LaneScores,
+    step: usize,
+    catalog_path: &Path,
+) -> crate::Result<usize> {
+    let batch_size = batch_size.max(1);
+    let mut pending: Vec<(LaneId, Vec<NotesPatch>)> = Vec::new();
+    let mut catalog_lines = String::new();
+    let mut lane_count = 0usize;
+
+    // Score full `batch_size` chunks out of the pool (and, when `all`, the final remainder).
+    let flush = |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &mut LaneScores, all: bool| {
+        while pending.len() >= batch_size || (all && !pending.is_empty()) {
+            let take = batch_size.min(pending.len());
+            let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();
+            score_lane_batch(model, model_config, io, device, neg_kl, step, &batch, scores);
+        }
+    };
+
+    for entry in glob::glob(glob_pattern)? {
+        let path = entry?;
+        let filename = path.file_name().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(&path)?;
+        let smf = Smf::parse(&bytes)?.make_static();
+        let song_id = LaneId::song_hash(&filename);
+        let channels = smf_to_channels_notes(smf, note_cfg, io, false);
+        let mini = MiniEpoch::from_single_song(&channels, io);
+        for ch in 0..16 {
+            if mini.lane_is_empty(ch) {
+                continue;
+            }
+            let full_len = mini.channels[ch].len();
+            let _ = writeln!(catalog_lines, "{} {} {}", song_id, ch, full_len);
+            lane_count += 1;
+            // Truncate to the reachable depth (matches the during-training `max_iters`),
+            // which also bounds the resident lane size.
+            let depth = full_len.min(max_consecutive_patches).max(1);
+            let lane: Vec<NotesPatch> = mini.channels[ch][..depth].to_vec();
+            pending.push((
+                LaneId {
+                    song: song_id,
+                    channel: ch as u8,
+                },
+                lane,
+            ));
+        }
+        drop(mini);
+        flush(&mut pending, scores, false);
+    }
+    flush(&mut pending, scores, true);
+
+    if let Err(e) = std::fs::write(catalog_path, catalog_lines) {
+        log::warn!("lane sweep: failed to write catalog {catalog_path:?}: {e}");
+    }
+    log::info!("lane sweep: catalogued {lane_count} lanes across the corpus");
+    Ok(lane_count)
 }

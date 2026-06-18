@@ -93,6 +93,24 @@ impl LaneScores {
         self.stats.values().map(|s| s.score).fold(0., f32::max)
     }
 
+    /// Mean per-lane **mean-loss** over all lanes seen — the average "ceiling" (the
+    /// full-corpus sweep plots this alongside the percentiles). `0.` when empty.
+    pub fn mean_loss(&self) -> f32 {
+        if self.stats.is_empty() {
+            return 0.;
+        }
+        self.stats.values().map(|s| s.mean_loss).sum::<f32>() / self.stats.len() as f32
+    }
+
+    /// Mean per-lane **score** (`mean_loss × max_iters`) over all lanes seen. `0.` when
+    /// empty.
+    pub fn mean_score(&self) -> f32 {
+        if self.stats.is_empty() {
+            return 0.;
+        }
+        self.stats.values().map(|s| s.score).sum::<f32>() / self.stats.len() as f32
+    }
+
     /// Distinct lanes seen so far.
     pub fn len(&self) -> usize {
         self.stats.len()

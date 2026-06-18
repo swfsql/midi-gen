@@ -850,6 +850,41 @@ impl SoftVqVaeModel {
         (regression, output.encoder_caches, output.decoder_caches)
     }
 
+    /// Forward-only **per-lane** total loss for a batch of lanes at one patch step — the
+    /// scoring primitive of the startup corpus sweep
+    /// ([`crate::auto_encoder::lane_hunter::sweep_lanes`]).
+    ///
+    /// The expensive SSM forward runs **batched** (`forward_with_caches` over the whole
+    /// `[batch, seq, io]`); each lane's scalar total loss is then recovered by slicing the
+    /// batch and running the cheap, elementwise [`Self::regression_loss`] on each
+    /// `[1, seq, *]` slice. So batching buys the full SSM parallelism without any
+    /// per-batch-element loss plumbing, and the numerics are identical to training.
+    /// Returns one loss per batch element plus the advanced caches (carry them forward;
+    /// the caller is forward-only so there is no BPTT to truncate). `note_loss_scale`
+    /// is fixed at `1.0` (full reconstruction, matching the main-phase score).
+    pub fn sweep_losses(
+        &self,
+        inputs: Tensor<3>,
+        clock: Option<Tensor<3>>,
+        neg_kl: bool,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
+        config: &OuterConfig,
+    ) -> (Vec<f32>, Mamba3Caches, Mamba3Caches) {
+        san(&inputs);
+        let out = self.forward_with_caches(inputs.clone(), clock, encoder_caches, decoder_caches);
+        let batch = inputs.dims()[0];
+        let mut losses = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let inp_b = inputs.clone().narrow(0, b, 1);
+            let rec_b = out.reconstructed.clone().narrow(0, b, 1);
+            let prob_b = out.probabilities.clone().narrow(0, b, 1);
+            let r = self.regression_loss(inp_b, rec_b, prob_b, None, neg_kl, 1.0, config);
+            losses.push(r.loss.into_scalar::<f32>().to_f32());
+        }
+        (losses, out.encoder_caches, out.decoder_caches)
+    }
+
     /// Shared loss + metrics for both the chunked [`Self::forward_regression`] and
     /// the single-tick [`Self::step_regression`] paths. Operates on rank-3
     /// `[batch, sequence, *]` tensors (the step path passes a length-1 sequence).
