@@ -680,6 +680,18 @@ impl MiniEpoch {
             .iter()
             .all(|patch| patch.patch.iter().all(|tick| tick.is_empty()))
     }
+
+    /// Whether channel `lane` sounds at least one note (on or off) anywhere in the song.
+    /// STRICTER than `!lane_is_empty`: a lane that only ever carries an INSTRUMENT (a
+    /// program set but no note in any tick) returns `false` here. Such instrument-only
+    /// lanes carry no note information to reconstruct, so they are skipped from training
+    /// and from the sweep exactly like fully-silent lanes. (`lane_is_empty ⇒
+    /// !lane_has_any_note`, so this gate subsumes the empty-lane skip.)
+    pub fn lane_has_any_note(&self, lane: usize) -> bool {
+        self.channels[lane]
+            .iter()
+            .any(|patch| patch.patch.iter().any(|tick| tick.has_any_note()))
+    }
 }
 
 /// Represents a fixed-length sequence of notes.
@@ -1914,7 +1926,9 @@ pub async fn train(
                             let relax = empty_songs >= 8;
                             let mut added = 0usize;
                             for lane in 0..16 {
-                                if mini_epoch.lane_is_empty(lane) {
+                                // Skip lanes that never sound a note (fully silent OR
+                                // instrument-only) — they carry no note information.
+                                if !mini_epoch.lane_has_any_note(lane) {
                                     continue;
                                 }
                                 if relax

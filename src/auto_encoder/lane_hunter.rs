@@ -218,7 +218,8 @@ impl LaneHunter {
             let mini = MiniEpoch::from_single_song(&channels, &self.io);
             let mut any = false;
             for ch in 0..16 {
-                if !mini.lane_is_empty(ch) {
+                // Catalog only note-bearing lanes (skip fully-silent AND instrument-only).
+                if mini.lane_has_any_note(ch) {
                     self.catalog.insert(
                         LaneId {
                             song: song_id,
@@ -460,7 +461,8 @@ pub fn sweep_lanes(
         let channels = smf_to_channels_notes(smf, note_cfg, io, false);
         let mini = MiniEpoch::from_single_song(&channels, io);
         for ch in 0..16 {
-            if mini.lane_is_empty(ch) {
+            // Skip lanes that never sound a note (fully silent OR instrument-only).
+            if !mini.lane_has_any_note(ch) {
                 continue;
             }
             let full_len = mini.channels[ch].len();
