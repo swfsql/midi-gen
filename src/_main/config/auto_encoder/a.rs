@@ -135,12 +135,22 @@ pub fn training_config() -> TrainingConfig {
         // an outer `while` loop relaunches a fresh process; all state resumes from the
         // latest checkpoint + persisted lane scores. checkpoint_secs (600) < this.
         .with_max_runtime_secs(Some(7200))
-        // Unconditional forward-only full-corpus lane sweep at every training start (both
-        // loaders): rebuilds the catalog from step 0 and de-stales every lane's loss score,
-        // logged under the `lane_sweep_*` TB namespace. Forward-only ⇒ low VRAM ⇒ a bigger
-        // batch than the (=1) training batch is fine; raise if the sweep is slow / lower if
-        // it OOMs.
-        .with_lane_sweep_batch_size(16)
+        // Forward-only lane sweep: scores the corpus (or a subset) on the `valid` backend
+        // and logs the unbiased `lane_sweep_*` ceiling. Forward-only ⇒ low VRAM ⇒ a bigger
+        // batch than the (=1) training batch is fine; raise if slow / lower if it OOMs.
+        .with_lane_sweep_batch_size(12)
+        // Sweep at training start (seeds the catalog + every lane score from step 0). The
+        // full-corpus pass is slow; set `lane_sweep_limit` below to shorten it, or flip this
+        // off and let the uniform loader / hunter rebuild the catalog incrementally.
+        .with_lane_sweep_initial(true)
+        // Also sweep at every checkpoint (keeps the ceiling fresh in a long process). Off by
+        // default — only worth it paired with a `lane_sweep_limit` so each pass is cheap.
+        .with_lane_sweep_at_checkpoint(true)
+        // Cap songs visited per sweep (the seed-shuffled prefix). `None` = whole corpus.
+        .with_lane_sweep_limit(Some(8))
+        // Seed for the sweep's song-order shuffle, reset every sweep — so a limited sweep
+        // always hits the same subset in the same order across restarts.
+        .with_lane_sweep_seed(0)
         // Loss-hunting lane sampler (default off = uniform). Uncomment for an opt-in run
         // (e.g. ALL-04) to focus compute on the high-loss tail. Tunables:
         // `hunt_score_beta` (greediness), `hunt_explore_eps` (discovery), `hunt_song_cache`.

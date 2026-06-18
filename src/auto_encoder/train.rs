@@ -2,7 +2,7 @@ use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::SoftVqVaeModel;
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::lane_score::{LaneId, LaneScores};
+use crate::auto_encoder::lane_score::{LaneCatalog, LaneId, LaneScores};
 use crate::auto_encoder::instruments::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS};
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequence;
@@ -317,8 +317,37 @@ pub struct TrainingConfig {
     /// runs at every training start (≈ every restart) for *both* loaders to (re)build the
     /// full lane catalog from step 0 and refresh every lane's loss score, de-staling the
     /// selection-biased during-training samples. Bigger = faster sweep, more VRAM.
-    #[config(default = 16)]
+    #[config(default = 12)]
     pub lane_sweep_batch_size: usize,
+
+    /// Run the forward-only lane sweep **at training start** (so, once per restart under
+    /// the RAM-leak loop). `true` (default) seeds the catalog + every lane's loss score
+    /// from step 0; `false` skips it (the sweep is slow on the full corpus — disable it,
+    /// or pair with [`Self::lane_sweep_limit`], if startup latency matters and the
+    /// uniform loader / hunter can rebuild the catalog incrementally instead).
+    #[config(default = true)]
+    pub lane_sweep_initial: bool,
+
+    /// Also run the lane sweep **at every checkpoint** (in addition to / instead of the
+    /// startup one). `false` (default) sweeps only at start. Enable to keep the unbiased
+    /// `lane_sweep_*` ceiling fresh during a long single process, at the cost of one
+    /// forward-only corpus pass per checkpoint — usually only worth it with a
+    /// [`Self::lane_sweep_limit`] so each pass is cheap.
+    #[config(default = false)]
+    pub lane_sweep_at_checkpoint: bool,
+
+    /// Cap on how many **songs** a single sweep reads/processes. `None` (default) sweeps
+    /// the whole corpus; `Some(n)` visits only the first `n` of the seed-shuffled song
+    /// order (see [`Self::lane_sweep_seed`]) — a cheaper partial sweep whose catalog/score
+    /// coverage the uniform loader / hunter fill in over time.
+    pub lane_sweep_limit: Option<usize>,
+
+    /// Seed for the sweep's song-order shuffle. **Reset to this same value on every sweep**
+    /// (startup and each checkpoint), so a [`Self::lane_sweep_limit`]ed sweep always visits
+    /// the *same* subset of songs in the *same* order across restarts — making partial
+    /// sweeps reproducible rather than drifting over a different subset each time.
+    #[config(default = 0)]
+    pub lane_sweep_seed: u64,
 }
 
 // /// Represents a single song, with it's 16 channels in parallel.
@@ -828,6 +857,76 @@ fn warmup_lr(base_lr: f64, step: usize, warmup_steps: usize) -> f64 {
     base_lr * ((step + 1) as f64 / warmup_steps as f64).min(1.0)
 }
 
+/// Run one forward-only lane sweep against the current (valid) model and log its
+/// `lane_sweep_*` ceiling/score percentiles to TensorBoard. Shared by the startup sweep
+/// and the optional per-checkpoint sweep so both behave identically. Merges into `scores`
+/// and `catalog` but does NOT persist them — the caller decides when/whether to save.
+#[allow(clippy::too_many_arguments)]
+fn run_lane_sweep(
+    model_v: &SoftVqVaeModel,
+    model_config: &SoftVqVaeConfig,
+    config: &TrainingConfig,
+    valid_device: &Device,
+    scores: &mut LaneScores,
+    catalog: &mut LaneCatalog,
+    log_acc_writer: &mut SummaryWriter,
+    step: usize,
+) {
+    let scope = config
+        .lane_sweep_limit
+        .map(|n| format!("{n} songs"))
+        .unwrap_or_else(|| "the whole corpus".into());
+    log::info!(
+        "lane sweep: scoring {scope} (forward-only, batch {}, seed {})",
+        config.lane_sweep_batch_size,
+        config.lane_sweep_seed,
+    );
+    let n_lanes = crate::auto_encoder::lane_hunter::sweep_lanes(
+        model_v,
+        model_config,
+        &config.note_sequence_config,
+        &config.outer_io,
+        valid_device,
+        crate::MIDI_FILES_PATTERN,
+        config.max_consecutive_patches,
+        config.neg_kl,
+        config.lane_sweep_batch_size,
+        config.lane_sweep_limit,
+        config.lane_sweep_seed,
+        scores,
+        catalog,
+        step,
+    )
+    .expect("lane sweep failed");
+
+    let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
+    let labels = ["p50", "p90", "p95", "p99", "max"];
+    let loss_pcts = scores.mean_loss_percentiles(&qs);
+    let score_pcts = scores.score_percentiles(&qs);
+    let mut ceil_w: HashMap<String, f32> = HashMap::new();
+    for (l, v) in labels.iter().zip(loss_pcts.iter()) {
+        ceil_w.insert((*l).to_string(), *v);
+    }
+    ceil_w.insert("mean".into(), scores.mean_loss());
+    ceil_w.insert("lanes".into(), n_lanes as f32);
+    log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, step);
+    let mut score_w: HashMap<String, f32> = HashMap::new();
+    for (l, v) in labels.iter().zip(score_pcts.iter()) {
+        score_w.insert((*l).to_string(), *v);
+    }
+    score_w.insert("mean".into(), scores.mean_score());
+    log_acc_writer.add_scalars("lane_sweep_score", &score_w, step);
+    log_acc_writer.flush();
+    log::info!(
+        "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}, mean {:.3}",
+        loss_pcts[0],
+        loss_pcts[2],
+        loss_pcts[3],
+        loss_pcts[4],
+        scores.mean_loss(),
+    );
+}
+
 /// Per-phase skip scheduler for the synthetic instrument phases (see
 /// [`TrainingConfig::phase_skip_max_epochs`]). While a phase sits at its accuracy
 /// target, a cheap forward-only probe confirms health and the phase is then skipped
@@ -1070,66 +1169,38 @@ pub async fn train(
             crate::cli::LANE_CATALOG_FILE
         ));
 
-        // ===== Unconditional full-corpus LANE SWEEP (forward-only) =====
-        // At every training start (≈ every 2h with the RAM-leak restart loop), sweep the
-        // whole corpus once on the non-autodiff `valid` backend: (re)build the lane catalog
-        // and refresh EVERY lane's loss score against the current model. This is the
-        // UNBIASED ceiling snapshot — the during-training samples are selection-biased
-        // (hunting) and stale by up to a corpus pass, whereas the sweep scores every lane
-        // now. Runs for both loaders; the catalog it writes is what the hunter (if enabled,
-        // below) loads, so the lane universe is complete from step 0. Plotted under a
-        // separate `lane_sweep_*` namespace so the online (biasing) view stays comparable.
-        {
-            log::info!(
-                "lane sweep: scoring the whole corpus (forward-only, batch {})",
-                config.lane_sweep_batch_size
-            );
-            let n_lanes = crate::auto_encoder::lane_hunter::sweep_lanes(
+        // ===== LANE CATALOG + startup LANE SWEEP (forward-only) =====
+        // The lane "universe" — every non-empty `(song, channel)` and its patch length —
+        // lives in `lane_catalog`, now maintained by BOTH loaders (it used to live only
+        // inside the hunter): the sweep seeds it, the uniform loader registers each lane it
+        // streams, and the hunter keeps its own copy. Load whatever a prior run persisted so
+        // a partial/disabled sweep still resumes the full set rather than shrinking it.
+        let mut lane_catalog = LaneCatalog::load(&lane_catalog_path);
+
+        // Optional startup sweep (gated by `lane_sweep_initial`): (re)score the corpus — or
+        // a seeded `lane_sweep_limit` subset — on the non-autodiff `valid` backend. The
+        // UNBIASED ceiling snapshot, since the during-training samples are selection-biased
+        // (hunting) and stale by up to a corpus pass. Plotted under `lane_sweep_*`.
+        if config.lane_sweep_initial {
+            run_lane_sweep(
                 &model.valid(),
                 &model_config,
-                &config.note_sequence_config,
-                &config.outer_io,
+                &config,
                 &valid_device,
-                crate::MIDI_FILES_PATTERN,
-                config.max_consecutive_patches,
-                config.neg_kl,
-                config.lane_sweep_batch_size,
                 &mut lane_scores,
+                &mut lane_catalog,
+                &mut log_acc_writer,
                 total_batch_iterations,
-                &lane_catalog_path,
-            )
-            .expect("lane sweep failed");
-
-            let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
-            let labels = ["p50", "p90", "p95", "p99", "max"];
-            let loss_pcts = lane_scores.mean_loss_percentiles(&qs);
-            let score_pcts = lane_scores.score_percentiles(&qs);
-            let mut ceil_w: HashMap<String, f32> = HashMap::new();
-            for (l, v) in labels.iter().zip(loss_pcts.iter()) {
-                ceil_w.insert((*l).to_string(), *v);
-            }
-            ceil_w.insert("mean".into(), lane_scores.mean_loss());
-            ceil_w.insert("lanes".into(), n_lanes as f32);
-            log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, total_batch_iterations);
-            let mut score_w: HashMap<String, f32> = HashMap::new();
-            for (l, v) in labels.iter().zip(score_pcts.iter()) {
-                score_w.insert((*l).to_string(), *v);
-            }
-            score_w.insert("mean".into(), lane_scores.mean_score());
-            log_acc_writer.add_scalars("lane_sweep_score", &score_w, total_batch_iterations);
-            log_acc_writer.flush();
+            );
             // Persist the freshly-swept scores so the periodic restart resumes them.
             if let Err(e) = lane_scores.save(&lane_scores_path) {
                 log::warn!("failed to save swept lane scores to {lane_scores_path:?}: {e}");
             }
-            log::info!(
-                "lane sweep done: {n_lanes} lanes; ceiling(mean-loss) p50/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}, mean {:.3}",
-                loss_pcts[0],
-                loss_pcts[2],
-                loss_pcts[3],
-                loss_pcts[4],
-                lane_scores.mean_loss(),
-            );
+        }
+        // Persist the (possibly sweep-augmented) catalog so the hunter below loads the
+        // up-to-date lane universe, and a restart resumes it even with the sweep off/limited.
+        if let Err(e) = lane_catalog.save(&lane_catalog_path) {
+            log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
         }
 
         let mut lane_hunter = if config.loss_hunt_sampling {
@@ -1931,6 +2002,17 @@ pub async fn train(
                                 if !mini_epoch.lane_has_any_note(lane) {
                                     continue;
                                 }
+                                // Register every note-bearing lane into the shared catalog
+                                // (the lane universe), mirroring the sweep's gate — so even
+                                // with the sweep limited/disabled, streaming the corpus
+                                // converges the catalog to the full set.
+                                lane_catalog.insert(
+                                    LaneId {
+                                        song: mini_epoch.song_id,
+                                        channel: lane as u8,
+                                    },
+                                    mini_epoch.channels[lane].len(),
+                                );
                                 if relax
                                     || lane_has_note_within(
                                         &mini_epoch.channels[lane],
@@ -2588,6 +2670,24 @@ pub async fn train(
                 );
                 log::info!("saved reconstruction sample to {sample_dir:?}");
 
+                // Optional per-checkpoint sweep (gated by `lane_sweep_at_checkpoint`):
+                // refresh the unbiased `lane_sweep_*` ceiling against the just-checkpointed
+                // weights. Reseeds from `lane_sweep_seed`, so a `lane_sweep_limit`ed sweep
+                // revisits the same subset every checkpoint. Run before the `lane_ceiling`
+                // logging below so the latter reflects the freshly-swept scores.
+                if config.lane_sweep_at_checkpoint {
+                    run_lane_sweep(
+                        &model.valid(),
+                        &model_config,
+                        &config,
+                        &valid_device,
+                        &mut lane_scores,
+                        &mut lane_catalog,
+                        &mut log_acc_writer,
+                        total_batch_iterations,
+                    );
+                }
+
                 // Per-lane loss "ceiling" curve: high percentiles of per-lane mean loss
                 // across every lane seen so far (the accuracy floor ↔ loss ceiling). An
                 // old lane's score reflects an older model, so this lags by up to ~one
@@ -2624,11 +2724,15 @@ pub async fn train(
                 if let Err(e) = lane_scores.save(&lane_scores_path) {
                     log::warn!("failed to save lane scores to {lane_scores_path:?}: {e}");
                 }
-                // Persist the hunter's lane catalog (when hunting) for the same reason.
-                if let Some(hunter) = lane_hunter.as_ref() {
-                    if let Err(e) = hunter.save_catalog(&lane_catalog_path) {
-                        log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
-                    }
+                // Persist the lane catalog for the same reason. In hunting mode the hunter
+                // owns the authoritative catalog (it grows via lazy discovery); otherwise the
+                // uniform loader's shared `lane_catalog` is the one to save.
+                let catalog_save = match lane_hunter.as_ref() {
+                    Some(hunter) => hunter.save_catalog(&lane_catalog_path),
+                    None => lane_catalog.save(&lane_catalog_path),
+                };
+                if let Err(e) = catalog_save {
+                    log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
                 }
 
                 checkpoint_timing = tokio::time::Instant::now();

@@ -200,3 +200,72 @@ impl LaneScores {
             .collect()
     }
 }
+
+/// The **lane universe**: every catalogued non-empty `(song, channel)` lane and its
+/// length in patches. Persisted next to [`LaneScores`] (`lane_catalog.txt`, one
+/// `song channel len_patches` line) so the set of trainable lanes is known on restart
+/// without re-parsing the corpus.
+///
+/// Maintained by **both** loaders now (it used to live only inside the loss-hunting
+/// sampler): the full-corpus sweep seeds it, the uniform loader registers each lane it
+/// streams, and the hunter (when used) keeps its own copy. It only ever **grows** (a
+/// partial sweep + ongoing streaming converge to the whole corpus), so merging a fresh
+/// pass never drops previously-known lanes.
+#[derive(Default)]
+pub struct LaneCatalog {
+    entries: HashMap<LaneId, usize>,
+}
+
+impl LaneCatalog {
+    /// Register (or refresh the length of) one lane. Idempotent — re-cataloguing a known
+    /// lane just updates its recorded patch length.
+    pub fn insert(&mut self, id: LaneId, len_patches: usize) {
+        self.entries.insert(id, len_patches);
+    }
+
+    /// Whether this lane is already catalogued.
+    pub fn contains(&self, id: &LaneId) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// Distinct lanes catalogued so far.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Persist to a flat text file (`song channel len_patches` per line). Best-effort.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(self.entries.len() * 24);
+        for (id, len) in &self.entries {
+            let _ = writeln!(s, "{} {} {}", id.song, id.channel, len);
+        }
+        std::fs::write(path, s)
+    }
+
+    /// Reload a [`Self::save`] file; a missing file → empty (fresh start) and malformed
+    /// lines are skipped. Called once at startup so a restart resumes the lane universe.
+    pub fn load(path: &Path) -> Self {
+        let mut catalog = Self::default();
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return catalog;
+        };
+        for line in content.lines() {
+            let mut it = line.split_whitespace();
+            let parsed = (|| {
+                let song = it.next()?.parse::<u64>().ok()?;
+                let channel = it.next()?.parse::<u8>().ok()?;
+                let len = it.next()?.parse::<usize>().ok()?;
+                Some((LaneId { song, channel }, len))
+            })();
+            if let Some((id, len)) = parsed {
+                catalog.entries.insert(id, len);
+            }
+        }
+        catalog
+    }
+}

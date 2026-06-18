@@ -20,7 +20,7 @@
 
 use crate::auto_encoder::clock::{ClockCursor, clock_signals};
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::lane_score::{LaneId, LaneScores};
+use crate::auto_encoder::lane_score::{LaneCatalog, LaneId, LaneScores};
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{
     MiniEpoch, NotesPatch, lane_has_note_within, smf_to_channels_notes,
@@ -408,13 +408,16 @@ fn score_lane_batch(
     }
 }
 
-/// Run a **forward-only full-corpus lane sweep** at training start (so, every ~2h under
-/// the RAM-leak restart loop). Parses every song once, catalogs every non-empty lane
-/// (written to `catalog_path` as `song_id channel len_patches`), and scores each lane's
-/// reconstruction loss into `scores`, **overwriting** any stale value. Runs for *both*
-/// the uniform and hunting loaders, so the lane universe is complete from step 0 and the
-/// loss-"ceiling" signal is an UNBIASED full-corpus snapshot (unlike the selection-biased,
-/// stale during-training samples).
+/// Run a **forward-only lane sweep** over the corpus (or a `limit`ed subset of it). Parses
+/// each visited song once, merges every non-empty lane into `catalog`, and scores each
+/// lane's reconstruction loss into `scores`, **overwriting** any stale value. Runs for
+/// *both* the uniform and hunting loaders, so the loss-"ceiling" signal is an UNBIASED
+/// snapshot (unlike the selection-biased, stale during-training samples).
+///
+/// Song order is a **deterministic shuffle** seeded by `seed`: every call (initial *and*
+/// the optional per-checkpoint sweeps) reseeds from the same value, so a `limit`ed sweep
+/// always visits the *same* subset in the *same* order — making partial sweeps reproducible
+/// and comparable across restarts. `limit = None` sweeps the whole corpus.
 ///
 /// Forward-only on the passed `valid` model (`model.valid()`): no autograd graph → low
 /// VRAM → it batches `batch_size` lanes per step (see [`SoftVqVaeModel::sweep_losses`]).
@@ -422,7 +425,9 @@ fn score_lane_batch(
 /// reachable depth the during-training score uses) with `score = mean_loss × depth`.
 /// Lanes are streamed and flushed in batches, so resident memory stays bounded.
 ///
-/// Returns the number of catalogued lanes.
+/// `catalog` is **merged into** (never cleared): a `limit`ed sweep adds whatever lanes it
+/// sees without dropping lanes a prior pass or the uniform loader already knew. Returns the
+/// number of lanes scored in this sweep.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_lanes(
     model: &SoftVqVaeModel,
@@ -434,14 +439,25 @@ pub fn sweep_lanes(
     max_consecutive_patches: usize,
     neg_kl: bool,
     batch_size: usize,
+    limit: Option<usize>,
+    seed: u64,
     scores: &mut LaneScores,
+    catalog: &mut LaneCatalog,
     step: usize,
-    catalog_path: &Path,
 ) -> crate::Result<usize> {
     let batch_size = batch_size.max(1);
     let mut pending: Vec<(LaneId, Vec<NotesPatch>)> = Vec::new();
-    let mut catalog_lines = String::new();
     let mut lane_count = 0usize;
+
+    // Deterministic shuffle of the song list (reseeded every sweep), then truncate to the
+    // optional `limit`, so partial sweeps are reproducible and stable across restarts.
+    let mut paths: Vec<std::path::PathBuf> =
+        glob::glob(glob_pattern)?.collect::<std::result::Result<_, _>>()?;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    paths.shuffle(&mut rng);
+    if let Some(limit) = limit {
+        paths.truncate(limit);
+    }
 
     // Score full `batch_size` chunks out of the pool (and, when `all`, the final remainder).
     let flush = |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &mut LaneScores, all: bool| {
@@ -452,8 +468,7 @@ pub fn sweep_lanes(
         }
     };
 
-    for entry in glob::glob(glob_pattern)? {
-        let path = entry?;
+    for path in paths {
         let filename = path.file_name().unwrap().to_string_lossy().to_string();
         let bytes = std::fs::read(&path)?;
         let smf = Smf::parse(&bytes)?.make_static();
@@ -466,28 +481,26 @@ pub fn sweep_lanes(
                 continue;
             }
             let full_len = mini.channels[ch].len();
-            let _ = writeln!(catalog_lines, "{} {} {}", song_id, ch, full_len);
+            let lane_id = LaneId {
+                song: song_id,
+                channel: ch as u8,
+            };
+            catalog.insert(lane_id, full_len);
             lane_count += 1;
             // Truncate to the reachable depth (matches the during-training `max_iters`),
             // which also bounds the resident lane size.
             let depth = full_len.min(max_consecutive_patches).max(1);
             let lane: Vec<NotesPatch> = mini.channels[ch][..depth].to_vec();
-            pending.push((
-                LaneId {
-                    song: song_id,
-                    channel: ch as u8,
-                },
-                lane,
-            ));
+            pending.push((lane_id, lane));
         }
         drop(mini);
         flush(&mut pending, scores, false);
     }
     flush(&mut pending, scores, true);
 
-    if let Err(e) = std::fs::write(catalog_path, catalog_lines) {
-        log::warn!("lane sweep: failed to write catalog {catalog_path:?}: {e}");
-    }
-    log::info!("lane sweep: catalogued {lane_count} lanes across the corpus");
+    log::info!(
+        "lane sweep: scored {lane_count} lanes ({} catalogued total)",
+        catalog.len()
+    );
     Ok(lane_count)
 }
