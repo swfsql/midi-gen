@@ -10,7 +10,10 @@ autoregressive Mamba-3 predicts the next latent. Both stages use the SSM core fr
 sibling crate [`burn-mamba`](../burn-mamba/CLAUDE.md) (a **path dependency** at
 `../burn-mamba`) on top of the [Burn](https://github.com/tracel-ai/burn/) framework.
 RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib.rs`,
-`/shared/data/runescape/*.mid`).
+`/shared/data/runescape/*.mid`): **415 songs** totalling **4902 note-bearing lanes**
+(≈ 11.81 lanes/song), where a "lane" is one note-bearing MIDI channel of one song — the
+AE's per-lane training unit (silent and instrument-only lanes are skipped, see
+`MiniEpoch::lane_has_any_note`).
 
 ## Check Command
 
@@ -19,7 +22,13 @@ RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib
 cargo check
 ```
 
-- **Manual runs**: Runs are slow and are always be executed by the user.
+- **Manual runs**: Runs are slow and are always executed by the user, via CUDA, e.g.
+  `cargo run --release --features "backend-cuda,fusion" -- --stage ae --training --artifacts-path "$ARTIFACTS"`.
+  Long runs are wrapped in an outer bash `while` loop: training self-finalizes after
+  `max_runtime_secs` (~2h, right after a checkpoint), exits, and the loop relaunches it —
+  resuming model/optim/step + lane scores from disk. This sheds the host-RAM leak (below).
+  A run writes a `COMPLETE` sentinel **only** when it finishes all `num_epochs`; the loop
+  uses it to tell "done, stop" from "time-finalized, relaunch."
 - **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
   enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). 
@@ -32,6 +41,14 @@ cargo check
 - The current hardware is an RTX 2060 with 6GB VRAM. The maximum VRAM during training
   must be ~4.6GB. It is problematic to go above this because `burn` *can* silently OOM
   and *silently* corrupt memory.
+- **Host-RAM leak** (distinct from the VRAM cap): long AE/AR runs leak *host* RAM and slow
+  down badly over time; root cause unknown. Mitigated — not fixed — by the `max_runtime_secs`
+  graceful-restart loop above, so all volatile state must survive a restart (hence the
+  on-disk lane scores/catalog).
+- **Per-run artifact dir** (`name--NNN/`, files stage-prefixed `ae-`/`ar-`): model/optim/step
+  `NamedMpkFileRecorder` records, a `tensorboard/` log dir, `…lane_scores.txt` + `…lane_catalog.txt`
+  (per-lane loss tracker / hunter catalog), `…training_state.json` (volatile step), and the
+  `…COMPLETE` sentinel.
 
 ## Entry Point & Configs
 
@@ -58,8 +75,11 @@ src/
 │  └─ mod.rs
 ├─ auto_encoder/
 │  ├─ auto_encoder.rs
+│  ├─ clock.rs          # synthetic positional clock conditioning (default-off, AE+AR independent)
 │  ├─ data.rs
 │  ├─ instruments.rs
+│  ├─ lane_hunter.rs    # loss-hunting lane sampler (default-off) + full-corpus startup sweep
+│  ├─ lane_score.rs     # canonical per-(song,channel) lane loss tracker (the sweep/hunter key)
 │  ├─ note_sequence.rs
 │  ├─ train.rs
 │  └─ mod.rs
@@ -74,6 +94,7 @@ src/
 │  ├─ auto_encode.rs
 │  ├─ cache.rs
 │  ├─ device.rs
+│  ├─ finger_count.rs   # `--stage sanity`: corpus-wide max simultaneous note-on (sizes note_on_fingers)
 │  ├─ note_sequence.rs
 │  ├─ quantization.rs
 │  ├─ sanity.rs
