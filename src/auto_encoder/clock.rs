@@ -19,6 +19,17 @@ use super::note_sequence::SingleTickNotes;
 use burn::config::Config;
 use burn::prelude::*;
 
+fn default_periods() -> Vec<usize> {
+    vec![
+        // Resonance — consecutive integers 2…12
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        // Bar→phrase — coprime geometric
+        13, 17, 23, 31, 43, 59, 79, 107, 149,
+        // Section — 199, 263, 349. 8–16-bar sections (~20–35 s wall-clock)
+        199, 263, 349,
+    ]
+}
+
 /// On/off + period-bank knob for the synthetic positional clock. Independent per
 /// stage (AE vs AR). Disabled ⇒ [`Self::dim`] is `0` and nothing is concatenated,
 /// so the projection widths and behavior are identical to a no-clock build.
@@ -29,7 +40,7 @@ pub struct ClockConfig {
     /// Periods (in duration-bearing ticks) of the sin/cos bank. The default is a
     /// geometric prime ladder spanning sub-beat → phrase (~2..160 ticks): the first
     /// four primes verbatim (fine resolution for fast tempos) then ~1.65× steps.
-    #[config(default = "vec![2, 3, 4, 5, 7, 8, 11, 16, 19, 31, 32, 53, 64, 89, 128, 149, 256]")]
+    #[config(default = "default_periods()")]
     pub periods: Vec<usize>,
 }
 
