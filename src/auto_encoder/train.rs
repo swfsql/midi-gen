@@ -2153,7 +2153,7 @@ pub async fn train(
                 } else {
                     1.
                 };
-                if (f32_acc_note_on_active_ * f32_acc_note_on_rest_) >= 0.85 {
+                if (f32_acc_note_on_active_ * f32_acc_note_on_rest_ * f32_acc_instr) >= 0.85 {
                     max_patch_index += 1;
                 }
 

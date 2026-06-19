@@ -29,7 +29,7 @@ pub struct ClockConfig {
     /// Periods (in duration-bearing ticks) of the sin/cos bank. The default is a
     /// geometric prime ladder spanning sub-beat → phrase (~2..160 ticks): the first
     /// four primes verbatim (fine resolution for fast tempos) then ~1.65× steps.
-    #[config(default = "vec![2, 3, 5, 7, 11, 19, 31, 53, 89, 149]")]
+    #[config(default = "vec![2, 3, 4, 5, 7, 8, 11, 16, 19, 31, 32, 53, 64, 89, 128, 149, 256]")]
     pub periods: Vec<usize>,
 }
 
