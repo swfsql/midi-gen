@@ -53,6 +53,9 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_dt_limit((0., 10.));
 
     let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim)
+        // Layout the decoder's silence gate maps onto (must match `outer`).
+        .with_note_on_fingers(outer.note_on_fingers)
+        .with_instrument_bins(outer.instrument_bins)
         .with_clock(
             midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
         )
@@ -83,7 +86,15 @@ pub fn model_config() -> SoftVqVaeConfig {
     // make `z_t` informative rather than latching per-lane-constant attributes
     // (e.g. the instrument) into the carried SSM state.
     let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone())
-        .with_z_skip(false)
+        // Clock-free direct z→out skip (content path): reads bare `z`, the clock is
+        // stripped so the skip is position-agnostic (mirrors step_infinite's zeroed
+        // clock). See `DecoderConfig::z_skip`.
+        .with_z_skip(true)
+        // Independent per-finger silence gate on the temporal path (clock-free,
+        // init-open): lets `z` veto temporal hallucination during rests while the
+        // additive skip keeps forcing `z` to carry per-key content. Instrument tail
+        // ungated. See `DecoderConfig::silence_gate`.
+        .with_silence_gate(true)
         .with_bypass(false);
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }

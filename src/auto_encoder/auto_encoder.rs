@@ -26,6 +26,20 @@ pub struct CommonConfig {
     /// in-projections when enabled; default-disabled ⇒ identical to a no-clock build.
     #[config(default = "ClockConfig::new()")]
     pub clock: ClockConfig,
+
+    /// Note-on polyphony fingers (see [`OuterConfig::note_on_fingers`]). Carried here
+    /// only so the decoder's silence gate ([`DecoderConfig::silence_gate`]) can build a
+    /// per-finger gate mapped onto the output layout; unused otherwise.
+    #[config(default = 8)]
+    pub note_on_fingers: usize,
+
+    /// Instrument classification bins (see [`OuterConfig::instrument_bins`]). The
+    /// decoder's silence gate leaves this output tail **ungated** (the instrument
+    /// persists through within-song rests); unused otherwise.
+    #[config(
+        default = "1 + crate::auto_encoder::instruments::NON_DRUM_PROGRAMS.len() + crate::auto_encoder::instruments::DRUM_PROGRAMS.len()"
+    )]
+    pub instrument_bins: usize,
 }
 
 #[derive(Config, Debug)]
@@ -116,6 +130,13 @@ pub struct DecoderConfig {
     /// every position is to make `z_t` informative, which back-props a strong
     /// gradient into the encoder. Matches the EnCodec-style codec bias (render tick
     /// `t` primarily from code `z_t`). Default `false`.
+    ///
+    /// The skip **excludes the positional clock**: `z_to_out` reads bare `z`
+    /// (`latent_dim`, clock stripped), so the direct `z → output` path is
+    /// position-agnostic — mirroring `step_infinite`'s zeroed clock. Feeding it the
+    /// clock would let the skip key its output (e.g. a silence veto) off metrical
+    /// phase instead of forcing `z_t` to carry the content. (Full [`Self::bypass`]
+    /// keeps the clock, since there `z_to_out` *is* the whole decoder.)
     #[config(default = false)]
     pub z_skip: bool,
 
@@ -128,6 +149,24 @@ pub struct DecoderConfig {
     /// regardless of [`Self::z_skip`]. Default `false`.
     #[config(default = false)]
     pub bypass: bool,
+
+    /// Add an independent **silence gate** on the temporal decoder path: a per-finger
+    /// `sigmoid(Linear(latent_dim → note_on_fingers))` (clock-free, bare `z`) that
+    /// multiplies the temporal output `out_proj(mamba(...))` *before* the additive
+    /// `z_skip` is added — so the reconstruction is
+    /// `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z)`. The gate lets `z` *suppress*
+    /// temporal hallucination during rests (a true veto: `g→0` ⇒ `recon = z_to_out(z)`,
+    /// whose `rest` logits then win), while the always-on additive skip keeps forcing
+    /// `z` to carry per-key content (so the gate doesn't let `z` off the content hook).
+    /// The per-finger gate is broadcast over each finger's key bins + its restrike bit;
+    /// the instrument tail is **left ungated** (`g=1`) since the instrument persists
+    /// through within-song rests. The gate is **init-open** (large positive bias ⇒
+    /// `g≈1`), so initial behavior ≈ the no-gate `temporal + skip` and training learns
+    /// to *close* it on silence. Independent of [`Self::z_skip`] (though they pair
+    /// naturally); ignored under [`Self::bypass`] (no temporal path to gate). Default
+    /// `false`.
+    #[config(default = false)]
+    pub silence_gate: bool,
 }
 
 #[derive(Module, Debug)]
@@ -184,6 +223,16 @@ pub struct Decoder {
     /// added directly to the reconstruction, bypassing the temporal Mamba state.
     /// Present when [`DecoderConfig::z_skip`] or [`DecoderConfig::bypass`] is set.
     pub z_to_out: Option<Linear>,
+    /// Optional per-finger **silence gate** (`latent_dim → note_on_fingers`, init-open)
+    /// multiplying the temporal output before the `z_to_out` skip is added. Present when
+    /// [`DecoderConfig::silence_gate`] is set (and not [`DecoderConfig::bypass`]). See
+    /// [`DecoderConfig::silence_gate`] and [`Decoder::silence_gate_full3`].
+    pub gate_proj: Option<Linear>,
+    /// Output-layout sizes the gate broadcasts over (note-on fingers, keys-per-finger,
+    /// instrument tail). Only meaningful when [`Self::gate_proj`] is present.
+    pub gate_fingers: usize,
+    pub gate_note_on_bins: usize,
+    pub gate_instrument_bins: usize,
     /// Fully bypass the temporal decoder, reading `recon` from `z_to_out(z)` alone.
     /// See [`DecoderConfig::bypass`].
     pub bypass: bool,
@@ -298,19 +347,52 @@ impl DecoderConfig {
             .with_bias(true)
             .init(device);
         // `bypass` reconstructs from `z_to_out(z)` alone, so it needs the skip too.
+        // The `z_skip` path is **clock-free** (bare `latent_dim`): a position-agnostic
+        // direct `z → output` path (see `DecoderConfig::z_skip`). Full `bypass` instead
+        // IS the whole decoder, so it keeps the clock to retain positional info.
         let z_to_out = (self.z_skip || self.bypass).then(|| {
-            LinearConfig::new(
-                self.common.latent_dim + self.common.clock.dim(),
+            let in_dim = if self.bypass {
+                self.common.latent_dim + self.common.clock.dim()
+            } else {
+                self.common.latent_dim
+            };
+            LinearConfig::new(in_dim, self.common.input_dim)
+                .with_bias(false)
+                .init(device)
+        });
+        // Output layout the silence gate broadcasts over: note-on is
+        // `fingers * bins`, restrike is `fingers`, the rest is the instrument tail.
+        let gate_fingers = self.common.note_on_fingers;
+        let gate_instrument_bins = self.common.instrument_bins;
+        let gate_note_on_bins =
+            (self.common.input_dim - gate_fingers - gate_instrument_bins) / gate_fingers.max(1);
+        // Independent per-finger silence gate on the temporal path (clock-free). Ignored
+        // under `bypass` (there is no temporal path to gate). Init-open: the bias is set
+        // to a large positive constant so `sigmoid ≈ 1` and the initial reconstruction
+        // matches the no-gate `temporal + skip`; training learns to CLOSE it on silence.
+        let gate_proj = (self.silence_gate && !self.bypass).then(|| {
+            assert_eq!(
+                gate_fingers * gate_note_on_bins + gate_fingers + gate_instrument_bins,
                 self.common.input_dim,
-            )
-            .with_bias(false)
-            .init(device)
+                "silence gate: note_on_fingers/instrument_bins on CommonConfig must match the io layout",
+            );
+            const GATE_OPEN_BIAS: f32 = 4.0; // sigmoid(4) ≈ 0.982
+            let mut lin = LinearConfig::new(self.common.latent_dim, gate_fingers)
+                .with_bias(true)
+                .init(device);
+            let bias = Tensor::<1>::ones([gate_fingers], device).mul_scalar(GATE_OPEN_BIAS);
+            lin.bias = Some(Param::from_tensor(bias));
+            lin
         });
         Decoder {
             z_in_proj,
             layers,
             out_proj,
             z_to_out,
+            gate_proj,
+            gate_fingers,
+            gate_note_on_bins,
+            gate_instrument_bins,
             bypass: self.bypass,
         }
     }
@@ -672,6 +754,47 @@ impl Codebook {
 }
 
 impl Decoder {
+    /// Build the full-width per-finger **silence gate** `[b, seq, input_dim]` from the
+    /// (clock-carrying) decoder input `z`: a clock-free per-finger sigmoid (the clock is
+    /// narrowed off, like the `z_skip`) broadcast over each finger's key bins + its
+    /// restrike bit, with the instrument tail pinned to `1` (the instrument persists
+    /// through rests). `None` when the gate is disabled. See [`DecoderConfig::silence_gate`].
+    fn silence_gate_full3(&self, z: Tensor<3>) -> Option<Tensor<3>> {
+        let proj = self.gate_proj.as_ref()?;
+        let device = z.device();
+        let [b, seq, _] = z.dims();
+        let f = self.gate_fingers;
+        let bins = self.gate_note_on_bins;
+        let gate_in = proj.weight.dims()[0]; // bare latent_dim (clock stripped)
+        let g = burn::tensor::activation::sigmoid(proj.forward(z.narrow(2, 0, gate_in))); // [b, seq, f]
+        let note_on = g
+            .clone()
+            .reshape([b, seq, f, 1])
+            .expand([b, seq, f, bins])
+            .reshape([b, seq, f * bins]);
+        let instr = Tensor::<3>::ones([b, seq, self.gate_instrument_bins], &device);
+        // io layout: [note_on (f*bins) | restrike (f) | instrument (ungated, =1)].
+        Some(Tensor::cat(vec![note_on, g, instr], 2))
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::silence_gate_full3`].
+    fn silence_gate_full2(&self, z: Tensor<2>) -> Option<Tensor<2>> {
+        let proj = self.gate_proj.as_ref()?;
+        let device = z.device();
+        let [b, _] = z.dims();
+        let f = self.gate_fingers;
+        let bins = self.gate_note_on_bins;
+        let gate_in = proj.weight.dims()[0];
+        let g = burn::tensor::activation::sigmoid(proj.forward(z.narrow(1, 0, gate_in))); // [b, f]
+        let note_on = g
+            .clone()
+            .reshape([b, f, 1])
+            .expand([b, f, bins])
+            .reshape([b, f * bins]);
+        let instr = Tensor::<2>::ones([b, self.gate_instrument_bins], &device);
+        Some(Tensor::cat(vec![note_on, g, instr], 1))
+    }
+
     /// Reconstruct one tick per latent: `z [b, seq, latent] → recon [b, seq, io]`.
     ///
     /// A plain causal SSM decoder (mirror of the encoder): project each tick's `z`
@@ -702,8 +825,15 @@ impl Decoder {
         }
 
         // optional per-position skip straight from `z` to the output logits,
-        // bypassing the temporal Mamba state (see `DecoderConfig::z_skip`).
-        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+        // bypassing the temporal Mamba state (see `DecoderConfig::z_skip`). The skip
+        // is clock-free: narrow `z` back to the skip's bare `latent_dim`, dropping the
+        // appended clock so the direct `z → output` path stays position-agnostic.
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| {
+            let skip_in = proj.weight.dims()[0];
+            proj.forward(z.clone().narrow(2, 0, skip_in))
+        });
+        // optional per-finger silence gate on the temporal path (see `silence_gate`).
+        let gate = self.silence_gate_full3(z.clone());
 
         let x = self.z_in_proj.forward(z); // [batch, seq, d_model]
         san(&x);
@@ -714,8 +844,12 @@ impl Decoder {
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         san(&x);
 
-        // de-embedding
+        // de-embedding: `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z)` (gate first,
+        // then add the always-on content skip — see `DecoderConfig::silence_gate`).
         let mut recon = self.out_proj.forward(x);
+        if let Some(g) = gate {
+            recon = recon * g;
+        }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
         }
@@ -749,8 +883,13 @@ impl Decoder {
             return (recon, caches);
         }
 
-        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
-        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`);
+        // clock-free — narrow `z` back to the skip's bare `latent_dim`.
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| {
+            let skip_in = proj.weight.dims()[0];
+            proj.forward(z.clone().narrow(1, 0, skip_in))
+        });
+        let gate = self.silence_gate_full2(z.clone());
 
         let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
@@ -759,6 +898,9 @@ impl Decoder {
         san(&x);
 
         let mut recon = self.out_proj.forward(x);
+        if let Some(g) = gate {
+            recon = recon * g;
+        }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
         }
@@ -791,8 +933,15 @@ impl Decoder {
             return recon;
         }
 
-        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`).
-        let z_out_skip = self.z_to_out.as_ref().map(|proj| proj.forward(z.clone()));
+        // optional per-position `z → output` skip (see `DecoderConfig::z_skip`);
+        // clock-free — narrow `z` back to the skip's bare `latent_dim`. (Here the
+        // appended clock is already all-zeros, but the narrow keeps the widths exact.)
+        let z_out_skip = self.z_to_out.as_ref().map(|proj| {
+            let skip_in = proj.weight.dims()[0];
+            proj.forward(z.clone().narrow(1, 0, skip_in))
+        });
+        // Silence gate from bare `z` (the appended clock here is all-zeros anyway).
+        let gate = self.silence_gate_full2(z.clone());
 
         let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
@@ -801,6 +950,9 @@ impl Decoder {
         san(&x);
 
         let mut recon = self.out_proj.forward(x);
+        if let Some(g) = gate {
+            recon = recon * g;
+        }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
         }
