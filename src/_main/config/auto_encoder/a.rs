@@ -144,7 +144,7 @@ pub fn training_config() -> TrainingConfig {
         // default — only worth it paired with a `lane_sweep_limit` so each pass is cheap.
         .with_lane_sweep_at_checkpoint(true)
         // Cap songs visited per sweep (the seed-shuffled prefix). `None` = whole corpus.
-        .with_lane_sweep_limit(Some(8))
+        .with_lane_sweep_limit(Some(1))
         // Seed for the sweep's song-order shuffle, reset every sweep — so a limited sweep
         // always hits the same subset in the same order across restarts.
         .with_lane_sweep_seed(0)
