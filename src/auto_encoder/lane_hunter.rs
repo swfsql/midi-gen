@@ -432,9 +432,11 @@ fn score_lane_batch(
     }
     for j in 0..b {
         let mean_loss = loss_sum[j] / lens[j].max(1) as f32;
-        // The sweep reads the full reachable depth ungated ⇒ `reached == max_iters`, so it
-        // records `unreached = 0` (no unknown-iteration bonus — it's the honest snapshot).
-        scores.record(batch[j].0, mean_loss, lens[j], lens[j], step);
+        // The sweep reads the full reachable depth ungated, so it has no 85%-frontier
+        // signal: pass `reached = None` to update score/mean_loss while PRESERVING the
+        // training-derived `unreached` (the curriculum bonus). Clobbering it to 0 here would
+        // wipe the bonus at every checkpoint sweep (the only time scores are persisted).
+        scores.record(batch[j].0, mean_loss, lens[j], None, step);
     }
 }
 

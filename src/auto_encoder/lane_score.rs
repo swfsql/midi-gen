@@ -83,15 +83,17 @@ impl LaneScores {
     /// losses; `max_iters` is the lane's **reachable** patch depth
     /// (`min(lane_len, max_consecutive_patches)`), matching the `score = mean_loss *
     /// max_iters` spec. `reached` is the count of patches **actually run** this visit
-    /// (the gated `lane_iters`); `max_iters − reached` becomes [`LaneStat::unreached`],
-    /// the locked tail the unknown-iteration bonus funds. The full-depth sweep passes
-    /// `reached == max_iters` ⇒ no bonus.
+    /// (the gated `lane_iters`): `Some(r)` updates [`LaneStat::unreached`] to
+    /// `max_iters − r` (the locked tail the unknown-iteration bonus funds). The full-depth
+    /// **sweep passes `None`** — it reads every patch ungated, so it has *no* gate signal
+    /// and must NOT clobber the training-derived `unreached` (else the curriculum bonus,
+    /// which only persists at the post-sweep checkpoint save, would always read back 0).
     pub fn record(
         &mut self,
         id: LaneId,
         mean_loss: f32,
         max_iters: usize,
-        reached: usize,
+        reached: Option<usize>,
         step: usize,
     ) {
         let e = self.stats.entry(id).or_insert(LaneStat {
@@ -103,7 +105,9 @@ impl LaneScores {
         });
         e.mean_loss = mean_loss;
         e.score = mean_loss * max_iters as f32;
-        e.unreached = max_iters.saturating_sub(reached) as u32;
+        if let Some(reached) = reached {
+            e.unreached = max_iters.saturating_sub(reached) as u32;
+        }
         e.last_seen_step = step;
         e.visits += 1;
     }

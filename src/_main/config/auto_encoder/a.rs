@@ -52,15 +52,12 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_rotation(RotationKind::Complex2D)
         .with_dt_limit((0., 10.));
 
-    let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim);
-    // Synthetic positional clock (off by default). When enabled, a sin/cos bank of the
-    // configured periods is fed to the encoder AND the decoder's `z` input, bypassing the
-    // codebook — offloading metrical position off `z`/the codebook. Transparent
-    // null/instrument ticks don't advance the clock. Try alternate banks via the `periods`
-    // knob without touching code. Uncomment to opt in (e.g. ALL-05):
-    // let common = common.with_clock(
-    //     midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
-    // );
+    let common = auto_encoder::CommonConfig::new(outer.io_dim(), outer.latent_dim)
+        .with_clock(
+            midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
+        )
+        ;
+    let common = common;
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_normalize_latent(false)
         .with_bypass(false);
@@ -138,7 +135,7 @@ pub fn training_config() -> TrainingConfig {
         // Forward-only lane sweep: scores the corpus (or a subset) on the `valid` backend
         // and logs the unbiased `lane_sweep_*` ceiling. Forward-only ⇒ low VRAM ⇒ a bigger
         // batch than the (=1) training batch is fine; raise if slow / lower if it OOMs.
-        .with_lane_sweep_batch_size(12)
+        .with_lane_sweep_batch_size(6)
         // Sweep at training start (seeds the catalog + every lane score from step 0). The
         // full-corpus pass is slow; set `lane_sweep_limit` below to shorten it, or flip this
         // off and let the uniform loader / hunter rebuild the catalog incrementally.

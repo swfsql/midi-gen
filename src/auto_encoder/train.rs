@@ -2406,12 +2406,13 @@ pub async fn train(
                     let mean_loss = lane_loss_sum / lane_iters as f32;
                     let (lane_id, _) = &batch_lanes[0];
                     // `lane_iters` = patches actually run this visit (the 85%-gated reach);
-                    // `max_iters − lane_iters` = the locked tail the unknown-iter bonus funds.
+                    // `Some(lane_iters)` ⇒ `unreached = max_iters − lane_iters`, the locked
+                    // tail the unknown-iter bonus funds (the sweep passes `None` to preserve it).
                     lane_scores.record(
                         *lane_id,
                         mean_loss,
                         max_iters,
-                        lane_iters,
+                        Some(lane_iters),
                         total_batch_iterations,
                     );
                 } else if !warned_lane_score_batch {
