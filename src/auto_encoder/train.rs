@@ -1413,16 +1413,21 @@ pub async fn train(
                     out3
                 };
                 let loss = out2.loss.clone() + out3.loss.clone();
-                let a2 = [
-                    out2.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
-                    out2.notes_on_rest_acc.clone().into_scalar::<f32>().to_f32(),
-                    out2.instruments_acc.clone().into_scalar::<f32>().to_f32(),
-                ];
-                let a3 = [
-                    out3.notes_on_acc.clone().into_scalar::<f32>().to_f32(),
-                    out3.notes_on_rest_acc.clone().into_scalar::<f32>().to_f32(),
-                    out3.instruments_acc.clone().into_scalar::<f32>().to_f32(),
-                ];
+                // Batch the 6 accuracy reads into one device sync (was 6).
+                let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
+                    6] = burn::tensor::Transaction::default()
+                    .register(out2.notes_on_acc.clone())
+                    .register(out2.notes_on_rest_acc.clone())
+                    .register(out2.instruments_acc.clone())
+                    .register(out3.notes_on_acc.clone())
+                    .register(out3.notes_on_rest_acc.clone())
+                    .register(out3.instruments_acc.clone())
+                    .execute()
+                    .try_into()
+                    .expect("transaction returned the wrong number of tensors");
+                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+                let a2 = [sc(a2_on), sc(a2_rest), sc(a2_instr)];
+                let a3 = [sc(a3_on), sc(a3_rest), sc(a3_instr)];
                 (loss, a2, a3)
             };
 
@@ -1550,18 +1555,25 @@ pub async fn train(
                 );
                 out3
             };
-            [
+            {
+                // Batch the 6 accuracy reads into one device sync (was 6).
+                let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
+                    6] = burn::tensor::Transaction::default()
+                    .register(out2.notes_on_acc)
+                    .register(out2.notes_on_rest_acc)
+                    .register(out2.instruments_acc)
+                    .register(out3.notes_on_acc)
+                    .register(out3.notes_on_rest_acc)
+                    .register(out3.instruments_acc)
+                    .execute()
+                    .try_into()
+                    .expect("transaction returned the wrong number of tensors");
+                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
                 [
-                    out2.notes_on_acc.into_scalar::<f32>().to_f32(),
-                    out2.notes_on_rest_acc.into_scalar::<f32>().to_f32(),
-                    out2.instruments_acc.into_scalar::<f32>().to_f32(),
-                ],
-                [
-                    out3.notes_on_acc.into_scalar::<f32>().to_f32(),
-                    out3.notes_on_rest_acc.into_scalar::<f32>().to_f32(),
-                    out3.instruments_acc.into_scalar::<f32>().to_f32(),
-                ],
-            ]
+                    [sc(a2_on), sc(a2_rest), sc(a2_instr)],
+                    [sc(a3_on), sc(a3_rest), sc(a3_instr)],
+                ]
+            }
         };
 
         // ===== (b) synthetic instrument "set"-phase — run before EVERY cache reset.
@@ -2091,44 +2103,86 @@ pub async fn train(
                 encoder_caches = unset_grad_and_detach(encoder_caches_);
                 decoder_caches = unset_grad_and_detach(decoder_caches_);
 
-                // TODO: make a transaction
-                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
+                // Batch every per-step metric read into ONE device sync. Each
+                // `into_scalar` is a blocking sync that stalls the GPU pipeline; a
+                // `Transaction` registers all the scalars and reads them in a single
+                // sync (17→1 per logged step). REGISTRATION ORDER below MUST match the
+                // destructuring order. `loss` is clone+detached so the graph tensor
+                // survives for `backward()` further down.
+                let [
+                    d_loss,
+                    d_kl_loss,
+                    d_notes_on_loss,
+                    d_restrike_loss,
+                    d_instr_loss,
+                    d_acc_note_on,
+                    d_acc_instr,
+                    d_acc_note_on_active,
+                    d_active_on_count,
+                    d_acc_note_on_rest,
+                    d_rest_on_count,
+                    d_restrike_recall,
+                    d_restrike_recall_count,
+                    d_restrike_specificity,
+                    d_restrike_specificity_count,
+                    d_codebook_perplexity,
+                    d_tau_logit,
+                ]: [burn::tensor::TensorData; 17] = burn::tensor::Transaction::default()
+                    .register(output.loss.clone().detach())
+                    .register(output.kl_loss)
+                    .register(output.notes_on_loss)
+                    .register(output.restrike_loss)
+                    .register(output.instruments_loss)
+                    .register(output.notes_on_acc)
+                    .register(output.instruments_acc)
+                    .register(output.notes_on_active_acc)
+                    .register(output.notes_on_active_count)
+                    .register(output.notes_on_rest_acc)
+                    .register(output.notes_on_rest_count)
+                    .register(output.restrike_recall)
+                    .register(output.restrike_recall_count)
+                    .register(output.restrike_specificity)
+                    .register(output.restrike_specificity_count)
+                    .register(output.codebook_perplexity)
+                    .register(model.codebook.tau_logit.val())
+                    .execute()
+                    .try_into()
+                    .expect("transaction returned the wrong number of tensors");
+                // Each metric is a size-1 tensor; pull its single f32 out (the iterator
+                // converts from the stored dtype, so dev-f16 is handled transparently).
+                let scalar = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+
+                let f32_loss = scalar(d_loss);
                 lane_loss_sum += f32_loss;
                 lane_iters += 1;
-                let f32_kl_loss = output.kl_loss.into_scalar::<f32>().to_f32();
-                let f32_notes_on_loss = output.notes_on_loss.into_scalar::<f32>().to_f32();
-                let f32_restrike_loss = output.restrike_loss.into_scalar::<f32>().to_f32();
-                let f32_instr_loss = output.instruments_loss.into_scalar::<f32>().to_f32();
-                let f32_acc_note_on = output.notes_on_acc.into_scalar::<f32>().to_f32();
-                let f32_acc_instr = output.instruments_acc.into_scalar::<f32>().to_f32();
+                let f32_kl_loss = scalar(d_kl_loss);
+                let f32_notes_on_loss = scalar(d_notes_on_loss);
+                let f32_restrike_loss = scalar(d_restrike_loss);
+                let f32_instr_loss = scalar(d_instr_loss);
+                let f32_acc_note_on = scalar(d_acc_note_on);
+                let f32_acc_instr = scalar(d_acc_instr);
                 // melodic accuracy on sounding keys only (rest fingers excluded) —
                 // the honest signal behind the rest-dominated note accuracy above.
-                let f32_acc_note_on_active =
-                    output.notes_on_active_acc.into_scalar::<f32>().to_f32();
+                let f32_acc_note_on_active = scalar(d_acc_note_on_active);
                 // active-finger count: when 0 (an all-rest batch), the active-acc
                 // above is undefined and must NOT be logged as 0% (it would pollute
                 // the trend with spurious zeros).
-                let f32_active_on_count =
-                    output.notes_on_active_count.into_scalar::<f32>().to_f32();
+                let f32_active_on_count = scalar(d_active_on_count);
                 // silence accuracy: complement of the active metric (rest fingers).
-                let f32_acc_note_on_rest = output.notes_on_rest_acc.into_scalar::<f32>().to_f32();
-                let f32_rest_on_count = output.notes_on_rest_count.into_scalar::<f32>().to_f32();
+                let f32_acc_note_on_rest = scalar(d_acc_note_on_rest);
+                let f32_rest_on_count = scalar(d_rest_on_count);
                 // restrike head: recall (of true re-strikes, the fraction predicted —
                 // the honest #4 collapse guard) and specificity, each over active
                 // fingers. The *_count == 0 cases (no active re-strike / no active
                 // sustain in the batch) leave the metric undefined → skip when logging.
-                let f32_restrike_recall = output.restrike_recall.into_scalar::<f32>().to_f32();
-                let f32_restrike_recall_count =
-                    output.restrike_recall_count.into_scalar::<f32>().to_f32();
-                let f32_restrike_specificity =
-                    output.restrike_specificity.into_scalar::<f32>().to_f32();
-                let f32_restrike_specificity_count =
-                    output.restrike_specificity_count.into_scalar::<f32>().to_f32();
-                let f32_codebook_perplexity =
-                    output.codebook_perplexity.into_scalar::<f32>().to_f32();
+                let f32_restrike_recall = scalar(d_restrike_recall);
+                let f32_restrike_recall_count = scalar(d_restrike_recall_count);
+                let f32_restrike_specificity = scalar(d_restrike_specificity);
+                let f32_restrike_specificity_count = scalar(d_restrike_specificity_count);
+                let f32_codebook_perplexity = scalar(d_codebook_perplexity);
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
                 let f32_tau_inv = {
-                    let tau_logit = model.codebook.tau_logit.val().into_scalar::<f32>().to_f32();
+                    let tau_logit = scalar(d_tau_logit);
                     (-tau_logit).exp() + 1.
                 };
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
@@ -2469,8 +2523,17 @@ pub async fn train(
                     decoder_caches,
                     &config.outer_io,
                 );
-                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
-                let f32_acc = output.instruments_acc.into_scalar::<f32>().to_f32();
+                // Batch the loss + instr-acc reads into one device sync (was 2).
+                let [d_loss, d_acc]: [burn::tensor::TensorData; 2] =
+                    burn::tensor::Transaction::default()
+                        .register(output.loss.clone().detach())
+                        .register(output.instruments_acc)
+                        .execute()
+                        .try_into()
+                        .expect("transaction returned the wrong number of tensors");
+                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+                let f32_loss = sc(d_loss);
+                let f32_acc = sc(d_acc);
                 if f32_loss.is_nan() || f32_loss.is_infinite() {
                     panic!("instrument change-phase e{epoch}: NAN or infinite loss");
                 }

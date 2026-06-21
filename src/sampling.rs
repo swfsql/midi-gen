@@ -82,6 +82,21 @@ pub mod categorical {
         );
         // materialize the whole batch to host once, then pick each row.
         let flat = probabilities.into_data().to_vec::<f32>().unwrap();
+        multinomial_pick_host(&flat, batch_size, num_classes, greedy, rng)
+    }
+
+    /// Host-side multinomial pick over a row-major `[batch_size, num_classes]` slice
+    /// that has ALREADY been materialized to CPU. Split out from
+    /// [`multinomial_class_batch`] so several decode heads can share ONE device sync
+    /// (a single [`burn::tensor::Transaction`]) and then each run its host-side pick
+    /// here. `greedy` = argmax (ties → first index); else a weight-proportional draw.
+    pub fn multinomial_pick_host<R: Rng + ?Sized>(
+        flat: &[f32],
+        batch_size: usize,
+        num_classes: usize,
+        greedy: bool,
+        rng: &mut R,
+    ) -> Vec<usize> {
         (0..batch_size)
             .map(|b| {
                 let row = &flat[b * num_classes..(b + 1) * num_classes];
@@ -197,30 +212,72 @@ pub mod fingers {
         let [channels, fingers, classes] = on_logits.dims();
         assert_eq!([channels, fingers], restrike_logits.dims());
 
-        let on_picks = super::categorical::multinomial_class_batch(
-            on_logits.reshape([channels * fingers, classes]),
-            apply_activations,
+        // Read the note-on (softmax) and restrike (sigmoid) heads in ONE device sync,
+        // then collapse on the host.
+        let on_p = on_logits.reshape([channels * fingers, classes]);
+        let on_p = if apply_activations {
+            burn::tensor::activation::softmax(on_p, 1)
+        } else {
+            on_p
+        };
+        let restrike_p = restrike_logits.reshape([channels * fingers]);
+        let restrike_p = if apply_activations {
+            burn::tensor::activation::sigmoid(restrike_p)
+        } else {
+            restrike_p
+        };
+        assert!(
+            !on_p.device().is_autodiff(),
+            "uses into_data, autodiff device is not allowed"
+        );
+        let [d_on, d_restrike]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
+            .register(on_p)
+            .register(restrike_p)
+            .execute()
+            .try_into()
+            .expect("transaction returned the wrong number of tensors");
+        let on_flat = d_on.to_vec::<f32>().unwrap();
+        let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
+        collapse_on_and_restrike_host(
+            &on_flat,
+            &restrike_flat,
+            channels,
+            fingers,
+            classes,
+            greedy,
+            rng,
+        )
+    }
+
+    /// Host-side collapse of ALREADY-materialized note-on probabilities (`on_flat`,
+    /// row-major `[channels*fingers, classes]`) and restrike probabilities
+    /// (`restrike_flat`, `[channels*fingers]`) into the two key-aligned per-channel
+    /// multi-hots. Split out from [`sample_on_and_restrike`] so the generation decode
+    /// can read the note-on, restrike AND instrument heads in a single device sync and
+    /// still reuse this exact collapse. Semantics identical to the inlined original.
+    pub fn collapse_on_and_restrike_host<R: Rng + ?Sized>(
+        on_flat: &[f32],
+        restrike_flat: &[f32],
+        channels: usize,
+        fingers: usize,
+        classes: usize,
+        greedy: bool,
+        rng: &mut R,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let on_picks = super::categorical::multinomial_pick_host(
+            on_flat,
+            channels * fingers,
+            classes,
             greedy,
             rng,
         );
-        let restrike_p = if apply_activations {
-            burn::tensor::activation::sigmoid(restrike_logits)
-        } else {
-            restrike_logits
-        };
-        let restrike_p = restrike_p
-            .reshape([channels * fingers])
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap();
-
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
         for (idx, class) in on_picks.into_iter().enumerate() {
             if class != 0 {
                 let channel = idx / fingers;
                 on[channel * classes + class] = true;
-                let p = restrike_p[idx];
+                let p = restrike_flat[idx];
                 let strike = if greedy {
                     p >= 0.5
                 } else {

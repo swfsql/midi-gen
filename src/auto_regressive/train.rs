@@ -422,18 +422,21 @@ pub async fn train(
                 // the most-likely code (→1 hard, →1/eff diffuse). NOTE: silent ticks
                 // dominate the corpus and tend to be peaked, so this mean is biased
                 // toward "hard"; a diffuse reading here is a strong soft signal.
-                let probs_entropy = {
+                // Batch the entropy + top-1 mass reads into one device sync (was 2).
+                let (probs_entropy, probs_top1) = {
                     let eps = 1e-9f32;
                     let h = -(probs.clone() * (probs.clone() + eps).log()).sum_dim(2); // [b*16, t, 1] nats
-                    h.mean().into_scalar::<f32>().to_f32()
+                    let [d_h, d_top1]: [burn::tensor::TensorData; 2] =
+                        burn::tensor::Transaction::default()
+                            .register(h.mean())
+                            .register(probs.clone().max_dim(2).mean())
+                            .execute()
+                            .try_into()
+                            .expect("transaction returned the wrong number of tensors");
+                    let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+                    (sc(d_h), sc(d_top1))
                 };
                 let probs_ppl = probs_entropy.exp();
-                let probs_top1 = probs
-                    .clone()
-                    .max_dim(2)
-                    .mean()
-                    .into_scalar::<f32>()
-                    .to_f32();
 
                 // re-layout both to the AR [b, T, 16*·] shape: the 16 channels (in the
                 // batch-major `b*16` dim) move into the per-tick feature vector.
@@ -548,9 +551,24 @@ pub async fn train(
                 );
                 caches = unset_grad_and_detach(caches_);
 
-                let f32_loss = output.loss.clone().detach().into_scalar::<f32>().to_f32();
-                let loss: Tensor<1> = output.loss;
+                let loss: Tensor<1> = output.loss.clone();
                 assert_eq!([1], loss.dims());
+
+                // Batch the loss read + the three active-masked reductions into ONE
+                // device sync (was 4 separate `into_scalar` syncs). `loss` keeps the
+                // graph clone for `backward()`; the transaction reads the detached one.
+                let kl_pc = (ce_per_channel.clone() - target_entropy_pc.clone()).clamp_min(0.0);
+                let [d_loss, d_masked_kl, d_sum_masked_h, d_active_count]: [burn::tensor::TensorData;
+                    4] = burn::tensor::Transaction::default()
+                    .register(output.loss.detach())
+                    .register((kl_pc * active_mask.clone()).sum())
+                    .register((target_entropy_pc.clone() * active_mask.clone()).sum())
+                    .register(active_mask.clone().sum())
+                    .execute()
+                    .try_into()
+                    .expect("transaction returned the wrong number of tensors");
+                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+                let f32_loss = sc(d_loss);
 
                 // KL-normalized accuracy. The target is the AE's SOFT code distribution,
                 // so the irreducible loss is its entropy H(target) (≈ `probs_entropy`),
@@ -570,16 +588,9 @@ pub async fn train(
                 // rather than just predicting silence. `NaN` when the patch has no such
                 // channel-ticks (a fully-silent stretch) → not logged for that step.
                 let acc_active_perc = {
-                    let kl_pc = (ce_per_channel.clone() - target_entropy_pc.clone()).clamp_min(0.0);
-                    let masked_kl = (kl_pc * active_mask.clone())
-                        .sum()
-                        .into_scalar::<f32>()
-                        .to_f32();
-                    let sum_masked_h = (target_entropy_pc.clone() * active_mask.clone())
-                        .sum()
-                        .into_scalar::<f32>()
-                        .to_f32();
-                    let active_count = active_mask.clone().sum().into_scalar::<f32>().to_f32();
+                    let masked_kl = sc(d_masked_kl);
+                    let sum_masked_h = sc(d_sum_masked_h);
+                    let active_count = sc(d_active_count);
                     let masked_budget = active_count * ln_k - sum_masked_h;
                     if active_count >= 0.5 && masked_budget > 1e-6 {
                         (1.0 - masked_kl / masked_budget) * 100.0

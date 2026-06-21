@@ -244,21 +244,60 @@ impl<'a> SmfState<'a> {
                 // sample each note-on finger to a key and its restrike bit together,
                 // collapsing both to flat per-channel multi-hots (`16 * note_on_bins`)
                 // that stay key-aligned, so the MIDI-emission logic below is unchanged.
+                // Decode all three heads of this tick in ONE device sync. The note-on,
+                // restrike and instrument reads are independent, so apply each head's
+                // activation on-device, batch the reads into a single `Transaction`,
+                // then run the host-side sampling. (Inlined rather than calling
+                // `sample_on_and_restrike` + `multinomial_class_batch` separately, which
+                // would be three device->host syncs per tick.)
+                let on_p =
+                    channels_notes_on.reshape([16 * outer_io.note_on_fingers, outer_io.note_on_bins]);
+                let on_p = if apply_activations {
+                    burn::tensor::activation::softmax(on_p, 1)
+                } else {
+                    on_p
+                };
+                let restrike_p = channels_restrike.reshape([16 * outer_io.note_on_fingers]);
+                let restrike_p = if apply_activations {
+                    burn::tensor::activation::sigmoid(restrike_p)
+                } else {
+                    restrike_p
+                };
+                let instr_p = channels_instruments.reshape([16, outer_io.instrument_bins]);
+                let instr_p = if apply_activations {
+                    burn::tensor::activation::softmax(instr_p, 1)
+                } else {
+                    instr_p
+                };
+                assert!(
+                    !on_p.device().is_autodiff(),
+                    "uses into_data, autodiff device is not allowed"
+                );
+                let [d_on, d_restrike, d_instr]: [burn::tensor::TensorData; 3] =
+                    burn::tensor::Transaction::default()
+                        .register(on_p)
+                        .register(restrike_p)
+                        .register(instr_p)
+                        .execute()
+                        .try_into()
+                        .expect("transaction returned the wrong number of tensors");
+                let on_flat = d_on.to_vec::<f32>().unwrap();
+                let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
+                let instr_flat = d_instr.to_vec::<f32>().unwrap();
                 let (channels_notes_on, channels_restrike) =
-                    crate::sampling::fingers::sample_on_and_restrike(
-                        channels_notes_on.reshape([
-                            16,
-                            outer_io.note_on_fingers,
-                            outer_io.note_on_bins,
-                        ]),
-                        channels_restrike.reshape([16, outer_io.note_on_fingers]),
-                        apply_activations,
+                    crate::sampling::fingers::collapse_on_and_restrike_host(
+                        &on_flat,
+                        &restrike_flat,
+                        16,
+                        outer_io.note_on_fingers,
+                        outer_io.note_on_bins,
                         greedy,
                         rng,
                     );
-                let channels_instr = crate::sampling::categorical::multinomial_class_batch(
-                    channels_instruments.reshape([16, outer_io.instrument_bins]),
-                    apply_activations,
+                let channels_instr = crate::sampling::categorical::multinomial_pick_host(
+                    &instr_flat,
+                    16,
+                    outer_io.instrument_bins,
                     greedy,
                     rng,
                 );
