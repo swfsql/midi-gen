@@ -62,6 +62,7 @@ pub fn model_config() -> SoftVqVaeConfig {
         ;
     let common = common;
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
+        .with_multi_gate_residual(false)
         .with_normalize_latent(false)
         .with_bypass(false);
     let codebook = CodebookConfig::new(common.clone(), 512)
@@ -86,6 +87,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     // make `z_t` informative rather than latching per-lane-constant attributes
     // (e.g. the instrument) into the carried SSM state.
     let decoder = DecoderConfig::new(common.clone(), 8, mamba_block.clone())
+        .with_multi_gate_residual(false)
         // Clock-free direct z→out skip (content path): reads bare `z`, the clock is
         // stripped so the skip is position-agnostic (mirrors step_infinite's zeroed
         // clock). See `DecoderConfig::z_skip`.
