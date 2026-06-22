@@ -8,11 +8,15 @@
 //! less on silence and on songs that share already-learned patterns — to speed up
 //! `on*` accuracy.
 //!
-//! It runs **in the train loop** (synchronous): parsing a song to a note-sequence is
-//! far cheaper than a multi-patch GPU lane-train, so a bounded LRU of parsed songs +
-//! parse-on-miss is plenty (no background worker). The lane **catalog** (the global
-//! lane universe) is persisted next to the scores so a restart — e.g. the 2h RAM-leak
-//! relaunch — resumes without re-parsing the corpus.
+//! It runs in a **background prefetch worker** ([`prefetch_worker`], design A): the worker
+//! owns the hunter and continuously produces ready-to-train lane batches into a bounded
+//! channel, so the ~200ms song parse overlaps the GPU lane-train instead of stalling it.
+//! The per-lane scores are shared (`Arc<Mutex<LaneScores>>`); the lock is held **only**
+//! across the in-memory weighted pick, never across a parse or a channel send — and the
+//! current epoch/step are read from shared atomics (a couple-batch staleness in the score
+//! feedback is harmless for a sampler). A bounded LRU of parsed songs + parse-on-miss still
+//! backs the worker. The lane **catalog** (the global lane universe) is persisted next to
+//! the scores so a restart — e.g. the 2h RAM-leak relaunch — resumes without re-parsing.
 //!
 //! Selection is score-weighted (`weight = (score + floor)^beta`) with two anti-starvation
 //! terms so a learned lane doesn't just drop in score and stop being drawn: a constant
@@ -39,6 +43,8 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A retry budget for the silence filter: if a weighted pick lands on a lane whose
 /// readable window is pure silence, repick up to this many times before accepting it.
@@ -291,11 +297,16 @@ impl LaneHunter {
     /// Select the next lane to train: optionally discover a new song, then weighted-pick
     /// a lane (retrying past pure-silence windows), and materialize it.
     ///
+    /// The `scores` mutex is locked **only** around the in-memory weighted pick (a catalog
+    /// scan, no I/O) and released before the ~200ms `ensure_song` parse and the silence
+    /// check — so the prefetch worker never blocks the main loop's online score `record`
+    /// (nor the checkpoint sweep) on a parse.
+    ///
     /// # Returns
-    ///   `(LaneId, lane patches)` — the same shape the uniform draw yields.
-    pub fn next_lane(
+    ///   `(LaneId, lane patches)`.
+    fn hunt_one(
         &mut self,
-        scores: &LaneScores,
+        scores: &Mutex<LaneScores>,
         current_step: usize,
         read_ceiling: usize,
         rng: &mut ChaCha8Rng,
@@ -315,7 +326,11 @@ impl LaneHunter {
 
         let mut chosen: Option<(LaneId, Vec<NotesPatch>)> = None;
         for attempt in 0..SILENCE_RETRIES {
-            let lane_id = self.weighted_pick(scores, current_step, rng);
+            // Lock held ONLY for the weighted pick (in-memory), released before the parse.
+            let lane_id = {
+                let scores = scores.lock().expect("lane scores mutex poisoned");
+                self.weighted_pick(&scores, current_step, rng)
+            };
             let song_idx = self.catalog[&lane_id].song_idx;
             let lane = {
                 let mini = ensure_song(
@@ -336,18 +351,41 @@ impl LaneHunter {
         chosen.expect("lane hunter: a pick was made")
     }
 
-    /// Select `batch_size` lanes (each an independent hunt).
-    pub fn next_batch(
-        &mut self,
+    /// Background lane-prefetch worker (design A). Owns the hunter and continuously produces
+    /// ready-to-train batches of `batch_size` lanes into `out_tx`, so the ~200ms song parse
+    /// overlaps the GPU lane-train. Reads the live per-lane `scores` (locked only across each
+    /// in-memory pick) and the current `epoch`/`step` (shared atomics) to size the
+    /// silence-skip `read_ceiling` and the recency bonus. Exits cleanly when the receiver is
+    /// dropped (the main loop finished or is restarting).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefetch_worker(
+        mut self,
+        scores: Arc<Mutex<LaneScores>>,
+        epoch: Arc<AtomicUsize>,
+        step: Arc<AtomicUsize>,
         batch_size: usize,
-        scores: &LaneScores,
-        current_step: usize,
-        read_ceiling: usize,
-        rng: &mut ChaCha8Rng,
-    ) -> Vec<(LaneId, Vec<NotesPatch>)> {
-        (0..batch_size)
-            .map(|_| self.next_lane(scores, current_step, read_ceiling, rng))
-            .collect()
+        max_consecutive_patches: usize,
+        seed: u64,
+        out_tx: async_channel::Sender<Vec<(LaneId, Vec<NotesPatch>)>>,
+    ) {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        loop {
+            let ep = epoch.load(Ordering::Relaxed);
+            let st = step.load(Ordering::Relaxed);
+            // Same read-ceiling the main loop used before the worker took over: skip lanes
+            // whose entire readable window this epoch is pure note-silence.
+            let read_ceiling = (4 + (ep * batch_size * 20) / 341)
+                .min(max_consecutive_patches)
+                .max(1);
+            let batch: Vec<(LaneId, Vec<NotesPatch>)> = (0..batch_size)
+                .map(|_| self.hunt_one(&scores, st, read_ceiling, &mut rng))
+                .collect();
+            // Blocks once the bounded channel is full (the worker runs at most a couple
+            // batches ahead); `Err` ⇒ receiver dropped ⇒ shut down.
+            if out_tx.send(batch).await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Persist the lane catalog as CSV (a header row, then `song_id,channel,len_patches`
@@ -377,7 +415,7 @@ fn score_lane_batch(
     neg_kl: bool,
     step: usize,
     batch: &[(LaneId, Vec<NotesPatch>)],
-    scores: &mut LaneScores,
+    scores: &Mutex<LaneScores>,
 ) {
     if batch.is_empty() {
         return;
@@ -430,6 +468,9 @@ fn score_lane_batch(
             }
         }
     }
+    // Lock only for the in-memory record loop (the GPU forward above ran lock-free), so the
+    // prefetch worker's picks aren't blocked across the sweep's heavy compute.
+    let mut scores = scores.lock().expect("lane scores mutex poisoned");
     for j in 0..b {
         let mean_loss = loss_sum[j] / lens[j].max(1) as f32;
         // Forward-only: `record_sweep` refreshes score/mean_loss but does NOT count as a
@@ -521,7 +562,7 @@ pub fn sweep_lanes(
     batch_size: usize,
     limit: Option<usize>,
     seed: u64,
-    scores: &mut LaneScores,
+    scores: &Mutex<LaneScores>,
     catalog: &mut LaneCatalog,
     step: usize,
 ) -> crate::Result<usize> {
@@ -540,7 +581,7 @@ pub fn sweep_lanes(
     }
 
     // Score full `batch_size` chunks out of the pool (and, when `all`, the final remainder).
-    let flush = |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &mut LaneScores, all: bool| {
+    let flush = |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &Mutex<LaneScores>, all: bool| {
         while pending.len() >= batch_size || (all && !pending.is_empty()) {
             let take = batch_size.min(pending.len());
             let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();

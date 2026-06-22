@@ -25,6 +25,8 @@ use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tensorboard_rs::summary_writer::SummaryWriter;
 
 // TODO: allow appending multiple songs as a single training sequence
@@ -864,7 +866,7 @@ fn run_lane_sweep(
     model_config: &SoftVqVaeConfig,
     config: &TrainingConfig,
     valid_device: &Device,
-    scores: &mut LaneScores,
+    scores: &Mutex<LaneScores>,
     catalog: &mut LaneCatalog,
     log_acc_writer: &mut SummaryWriter,
     step: usize,
@@ -898,20 +900,29 @@ fn run_lane_sweep(
 
     let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
     let labels = ["p50", "p90", "p95", "p99", "max"];
-    let loss_pcts = scores.mean_loss_percentiles(&qs);
-    let score_pcts = scores.score_percentiles(&qs);
+    // Snapshot the percentiles/means under a single brief lock (the heavy sweep already ran
+    // lock-free above).
+    let (loss_pcts, score_pcts, mean_loss, mean_score) = {
+        let scores = scores.lock().expect("lane scores mutex poisoned");
+        (
+            scores.mean_loss_percentiles(&qs),
+            scores.score_percentiles(&qs),
+            scores.mean_loss(),
+            scores.mean_score(),
+        )
+    };
     let mut ceil_w: HashMap<String, f32> = HashMap::new();
     for (l, v) in labels.iter().zip(loss_pcts.iter()) {
         ceil_w.insert((*l).to_string(), *v);
     }
-    ceil_w.insert("mean".into(), scores.mean_loss());
+    ceil_w.insert("mean".into(), mean_loss);
     ceil_w.insert("lanes".into(), n_lanes as f32);
     log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, step);
     let mut score_w: HashMap<String, f32> = HashMap::new();
     for (l, v) in labels.iter().zip(score_pcts.iter()) {
         score_w.insert((*l).to_string(), *v);
     }
-    score_w.insert("mean".into(), scores.mean_score());
+    score_w.insert("mean".into(), mean_score);
     log_acc_writer.add_scalars("lane_sweep_score", &score_w, step);
     log_acc_writer.flush();
     log::info!(
@@ -920,7 +931,7 @@ fn run_lane_sweep(
         loss_pcts[2],
         loss_pcts[3],
         loss_pcts[4],
-        scores.mean_loss(),
+        mean_loss,
     );
 }
 
@@ -1032,11 +1043,12 @@ pub async fn train(
 
     // The AE's sole lane loader is the loss-hunting `LaneHunter` (constructed below): it
     // selects individual lanes across the whole corpus and parses the songs they need
-    // in-loop (LRU-cached). `hunt_score_beta = 0` recovers uniform-over-lanes selection,
-    // so the old song-streaming uniform loader (background reader/builder workers) is
-    // gone — no async corpus pipeline is needed here. (The shared `midi_reader_worker` /
-    // `mini_epoch_builder_worker` live on for the AR trainer, `infer`, and the sanity
-    // dumps.)
+    // (LRU-cached). `hunt_score_beta = 0` recovers uniform-over-lanes selection, so the old
+    // song-streaming uniform loader is gone. The hunter runs in a single background
+    // `prefetch_worker` (spawned below) that feeds ready batches into a bounded(2) channel,
+    // so the ~200ms parse overlaps the GPU lane-train instead of stalling the main loop.
+    // (The shared `midi_reader_worker` / `mini_epoch_builder_worker` live on for the AR
+    // trainer, `infer`, and the sanity dumps — a different, song-streaming pipeline.)
 
     // actual training code
     let () = tokio::task::block_in_place(move || {
@@ -1130,7 +1142,11 @@ pub async fn train(
             app_args.prefix(),
             crate::cli::LANE_SCORES_FILE
         ));
-        let mut lane_scores = LaneScores::load(&lane_scores_path);
+        // Shared with the background lane-prefetch worker: it locks this only across each
+        // in-memory pick, the main loop locks it for the online `record` / sweep / save /
+        // percentile reads. A `std::sync::Mutex` (no guard ever crosses an `.await`) is the
+        // right tool — the main loop runs in a sync `block_in_place` closure that can't await.
+        let lane_scores = Arc::new(Mutex::new(LaneScores::load(&lane_scores_path)));
 
         // Completion sentinel for the restart loop: written only when the run finishes
         // ALL `num_epochs` (not on a time-limited finalize), so an outer `while` loop can
@@ -1168,7 +1184,10 @@ pub async fn train(
         )
         .expect("failed to build the lane catalog");
         // Echo the catalog's filenames into the score tracker so its CSV carries them too.
-        lane_scores.merge_names(lane_catalog.names());
+        lane_scores
+            .lock()
+            .expect("lane scores mutex poisoned")
+            .merge_names(lane_catalog.names());
 
         // Optional startup sweep (gated by `lane_sweep_initial`): (re)score the corpus — or
         // a seeded `lane_sweep_limit` subset — on the non-autodiff `valid` backend. The
@@ -1180,13 +1199,17 @@ pub async fn train(
                 &model_config,
                 &config,
                 &valid_device,
-                &mut lane_scores,
+                &lane_scores,
                 &mut lane_catalog,
                 &mut log_acc_writer,
                 total_batch_iterations,
             );
             // Persist the freshly-swept scores so the periodic restart resumes them.
-            if let Err(e) = lane_scores.save(&lane_scores_path) {
+            if let Err(e) = lane_scores
+                .lock()
+                .expect("lane scores mutex poisoned")
+                .save(&lane_scores_path)
+            {
                 log::warn!("failed to save swept lane scores to {lane_scores_path:?}: {e}");
             }
         }
@@ -1198,13 +1221,13 @@ pub async fn train(
         // Frontier snapshot now that the catalog is built (and any startup sweep is in).
         log_frontier(
             &lane_catalog,
-            &lane_scores,
+            &lane_scores.lock().expect("lane scores mutex poisoned"),
             config.max_consecutive_patches,
             &mut log_acc_writer,
             total_batch_iterations,
         );
 
-        let mut lane_hunter = crate::auto_encoder::lane_hunter::LaneHunter::new(
+        let lane_hunter = crate::auto_encoder::lane_hunter::LaneHunter::new(
             crate::MIDI_FILES_PATTERN,
             config.note_sequence_config.clone(),
             config.outer_io.clone(),
@@ -1217,6 +1240,26 @@ pub async fn train(
             &lane_catalog_path,
         )
         .expect("failed to initialize the lane sampler");
+
+        // Spawn the background lane-prefetch worker (design A): it owns the hunter and feeds
+        // ready-to-train batches into a bounded(2) channel, so the ~200ms song parse overlaps
+        // the GPU lane-train rather than stalling it. It reads the live scores (locked only per
+        // pick) and the current epoch/step via shared atomics, kept fresh each batch below.
+        // Spawned via `Handle::current()` because we're inside `block_in_place` (which keeps
+        // the runtime context); the worker runs on another runtime thread.
+        let (batch_tx, batch_rx) =
+            async_channel::bounded::<Vec<(LaneId, Vec<NotesPatch>)>>(2);
+        let shared_epoch = Arc::new(AtomicUsize::new(epoch));
+        let shared_step = Arc::new(AtomicUsize::new(total_batch_iterations));
+        let _prefetch_handle = tokio::runtime::Handle::current().spawn(lane_hunter.prefetch_worker(
+            lane_scores.clone(),
+            shared_epoch.clone(),
+            shared_step.clone(),
+            config.batch_size,
+            config.max_consecutive_patches,
+            config.seed ^ 0x1a2e_5c3d_7b9f_4e61,
+            batch_tx,
+        ));
         // A held-out full song (all 16 channels), reconstructed at each checkpoint. The
         // hunter doesn't stream songs, so `sample_song_path` is REQUIRED: it's loaded
         // once here (fixed & comparable across runs); there's no "first streamed song"
@@ -1967,32 +2010,22 @@ pub async fn train(
                 }
             }
 
-            // TODO: adapt the ceiling. Formula changed, now only depends on the accuracy,
-            // and the max_consecutive_patches. But perhaps this works well anyway.
-            //
-            // The main phase reads at most this many patches per lane this epoch:
-            // `max_patch_index` resets to 4 each batch and grows up to
-            // `4 + (epoch·batch·20)/341` (see the in-loop cap below), further bounded
-            // by `max_consecutive_patches`. Knowing this ceiling ahead of time, we can
-            // skip lanes whose entire readable window is pure note-silence — they'd
-            // spend every main iteration on rest (already covered by the wide/deep
-            // silence phases) without ever reaching an active note.
-            let read_ceiling = (4 + (epoch * config.batch_size * 20) / 341)
-                .min(config.max_consecutive_patches)
-                .max(1);
+            // Publish the current epoch/step for the prefetch worker, which uses them to size
+            // the silence-skip `read_ceiling` (`4 + (epoch·batch·20)/341`, capped by
+            // `max_consecutive_patches`) and the recency bonus. A couple-batch staleness in
+            // the worker's view is harmless for a sampler.
+            shared_epoch.store(epoch, Ordering::Relaxed);
+            shared_step.store(total_batch_iterations, Ordering::Relaxed);
 
-            // Assemble this batch's lanes with the hunter: pick `batch_size` lanes from
-            // across the whole corpus (loading whatever songs those lanes need, LRU-cached),
-            // biased toward the high-loss tail by the per-lane scores — or uniform when
-            // `hunt_score_beta == 0`. `read_ceiling` filters pure-silence windows; the
-            // held-out sample comes from `sample_song_path`, not here.
-            let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = lane_hunter.next_batch(
-                config.batch_size,
-                &lane_scores,
-                total_batch_iterations,
-                read_ceiling,
-                &mut rng,
-            );
+            // Assemble this batch's lanes: the background hunter worker has already picked
+            // `batch_size` lanes from across the corpus (biased toward the high-loss tail, or
+            // uniform when `hunt_score_beta == 0`) and parsed/cached the songs they need, so
+            // this just receives the ready batch — the ~200ms parse overlapped the previous
+            // GPU step. The held-out sample comes from `sample_song_path`, not here.
+            let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> =
+                tokio::runtime::Handle::current()
+                    .block_on(async { batch_rx.recv().await })
+                    .expect("lane prefetch worker closed unexpectedly");
 
             // Sort the batch's lanes by length (descending) so that, as shorter lanes
             // finish, the still-running lanes are always a contiguous PREFIX. We then run
@@ -2505,7 +2538,7 @@ pub async fn train(
                     // `unreached = max_iters − lane_iters`, the locked tail the unknown-iter
                     // bonus funds + the frontier shortfall. This is the only `visits`/
                     // `last_seen_step`-bumping path (the sweep uses `record_sweep`).
-                    lane_scores.record(
+                    lane_scores.lock().expect("lane scores mutex poisoned").record(
                         *lane_id,
                         mean_loss,
                         max_iters,
@@ -2676,7 +2709,7 @@ pub async fn train(
                         &model_config,
                         &config,
                         &valid_device,
-                        &mut lane_scores,
+                        &lane_scores,
                         &mut lane_catalog,
                         &mut log_acc_writer,
                         total_batch_iterations,
@@ -2688,44 +2721,51 @@ pub async fn train(
                 // old lane's score reflects an older model, so this lags by up to ~one
                 // corpus pass — it's a trend indicator, not an instantaneous snapshot.
                 // Also logs the score (mean_loss × reachable depth) percentiles, the
-                // Phase-2 sampling key, for comparison.
-                if !lane_scores.is_empty() {
-                    let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
-                    let labels = ["p50", "p90", "p95", "p99", "max"];
-                    let loss_pcts = lane_scores.mean_loss_percentiles(&qs);
-                    let score_pcts = lane_scores.score_percentiles(&qs);
-                    let mut ceil_w: HashMap<String, f32> = HashMap::new();
-                    for (l, v) in labels.iter().zip(loss_pcts.iter()) {
-                        ceil_w.insert((*l).to_string(), *v);
+                // Phase-2 sampling key, for comparison. Snapshot under one brief lock.
+                {
+                    let scores = lane_scores.lock().expect("lane scores mutex poisoned");
+                    if !scores.is_empty() {
+                        let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
+                        let labels = ["p50", "p90", "p95", "p99", "max"];
+                        let loss_pcts = scores.mean_loss_percentiles(&qs);
+                        let score_pcts = scores.score_percentiles(&qs);
+                        let mut ceil_w: HashMap<String, f32> = HashMap::new();
+                        for (l, v) in labels.iter().zip(loss_pcts.iter()) {
+                            ceil_w.insert((*l).to_string(), *v);
+                        }
+                        ceil_w.insert("lanes_seen".into(), scores.len() as f32);
+                        log_acc_writer.add_scalars("lane_ceiling", &ceil_w, total_batch_iterations);
+                        let mut score_w: HashMap<String, f32> = HashMap::new();
+                        for (l, v) in labels.iter().zip(score_pcts.iter()) {
+                            score_w.insert((*l).to_string(), *v);
+                        }
+                        log_acc_writer.add_scalars("lane_score", &score_w, total_batch_iterations);
+                        log::info!(
+                            "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}/{:.3} over {} lanes",
+                            loss_pcts[0],
+                            loss_pcts[1],
+                            loss_pcts[2],
+                            loss_pcts[3],
+                            loss_pcts[4],
+                            scores.len(),
+                        );
                     }
-                    ceil_w.insert("lanes_seen".into(), lane_scores.len() as f32);
-                    log_acc_writer.add_scalars("lane_ceiling", &ceil_w, total_batch_iterations);
-                    let mut score_w: HashMap<String, f32> = HashMap::new();
-                    for (l, v) in labels.iter().zip(score_pcts.iter()) {
-                        score_w.insert((*l).to_string(), *v);
-                    }
-                    log_acc_writer.add_scalars("lane_score", &score_w, total_batch_iterations);
-                    log::info!(
-                        "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}/{:.3} over {} lanes",
-                        loss_pcts[0],
-                        loss_pcts[1],
-                        loss_pcts[2],
-                        loss_pcts[3],
-                        loss_pcts[4],
-                        lane_scores.len(),
-                    );
                 }
                 // Corpus-wide training-frontier snapshot (catalog just refreshed by the
                 // optional sweep; the online records advanced the trained depths).
                 log_frontier(
                     &lane_catalog,
-                    &lane_scores,
+                    &lane_scores.lock().expect("lane scores mutex poisoned"),
                     config.max_consecutive_patches,
                     &mut log_acc_writer,
                     total_batch_iterations,
                 );
                 // Persist the ceiling accumulation so the periodic restart resumes it.
-                if let Err(e) = lane_scores.save(&lane_scores_path) {
+                if let Err(e) = lane_scores
+                    .lock()
+                    .expect("lane scores mutex poisoned")
+                    .save(&lane_scores_path)
+                {
                     log::warn!("failed to save lane scores to {lane_scores_path:?}: {e}");
                 }
                 // Persist the lane catalog (the full, name-carrying `lane_catalog`, built up
