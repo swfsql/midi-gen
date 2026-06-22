@@ -1,4 +1,4 @@
-use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::data::{FingerLayout, OuterConfig};
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_regressive::generation::SmfState;
 use burn::config::Config;
@@ -415,6 +415,196 @@ pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &OuterConfig
     let mut prev_on = vec![0usize; config.note_on_fingers];
     for tick in notes.iter_mut() {
         tick.assign_sticky_fingers_streaming(&mut prev_on, config);
+    }
+}
+
+/// One note interval on a single key: the key holds a finger for `[start, end)` (end
+/// exclusive). Restrikes don't split it (the finger holds the key; the restrike bit
+/// fires inside the run). A momentary overflow-drop can split a key's sounding run into
+/// several intervals.
+#[derive(Clone, Copy, Debug)]
+struct NoteInterval {
+    key: usize,   // class index 1..=128 (0 = rest sentinel is never an interval)
+    start: usize, // first tick, inclusive
+    end: usize,   // one past the last tick, exclusive
+}
+
+/// **Phase 1** of the moving-hand layout: per tick, the ascending set of note-on
+/// key-classes to keep (≤ `fingers`). When a tick has more simultaneous keys than fingers,
+/// drop the excess — keep incoming onsets, drop the active key with the **least remaining
+/// duration** (it frees a finger soonest and loses the least sounding time), highest pitch
+/// as the tiebreak. Overflow is rare (`note_on_fingers` is sized to cover ~p99.9 of ticks),
+/// so the remaining-duration scan is done lazily only at overflow ticks.
+fn moving_hand_kept_keys(notes: &[SingleTickNotes], fingers: usize) -> Vec<Vec<usize>> {
+    let active: Vec<std::collections::BTreeSet<usize>> =
+        notes.iter().map(|t| active_keys(&t.note_on)).collect();
+    // remaining duration of key `k` from tick `t`: the run of consecutive active ticks.
+    let remaining = |t: usize, k: usize| -> usize {
+        let mut n = 0;
+        let mut u = t;
+        while u < active.len() && active[u].contains(&k) {
+            n += 1;
+            u += 1;
+        }
+        n
+    };
+    let mut kept = Vec::with_capacity(notes.len());
+    for t in 0..notes.len() {
+        if active[t].len() <= fingers {
+            kept.push(active[t].iter().copied().collect());
+            continue;
+        }
+        // a key is an onset at `t` iff it was not physically sounding at `t-1` (raw active,
+        // ignoring any earlier drop). Onsets are protected from being dropped.
+        let prev = if t > 0 { Some(&active[t - 1]) } else { None };
+        let onset = |k: usize| prev.map_or(true, |p| !p.contains(&k));
+        let mut cand: Vec<usize> = active[t].iter().copied().collect();
+        // ascending by keep-priority so the worst-to-keep come first: sustains before
+        // onsets (false < true), then least remaining duration, then highest pitch.
+        cand.sort_by(|&a, &b| {
+            (onset(a), remaining(t, a), std::cmp::Reverse(a)).cmp(&(
+                onset(b),
+                remaining(t, b),
+                std::cmp::Reverse(b),
+            ))
+        });
+        let drop_n = cand.len() - fingers;
+        let mut keep = cand[drop_n..].to_vec();
+        keep.sort_unstable();
+        kept.push(keep);
+    }
+    kept
+}
+
+/// Extracts note intervals from the per-tick kept-key sets (maximal runs of a kept key).
+fn moving_hand_intervals(kept: &[Vec<usize>]) -> Vec<NoteInterval> {
+    let mut intervals = Vec::new();
+    let mut open: HashMap<usize, usize> = HashMap::new(); // key -> start tick
+    for (t, now_vec) in kept.iter().enumerate() {
+        let now: HashSet<usize> = now_vec.iter().copied().collect();
+        let mut to_close: Vec<usize> =
+            open.keys().copied().filter(|k| !now.contains(k)).collect();
+        to_close.sort_unstable();
+        for k in to_close {
+            let start = open.remove(&k).unwrap();
+            intervals.push(NoteInterval { key: k, start, end: t });
+        }
+        for &k in now_vec {
+            open.entry(k).or_insert(t);
+        }
+    }
+    let end = kept.len();
+    let mut rest: Vec<(usize, usize)> = open.into_iter().collect();
+    rest.sort_unstable();
+    for (key, start) in rest {
+        intervals.push(NoteInterval { key, start, end });
+    }
+    intervals
+}
+
+/// **Phase 2** greedy min-movement assignment: walk the intervals in onset order over a
+/// fixed pool of `fingers` "fingers" (each carries its last-played pitch across rests for
+/// free). Each interval takes the free finger of least cost — `0` for a fresh (never-used)
+/// finger or an exact return to the same key, else `|Δpitch|`. Fresh/return ties are
+/// preferred over a non-zero nudge, so an alternation across distinct keys parks one finger
+/// per key (zero movement) instead of oscillating a single finger. Returns the finger index
+/// per interval (`usize::MAX` if none free — defensive; Phase 1 guarantees ≤ `fingers`
+/// simultaneous). A greedy approximation of the exact min-cost path cover — good enough to
+/// test the band-narrowing hypothesis; upgrade to min-cost flow if it pays off.
+fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usize> {
+    intervals.sort_by_key(|iv| (iv.start, iv.key));
+    let mut busy_until = vec![0usize; fingers]; // first free tick (valid once `used`)
+    let mut used = vec![false; fingers];
+    let mut last_pitch = vec![0usize; fingers];
+    let mut assign = vec![usize::MAX; intervals.len()];
+    for (i, iv) in intervals.iter().enumerate() {
+        // (cost, return_penalty, fresh_penalty, index); prefer exact-return, then fresh.
+        let mut best: Option<(i64, u8, u8, usize)> = None;
+        for f in 0..fingers {
+            let free = !used[f] || busy_until[f] <= iv.start;
+            if !free {
+                continue;
+            }
+            let cand = if !used[f] {
+                (0i64, 1u8, 0u8, f) // fresh: zero cost, not an exact return
+            } else {
+                let cost = (iv.key as i64 - last_pitch[f] as i64).abs();
+                let ret = if last_pitch[f] == iv.key { 0 } else { 1 };
+                (cost, ret, 1u8, f)
+            };
+            if best.map_or(true, |b| cand < b) {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, _, f)) = best {
+            assign[i] = f;
+            busy_until[f] = iv.end;
+            used[f] = true;
+            last_pitch[f] = iv.key;
+        }
+    }
+    assign
+}
+
+/// Assigns the **moving-hand** note-on finger slots across a lane's ticks, in place (the
+/// movement-minimising, full-lookahead counterpart of [`assign_sticky_fingers`]; selected
+/// per [`crate::auto_encoder::data::FingerLayout`]). Three steps: Phase-1 overflow drop
+/// ([`moving_hand_kept_keys`]) → interval extraction ([`moving_hand_intervals`]) → greedy
+/// min-movement assignment over an 8-finger pool ([`moving_hand_assign`]) → a one-shot
+/// **register relabel** (finger index ordered by the median played pitch) so each finger's
+/// key distribution is a narrow band and the labeling is forced toward sorted order at
+/// saturation ticks. Offline / non-causal (needs the whole lane), which is fine: this only
+/// computes training-target encodings — generation reads fingers from the decoder and
+/// collapses them, so the slot identity is never reproduced causally.
+pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &OuterConfig) {
+    let fingers = config.note_on_fingers;
+    if notes.is_empty() {
+        return;
+    }
+    let kept = moving_hand_kept_keys(notes, fingers);
+    let mut intervals = moving_hand_intervals(&kept);
+    let assign = moving_hand_assign(&mut intervals, fingers);
+
+    // raw (pre-relabel) per-tick slots + per-finger played pitches for the register sort.
+    let mut slots: Vec<Vec<usize>> = vec![vec![0usize; fingers]; notes.len()];
+    let mut pitches: Vec<Vec<usize>> = vec![Vec::new(); fingers];
+    for (i, iv) in intervals.iter().enumerate() {
+        let f = assign[i];
+        if f == usize::MAX {
+            continue; // dropped (defensive only)
+        }
+        pitches[f].push(iv.key);
+        for slot in slots[iv.start..iv.end].iter_mut() {
+            slot[f] = iv.key;
+        }
+    }
+
+    // register relabel: order fingers by median played pitch (never-played → last, all-rest
+    // so their index is immaterial). `order[new] = old`.
+    let med: Vec<f64> = pitches
+        .iter_mut()
+        .map(|v| {
+            if v.is_empty() {
+                f64::INFINITY
+            } else {
+                v.sort_unstable();
+                v[v.len() / 2] as f64
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..fingers).collect();
+    order.sort_by(|&a, &b| med[a].partial_cmp(&med[b]).unwrap().then(a.cmp(&b)));
+    let mut new_of_old = vec![0usize; fingers];
+    for (new, &old) in order.iter().enumerate() {
+        new_of_old[old] = new;
+    }
+
+    for (tick, raw) in notes.iter_mut().zip(slots.iter()) {
+        let mut relabeled = vec![0usize; fingers];
+        for (f, &k) in raw.iter().enumerate() {
+            relabeled[new_of_old[f]] = k;
+        }
+        tick.note_on_finger_slots = Some(relabeled);
     }
 }
 
@@ -929,13 +1119,18 @@ pub fn notes_sequence<'a>(
     // sticky-finger assignment, so the sticky pass runs over the final tick stream.
     insert_instrument_change_ticks(&mut channels_notes, io_config);
 
-    // sticky finger assignment is a per-lane, sequential pass — do it here, where
-    // each channel's ticks are whole and contiguous, so a held note keeps its finger
-    // across the whole lane (and thus across later patch boundaries). Always run:
-    // sticky is the only supported finger layout (the restrike bit requires the stable
-    // finger↔key binding it provides).
+    // Per-lane, sequential finger assignment — do it here, where each channel's ticks
+    // are whole and contiguous, so a held note keeps its finger across the whole lane
+    // (and thus across later patch boundaries). The layout is selected by
+    // `OuterConfig::finger_layout`; both produce the per-tick `note_on_finger_slots` the
+    // restrike bit derives from.
     for ch in 0..16 {
-        assign_sticky_fingers(&mut channels_notes[ch], io_config);
+        match io_config.finger_layout {
+            FingerLayout::Sticky => assign_sticky_fingers(&mut channels_notes[ch], io_config),
+            FingerLayout::MovingHand => {
+                assign_moving_hand_fingers(&mut channels_notes[ch], io_config)
+            }
+        }
     }
 
     let mut channels = core::array::from_fn(|_| NoteSequence::default());

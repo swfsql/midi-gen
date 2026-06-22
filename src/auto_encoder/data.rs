@@ -2,6 +2,35 @@ use super::instruments::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
 use burn::config::Config;
 use burn::prelude::*;
 
+/// Which per-lane note-on **finger layout** the parse path computes (drives
+/// [`crate::auto_encoder::note_sequence::SingleTickNotes::note_on_finger_slots`], which
+/// `to_tensor` reads). The layout is a relabeling of *which* finger plays each sounding
+/// key — the IO contract, decoder heads, restrike and sampling are all finger-agnostic,
+/// so this is a contained, reversible experiment knob.
+///
+/// - [`Sticky`](Self::Sticky): the shipped default. A held key keeps its finger; new keys
+///   fill the lowest free fingers ascending. Causal/streaming, minimal state churn, but
+///   no pitch ordering (finger index is history-arbitrary). See
+///   [`crate::auto_encoder::note_sequence::assign_sticky_fingers`].
+/// - [`MovingHand`](Self::MovingHand): an **offline, full-lookahead** layout that minimises
+///   total finger pitch-movement (a finger parks on a pitch across rests for free; the
+///   8-finger pool chains a new key onto the nearest parked finger only when no fresh
+///   finger is free), then labels fingers by register so finger index tracks pitch (narrow
+///   per-finger bands). Overflow drops the active key with least remaining duration
+///   (incoming onsets kept), highest pitch as tiebreak. See
+///   [`crate::auto_encoder::note_sequence::assign_moving_hand_fingers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FingerLayout {
+    Sticky,
+    MovingHand,
+}
+
+impl Default for FingerLayout {
+    fn default() -> Self {
+        FingerLayout::Sticky
+    }
+}
+
 // TODO: consider adding:
 // - on and off velocity (classification or gaussian, per tick)
 // - channel_aftertouch (classification or gaussian, per tick)
@@ -32,6 +61,12 @@ pub struct OuterConfig {
     /// fingers drop the highest-pitched overflow.
     #[config(default = 8)]
     pub note_on_fingers: usize,
+
+    /// Which note-on finger layout the parse path computes (see [`FingerLayout`]).
+    /// Defaults to the shipped `Sticky`; `MovingHand` is the experimental
+    /// movement-minimising layout (A/B it via the band diagnostic before a run).
+    #[config(default = "crate::auto_encoder::data::FingerLayout::Sticky")]
+    pub finger_layout: FingerLayout,
 
     /// Single channel instrument classification per outer tick.
     ///

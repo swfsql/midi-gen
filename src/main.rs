@@ -181,6 +181,10 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
 /// round-trips (no training).
 async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_encoder::a::training_config();
+    // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
+    // Sticky? (Comment the others below to run only this.)
+    let () =
+        midi_gen::utils::finger_bands::finger_bands(&tc.note_sequence_config, &tc.outer_io).await?;
     // corpus-wide polyphony scan: how many note-on/off fingers do we need?
     let () =
         midi_gen::utils::finger_count::finger_count(&tc.note_sequence_config, &tc.outer_io).await?;

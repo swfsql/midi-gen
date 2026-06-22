@@ -29,11 +29,17 @@ cargo check
   resuming model/optim/step + lane scores from disk. This sheds the host-RAM leak (below).
   A run writes a `COMPLETE` sentinel **only** when it finishes all `num_epochs`; the loop
   uses it to tell "done, stop" from "time-finalized, relaunch."
-- **Rough per-song costs** (for reasoning about catalog/sweep latency): parsing one `.mid`
-  to a note sequence is **~200 ms** (e.g. the parse-only catalog build over the corpus), while
-  an inference-only forward pass over a song is **~20 s** (e.g. scoring a lane during the song
-  sweep). So a full parse is cheap; the forward sweep is the expensive part — which is why the
-  catalog is built by parsing (always, fully) but scoring is gated/limited.
+- **Rough per-song costs** (for reasoning about latency): parsing one `.mid` to a note sequence 
+  is **~200 ms** (e.g. the parse-only catalog build over the corpus); a inference-only 
+  forward pass (fusion + autotune) over all lanes of a song is **~10-20 s** (e.g. scoring the
+  lanes during the song sweep). Inference-wise, a full parse is cheap; the forward sweep is
+  the expensive part — which is why the catalog is built by parsing (always, fully)
+  but scoring is gated/limited.
+  Training with fusion + autotune is **~700 ms** epoch-to-epoch (single iteration,
+  no extra phases), and **~690 ms** iteration-to-iteration (same lane) — this is
+  with GPU at **~85%** utilization. Disabling autotune increases these timings by **~1.7x**.
+  Probably when on high temperature, GPU utilization often drops to **~60%** and timings
+  increase to **~1000ms** (reasonable).
 - **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
   enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). 

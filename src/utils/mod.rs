@@ -1,6 +1,7 @@
 pub mod auto_encode;
 pub mod cache;
 pub mod device;
+pub mod finger_bands;
 pub mod finger_count;
 pub mod note_sequence;
 pub mod quantization;
