@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+
+PROJECT=/shared/claude/midi-gen
+
+ARTIFACTS=$(realpath -m "$1")
+if [ -z "$ARTIFACTS" ]; then
+  echo "usage: $0 <artifacts-dir>"; exit 1
+fi
+BIN="$ARTIFACTS/midi-gen"
+
+mkdir -p "$ARTIFACTS" || { echo "mkdir failed, stopping"; exit 1; }
+
+cd "$PROJECT" || { echo "project dir not found: $PROJECT"; exit 1; }
+
+# Pre-flight check (same features as the build, so it actually de-risks it; debug
+# profile ⇒ fails faster than the release build would). Drop to a bare
+# `cargo check` if you'd rather have a quicker, default-features sanity gate.
+echo "cargo check…"
+cargo check --features "backend-cuda,fusion" \
+  || { echo "check failed, stopping"; exit 1; }
+
+# Compile ONCE, then run a frozen copy from the artifacts dir so later relaunches
+# reuse this exact binary (no recompile) and it's archived next to its output.
+echo "building release binary…"
+cargo build --release --features "backend-cuda,fusion" \
+  || { echo "build failed, stopping"; exit 1; }
+
+cp -f target/release/midi-gen "$BIN" \
+  || { echo "binary copy failed, stopping"; exit 1; }
+cp -f cubecl.toml "$ARTIFACTS/cubecl.toml" \
+  || { echo "cubecl.toml copy failed, stopping"; exit 1; }
+echo "binary + cubecl.toml copied to $ARTIFACTS"
+
+# Run from $ARTIFACTS so the binary finds its sibling cubecl.toml (max_streams=1,
+# the VRAM-leak guard). $BIN and --artifacts-path are absolute, so cwd is free.
+cd "$ARTIFACTS" || { echo "artifacts dir not found: $ARTIFACTS"; exit 1; }
+
+while true; do
+  "$BIN" \
+    --stage ae --training --artifacts-path "$ARTIFACTS" \
+    || { echo "non-zero exit, stopping"; break; }
+  [ -f "$ARTIFACTS/ae-COMPLETE" ] && { echo "complete"; break; }
+  echo "graceful 2h finalize — relaunching"
+done
