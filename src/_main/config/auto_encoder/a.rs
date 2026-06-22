@@ -6,7 +6,7 @@ use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
 use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_encoder::{
-    self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::OuterConfig,
+    self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::{OuterConfig, FingerLayout},
     note_sequence::NoteSequenceConfig, train::TrainingConfig,
 };
 
@@ -34,6 +34,7 @@ pub fn outer() -> OuterConfig {
         // repeated notes / drum rolls). Watch the logged restrike recall.
         .with_restrike_pos_weight(6.0)
         .with_restrike_loss_weight(1.0)
+        .with_finger_layout(FingerLayout::MovingHand)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
