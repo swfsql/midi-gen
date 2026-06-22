@@ -22,7 +22,7 @@ cargo check --features "backend-cuda,fusion" \
 # Compile ONCE, then run a frozen copy from the artifacts dir so later relaunches
 # reuse this exact binary (no recompile) and it's archived next to its output.
 echo "building release binary…"
-cargo build --release --features "backend-cuda,fusion" \
+cargo build --release --features "backend-cuda,fusion,dev-autotune" \
   || { echo "build failed, stopping"; exit 1; }
 
 cp -f target/release/midi-gen "$BIN" \
