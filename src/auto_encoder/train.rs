@@ -924,6 +924,31 @@ fn run_lane_sweep(
     );
 }
 
+/// Log the corpus-wide **training frontier**: the average, over every catalogued lane, of
+/// how far training has reached into the lane (`reached / max_iters`, where `max_iters =
+/// min(len, max_consecutive_patches)`; never-trained lanes count as 0). `100%` ⇒ every lane
+/// is trained to its last reachable patch. Called whenever the catalogs are (re)built —
+/// startup and each checkpoint. Needs the FULL catalog (built up front) to be meaningful, so
+/// the denominator is the whole corpus rather than only the lanes seen so far.
+fn log_frontier(
+    catalog: &LaneCatalog,
+    scores: &LaneScores,
+    max_consecutive_patches: usize,
+    writer: &mut SummaryWriter,
+    step: usize,
+) {
+    let (sum, n) = catalog.frontier_sum(scores, max_consecutive_patches);
+    if n == 0 {
+        return;
+    }
+    let avg_pct = 100.0 * sum / n as f32;
+    let mut w: HashMap<String, f32> = HashMap::new();
+    w.insert("avg_pct".into(), avg_pct);
+    writer.add_scalars("frontier", &w, step);
+    writer.flush();
+    log::info!("frontier: avg {avg_pct:.1}% trained-depth over {n} catalogued lanes");
+}
+
 /// Per-phase skip scheduler for the synthetic instrument phases (see
 /// [`TrainingConfig::phase_skip_max_epochs`]). While a phase sits at its accuracy
 /// target, a cheap forward-only probe confirms health and the phase is then skipped
@@ -1129,12 +1154,21 @@ pub async fn train(
         ));
 
         // ===== LANE CATALOG + startup LANE SWEEP (forward-only) =====
-        // The lane "universe" — every non-empty `(song, channel)` and its patch length —
-        // lives in `lane_catalog`, now maintained by BOTH loaders (it used to live only
-        // inside the hunter): the sweep seeds it, the uniform loader registers each lane it
-        // streams, and the hunter keeps its own copy. Load whatever a prior run persisted so
-        // a partial/disabled sweep still resumes the full set rather than shrinking it.
+        // The lane "universe" — every non-empty `(song, channel)`, its patch length and its
+        // filename — lives in `lane_catalog`. Load whatever a prior run persisted, then do a
+        // PARSE-ONLY full-corpus scan so the catalog is COMPLETE before training starts (the
+        // frontier metric + the hunter see the whole corpus from step 0, not lazily). The
+        // scan does no forward pass — scoring stays slow-and-deferred to the sweep/training.
         let mut lane_catalog = LaneCatalog::load(&lane_catalog_path);
+        crate::auto_encoder::lane_hunter::build_catalog(
+            &config.note_sequence_config,
+            &config.outer_io,
+            crate::MIDI_FILES_PATTERN,
+            &mut lane_catalog,
+        )
+        .expect("failed to build the lane catalog");
+        // Echo the catalog's filenames into the score tracker so its CSV carries them too.
+        lane_scores.merge_names(lane_catalog.names());
 
         // Optional startup sweep (gated by `lane_sweep_initial`): (re)score the corpus — or
         // a seeded `lane_sweep_limit` subset — on the non-autodiff `valid` backend. The
@@ -1156,11 +1190,19 @@ pub async fn train(
                 log::warn!("failed to save swept lane scores to {lane_scores_path:?}: {e}");
             }
         }
-        // Persist the (possibly sweep-augmented) catalog so the hunter below loads the
-        // up-to-date lane universe, and a restart resumes it even with the sweep off/limited.
+        // Persist the (now-complete, name-carrying) catalog so the hunter below loads the
+        // full lane universe, and a restart resumes it even with the sweep off/limited.
         if let Err(e) = lane_catalog.save(&lane_catalog_path) {
             log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
         }
+        // Frontier snapshot now that the catalog is built (and any startup sweep is in).
+        log_frontier(
+            &lane_catalog,
+            &lane_scores,
+            config.max_consecutive_patches,
+            &mut log_acc_writer,
+            total_batch_iterations,
+        );
 
         let mut lane_hunter = crate::auto_encoder::lane_hunter::LaneHunter::new(
             crate::MIDI_FILES_PATTERN,
@@ -2459,14 +2501,15 @@ pub async fn train(
                     let max_iters = patches_maxlen.min(config.max_consecutive_patches);
                     let mean_loss = lane_loss_sum / lane_iters as f32;
                     let (lane_id, _) = &batch_lanes[0];
-                    // `lane_iters` = patches actually run this visit (the 85%-gated reach);
-                    // `Some(lane_iters)` ⇒ `unreached = max_iters − lane_iters`, the locked
-                    // tail the unknown-iter bonus funds (the sweep passes `None` to preserve it).
+                    // `lane_iters` = patches actually run this visit (the 85%-gated reach) ⇒
+                    // `unreached = max_iters − lane_iters`, the locked tail the unknown-iter
+                    // bonus funds + the frontier shortfall. This is the only `visits`/
+                    // `last_seen_step`-bumping path (the sweep uses `record_sweep`).
                     lane_scores.record(
                         *lane_id,
                         mean_loss,
                         max_iters,
-                        Some(lane_iters),
+                        lane_iters,
                         total_batch_iterations,
                     );
                 } else if !warned_lane_score_batch {
@@ -2672,13 +2715,23 @@ pub async fn train(
                         lane_scores.len(),
                     );
                 }
+                // Corpus-wide training-frontier snapshot (catalog just refreshed by the
+                // optional sweep; the online records advanced the trained depths).
+                log_frontier(
+                    &lane_catalog,
+                    &lane_scores,
+                    config.max_consecutive_patches,
+                    &mut log_acc_writer,
+                    total_batch_iterations,
+                );
                 // Persist the ceiling accumulation so the periodic restart resumes it.
                 if let Err(e) = lane_scores.save(&lane_scores_path) {
                     log::warn!("failed to save lane scores to {lane_scores_path:?}: {e}");
                 }
-                // Persist the lane catalog for the same reason: the hunter owns the
-                // authoritative catalog (it grows via lazy discovery + the startup sweep).
-                if let Err(e) = lane_hunter.save_catalog(&lane_catalog_path) {
+                // Persist the lane catalog (the full, name-carrying `lane_catalog`, built up
+                // front + merged by the sweep) so a restart resumes the whole lane universe
+                // with its filenames. (The hunter's own copy lacks names, so don't save it.)
+                if let Err(e) = lane_catalog.save(&lane_catalog_path) {
                     log::warn!("failed to save lane catalog to {lane_catalog_path:?}: {e}");
                 }
 

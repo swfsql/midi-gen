@@ -16,12 +16,14 @@ use std::path::Path;
 
 /// CSV header line for the [`LaneScores`] save file. Written first on save and skipped
 /// on load (it fails the `u64` parse of the first column, so the generic malformed-line
-/// skip already drops it).
-const LANE_SCORES_HEADER: &str = "song,channel,mean_loss,score,last_seen_step,visits,unreached";
+/// skip already drops it). The `filename` column is a human-readable echo of the song
+/// (the `song` id is a hash); it's appended LAST so older files (without it) still load.
+const LANE_SCORES_HEADER: &str =
+    "song,channel,mean_loss,score,last_seen_step,visits,unreached,filename";
 /// CSV header line for the [`LaneCatalog`] save file (same skip-on-load mechanism).
 /// `pub(crate)` so the loss-hunting sampler, which writes a byte-compatible catalog from
-/// its own internal map, emits the identical header.
-pub(crate) const LANE_CATALOG_HEADER: &str = "song,channel,len_patches";
+/// its own internal map, emits the identical header. `filename` is appended LAST (see above).
+pub(crate) const LANE_CATALOG_HEADER: &str = "song,channel,len_patches,filename";
 
 /// Canonical identity of a single training lane.
 ///
@@ -76,26 +78,24 @@ pub struct LaneStat {
 #[derive(Default)]
 pub struct LaneScores {
     stats: HashMap<LaneId, LaneStat>,
+    /// `song id → filename` echo, so the saved CSV carries the human-readable name
+    /// alongside the hash. Populated from the startup catalog scan ([`Self::merge_names`])
+    /// and from the `filename` column on load. Not part of the score itself.
+    names: HashMap<u64, String>,
 }
 
 impl LaneScores {
-    /// Record one lane visit. `mean_loss` is the mean of the visit's per-iteration
-    /// losses; `max_iters` is the lane's **reachable** patch depth
+    /// Record one **training** lane visit. `mean_loss` is the mean of the visit's
+    /// per-iteration losses; `max_iters` is the lane's **reachable** patch depth
     /// (`min(lane_len, max_consecutive_patches)`), matching the `score = mean_loss *
     /// max_iters` spec. `reached` is the count of patches **actually run** this visit
-    /// (the gated `lane_iters`): `Some(r)` updates [`LaneStat::unreached`] to
-    /// `max_iters − r` (the locked tail the unknown-iteration bonus funds). The full-depth
-    /// **sweep passes `None`** — it reads every patch ungated, so it has *no* gate signal
-    /// and must NOT clobber the training-derived `unreached` (else the curriculum bonus,
-    /// which only persists at the post-sweep checkpoint save, would always read back 0).
-    pub fn record(
-        &mut self,
-        id: LaneId,
-        mean_loss: f32,
-        max_iters: usize,
-        reached: Option<usize>,
-        step: usize,
-    ) {
+    /// (the 85%-gated `lane_iters`) → [`LaneStat::unreached`] = `max_iters − reached` (the
+    /// locked tail the unknown-iteration bonus funds, and the frontier metric's shortfall).
+    ///
+    /// Training is the only path that bumps `visits` and `last_seen_step` — the forward-only
+    /// sweep uses [`Self::record_sweep`] instead, so `visits > 0` means "trained at least
+    /// once" and `last_seen_step` is a true training-staleness clock.
+    pub fn record(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, reached: usize, step: usize) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,
@@ -105,11 +105,49 @@ impl LaneScores {
         });
         e.mean_loss = mean_loss;
         e.score = mean_loss * max_iters as f32;
-        if let Some(reached) = reached {
-            e.unreached = max_iters.saturating_sub(reached) as u32;
-        }
+        e.unreached = max_iters.saturating_sub(reached) as u32;
         e.last_seen_step = step;
         e.visits += 1;
+    }
+
+    /// Record a **forward-only sweep** score. Updates `mean_loss`/`score` (de-staling the
+    /// loss ceiling) but, unlike [`Self::record`], does **not** count as a training visit:
+    /// it leaves `visits`, `last_seen_step` and the training-derived `unreached` untouched.
+    ///
+    /// Rationale: the sweep reads every patch ungated, so it has no 85%-frontier signal and
+    /// must not clobber `unreached` (it's the curriculum bonus + the frontier metric's
+    /// shortfall, and the sweep is the only time scores persist). Keeping `visits`/
+    /// `last_seen_step` sweep-blind means a sweep-only lane stays `visits == 0` (counts as
+    /// 0% frontier / never-trained) and the recency clock only ticks on real training.
+    pub fn record_sweep(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, step: usize) {
+        let e = self.stats.entry(id).or_insert(LaneStat {
+            mean_loss,
+            score: 0.,
+            unreached: 0,
+            last_seen_step: step,
+            visits: 0,
+        });
+        e.mean_loss = mean_loss;
+        e.score = mean_loss * max_iters as f32;
+    }
+
+    /// Patches reached by this lane's last **training** visit (`max_iters − unreached`), or
+    /// `0` if it has never been trained (`visits == 0`, so sweep-only / cold lanes read 0).
+    /// Drives the frontier metric (`reached / max_iters`).
+    pub fn training_reached(&self, id: &LaneId, max_iters: usize) -> usize {
+        match self.stats.get(id) {
+            Some(s) if s.visits > 0 => max_iters.saturating_sub(s.unreached as usize),
+            _ => 0,
+        }
+    }
+
+    /// Merge a `song id → filename` map (from the startup catalog scan) so the saved CSV
+    /// carries human-readable names. Current-corpus names win; names only in an older file
+    /// (song since removed from the glob) are left as loaded.
+    pub fn merge_names(&mut self, names: &HashMap<u64, String>) {
+        for (k, v) in names {
+            self.names.insert(*k, v.clone());
+        }
     }
 
     /// This lane's current sampling score (`mean_loss * max_iters`), or `None` if it has
@@ -195,17 +233,18 @@ impl LaneScores {
     }
 
     /// Persist to a CSV file (a header row, then one
-    /// `song,channel,mean_loss,score,last_seen_step,visits` line per lane) so the
-    /// accumulated ceiling survives the **periodic restart** used to shed the long-run
-    /// RAM leak. Saved at each checkpoint; best-effort.
+    /// `song,channel,mean_loss,score,last_seen_step,visits,unreached,filename` line per
+    /// lane) so the accumulated ceiling survives the **periodic restart** used to shed the
+    /// long-run RAM leak. Saved at each checkpoint; best-effort.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::fmt::Write as _;
-        let mut s = String::with_capacity(self.stats.len() * 48 + LANE_SCORES_HEADER.len() + 1);
+        let mut s = String::with_capacity(self.stats.len() * 56 + LANE_SCORES_HEADER.len() + 1);
         let _ = writeln!(s, "{LANE_SCORES_HEADER}");
         for (id, st) in &self.stats {
+            let name = self.names.get(&id.song).map(String::as_str).unwrap_or("");
             let _ = writeln!(
                 s,
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 id.song,
                 id.channel,
                 st.mean_loss,
@@ -213,6 +252,7 @@ impl LaneScores {
                 st.last_seen_step,
                 st.visits,
                 st.unreached,
+                name,
             );
         }
         std::fs::write(path, s)
@@ -237,6 +277,8 @@ impl LaneScores {
                 let visits = it.next()?.parse::<usize>().ok()?;
                 // `unreached` was added later; tolerate older 6-column files (default 0).
                 let unreached = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0);
+                // `filename` was added later still; optional trailing column.
+                let filename = it.next().filter(|s| !s.is_empty()).map(str::to_string);
                 Some((
                     LaneId { song, channel },
                     LaneStat {
@@ -246,9 +288,13 @@ impl LaneScores {
                         last_seen_step,
                         visits,
                     },
+                    filename,
                 ))
             })();
-            if let Some((id, st)) = parsed {
+            if let Some((id, st, filename)) = parsed {
+                if let Some(filename) = filename {
+                    scores.names.insert(id.song, filename);
+                }
                 scores.stats.insert(id, st);
             }
         }
@@ -286,13 +332,38 @@ impl LaneScores {
 #[derive(Default)]
 pub struct LaneCatalog {
     entries: HashMap<LaneId, usize>,
+    /// `song id → filename` echo (the `song` id is a hash). Populated by [`Self::insert`]
+    /// and from the `filename` column on load; written back as the CSV's `filename` column.
+    names: HashMap<u64, String>,
 }
 
 impl LaneCatalog {
-    /// Register (or refresh the length of) one lane. Idempotent — re-cataloguing a known
-    /// lane just updates its recorded patch length.
-    pub fn insert(&mut self, id: LaneId, len_patches: usize) {
+    /// Register (or refresh the length of) one lane, plus its song's filename. Idempotent —
+    /// re-cataloguing a known lane just updates its recorded patch length / name.
+    pub fn insert(&mut self, id: LaneId, len_patches: usize, filename: &str) {
         self.entries.insert(id, len_patches);
+        self.names.insert(id.song, filename.to_string());
+    }
+
+    /// The accumulated `song id → filename` map, e.g. to echo names into [`LaneScores`].
+    pub fn names(&self) -> &HashMap<u64, String> {
+        &self.names
+    }
+
+    /// Average **training frontier** fraction over the whole catalogued lane universe:
+    /// the mean of `reached / max_iters` across every catalogued lane, where
+    /// `max_iters = min(len_patches, cap)` is the reachable depth and `reached` comes from
+    /// each lane's last training visit ([`LaneScores::training_reached`]; `0` for
+    /// never-trained lanes). `1.0` ⇒ every lane is trained to its last reachable patch.
+    /// Returns `(sum, lane_count)` so the caller can form the average / skip when empty.
+    pub fn frontier_sum(&self, scores: &LaneScores, cap: usize) -> (f32, usize) {
+        let mut sum = 0.0f32;
+        for (id, &len) in &self.entries {
+            let max_iters = len.min(cap).max(1);
+            let reached = scores.training_reached(id, max_iters);
+            sum += reached as f32 / max_iters as f32;
+        }
+        (sum, self.entries.len())
     }
 
     /// Whether this lane is already catalogued.
@@ -309,14 +380,15 @@ impl LaneCatalog {
         self.entries.is_empty()
     }
 
-    /// Persist to a CSV file (a header row, then `song,channel,len_patches` per line).
-    /// Best-effort.
+    /// Persist to a CSV file (a header row, then `song,channel,len_patches,filename` per
+    /// line). Best-effort.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::fmt::Write as _;
-        let mut s = String::with_capacity(self.entries.len() * 24 + LANE_CATALOG_HEADER.len() + 1);
+        let mut s = String::with_capacity(self.entries.len() * 40 + LANE_CATALOG_HEADER.len() + 1);
         let _ = writeln!(s, "{LANE_CATALOG_HEADER}");
         for (id, len) in &self.entries {
-            let _ = writeln!(s, "{},{},{}", id.song, id.channel, len);
+            let name = self.names.get(&id.song).map(String::as_str).unwrap_or("");
+            let _ = writeln!(s, "{},{},{},{}", id.song, id.channel, len, name);
         }
         std::fs::write(path, s)
     }
@@ -334,9 +406,14 @@ impl LaneCatalog {
                 let song = it.next()?.parse::<u64>().ok()?;
                 let channel = it.next()?.parse::<u8>().ok()?;
                 let len = it.next()?.parse::<usize>().ok()?;
-                Some((LaneId { song, channel }, len))
+                // `filename` was added later; optional trailing column.
+                let filename = it.next().filter(|s| !s.is_empty()).map(str::to_string);
+                Some((LaneId { song, channel }, len, filename))
             })();
-            if let Some((id, len)) = parsed {
+            if let Some((id, len, filename)) = parsed {
+                if let Some(filename) = filename {
+                    catalog.names.insert(id.song, filename);
+                }
                 catalog.entries.insert(id, len);
             }
         }

@@ -432,12 +432,60 @@ fn score_lane_batch(
     }
     for j in 0..b {
         let mean_loss = loss_sum[j] / lens[j].max(1) as f32;
-        // The sweep reads the full reachable depth ungated, so it has no 85%-frontier
-        // signal: pass `reached = None` to update score/mean_loss while PRESERVING the
-        // training-derived `unreached` (the curriculum bonus). Clobbering it to 0 here would
-        // wipe the bonus at every checkpoint sweep (the only time scores are persisted).
-        scores.record(batch[j].0, mean_loss, lens[j], None, step);
+        // Forward-only: `record_sweep` refreshes score/mean_loss but does NOT count as a
+        // training visit (leaves `visits`, `last_seen_step` and the training-derived
+        // `unreached` untouched) — the sweep has no 85%-frontier signal and must not pose as
+        // training (else it would wipe the curriculum bonus + frontier shortfall at the
+        // checkpoint save, and falsely reset the recency clock).
+        scores.record_sweep(batch[j].0, mean_loss, lens[j], step);
     }
+}
+
+/// **Parse-only** full-corpus catalog scan. Parses every song in the glob and registers
+/// every note-bearing `(song, channel)` lane (its patch length + filename) into `catalog`,
+/// so the complete lane universe is known **before training starts** — the frontier metric
+/// and the hunter then see the whole corpus from step 0 instead of waiting on the hunter's
+/// lazy discovery or a (possibly `limit`ed) sweep.
+///
+/// Deliberately does **no** forward pass / scoring (that's the slow part — it stays in the
+/// sweep and in training): this is cheap enough to run at every startup / RAM-leak restart.
+/// `catalog` is merged into (never cleared). Returns the lanes catalogued this scan.
+pub fn build_catalog(
+    note_cfg: &NoteSequenceConfig,
+    io: &OuterConfig,
+    glob_pattern: &str,
+    catalog: &mut LaneCatalog,
+) -> crate::Result<usize> {
+    let mut lane_count = 0usize;
+    for entry in glob::glob(glob_pattern)? {
+        let path = entry?;
+        let filename = path.file_name().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(&path)?;
+        let smf = Smf::parse(&bytes)?.make_static();
+        let song_id = LaneId::song_hash(&filename);
+        let channels = smf_to_channels_notes(smf, note_cfg, io, false);
+        let mini = MiniEpoch::from_single_song(&channels, io);
+        for ch in 0..16 {
+            // Catalog only note-bearing lanes (skip fully-silent AND instrument-only).
+            if !mini.lane_has_any_note(ch) {
+                continue;
+            }
+            catalog.insert(
+                LaneId {
+                    song: song_id,
+                    channel: ch as u8,
+                },
+                mini.channels[ch].len(),
+                &filename,
+            );
+            lane_count += 1;
+        }
+    }
+    log::info!(
+        "catalog scan (parse-only): {lane_count} lanes across the corpus ({} catalogued total)",
+        catalog.len()
+    );
+    Ok(lane_count)
 }
 
 /// Run a **forward-only lane sweep** over the corpus (or a `limit`ed subset of it). Parses
@@ -517,7 +565,7 @@ pub fn sweep_lanes(
                 song: song_id,
                 channel: ch as u8,
             };
-            catalog.insert(lane_id, full_len);
+            catalog.insert(lane_id, full_len, &filename);
             lane_count += 1;
             // Truncate to the reachable depth (matches the during-training `max_iters`),
             // which also bounds the resident lane size.
