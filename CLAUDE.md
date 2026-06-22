@@ -29,6 +29,11 @@ cargo check
   resuming model/optim/step + lane scores from disk. This sheds the host-RAM leak (below).
   A run writes a `COMPLETE` sentinel **only** when it finishes all `num_epochs`; the loop
   uses it to tell "done, stop" from "time-finalized, relaunch."
+- **Rough per-song costs** (for reasoning about catalog/sweep latency): parsing one `.mid`
+  to a note sequence is **~200 ms** (e.g. the parse-only catalog build over the corpus), while
+  an inference-only forward pass over a song is **~20 s** (e.g. scoring a lane during the song
+  sweep). So a full parse is cheap; the forward sweep is the expensive part — which is why the
+  catalog is built by parsing (always, fully) but scoring is gated/limited.
 - **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
   enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). 
