@@ -2505,15 +2505,12 @@ pub async fn train(
                     "--".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (acc {avg_acc_perc:.2}%, instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}%); ppl {:.1}; lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}%); grads {grads_len}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     f32_acc_instr * 100.,
                     f32_acc_note_on_joint * 100.,
-                    f32_codebook_perplexity,
-                    lr,
-                    iter_speed_metric.value().current(),
                 );
 
                 {

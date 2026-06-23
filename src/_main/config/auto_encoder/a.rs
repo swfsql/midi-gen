@@ -179,6 +179,7 @@ pub fn training_config() -> TrainingConfig {
         // learned lane back toward the ~1.0 floor neighbourhood. Tune against how fast you
         // want buried lanes revived; 0 disables.
         .with_hunt_recency_rate(5e-5)
+        .with_frontier_joint_acc_target(0.7)
         // Unknown-iteration bonus: `score += weight × (max_iters − reached)`, funding the
         // locked tail of lanes stalled at the 85% accuracy frontier (a curriculum push to
         // each lane's first unlearned patch; self-extinguishing as it unlocks, 0 on the
