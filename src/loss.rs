@@ -407,6 +407,35 @@ pub mod fingers {
         // product over fingers → 1.0 only when ALL fingers are correct at this tick.
         correct.prod_dim(2).reshape([batch_size, sequence])
     }
+
+    /// Per-tick **active** mask: `1.0` at a (batch, tick) where at least one finger's
+    /// *target* is a real key (non-rest, class ≠ 0), else `0.0` (an all-rest / silent
+    /// tick). Used to split the per-tick joint correctness ([`all_correct_per_tick`])
+    /// into its **note-bearing** and **silent** populations and gate on the worse of
+    /// the two. Over *all* ticks the joint rate is dominated by whichever population is
+    /// larger: a model that nails abundant silence reads high while missing every
+    /// (rare) note (false PASS on missed notes), and inversely a noisy-silence model
+    /// can be dragged down only because silence is plentiful — neither population alone
+    /// is a faithful gate. Conditioning on each separately catches both **bad silence**
+    /// (noisy rest ticks, the F-way accumulation) *and* **missed notes** (low `on*`).
+    ///
+    /// # Shapes
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[batch_size, sequence]`
+    pub fn active_tick_mask(targets: Tensor<3>, fingers: usize) -> Tensor<2> {
+        let targets = split_fingers(targets, fingers); // [b, seq*fingers, classes]
+        let [batch_size, rows, _classes] = targets.dims();
+        let sequence = rows / fingers;
+        let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
+        // 1.0 on active fingers (one-hot ⇒ class-0 mass is exactly the rest indicator).
+        let active = (rest.neg() + 1.).reshape([batch_size, sequence, fingers]);
+        // ≥1 active finger ⇒ the tick bears a note.
+        active
+            .sum_dim(2)
+            .reshape([batch_size, sequence])
+            .greater_elem(0.5)
+            .float()
+    }
 }
 
 /// Per-finger **restrike** bit: a masked, positive-weighted binary head.

@@ -1140,22 +1140,43 @@ impl SoftVqVaeModel {
             targets_notes_on.clone().set_require_grad(false).detach(),
             config.note_on_fingers,
         );
-        // Per-tick JOINT correctness: fraction of (batch, tick) positions where EVERY
-        // note-on finger AND the instrument are argmax-correct. The per-finger means
-        // above hide F-way accumulation (a per-finger accuracy `p` reads ≈ `p^fingers`
-        // here); this is the audible "tick fully reconstructed" rate the greedy decode
-        // emits, and the frontier gate advances on it in place of the product of means.
-        let notes_on_joint_acc = {
+        // Per-tick JOINT correctness, split into its NOTE-BEARING and SILENT populations
+        // so the frontier gate can require BOTH (it advances on the worse of the two).
+        // A single all-ticks mean is dominated by whichever population is larger: silence
+        // is abundant, so a model that nails silence but MISSES every (rare) note reads
+        // ~98% here even though `on*` ≈ 0 — and inversely the original failure (noisy
+        // silence) only registers because silence is plentiful. Each is the audible "tick
+        // fully reconstructed" rate (≈ `p^fingers`) over its half: `active` catches missed
+        // notes, `silent` catches the F-way silence accumulation (90% per-finger ⇒ ~45%
+        // clean rest ticks). An empty population is vacuously 1.0 (nothing to get wrong),
+        // so a pure-silence patch is gated by `silent` alone and never stalls on `active`.
+        let (notes_on_joint_active_acc, notes_on_joint_silent_acc) = {
             let fingers_ok = loss::fingers::all_correct_per_tick(
                 notes_on.clone().set_require_grad(false).detach(),
                 targets_notes_on.clone().set_require_grad(false).detach(),
                 config.note_on_fingers,
-            ); // [b, seq], 1.0 where all fingers correct
+            ); // [b, seq], 1.0 where all note-on fingers argmax-correct
             let instr_ok = loss::categorical::correct_per_tick(
                 instruments.clone().set_require_grad(false).detach(),
                 targets_instruments.clone().set_require_grad(false).detach(),
-            ); // [b, seq], 1.0 where instrument correct
-            (fingers_ok * instr_ok).mean()
+            ); // [b, seq], 1.0 where instrument argmax-correct
+            let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
+            let active = loss::fingers::active_tick_mask(
+                targets_notes_on.clone().set_require_grad(false).detach(),
+                config.note_on_fingers,
+            ); // [b, seq], 1.0 on note-bearing ticks
+            let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
+            // masked mean over each population; empty population → vacuous 1.0 (the
+            // `clamp_min(1)` only guards the dead `has==0` branch's divide).
+            let masked_mean = |full: Tensor<2>, mask: Tensor<2>| {
+                let count = mask.clone().sum(); // [1]
+                let has = count.clone().greater_elem(0.5).float();
+                has.clone() * ((full * mask).sum() / count.clamp_min(1.)) + (has.neg() + 1.)
+            };
+            (
+                masked_mean(full_ok.clone(), active),
+                masked_mean(full_ok, silent),
+            )
         };
         let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
             notes_on,
@@ -1263,7 +1284,12 @@ impl SoftVqVaeModel {
             notes_on_active_count,
             notes_on_rest_acc,
             notes_on_rest_count,
-            notes_on_joint_acc: notes_on_joint_acc.set_require_grad(false).detach(),
+            notes_on_joint_active_acc: notes_on_joint_active_acc
+                .set_require_grad(false)
+                .detach(),
+            notes_on_joint_silent_acc: notes_on_joint_silent_acc
+                .set_require_grad(false)
+                .detach(),
             restrike_recall,
             restrike_recall_count,
             restrike_specificity,
@@ -1397,12 +1423,20 @@ pub struct RegressionOutputVae {
     pub notes_on_rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging, a fully-active batch).
     pub notes_on_rest_count: Tensor<1>,
-    /// Per-tick **joint** correctness: fraction of (batch, tick) positions where every
-    /// note-on finger AND the instrument are argmax-correct (≈ `p^fingers` for per-finger
-    /// accuracy `p`). The audible "tick fully reconstructed" rate; the frontier gate
-    /// advances on this rather than the product of per-finger means, which hides the
-    /// F-way accumulation. See [`loss::fingers::all_correct_per_tick`].
-    pub notes_on_joint_acc: Tensor<1>,
+    /// Per-tick **joint** correctness over the **note-bearing** ticks (≥1 active
+    /// finger): fraction where every note-on finger AND the instrument are
+    /// argmax-correct (≈ `p^fingers`). The audible "this chord was fully reconstructed"
+    /// rate; catches **missed notes** (low `on*`) that the rest-dominated all-ticks
+    /// rate hides. Vacuously `1.0` on an all-silent batch. The frontier gate advances on
+    /// `min(active, silent)`. See [`loss::fingers::all_correct_per_tick`] /
+    /// [`active_tick_mask`](loss::fingers::active_tick_mask).
+    pub notes_on_joint_active_acc: Tensor<1>,
+    /// Per-tick **joint** correctness over the **silent** ticks (all fingers at rest):
+    /// fraction where every finger predicts rest AND the instrument is argmax-correct.
+    /// Catches **bad silence** — the F-way accumulation (90% per-finger ⇒ ~45% clean
+    /// rest ticks) the product of per-finger means hid. Vacuously `1.0` on a fully-active
+    /// batch. The frontier gate advances on `min(active, silent)`.
+    pub notes_on_joint_silent_acc: Tensor<1>,
     /// Restrike **recall**: mean predicted prob over active fingers whose target is
     /// restrike=1 (of true re-strikes, the fraction predicted) — the honest guard
     /// against the all-zero collapse. `restrike_recall_count == 0` ⇒ skip logging.

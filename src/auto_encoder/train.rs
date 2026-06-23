@@ -60,12 +60,16 @@ pub struct TrainingConfig {
 
     /// Curriculum-advance threshold on the **per-tick joint correctness** (`joint*`): the
     /// frontier unlocks the next patch only when this fraction of ticks are *fully*
-    /// reconstructed (every note-on finger AND the instrument argmax-correct). Replaces
-    /// the old `on* × sil* × instr ≥ 0.85` product of per-finger means, which hid the
-    /// F-way accumulation (an 8-finger lane at 90% per-finger rest acc ≈ 0.9^7.6 ≈ 45%
-    /// clean ticks yet passed). Because joint ≈ `p^fingers`, this is far stricter for the
-    /// same number: 0.85 demands per-finger ≈ 0.98. Lower it (e.g. 0.6–0.7) if the
-    /// frontier stalls; raise it as the model improves.
+    /// reconstructed (every note-on finger AND the instrument argmax-correct), measured as
+    /// the **min** of the note-bearing and silent tick populations. Requiring BOTH catches
+    /// missed notes (low `on*` drops the active half) *and* bad silence (the F-way
+    /// accumulation drops the silent half) — a single all-ticks rate is silence-dominated
+    /// and would pass a lane that nails silence while missing every note. Replaces the old
+    /// `on* × sil* × instr ≥ 0.85` product of per-finger means, which hid the accumulation
+    /// (an 8-finger lane at 90% per-finger rest acc ≈ 0.9^7.6 ≈ 45% clean ticks yet
+    /// passed). Because joint ≈ `p^fingers`, this is far stricter for the same number: 0.85
+    /// demands per-finger ≈ 0.98. Lower it (e.g. 0.6–0.7) if the frontier stalls; raise it
+    /// as the model improves.
     #[config(default = 0.85)]
     pub frontier_joint_acc_target: f32,
 
@@ -2207,14 +2211,15 @@ pub async fn train(
                     d_active_on_count,
                     d_acc_note_on_rest,
                     d_rest_on_count,
-                    d_acc_note_on_joint,
+                    d_acc_note_on_joint_active,
+                    d_acc_note_on_joint_silent,
                     d_restrike_recall,
                     d_restrike_recall_count,
                     d_restrike_specificity,
                     d_restrike_specificity_count,
                     d_codebook_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 18] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 19] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().detach())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
@@ -2226,7 +2231,8 @@ pub async fn train(
                     .register(output.notes_on_active_count)
                     .register(output.notes_on_rest_acc)
                     .register(output.notes_on_rest_count)
-                    .register(output.notes_on_joint_acc)
+                    .register(output.notes_on_joint_active_acc)
+                    .register(output.notes_on_joint_silent_acc)
                     .register(output.restrike_recall)
                     .register(output.restrike_recall_count)
                     .register(output.restrike_specificity)
@@ -2259,11 +2265,17 @@ pub async fn train(
                 // silence accuracy: complement of the active metric (rest fingers).
                 let f32_acc_note_on_rest = scalar(d_acc_note_on_rest);
                 let f32_rest_on_count = scalar(d_rest_on_count);
-                // per-tick JOINT correctness: fraction of ticks where every finger AND
-                // the instrument are argmax-correct (the audible "tick fully right" rate;
-                // ≈ p^fingers, so far stricter than the per-finger means). The frontier
-                // gate advances on this.
-                let f32_acc_note_on_joint = scalar(d_acc_note_on_joint);
+                // per-tick JOINT correctness (every finger + instrument argmax-correct;
+                // ≈ p^fingers, far stricter than the per-finger means), split by tick
+                // population: `active` over note-bearing ticks (catches missed notes),
+                // `silent` over all-rest ticks (catches the F-way silence accumulation).
+                // The frontier gate advances on the WORSE of the two (their min), so both
+                // bad silence and missed notes block it; a single all-ticks rate would be
+                // silence-dominated and PASS a missed-notes lane.
+                let f32_acc_note_on_joint_active = scalar(d_acc_note_on_joint_active);
+                let f32_acc_note_on_joint_silent = scalar(d_acc_note_on_joint_silent);
+                let f32_acc_note_on_joint =
+                    f32_acc_note_on_joint_active.min(f32_acc_note_on_joint_silent);
                 // restrike head: recall (of true re-strikes, the fraction predicted —
                 // the honest #4 collapse guard) and specificity, each over active
                 // fingers. The *_count == 0 cases (no active re-strike / no active
@@ -2292,11 +2304,14 @@ pub async fn train(
                 let avg_acc_perc = avg_acc * 100.;
                 // Advance the curriculum frontier on the per-tick JOINT correctness — the
                 // fraction of ticks fully reconstructed (every finger + instrument argmax
-                // -correct) — NOT the product of per-finger means it replaced. The means
-                // hide F-way accumulation: an 8-finger lane at 90% per-finger rest acc is
-                // ~0.9^7.6 ≈ 45% clean ticks, yet the old product passed it. This gate is
-                // honest but much stricter (0.85 here ⇒ per-finger ≈ 0.98), so the frontier
-                // advances more slowly — by design, so noisy lanes don't unlock new patches.
+                // -correct) — gated on the WORSE of the note-bearing and silent populations
+                // (`min`). This replaced the product of per-finger means, which hid F-way
+                // accumulation (an 8-finger lane at 90% per-finger rest acc ≈ 45% clean
+                // ticks yet passed); but an all-ticks joint is silence-dominated and would
+                // PASS a lane that nails silence while missing every note (low `on*`). The
+                // min requires BOTH: bad silence drops `silent`, missed notes drop `active`.
+                // Honest but much stricter (0.85 ⇒ per-finger ≈ 0.98), so the frontier
+                // advances slowly — by design, so noisy lanes don't unlock new patches.
                 if f32_acc_note_on_joint >= config.frontier_joint_acc_target {
                     max_patch_index += 1;
                 }
@@ -2453,10 +2468,19 @@ pub async fn train(
                         log_acc_write
                             .insert("acc_note_on_silence".into(), f32_acc_note_on_rest * 100.);
                     }
-                    // per-tick joint correctness (the frontier gate metric): every finger +
-                    // instrument argmax-correct on the tick. Always defined → always logged.
+                    // per-tick joint correctness, both populations + the gated min (every
+                    // finger + instrument argmax-correct on the tick). Always defined →
+                    // always logged. `acc_note_on_joint` is the frontier gate metric.
                     log_acc_write
                         .insert("acc_note_on_joint".into(), f32_acc_note_on_joint * 100.);
+                    log_acc_write.insert(
+                        "acc_note_on_joint_active".into(),
+                        f32_acc_note_on_joint_active * 100.,
+                    );
+                    log_acc_write.insert(
+                        "acc_note_on_joint_silent".into(),
+                        f32_acc_note_on_joint_silent * 100.,
+                    );
                     // restrike recall is the honest #4 collapse guard (mostly-zeros target);
                     // specificity is its complement. Both only over active fingers.
                     if f32_restrike_recall_count > 0. {
@@ -2505,12 +2529,14 @@ pub async fn train(
                     "--".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}%); grads {grads_len}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}% [act {:.1}% sil {:.1}%]); grads {grads_len}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     f32_acc_instr * 100.,
                     f32_acc_note_on_joint * 100.,
+                    f32_acc_note_on_joint_active * 100.,
+                    f32_acc_note_on_joint_silent * 100.,
                 );
 
                 {
