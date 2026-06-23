@@ -8,6 +8,12 @@
 //! over every lane, and reports each finger's key-distribution entropy (bits) and pitch
 //! spread (σ, semitones). Lower for `MovingHand` ⇒ the hypothesis holds and a single-song
 //! `on*`/ppl A/B is warranted; no narrowing ⇒ the idea is dead for an afternoon's cost.
+//!
+//! It also reports **finger replacements** per layout: how often a finger takes over a key
+//! that a *different* finger owns (rest counted as a secondary form of sustain, so a finger
+//! keeps owning its last key through rests). This is the cost the original sorted→sticky move
+//! was about — sticky keeps each pitch on its finger, sorted/MovingHand re-shuffles them
+//! every chord change — so we expect MovingHand to rack up far more replacements than Sticky.
 //! No model, no tensors, read-only.
 
 use crate::auto_encoder::data::OuterConfig;
@@ -38,6 +44,18 @@ struct Stats {
     /// reusing Sticky's high weight on it makes the active term a false-positive incentive
     /// (cheap to hallucinate a note, expensive to miss one) that runs away.
     rest: Vec<u64>,
+    /// `[finger]` count of **finger replacements** *initiated* by this finger: ticks where
+    /// this finger becomes active on a key that a **different** finger currently owns. A
+    /// finger owns a key from the moment it presses it until it presses a different key
+    /// (moving on releases the old key) — and, since **rest is a secondary form of sustain**,
+    /// ownership persists *through rests* (a resting finger keeps owning its last active key).
+    /// So a replacement is one finger taking over the key another finger was holding /
+    /// sustaining. Counted **additively per tick** (N simultaneous takeovers ⇒ +N). This is
+    /// the cost sticky was built to minimise (sorted re-shuffles pitch↔finger every chord;
+    /// sticky keeps them put), so MovingHand should show many more replacements than Sticky.
+    replacements: Vec<u64>,
+    /// Total readable ticks scanned (denominator for the per-tick replacement rate).
+    ticks: u64,
 }
 
 impl Stats {
@@ -48,6 +66,8 @@ impl Stats {
             moves: vec![0; fingers],
             active: vec![0; fingers],
             rest: vec![0; fingers],
+            replacements: vec![0; fingers],
+            ticks: 0,
         }
     }
 }
@@ -116,20 +136,62 @@ pub async fn finger_bands(
         m.3,
         m.4 * 100.,
     );
+    log::info!(
+        "=== finger replacements (one finger taking a key a DIFFERENT finger owns; rest = \
+         sustain; additive per tick; lower = better) === Sticky {:.0} total ({:.4}/tick) → \
+         MovingHand {:.0} total ({:.4}/tick) ({:+.1}% per-tick). The sorted→sticky cost: \
+         sticky keeps pitch↔finger put, sorted/MovingHand re-shuffles on every chord change.",
+        s.5,
+        s.6,
+        m.5,
+        m.6,
+        pct(s.6, m.6),
+    );
     Ok(())
 }
 
-/// Tally one lane's assigned finger slots: the per-finger key histogram and the
-/// tick-to-tick movement (Σ|Δpitch| across consecutive notes on the same finger, parking
-/// over rests/same-key for free). `last` tracks each finger's last non-rest key; `prev`
-/// the previous tick's slot (to detect a re-press as `cur != prev`).
+/// Tally one lane's assigned finger slots: the per-finger key histogram, the tick-to-tick
+/// movement (Σ|Δpitch| across consecutive notes on the same finger, parking over rests/
+/// same-key for free), and finger replacements (one finger taking a key another finger
+/// owns; rest = sustain). `last` tracks each finger's last non-rest key; `prev` the previous
+/// tick's slot (to detect a re-press as `cur != prev`); `owned` tracks each finger's single
+/// currently-owned key for the replacement count, kept separate from `last` so the
+/// replacement bookkeeping (which clears a displaced finger's ownership) never disturbs the
+/// movement metric.
 fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
     let mut last = vec![0usize; fingers]; // last non-rest key (0 = none yet this lane)
     let mut prev = vec![0usize; fingers]; // previous tick's slot
+    let mut owned = vec![0usize; fingers]; // each finger's currently-owned key (0 = none)
     for tick in notes {
         let Some(slots) = &tick.note_on_finger_slots else {
             continue;
         };
+        stats.ticks += 1;
+        // Finger-replacement pass (before this tick's ownership update, so it reads the
+        // owners established up to the *previous* tick). A finger going active on key `cur`
+        // that a *different* finger `g` still owns (currently or as a rest-sustained last
+        // key) is a replacement, attributed to the taking finger; clearing `owned[g]` keeps
+        // the single-owner-per-key invariant so a takeover is counted exactly once.
+        for f in 0..fingers {
+            let cur = slots[f];
+            if cur == 0 {
+                continue;
+            }
+            for g in 0..fingers {
+                if g != f && owned[g] == cur {
+                    stats.replacements[f] += 1;
+                    owned[g] = 0;
+                }
+            }
+        }
+        // Update ownership: each active finger now owns its key (a finger that moved releases
+        // its old key by overwriting; a resting finger keeps owning — rest is sustain).
+        for f in 0..fingers {
+            let cur = slots[f];
+            if cur != 0 {
+                owned[f] = cur;
+            }
+        }
         for f in 0..fingers {
             let cur = slots[f];
             if cur != 0 {
@@ -151,11 +213,12 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
     }
 }
 
-/// Per-finger entropy (bits) + pitch µ/σ + tick-to-tick movement + active/rest balance,
-/// plus the corpus aggregates. Returns `(count_weighted_entropy, total_movement,
-/// mean_jump_per_repress, balancing_weight, active_fraction)` where `balancing_weight =
-/// total_rest / total_active` (the `note_active_loss_weight` that equalises the note NLL).
-fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64) {
+/// Per-finger entropy (bits) + pitch µ/σ + tick-to-tick movement + active/rest balance +
+/// finger replacements, plus the corpus aggregates. Returns `(count_weighted_entropy,
+/// total_movement, mean_jump_per_repress, balancing_weight, active_fraction,
+/// total_replacements, replacements_per_tick)` where `balancing_weight = total_rest /
+/// total_active` (the `note_active_loss_weight` that equalises the note NLL).
+fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     log::info!("=== {name} per-finger pitch bands + movement ===");
     let mut tot_n = 0u64;
     let mut weighted_ent = 0.0f64;
@@ -163,6 +226,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64) {
     let mut tot_moves = 0u64;
     let mut tot_active = 0u64;
     let mut tot_rest = 0u64;
+    let mut tot_repl = 0u64;
     for (f, h) in stats.hist.iter().enumerate() {
         let n: u64 = h.iter().sum();
         if n == 0 {
@@ -192,9 +256,12 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64) {
         let act = stats.active[f];
         let rst = stats.rest[f];
         let afrac_pct = act as f64 / (act + rst).max(1) as f64 * 100.;
+        let repl = stats.replacements[f];
+        let repl_per_act = repl as f64 / act.max(1) as f64;
         log::info!(
             "  finger {f:>2}: n={n:>9}  entropy={ent:5.2} bits  µ={mean:6.1} σ={std:6.2}  \
-             move={mv:>11.0} jump/re-press={jump:5.2}  active={afrac_pct:5.1}%"
+             move={mv:>11.0} jump/re-press={jump:5.2}  active={afrac_pct:5.1}%  \
+             repl={repl:>9} ({repl_per_act:.2}/active)"
         );
         tot_n += n;
         weighted_ent += ent * n as f64;
@@ -202,16 +269,23 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64) {
         tot_moves += mvs;
         tot_active += act;
         tot_rest += rst;
+        tot_repl += repl;
     }
     let went = weighted_ent / tot_n.max(1) as f64;
     let jump = tot_move / tot_moves.max(1) as f64;
     let balance_w = tot_rest as f64 / tot_active.max(1) as f64;
     let afrac = tot_active as f64 / (tot_active + tot_rest).max(1) as f64;
+    let repl_per_tick = tot_repl as f64 / stats.ticks.max(1) as f64;
+    let repl_pct_active = tot_repl as f64 / tot_active.max(1) as f64 * 100.;
     log::info!(
         "  -- count-weighted entropy={went:.3} bits, TOTAL movement={tot_move:.0}, mean \
          jump/re-press={jump:.3} semitones, active frac={afrac_pct:.1}%, balancing \
          note_active_loss_weight={balance_w:.2}",
         afrac_pct = afrac * 100.,
     );
-    (went, tot_move, jump, balance_w, afrac)
+    log::info!(
+        "  -- finger replacements: total={tot_repl}, {repl_per_tick:.4}/tick, \
+         {repl_pct_active:.1}% of active note-slots (lower = cheaper for the SSM)"
+    );
+    (went, tot_move, jump, balance_w, afrac, tot_repl as f64, repl_per_tick)
 }
