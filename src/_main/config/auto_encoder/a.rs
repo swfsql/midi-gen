@@ -28,7 +28,7 @@ pub fn outer() -> OuterConfig {
     OuterConfig::new()
         .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
-        .with_note_active_loss_weight(20.)
+        .with_note_active_loss_weight(4.)
         // Restrike head (replaces the old note-off head): up-weight the rare re-strike
         // positives so the model doesn't collapse to all-zero (which would merge
         // repeated notes / drum rolls). Watch the logged restrike recall.
