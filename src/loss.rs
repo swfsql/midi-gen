@@ -426,10 +426,12 @@ pub mod fingers {
         let targets = split_fingers(targets, fingers); // [b, seq*fingers, classes]
         let [batch_size, rows, _classes] = targets.dims();
         let sequence = rows / fingers;
+        // targets are one-hot with rest at class 0, so the class-0 mass is exactly the
+        // rest indicator; `1 − rest` flags a finger sounding a real key.
         let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
-        // 1.0 on active fingers (one-hot ⇒ class-0 mass is exactly the rest indicator).
         let active = (rest.neg() + 1.).reshape([batch_size, sequence, fingers]);
-        // ≥1 active finger ⇒ the tick bears a note.
+        // ≥1 active finger ⇒ the tick bears a note. (Like all the joint helpers this is a
+        // gradient-free metric; the caller passes inner-backend tensors via `.inner()`.)
         active
             .sum_dim(2)
             .reshape([batch_size, sequence])

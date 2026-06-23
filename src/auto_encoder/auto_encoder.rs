@@ -1151,9 +1151,11 @@ impl SoftVqVaeModel {
         // clean rest ticks). An empty population is vacuously 1.0 (nothing to get wrong),
         // so a pure-silence patch is gated by `silent` alone and never stalls on `active`.
         let (notes_on_joint_active_acc, notes_on_joint_silent_acc) = {
+            let recon_on = notes_on.clone().set_require_grad(false).detach();
+            let tgt_on = targets_notes_on.clone().set_require_grad(false).detach();
             let fingers_ok = loss::fingers::all_correct_per_tick(
-                notes_on.clone().set_require_grad(false).detach(),
-                targets_notes_on.clone().set_require_grad(false).detach(),
+                recon_on,
+                tgt_on.clone(),
                 config.note_on_fingers,
             ); // [b, seq], 1.0 where all note-on fingers argmax-correct
             let instr_ok = loss::categorical::correct_per_tick(
@@ -1161,11 +1163,12 @@ impl SoftVqVaeModel {
                 targets_instruments.clone().set_require_grad(false).detach(),
             ); // [b, seq], 1.0 where instrument argmax-correct
             let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
-            let active = loss::fingers::active_tick_mask(
-                targets_notes_on.clone().set_require_grad(false).detach(),
-                config.note_on_fingers,
-            ); // [b, seq], 1.0 on note-bearing ticks
+            let active = loss::fingers::active_tick_mask(tgt_on, config.note_on_fingers);
+            // [b, seq], 1.0 on note-bearing ticks
             let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
+            let infer_device = active.device();
+            let full_ok: Tensor<2> =
+                Tensor::from_data(full_ok.into_data(), &infer_device);
             // masked mean over each population; empty population → vacuous 1.0 (the
             // `clamp_min(1)` only guards the dead `has==0` branch's divide).
             let masked_mean = |full: Tensor<2>, mask: Tensor<2>| {
