@@ -28,6 +28,16 @@ struct Stats {
     /// `[finger]` number of re-presses that *could* move (a prior note existed on the
     /// finger), so `movement/moves` is the mean jump per re-press.
     moves: Vec<u64>,
+    /// `[finger]` count of readable ticks where the finger holds a real key (slot != rest).
+    active: Vec<u64>,
+    /// `[finger]` count of readable ticks where the finger is at rest (slot == rest).
+    /// Together with `active` this gives the per-finger active fraction — and the corpus
+    /// `rest/active` ratio is the loss weight that *equalises* the active-vs-rest note NLL
+    /// (`OuterConfig::note_active_loss_weight`). A layout that spreads activity across more
+    /// fingers (MovingHand) is far more balanced, so its equalising weight is much lower:
+    /// reusing Sticky's high weight on it makes the active term a false-positive incentive
+    /// (cheap to hallucinate a note, expensive to miss one) that runs away.
+    rest: Vec<u64>,
 }
 
 impl Stats {
@@ -36,6 +46,8 @@ impl Stats {
             hist: vec![vec![0u64; nbins]; fingers],
             movement: vec![0.0; fingers],
             moves: vec![0; fingers],
+            active: vec![0; fingers],
+            rest: vec![0; fingers],
         }
     }
 }
@@ -94,6 +106,16 @@ pub async fn finger_bands(
         m.2,
         pct(s.2, m.2),
     );
+    log::info!(
+        "=== balancing note_active_loss_weight (= rest/active slot ratio; equalises the \
+         active-vs-rest note NLL) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
+         (active frac {:.1}%). MovingHand's is lower because it spreads activity across more \
+         fingers; reusing Sticky's weight on it over-incentivises notes (false-positive runaway).",
+        s.3,
+        s.4 * 100.,
+        m.3,
+        m.4 * 100.,
+    );
     Ok(())
 }
 
@@ -111,6 +133,7 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
         for f in 0..fingers {
             let cur = slots[f];
             if cur != 0 {
+                stats.active[f] += 1;
                 stats.hist[f][cur] += 1;
                 if cur != prev[f] {
                     // a re-press on this finger (prev was rest or a different key).
@@ -120,20 +143,26 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
                     }
                     last[f] = cur;
                 }
+            } else {
+                stats.rest[f] += 1;
             }
             prev[f] = cur;
         }
     }
 }
 
-/// Per-finger entropy (bits) + pitch µ/σ + tick-to-tick movement, plus the corpus
-/// aggregates. Returns `(count_weighted_entropy, total_movement, mean_jump_per_repress)`.
-fn report(name: &str, stats: &Stats) -> (f64, f64, f64) {
+/// Per-finger entropy (bits) + pitch µ/σ + tick-to-tick movement + active/rest balance,
+/// plus the corpus aggregates. Returns `(count_weighted_entropy, total_movement,
+/// mean_jump_per_repress, balancing_weight, active_fraction)` where `balancing_weight =
+/// total_rest / total_active` (the `note_active_loss_weight` that equalises the note NLL).
+fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64) {
     log::info!("=== {name} per-finger pitch bands + movement ===");
     let mut tot_n = 0u64;
     let mut weighted_ent = 0.0f64;
     let mut tot_move = 0.0f64;
     let mut tot_moves = 0u64;
+    let mut tot_active = 0u64;
+    let mut tot_rest = 0u64;
     for (f, h) in stats.hist.iter().enumerate() {
         let n: u64 = h.iter().sum();
         if n == 0 {
@@ -160,19 +189,29 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64) {
         let mv = stats.movement[f];
         let mvs = stats.moves[f];
         let jump = mv / mvs.max(1) as f64;
+        let act = stats.active[f];
+        let rst = stats.rest[f];
+        let afrac_pct = act as f64 / (act + rst).max(1) as f64 * 100.;
         log::info!(
             "  finger {f:>2}: n={n:>9}  entropy={ent:5.2} bits  µ={mean:6.1} σ={std:6.2}  \
-             move={mv:>11.0} jump/re-press={jump:5.2}"
+             move={mv:>11.0} jump/re-press={jump:5.2}  active={afrac_pct:5.1}%"
         );
         tot_n += n;
         weighted_ent += ent * n as f64;
         tot_move += mv;
         tot_moves += mvs;
+        tot_active += act;
+        tot_rest += rst;
     }
     let went = weighted_ent / tot_n.max(1) as f64;
     let jump = tot_move / tot_moves.max(1) as f64;
+    let balance_w = tot_rest as f64 / tot_active.max(1) as f64;
+    let afrac = tot_active as f64 / (tot_active + tot_rest).max(1) as f64;
     log::info!(
-        "  -- count-weighted entropy={went:.3} bits, TOTAL movement={tot_move:.0}, mean jump/re-press={jump:.3} semitones"
+        "  -- count-weighted entropy={went:.3} bits, TOTAL movement={tot_move:.0}, mean \
+         jump/re-press={jump:.3} semitones, active frac={afrac_pct:.1}%, balancing \
+         note_active_loss_weight={balance_w:.2}",
+        afrac_pct = afrac * 100.,
     );
-    (went, tot_move, jump)
+    (went, tot_move, jump, balance_w, afrac)
 }

@@ -210,6 +210,23 @@ pub mod categorical {
 
         acc
     }
+
+    /// Per-position **hard** (argmax) correctness mask: `1.0` where the prediction's
+    /// argmax class equals the target's argmax class, else `0.0`. Unlike the soft
+    /// [`acc_target`] (which reads `E[p(true class)]`), this is the exact match the
+    /// greedy decode actually emits — used to compose per-tick joint correctness
+    /// across heads (see [`fingers::all_correct_per_tick`]).
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, classes]`
+    ///   - targets `[batch_size, sequence, classes]`
+    ///   - output `[batch_size, sequence]`
+    pub fn correct_per_tick(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<2> {
+        let [batch_size, sequence, _classes] = logits.dims();
+        let pred = logits.argmax(2); // [b, seq, 1]
+        let tgt = targets.argmax(2); // [b, seq, 1]
+        pred.equal(tgt).float().reshape([batch_size, sequence])
+    }
 }
 
 /// Per-finger categorical loss/accuracy for the polyphonic note-on head.
@@ -357,6 +374,38 @@ pub mod fingers {
         fingers: usize,
     ) -> (Tensor<1>, Tensor<1>) {
         masked_finger_acc(logits, targets, fingers, true)
+    }
+
+    /// Per-tick **joint** (all-fingers) hard correctness: `1.0` at a (batch, tick)
+    /// position only when *every* finger's argmax matches its target's argmax, else
+    /// `0.0`. The per-finger means ([`acc_target`], [`active_acc_target`],
+    /// [`rest_acc_target`]) hide F-way accumulation — a layout with per-finger
+    /// accuracy `p` reads ≈ `p^fingers` here — but this is the audible "is this tick
+    /// fully reconstructed" rate, since the greedy decode emits a wrong note for *any*
+    /// finger that misses. Compose with [`categorical::correct_per_tick`] on the
+    /// instrument for the full joint-tick metric the frontier gate uses.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[batch_size, sequence]`
+    pub fn all_correct_per_tick(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> Tensor<2> {
+        let logits = split_fingers(logits, fingers); // [b, seq*fingers, classes]
+        let targets = split_fingers(targets, fingers);
+        let [batch_size, rows, _classes] = logits.dims();
+        let sequence = rows / fingers;
+        let pred = logits.argmax(2); // [b, seq*fingers, 1]
+        let tgt = targets.argmax(2);
+        let correct = pred
+            .equal(tgt)
+            .float()
+            .reshape([batch_size, sequence, fingers]);
+        // product over fingers → 1.0 only when ALL fingers are correct at this tick.
+        correct.prod_dim(2).reshape([batch_size, sequence])
     }
 }
 

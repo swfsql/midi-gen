@@ -1140,6 +1140,23 @@ impl SoftVqVaeModel {
             targets_notes_on.clone().set_require_grad(false).detach(),
             config.note_on_fingers,
         );
+        // Per-tick JOINT correctness: fraction of (batch, tick) positions where EVERY
+        // note-on finger AND the instrument are argmax-correct. The per-finger means
+        // above hide F-way accumulation (a per-finger accuracy `p` reads ≈ `p^fingers`
+        // here); this is the audible "tick fully reconstructed" rate the greedy decode
+        // emits, and the frontier gate advances on it in place of the product of means.
+        let notes_on_joint_acc = {
+            let fingers_ok = loss::fingers::all_correct_per_tick(
+                notes_on.clone().set_require_grad(false).detach(),
+                targets_notes_on.clone().set_require_grad(false).detach(),
+                config.note_on_fingers,
+            ); // [b, seq], 1.0 where all fingers correct
+            let instr_ok = loss::categorical::correct_per_tick(
+                instruments.clone().set_require_grad(false).detach(),
+                targets_instruments.clone().set_require_grad(false).detach(),
+            ); // [b, seq], 1.0 where instrument correct
+            (fingers_ok * instr_ok).mean()
+        };
         let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
             notes_on,
             targets_notes_on.clone(),
@@ -1246,6 +1263,7 @@ impl SoftVqVaeModel {
             notes_on_active_count,
             notes_on_rest_acc,
             notes_on_rest_count,
+            notes_on_joint_acc: notes_on_joint_acc.set_require_grad(false).detach(),
             restrike_recall,
             restrike_recall_count,
             restrike_specificity,
@@ -1379,6 +1397,12 @@ pub struct RegressionOutputVae {
     pub notes_on_rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging, a fully-active batch).
     pub notes_on_rest_count: Tensor<1>,
+    /// Per-tick **joint** correctness: fraction of (batch, tick) positions where every
+    /// note-on finger AND the instrument are argmax-correct (≈ `p^fingers` for per-finger
+    /// accuracy `p`). The audible "tick fully reconstructed" rate; the frontier gate
+    /// advances on this rather than the product of per-finger means, which hides the
+    /// F-way accumulation. See [`loss::fingers::all_correct_per_tick`].
+    pub notes_on_joint_acc: Tensor<1>,
     /// Restrike **recall**: mean predicted prob over active fingers whose target is
     /// restrike=1 (of true re-strikes, the fraction predicted) — the honest guard
     /// against the all-zero collapse. `restrike_recall_count == 0` ⇒ skip logging.
