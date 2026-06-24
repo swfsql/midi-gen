@@ -1046,6 +1046,460 @@ impl PhaseGate {
     }
 }
 
+/// Immutable context the synthetic instrument phases ([`wide_phase_step`],
+/// [`probe_wide_acc`], [`run_set_phase`], [`run_wide_silence_phase`]) all need. Bundles
+/// the references they share — the configs, the train / `valid` devices, and the
+/// precomputed step-0 / infinite-hold clocks for each — so the phase functions take a
+/// single `&PhaseCtx` instead of a long capture list. Built once near the top of
+/// [`train`], after the clocks are constructed, and passed down by shared reference.
+struct PhaseCtx<'a> {
+    config: &'a TrainingConfig,
+    model_config: &'a SoftVqVaeConfig,
+    /// Autodiff device (the training steps).
+    train_device: &'a Device,
+    /// Inner, non-autodiff device (the forward-only health probes).
+    valid_device: &'a Device,
+    /// Step-0 clock for the autodiff phases (`None` when the clock is disabled).
+    clock_step0_train: &'a Option<Tensor<2>>,
+    /// All-zeros infinite-hold clock for the autodiff phases.
+    clock_zeros_train: &'a Option<Tensor<2>>,
+    /// Step-0 clock for the `valid`-device probe.
+    clock_step0_valid: &'a Option<Tensor<2>>,
+    /// All-zeros infinite-hold clock for the `valid`-device probe.
+    clock_zeros_valid: &'a Option<Tensor<2>>,
+}
+
+/// Fresh encoder SSM caches at `batch`, on `device`. Factored from the inline per-batch
+/// builders so the main loop and the synthetic-phase functions share one constructor.
+fn build_encoder_caches(model_config: &SoftVqVaeConfig, batch: usize, device: &Device) -> Mamba3Caches {
+    cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        model_config.encoder.n_layer,
+        batch,
+        model_config.encoder.mamba_block.clone(),
+    )
+    .init(device)
+    .into()
+}
+
+/// Fresh decoder SSM caches at `batch`, on `device`.
+fn build_decoder_caches(model_config: &SoftVqVaeConfig, batch: usize, device: &Device) -> Mamba3Caches {
+    cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        model_config.decoder.n_layer,
+        batch,
+        model_config.decoder.mamba_block.clone(),
+    )
+    .init(device)
+    .into()
+}
+
+/// One micro-batched, grad-accumulated step of an all-instruments synthetic phase.
+///
+/// Broadcasts a post-null cache to the instruments in `instr_input` and runs two grad
+/// ticks (select + hold). Doing every instrument at once would hold `instrument_bins * 2`
+/// single-tick caches in the autodiff graph — a VRAM blowout — so when
+/// `wide_phase_grad_accum` is set the instruments are split into micro-batches, each
+/// forward+backward'd and weighted by its share of `n`, and a SINGLE optimizer step is
+/// applied: identical to the full-batch mean, bounded memory.
+///
+/// Returns `(model, summed-loss, [tick2_accs, tick3_accs])` where each accs is
+/// `[note_on, note_on_silence, instrument]` averaged over the instruments. `note_loss_scale`
+/// selects set-phase (0.) vs wide-silence (1.); `tick3_infinite` selects the finite vs
+/// `step_infinite` hold. Takes `model` by value and `optim` by `&mut` so it can be driven
+/// from multiple call sites.
+fn wide_phase_step(
+    mut model: SoftVqVaeModel,
+    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    null_input: &Tensor<2>,
+    instr_input: &Tensor<2>,
+    note_loss_scale: f32,
+    tick3_infinite: bool,
+    lr: f64,
+    ctx: &PhaseCtx,
+) -> (SoftVqVaeModel, f32, [[f32; 3]; 2]) {
+    let config = ctx.config;
+    // Run the two grad ticks (instrument-select + hold) for the instrument slice
+    // `[start, start+m)`. `tick3_infinite` selects the hold flavour (see the tick-3
+    // comment below). Returns the (unweighted) loss and the per-tick `[note_on,
+    // note_on_silence, instrument]` accuracies. Borrows `&model` (the forward needs no
+    // ownership), so the caller keeps it for the step.
+    let forward_slice = |model: &SoftVqVaeModel,
+                         start: usize,
+                         m: usize|
+     -> (Tensor<1>, [f32; 3], [f32; 3]) {
+        let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
+
+        // fresh null step (batch=1, under grad) → broadcast to this slice.
+        let enc = build_encoder_caches(ctx.model_config, 1, ctx.train_device);
+        let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
+        let (.., enc, dec) =
+            model.step(null_input.clone(), ctx.clock_step0_train.clone(), enc, dec);
+        let enc = crate::utils::cache::broadcast_batch(enc, m);
+        let dec = crate::utils::cache::broadcast_batch(dec, m);
+
+        // tick 2: instrument-SELECT — a single `step` out of the broadcast null state
+        // (carries the caches). tick 3: the HOLD, in one of two flavours selected by
+        // `tick3_infinite`:
+        //   • finite (`false`, the set-phase): a normal `step` carrying tick-2's caches —
+        //     one extra held tick via the real cache dynamics. Holding an arbitrary
+        //     instrument *forever* is OOD (real songs don't repeat a lone instrument tick
+        //     to infinity), so the set-phase stays on-data and lets the model learn to
+        //     hold instruments from actual sequences.
+        //   • infinite (`true`, wide-silence): the constant-input fixed point of feeding
+        //     `instr_slice` *forever* (`step_infinite`, cacheless, state-forgetting).
+        //     Sustained silence IS data-coherent (rest genuinely persists), and the
+        //     cacheless limit gives silence a direct shortcut to the codebook/output
+        //     without riding the cache dynamics. This infinite silence-limit is what made
+        //     the time-deep `deep-silence` phase redundant.
+        let (out2, enc2, dec2) = model.step_regression(
+            instr_slice.clone(),
+            ctx.clock_step0_train.clone(),
+            None,
+            config.neg_kl,
+            note_loss_scale,
+            enc,
+            dec,
+            &config.outer_io,
+        );
+        let out3 = if tick3_infinite {
+            model.step_infinite_regression(
+                instr_slice.clone(),
+                ctx.clock_zeros_train.clone(),
+                None,
+                config.neg_kl,
+                note_loss_scale,
+                &config.outer_io,
+            )
+        } else {
+            let (out3, _enc, _dec) = model.step_regression(
+                instr_slice.clone(),
+                ctx.clock_step0_train.clone(),
+                None,
+                config.neg_kl,
+                note_loss_scale,
+                enc2,
+                dec2,
+                &config.outer_io,
+            );
+            out3
+        };
+        let loss = out2.loss.clone() + out3.loss.clone();
+        // Batch the 6 accuracy reads into one device sync (was 6).
+        let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
+            6] = burn::tensor::Transaction::default()
+            .register(out2.notes_on_acc.clone())
+            .register(out2.notes_on_rest_acc.clone())
+            .register(out2.instruments_acc.clone())
+            .register(out3.notes_on_acc.clone())
+            .register(out3.notes_on_rest_acc.clone())
+            .register(out3.instruments_acc.clone())
+            .execute()
+            .try_into()
+            .expect("transaction returned the wrong number of tensors");
+        let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+        let a2 = [sc(a2_on), sc(a2_rest), sc(a2_instr)];
+        let a3 = [sc(a3_on), sc(a3_rest), sc(a3_instr)];
+        (loss, a2, a3)
+    };
+
+    // Batch size = however many instruments were passed in (the full `instrument_bins`,
+    // or a `wide_phase_max_batch`-capped subset). The micro-batch cap is recomputed
+    // against this `n` so the two knobs compose: `wide_phase_max_batch` bounds the logical
+    // batch, grad-accum splits it.
+    let n = instr_input.dims()[0];
+    let micro = if config.wide_phase_grad_accum {
+        ((config.batch_size * config.outer_io.patch_dim) / 3)
+            .max(1)
+            .min(n)
+    } else {
+        n
+    };
+
+    // Fast path: grad accumulation disabled → a single backward over every instrument,
+    // applied directly. No `GradientsAccumulator` is constructed or visited at all —
+    // bit-for-bit the original pre-micro-batch path (and the VRAM-heavy one, as intended
+    // for this knob).
+    if !config.wide_phase_grad_accum {
+        let (loss, a2, a3) = forward_slice(&model, 0, n);
+        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+        if f32_loss.is_nan() || f32_loss.is_infinite() {
+            panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
+        }
+        let mut grads = loss.backward();
+        let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
+        model = optim.step(lr, model, grads_params);
+        return (model, f32_loss, [a2, a3]);
+    }
+
+    // Accumulation path: micro-batch the instruments, weight each by its share of `n`,
+    // accumulate, and apply a single optimizer step.
+    let mut accumulator = burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
+    let mut total_loss = 0f32;
+    // [tick][on/off/instr], summed weighted by slot count, /n at the end.
+    let mut acc_sum = [[0f32; 3]; 2];
+    let mut start = 0usize;
+    while start < n {
+        let m = micro.min(n - start);
+        let (loss_raw, a2, a3) = forward_slice(&model, start, m);
+
+        // weight so the accumulated grad == the full-`n` mean.
+        let w = m as f32 / n as f32;
+        let loss = loss_raw * w;
+        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+        if f32_loss.is_nan() || f32_loss.is_infinite() {
+            panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
+        }
+        total_loss += f32_loss;
+        for k in 0..3 {
+            acc_sum[0][k] += a2[k] * m as f32;
+            acc_sum[1][k] += a3[k] * m as f32;
+        }
+
+        let mut grads = loss.backward();
+        let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
+        accumulator.accumulate(&model, grads_params);
+        start += m;
+    }
+    let grads = accumulator.grads();
+    model = optim.step(lr, model, grads);
+
+    let inv = 1.0 / n as f32;
+    for k in 0..3 {
+        acc_sum[0][k] *= inv;
+        acc_sum[1][k] *= inv;
+    }
+    (model, total_loss, acc_sum)
+}
+
+/// Cheap forward-only HEALTH PROBE for the synthetic instrument phases, run on the
+/// non-autodiff `valid` backend (`model.valid()`) so it builds no autograd graph and
+/// applies no optimizer step. Mirrors [`wide_phase_step`]'s two grad ticks (null →
+/// broadcast → instrument-select → hold), returning the per-tick `[note_on,
+/// note_on_silence, instrument]` accuracies; each caller reduces against its own target.
+/// `note_loss_scale` / `tick3_infinite` select set-phase (0., false) vs wide-silence
+/// (1., true), matching the trained phase exactly.
+fn probe_wide_acc(
+    model: &SoftVqVaeModel,
+    null_input_v: &Tensor<2>,
+    instr_input_v: &Tensor<2>,
+    note_loss_scale: f32,
+    tick3_infinite: bool,
+    ctx: &PhaseCtx,
+) -> [[f32; 3]; 2] {
+    let config = ctx.config;
+    let model_v = model.valid();
+    let m = instr_input_v.dims()[0];
+
+    let enc = build_encoder_caches(ctx.model_config, 1, ctx.valid_device);
+    let dec = build_decoder_caches(ctx.model_config, 1, ctx.valid_device);
+    let (.., enc, dec) =
+        model_v.step(null_input_v.clone(), ctx.clock_step0_valid.clone(), enc, dec);
+    let enc = crate::utils::cache::broadcast_batch(enc, m);
+    let dec = crate::utils::cache::broadcast_batch(dec, m);
+
+    let (out2, enc2, dec2) = model_v.step_regression(
+        instr_input_v.clone(),
+        ctx.clock_step0_valid.clone(),
+        None,
+        config.neg_kl,
+        note_loss_scale,
+        enc,
+        dec,
+        &config.outer_io,
+    );
+    let out3 = if tick3_infinite {
+        model_v.step_infinite_regression(
+            instr_input_v.clone(),
+            ctx.clock_zeros_valid.clone(),
+            None,
+            config.neg_kl,
+            note_loss_scale,
+            &config.outer_io,
+        )
+    } else {
+        let (out3, _enc, _dec) = model_v.step_regression(
+            instr_input_v.clone(),
+            ctx.clock_step0_valid.clone(),
+            None,
+            config.neg_kl,
+            note_loss_scale,
+            enc2,
+            dec2,
+            &config.outer_io,
+        );
+        out3
+    };
+    // Batch the 6 accuracy reads into one device sync (was 6).
+    let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData; 6] =
+        burn::tensor::Transaction::default()
+            .register(out2.notes_on_acc)
+            .register(out2.notes_on_rest_acc)
+            .register(out2.instruments_acc)
+            .register(out3.notes_on_acc)
+            .register(out3.notes_on_rest_acc)
+            .register(out3.instruments_acc)
+            .execute()
+            .try_into()
+            .expect("transaction returned the wrong number of tensors");
+    let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+    [
+        [sc(a2_on), sc(a2_rest), sc(a2_instr)],
+        [sc(a3_on), sc(a3_rest), sc(a3_instr)],
+    ]
+}
+
+/// (b) synthetic instrument "set"-phase — run before EVERY cache reset.
+///
+/// Re-sharpens the synthetic null→instrument transition until instrument acc ≥
+/// `acc_target` (or the `instrument_pretrain_max_iters` cap). This is bad-bias removal
+/// that must precede each fresh-null-state reconstruction: it runs once before the (d1)
+/// wide-silence phase and once more before the main phase (both start from fresh null
+/// caches and must reconstruct an arbitrary instrument selection out of the null state).
+/// Per iter, three ticks (max per-step class diversity, instrument-only loss, FINITE
+/// hold) driven through [`wide_phase_step`] (`note_loss_scale = 0`, `tick3_infinite =
+/// false`). The warmup counter is global (threaded in via `&mut`), so warmup is paid once
+/// across all calls. `when` tags the call site in the logs. A no-op when there are no
+/// `set_phase_inputs`.
+fn run_set_phase(
+    mut model: SoftVqVaeModel,
+    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    set_phase_step: &mut usize,
+    instr_shuffle: &[usize],
+    instr_cursor: &mut usize,
+    epoch: usize,
+    when: &str,
+    acc_target: f32,
+    set_phase_inputs: &Option<(Tensor<2>, Tensor<2>)>,
+    ctx: &PhaseCtx,
+) -> SoftVqVaeModel {
+    let config = ctx.config;
+    if let Some((null_input, instr_input)) = set_phase_inputs {
+        let target = acc_target;
+        let mut last_acc = 0.0f32;
+        let mut iters_done = 0usize;
+        for it in 0..config.instrument_pretrain_max_iters {
+            iters_done = it + 1;
+            // per-phase warmup on a global counter (never reset per batch).
+            let set_lr = warmup_lr(
+                config.learning_rate,
+                *set_phase_step,
+                config.set_phase_warmup_steps,
+            );
+            // this iteration's instrument batch (full set, or a capped unique subset
+            // drawn circularly from the per-epoch shuffle).
+            let iter_instr = select_instr_batch(
+                instr_input,
+                instr_shuffle,
+                instr_cursor,
+                config.wide_phase_max_batch,
+            );
+            // set-phase trains instrument only (note_loss_scale = 0); its hold tick is
+            // FINITE (`tick3_infinite = false`) — holding an arbitrary instrument forever
+            // would be OOD, so it stays on-data.
+            let (model_, f32_loss, accs) =
+                wide_phase_step(model, optim, null_input, &iter_instr, 0., false, set_lr, ctx);
+            model = model_;
+            *set_phase_step += 1;
+
+            // instrument acc over the select + hold ticks.
+            let a2 = accs[0][2];
+            let a3 = accs[1][2];
+            last_acc = (a2 + a3) / 2.;
+
+            if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
+                log::info!(
+                    "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}% (set {:.1} hold {:.1})",
+                    last_acc * 100.,
+                    a2 * 100.,
+                    a3 * 100.,
+                );
+            }
+            if last_acc >= target {
+                break;
+            }
+        }
+        log::info!(
+            "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:.2}%",
+            last_acc * 100.,
+        );
+    }
+    model
+}
+
+/// (d1) wide-silence training body, shared by the per-epoch call site and the
+/// pre-checkpoint top-up. Trains the all-instruments null→select→hold chain with the
+/// silent notes (`note_loss_scale = 1`) and the INFINITE hold (`tick3_infinite = true`) —
+/// the sustained-rest fixed point. Converges to `acc_target` or the
+/// `wide_silence_phase_max_iters` cap. Returns the model and the last avg (note-on /
+/// note-on-silence / instr over both ticks) accuracy so the caller can log it. A no-op
+/// (model unchanged, acc 0) when the phase is disabled or there are no `set_phase_inputs`.
+fn run_wide_silence_phase(
+    mut model: SoftVqVaeModel,
+    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    wide_silence_phase_step: &mut usize,
+    instr_shuffle: &[usize],
+    instr_cursor: &mut usize,
+    epoch: usize,
+    when: &str,
+    acc_target: f32,
+    set_phase_inputs: &Option<(Tensor<2>, Tensor<2>)>,
+    ctx: &PhaseCtx,
+) -> (SoftVqVaeModel, f32) {
+    let config = ctx.config;
+    let mut last_acc = 0.0f32;
+    if let Some((null_input, instr_input)) = set_phase_inputs {
+        if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
+            let mut iters_done = 0usize;
+            for it in 0..config.wide_silence_phase_max_iters {
+                iters_done = it + 1;
+                // per-phase warmup on a global counter (never reset per batch).
+                let lr = warmup_lr(
+                    config.learning_rate,
+                    *wide_silence_phase_step,
+                    config.wide_silence_phase_warmup_steps,
+                );
+                // this iteration's instrument batch (full set, or a capped unique subset
+                // drawn circularly from the per-epoch shuffle — same cursor the set-phase
+                // advanced).
+                let iter_instr = select_instr_batch(
+                    instr_input,
+                    instr_shuffle,
+                    instr_cursor,
+                    config.wide_phase_max_batch,
+                );
+                // wide-silence trains the silent notes too (note_loss_scale = 1); its hold
+                // tick is INFINITE (`tick3_infinite = true`) — sustained silence is
+                // data-coherent and gets a cacheless shortcut.
+                let (model_, f32_loss, accs) =
+                    wide_phase_step(model, optim, null_input, &iter_instr, 1., true, lr, ctx);
+                model = model_;
+                *wide_silence_phase_step += 1;
+
+                // avg (note-on/off/instr) acc over both ticks.
+                let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
+                let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
+                last_acc = (a2 + a3) / 2.;
+
+                if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < acc_target) {
+                    log::info!(
+                        "  wide-silence-phase ({when}) it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
+                        last_acc * 100.,
+                        a2 * 100.,
+                        a3 * 100.,
+                    );
+                }
+                if last_acc >= acc_target {
+                    break;
+                }
+            }
+            log::info!(
+                "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:.2}%",
+                last_acc * 100.,
+            );
+        }
+    }
+    (model, last_acc)
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: SoftVqVaeConfig,
@@ -1123,45 +1577,8 @@ pub async fn train(
         // cap (the RAM-leak mitigation). Resets per process; resume state lives on disk.
         let train_start = tokio::time::Instant::now();
 
-        // Fresh SSM caches (batch = the independent lanes in the batch), per batch.
-        let make_encoder_caches = |batch: usize| -> Mamba3Caches {
-            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                model_config.encoder.n_layer,
-                batch,
-                model_config.encoder.mamba_block.clone(),
-            )
-            .init(&train_device)
-            .into()
-        };
-        let make_decoder_caches = |batch: usize| -> Mamba3Caches {
-            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                model_config.decoder.n_layer,
-                batch,
-                model_config.decoder.mamba_block.clone(),
-            )
-            .init(&train_device)
-            .into()
-        };
-        // Non-autodiff (`valid`-device) twins of the cache builders, for the
-        // forward-only synthetic-phase health probes (`probe_wide_acc`).
-        let make_encoder_caches_valid = |batch: usize| -> Mamba3Caches {
-            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                model_config.encoder.n_layer,
-                batch,
-                model_config.encoder.mamba_block.clone(),
-            )
-            .init(&valid_device)
-            .into()
-        };
-        let make_decoder_caches_valid = |batch: usize| -> Mamba3Caches {
-            cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                model_config.decoder.n_layer,
-                batch,
-                model_config.decoder.mamba_block.clone(),
-            )
-            .init(&valid_device)
-            .into()
-        };
+        // SSM caches are built per batch via the module-level `encoder_caches` /
+        // `decoder_caches` helpers (shared with the synthetic-phase functions).
 
         // Per-lane loss "ceiling" tracker, keyed canonically by `(song, channel)`.
         // Phase 1: measurement only — records each lane visit and the checkpoint block
@@ -1398,6 +1815,20 @@ pub async fn train(
         let clock_zeros_valid: Option<Tensor<2>> =
             clock_enabled.then(|| Tensor::<2>::zeros([1, clock_dim], &valid_device));
 
+        // Shared, immutable context for the synthetic instrument phases (`wide_phase_step`
+        // / `probe_wide_acc` / `run_set_phase` / `run_wide_silence_phase`). Borrows the
+        // configs, devices and clocks for the rest of this block.
+        let ctx = PhaseCtx {
+            config: &config,
+            model_config: &model_config,
+            train_device: &train_device,
+            valid_device: &valid_device,
+            clock_step0_train: &clock_step0_train,
+            clock_zeros_train: &clock_zeros_train,
+            clock_step0_valid: &clock_step0_valid,
+            clock_zeros_valid: &clock_zeros_valid,
+        };
+
         // Per-phase warmup step counters: GLOBAL — they persist across batches and
         // are never reset, so each phase pays its warmup once (early) and then runs
         // at full rate. See `set_phase_warmup_steps` / `change_phase_warmup_steps`.
@@ -1448,403 +1879,6 @@ pub async fn train(
             config.wide_phase_max_batch,
             config.wide_phase_grad_accum,
         );
-
-        // Returns (model, summed-loss, [tick2_accs, tick3_accs]) where each accs is
-        // `[note_on, note_on_silence, instrument]` averaged over all instruments. Applies one
-        // optimizer step at `lr`. `note_loss_scale` selects set-phase (0.) vs
-        // wide-silence (1.). Takes `model` by value and `optim` by `&mut` so it can be
-        // driven from multiple call sites.
-        let wide_phase_step = |mut model: SoftVqVaeModel,
-                               optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
-                               null_input: &Tensor<2>,
-                               instr_input: &Tensor<2>,
-                               note_loss_scale: f32,
-                               tick3_infinite: bool,
-                               lr: f64|
-         -> (SoftVqVaeModel, f32, [[f32; 3]; 2]) {
-            // Run the two grad ticks (instrument-select + hold) for the instrument
-            // slice `[start, start+m)`. `tick3_infinite` selects the hold flavour (see
-            // the tick-3 comment below). Returns the (unweighted) loss and the per-tick
-            // `[note_on, note_on_silence, instrument]` accuracies. Borrows `&model` (the
-            // forward needs no ownership), so the caller keeps it for the step.
-            let forward_slice = |model: &SoftVqVaeModel,
-                                 start: usize,
-                                 m: usize|
-             -> (Tensor<1>, [f32; 3], [f32; 3]) {
-                let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
-
-                // fresh null step (batch=1, under grad) → broadcast to this slice.
-                let enc = make_encoder_caches(1);
-                let dec = make_decoder_caches(1);
-                let (.., enc, dec) =
-                    model.step(null_input.clone(), clock_step0_train.clone(), enc, dec);
-                let enc = crate::utils::cache::broadcast_batch(enc, m);
-                let dec = crate::utils::cache::broadcast_batch(dec, m);
-
-                // tick 2: instrument-SELECT — a single `step` out of the broadcast
-                // null state (carries the caches). tick 3: the HOLD, in one of two
-                // flavours selected by `tick3_infinite`:
-                //   • finite (`false`, the set-phase): a normal `step` carrying tick-2's
-                //     caches — one extra held tick via the real cache dynamics. Holding
-                //     an arbitrary instrument *forever* is OOD (real songs don't repeat a
-                //     lone instrument tick to infinity), so the set-phase stays on-data
-                //     and lets the model learn to hold instruments from actual sequences.
-                //   • infinite (`true`, wide-silence): the constant-input fixed point of
-                //     feeding `instr_slice` *forever* (`step_infinite`, cacheless,
-                //     state-forgetting). Sustained silence IS data-coherent (rest genuinely
-                //     persists), and the cacheless limit gives silence a direct shortcut to
-                //     the codebook/output without riding the cache dynamics. This infinite
-                //     silence-limit is what made the time-deep `deep-silence` phase redundant.
-                let (out2, enc2, dec2) = model.step_regression(
-                    instr_slice.clone(),
-                    clock_step0_train.clone(),
-                    None,
-                    config.neg_kl,
-                    note_loss_scale,
-                    enc,
-                    dec,
-                    &config.outer_io,
-                );
-                let out3 = if tick3_infinite {
-                    model.step_infinite_regression(
-                        instr_slice.clone(),
-                        clock_zeros_train.clone(),
-                        None,
-                        config.neg_kl,
-                        note_loss_scale,
-                        &config.outer_io,
-                    )
-                } else {
-                    let (out3, _enc, _dec) = model.step_regression(
-                        instr_slice.clone(),
-                        clock_step0_train.clone(),
-                        None,
-                        config.neg_kl,
-                        note_loss_scale,
-                        enc2,
-                        dec2,
-                        &config.outer_io,
-                    );
-                    out3
-                };
-                let loss = out2.loss.clone() + out3.loss.clone();
-                // Batch the 6 accuracy reads into one device sync (was 6).
-                let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
-                    6] = burn::tensor::Transaction::default()
-                    .register(out2.notes_on_acc.clone())
-                    .register(out2.notes_on_rest_acc.clone())
-                    .register(out2.instruments_acc.clone())
-                    .register(out3.notes_on_acc.clone())
-                    .register(out3.notes_on_rest_acc.clone())
-                    .register(out3.instruments_acc.clone())
-                    .execute()
-                    .try_into()
-                    .expect("transaction returned the wrong number of tensors");
-                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
-                let a2 = [sc(a2_on), sc(a2_rest), sc(a2_instr)];
-                let a3 = [sc(a3_on), sc(a3_rest), sc(a3_instr)];
-                (loss, a2, a3)
-            };
-
-            // Batch size = however many instruments were passed in (the full
-            // `instrument_bins`, or a `wide_phase_max_batch`-capped subset). The
-            // micro-batch cap is recomputed against this `n` so the two knobs compose:
-            // `wide_phase_max_batch` bounds the logical batch, grad-accum splits it.
-            let n = instr_input.dims()[0];
-            let micro = if config.wide_phase_grad_accum {
-                ((config.batch_size * config.outer_io.patch_dim) / 3)
-                    .max(1)
-                    .min(n)
-            } else {
-                n
-            };
-
-            // Fast path: grad accumulation disabled → a single backward over every
-            // instrument, applied directly. No `GradientsAccumulator` is constructed or
-            // visited at all — bit-for-bit the original pre-micro-batch path (and the
-            // VRAM-heavy one, as intended for this knob).
-            if !config.wide_phase_grad_accum {
-                let (loss, a2, a3) = forward_slice(&model, 0, n);
-                let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
-                if f32_loss.is_nan() || f32_loss.is_infinite() {
-                    panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
-                }
-                let mut grads = loss.backward();
-                let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
-                model = optim.step(lr, model, grads_params);
-                return (model, f32_loss, [a2, a3]);
-            }
-
-            // Accumulation path: micro-batch the instruments, weight each by its share
-            // of `n`, accumulate, and apply a single optimizer step.
-            let mut accumulator = burn::optim::GradientsAccumulator::<SoftVqVaeModel>::new();
-            let mut total_loss = 0f32;
-            // [tick][on/off/instr], summed weighted by slot count, /n at the end.
-            let mut acc_sum = [[0f32; 3]; 2];
-            let mut start = 0usize;
-            while start < n {
-                let m = micro.min(n - start);
-                let (loss_raw, a2, a3) = forward_slice(&model, start, m);
-
-                // weight so the accumulated grad == the full-`n` mean.
-                let w = m as f32 / n as f32;
-                let loss = loss_raw * w;
-                let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
-                if f32_loss.is_nan() || f32_loss.is_infinite() {
-                    panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
-                }
-                total_loss += f32_loss;
-                for k in 0..3 {
-                    acc_sum[0][k] += a2[k] * m as f32;
-                    acc_sum[1][k] += a3[k] * m as f32;
-                }
-
-                let mut grads = loss.backward();
-                let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
-                accumulator.accumulate(&model, grads_params);
-                start += m;
-            }
-            let grads = accumulator.grads();
-            model = optim.step(lr, model, grads);
-
-            let inv = 1.0 / n as f32;
-            for k in 0..3 {
-                acc_sum[0][k] *= inv;
-                acc_sum[1][k] *= inv;
-            }
-            (model, total_loss, acc_sum)
-        };
-
-        // Cheap forward-only HEALTH PROBE for the synthetic instrument phases, run on
-        // the non-autodiff `valid` backend (`model.valid()`) so it builds no autograd
-        // graph and applies no optimizer step. Mirrors `wide_phase_step`'s two grad
-        // ticks (null → broadcast → instrument-select → hold), returning the per-tick
-        // `[note_on, note_on_silence, instrument]` accuracies; each caller reduces against its
-        // own target. `note_loss_scale` / `tick3_infinite` select set-phase (0., false)
-        // vs wide-silence (1., true), matching the trained phase exactly.
-        let probe_wide_acc = |model: &SoftVqVaeModel,
-                              null_input_v: &Tensor<2>,
-                              instr_input_v: &Tensor<2>,
-                              note_loss_scale: f32,
-                              tick3_infinite: bool|
-         -> [[f32; 3]; 2] {
-            let model_v = model.valid();
-            let m = instr_input_v.dims()[0];
-
-            let enc = make_encoder_caches_valid(1);
-            let dec = make_decoder_caches_valid(1);
-            let (.., enc, dec) =
-                model_v.step(null_input_v.clone(), clock_step0_valid.clone(), enc, dec);
-            let enc = crate::utils::cache::broadcast_batch(enc, m);
-            let dec = crate::utils::cache::broadcast_batch(dec, m);
-
-            let (out2, enc2, dec2) = model_v.step_regression(
-                instr_input_v.clone(),
-                clock_step0_valid.clone(),
-                None,
-                config.neg_kl,
-                note_loss_scale,
-                enc,
-                dec,
-                &config.outer_io,
-            );
-            let out3 = if tick3_infinite {
-                model_v.step_infinite_regression(
-                    instr_input_v.clone(),
-                    clock_zeros_valid.clone(),
-                    None,
-                    config.neg_kl,
-                    note_loss_scale,
-                    &config.outer_io,
-                )
-            } else {
-                let (out3, _enc, _dec) = model_v.step_regression(
-                    instr_input_v.clone(),
-                    clock_step0_valid.clone(),
-                    None,
-                    config.neg_kl,
-                    note_loss_scale,
-                    enc2,
-                    dec2,
-                    &config.outer_io,
-                );
-                out3
-            };
-            {
-                // Batch the 6 accuracy reads into one device sync (was 6).
-                let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
-                    6] = burn::tensor::Transaction::default()
-                    .register(out2.notes_on_acc)
-                    .register(out2.notes_on_rest_acc)
-                    .register(out2.instruments_acc)
-                    .register(out3.notes_on_acc)
-                    .register(out3.notes_on_rest_acc)
-                    .register(out3.instruments_acc)
-                    .execute()
-                    .try_into()
-                    .expect("transaction returned the wrong number of tensors");
-                let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
-                [
-                    [sc(a2_on), sc(a2_rest), sc(a2_instr)],
-                    [sc(a3_on), sc(a3_rest), sc(a3_instr)],
-                ]
-            }
-        };
-
-        // ===== (b) synthetic instrument "set"-phase — run before EVERY cache reset.
-        //
-        // Re-sharpen the synthetic null→instrument transition until instrument acc ≥
-        // target. This is bad-bias removal that must precede each fresh-null-state
-        // reconstruction: it runs once before the (d1) wide-silence phase and once more
-        // before the main phase (both start from fresh null caches and must
-        // reconstruct an arbitrary instrument selection out of the null state). Per
-        // iter, three ticks (max per-step class diversity, instrument-only loss): a
-        // null step → broadcast → an instrument-SELECT step → a FINITE HOLD step (same
-        // input, carrying tick-2's caches) so the model learns to keep emitting any
-        // instrument from state — un-biasing "hold". The hold is finite (NOT the
-        // `step_infinite` fixed point): holding an arbitrary instrument forever is OOD,
-        // so the set-phase stays on-data and leaves infinite-hold to wide-silence, where
-        // sustained rest is data-coherent. Driven through `wide_phase_step`
-        // (`note_loss_scale = 0`, `tick3_infinite = false`), so the per-instrument work
-        // is micro-batched and the
-        // gradient accumulated. First epoch fully converges; later calls are quick
-        // top-ups. The warmup counter is global (threaded in via `&mut`), so warmup is
-        // paid once across all calls. `when` tags the call site in the logs.
-        let run_set_phase = |mut model: SoftVqVaeModel,
-                             optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
-                             set_phase_step: &mut usize,
-                             instr_shuffle: &[usize],
-                             instr_cursor: &mut usize,
-                             epoch: usize,
-                             when: &str,
-                             acc_target: f32|
-         -> SoftVqVaeModel {
-            if let Some((null_input, instr_input)) = &set_phase_inputs {
-                let target = acc_target;
-                let mut last_acc = 0.0f32;
-                let mut iters_done = 0usize;
-                for it in 0..config.instrument_pretrain_max_iters {
-                    iters_done = it + 1;
-                    // per-phase warmup on a global counter (never reset per batch).
-                    let set_lr = warmup_lr(
-                        config.learning_rate,
-                        *set_phase_step,
-                        config.set_phase_warmup_steps,
-                    );
-                    // this iteration's instrument batch (full set, or a capped unique
-                    // subset drawn circularly from the per-epoch shuffle).
-                    let iter_instr = select_instr_batch(
-                        instr_input,
-                        instr_shuffle,
-                        instr_cursor,
-                        config.wide_phase_max_batch,
-                    );
-                    // set-phase trains instrument only (note_loss_scale = 0); its hold
-                    // tick is FINITE (`tick3_infinite = false`) — holding an arbitrary
-                    // instrument forever would be OOD, so it stays on-data.
-                    let (model_, f32_loss, accs) =
-                        wide_phase_step(model, optim, null_input, &iter_instr, 0., false, set_lr);
-                    model = model_;
-                    *set_phase_step += 1;
-
-                    // instrument acc over the select + hold ticks.
-                    let a2 = accs[0][2];
-                    let a3 = accs[1][2];
-                    last_acc = (a2 + a3) / 2.;
-
-                    if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
-                        log::info!(
-                            "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}% (set {:.1} hold {:.1})",
-                            last_acc * 100.,
-                            a2 * 100.,
-                            a3 * 100.,
-                        );
-                    }
-                    if last_acc >= target {
-                        break;
-                    }
-                }
-                log::info!(
-                    "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:.2}%",
-                    last_acc * 100.,
-                );
-            }
-            model
-        };
-
-        // (d1) wide-silence training body, factored so both the per-epoch call site and
-        // the pre-checkpoint top-up share it. Trains the all-instruments null→select→hold
-        // chain with the silent notes (`note_loss_scale = 1`) and the INFINITE hold
-        // (`tick3_infinite = true`) — the sustained-rest fixed point. Converges to
-        // `acc_target` or the `wide_silence_phase_max_iters` cap. Returns the model and the
-        // last avg (note-on / note-on-silence / instr over both ticks) accuracy so the
-        // caller can log it. A no-op (model unchanged, acc 0) when the phase is disabled.
-        let run_wide_silence_phase = |mut model: SoftVqVaeModel,
-                                      optim: &mut OptimizerAdaptor<
-                                          burn::optim::AdamW,
-                                          SoftVqVaeModel,
-                                      >,
-                                      wide_silence_phase_step: &mut usize,
-                                      instr_shuffle: &[usize],
-                                      instr_cursor: &mut usize,
-                                      epoch: usize,
-                                      when: &str,
-                                      acc_target: f32|
-         -> (SoftVqVaeModel, f32) {
-            let mut last_acc = 0.0f32;
-            if let Some((null_input, instr_input)) = &set_phase_inputs {
-                if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
-                    let mut iters_done = 0usize;
-                    for it in 0..config.wide_silence_phase_max_iters {
-                        iters_done = it + 1;
-                        // per-phase warmup on a global counter (never reset per batch).
-                        let lr = warmup_lr(
-                            config.learning_rate,
-                            *wide_silence_phase_step,
-                            config.wide_silence_phase_warmup_steps,
-                        );
-                        // this iteration's instrument batch (full set, or a capped unique
-                        // subset drawn circularly from the per-epoch shuffle — same cursor
-                        // the set-phase advanced).
-                        let iter_instr = select_instr_batch(
-                            instr_input,
-                            instr_shuffle,
-                            instr_cursor,
-                            config.wide_phase_max_batch,
-                        );
-                        // wide-silence trains the silent notes too (note_loss_scale = 1);
-                        // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
-                        // silence is data-coherent and gets a cacheless shortcut.
-                        let (model_, f32_loss, accs) =
-                            wide_phase_step(model, optim, null_input, &iter_instr, 1., true, lr);
-                        model = model_;
-                        *wide_silence_phase_step += 1;
-
-                        // avg (note-on/off/instr) acc over both ticks.
-                        let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
-                        let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
-                        last_acc = (a2 + a3) / 2.;
-
-                        if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < acc_target) {
-                            log::info!(
-                                "  wide-silence-phase ({when}) it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
-                                last_acc * 100.,
-                                a2 * 100.,
-                                a3 * 100.,
-                            );
-                        }
-                        if last_acc >= acc_target {
-                            break;
-                        }
-                    }
-                    log::info!(
-                        "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:.2}%",
-                        last_acc * 100.,
-                    );
-                }
-            }
-            (model, last_acc)
-        };
 
         // Per-phase skip schedulers (persist across epochs). One per call site so the
         // set→silence→set repair chain stays coherent: a healthy phase backs off on its
@@ -1900,7 +1934,7 @@ pub async fn train(
                                 &mut wide_instr_cursor,
                                 config.wide_phase_max_batch,
                             );
-                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false);
+                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
                             let acc = (accs[0][2] + accs[1][2]) / 2.;
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_silence.record(true);
@@ -1927,6 +1961,8 @@ pub async fn train(
                         epoch,
                         "pre-silence",
                         config.instrument_pretrain_acc_target,
+                        &set_phase_inputs,
+                        &ctx,
                     );
                     phase_perturbed = true;
                 }
@@ -1975,7 +2011,7 @@ pub async fn train(
                             &mut wide_instr_cursor,
                             config.wide_phase_max_batch,
                         );
-                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 1., true);
+                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 1., true, &ctx);
                         let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
                         let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
                         let acc = (a2 + a3) / 2.;
@@ -2002,6 +2038,8 @@ pub async fn train(
                             epoch,
                             "epoch",
                             config.wide_silence_phase_acc_target,
+                            &set_phase_inputs,
+                            &ctx,
                         );
                         model = model_;
                         {
@@ -2046,7 +2084,7 @@ pub async fn train(
                                 &mut wide_instr_cursor,
                                 config.wide_phase_max_batch,
                             );
-                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false);
+                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
                             let acc = (accs[0][2] + accs[1][2]) / 2.;
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_main.record(true);
@@ -2073,6 +2111,8 @@ pub async fn train(
                         epoch,
                         "pre-main",
                         config.instrument_pretrain_acc_target,
+                        &set_phase_inputs,
+                        &ctx,
                     );
                 }
             }
@@ -2105,8 +2145,10 @@ pub async fn train(
 
             // Caches live for the whole batch: created here, detached per patch
             // (truncated BPTT over each `patch_dim`-tick window).
-            let mut encoder_caches: Mamba3Caches = make_encoder_caches(config.batch_size);
-            let mut decoder_caches: Mamba3Caches = make_decoder_caches(config.batch_size);
+            let mut encoder_caches: Mamba3Caches =
+                build_encoder_caches(&model_config, config.batch_size, &train_device);
+            let mut decoder_caches: Mamba3Caches =
+                build_decoder_caches(&model_config, config.batch_size, &train_device);
 
             // Run to the LONGEST lane in the batch; shorter lanes are padded with their last
             // patch and masked out of the loss (sorted descending above, so the valid lanes
@@ -2668,6 +2710,8 @@ pub async fn train(
                         epoch,
                         "checkpoint",
                         config.checkpoint_phase_acc_target,
+                        &set_phase_inputs,
+                        &ctx,
                     );
                     model = model_;
                 }
@@ -2680,6 +2724,8 @@ pub async fn train(
                     epoch,
                     "checkpoint",
                     config.checkpoint_phase_acc_target,
+                    &set_phase_inputs,
+                    &ctx,
                 );
                 // checkpoint into fresh per-step binaries (kept as history)
                 // rather than overwriting the fixed model/optim files, and
