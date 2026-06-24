@@ -251,6 +251,21 @@ pub struct TrainingConfig {
     #[config(default = 500)]
     pub wide_silence_phase_warmup_steps: usize,
 
+    /// Elevated accuracy target (0..1) for the two **pre-checkpoint** synthetic phases
+    /// (an extra wide-silence then an extra set-phase, run right before each checkpoint
+    /// is persisted). Deactivated lanes are never seen by the main phase — only by the
+    /// synthetic phases — so at sampled reconstruction/generation they tend to drift into
+    /// a spurious instrument and notes. Pushing the saved weights harder on the
+    /// constant-input silence/instrument fixed points (a higher bar than the per-epoch
+    /// [`Self::wide_silence_phase_acc_target`] / [`Self::instrument_pretrain_acc_target`])
+    /// keeps deactivated lanes pinned to clean silence in the checkpoint that
+    /// reconstruction and generation actually load. The per-phase iteration caps are
+    /// unchanged ([`Self::wide_silence_phase_max_iters`] /
+    /// [`Self::instrument_pretrain_max_iters`]); once the model is healthy these top-ups
+    /// converge in a handful of iterations.
+    #[config(default = 0.995)]
+    pub checkpoint_phase_acc_target: f32,
+
     /// Skip the synthetic instrument phases (b set-phase ×2, d1 wide-silence) for a
     /// growing run of epochs once they sit at their accuracy targets, instead of
     /// paying a full optimizer step every epoch to re-confirm health.
@@ -1701,10 +1716,11 @@ pub async fn train(
                              instr_shuffle: &[usize],
                              instr_cursor: &mut usize,
                              epoch: usize,
-                             when: &str|
+                             when: &str,
+                             acc_target: f32|
          -> SoftVqVaeModel {
             if let Some((null_input, instr_input)) = &set_phase_inputs {
-                let target = config.instrument_pretrain_acc_target;
+                let target = acc_target;
                 let mut last_acc = 0.0f32;
                 let mut iters_done = 0usize;
                 for it in 0..config.instrument_pretrain_max_iters {
@@ -1754,6 +1770,80 @@ pub async fn train(
                 );
             }
             model
+        };
+
+        // (d1) wide-silence training body, factored so both the per-epoch call site and
+        // the pre-checkpoint top-up share it. Trains the all-instruments null→select→hold
+        // chain with the silent notes (`note_loss_scale = 1`) and the INFINITE hold
+        // (`tick3_infinite = true`) — the sustained-rest fixed point. Converges to
+        // `acc_target` or the `wide_silence_phase_max_iters` cap. Returns the model and the
+        // last avg (note-on / note-on-silence / instr over both ticks) accuracy so the
+        // caller can log it. A no-op (model unchanged, acc 0) when the phase is disabled.
+        let run_wide_silence_phase = |mut model: SoftVqVaeModel,
+                                      optim: &mut OptimizerAdaptor<
+                                          burn::optim::AdamW,
+                                          SoftVqVaeModel,
+                                      >,
+                                      wide_silence_phase_step: &mut usize,
+                                      instr_shuffle: &[usize],
+                                      instr_cursor: &mut usize,
+                                      epoch: usize,
+                                      when: &str,
+                                      acc_target: f32|
+         -> (SoftVqVaeModel, f32) {
+            let mut last_acc = 0.0f32;
+            if let Some((null_input, instr_input)) = &set_phase_inputs {
+                if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
+                    let mut iters_done = 0usize;
+                    for it in 0..config.wide_silence_phase_max_iters {
+                        iters_done = it + 1;
+                        // per-phase warmup on a global counter (never reset per batch).
+                        let lr = warmup_lr(
+                            config.learning_rate,
+                            *wide_silence_phase_step,
+                            config.wide_silence_phase_warmup_steps,
+                        );
+                        // this iteration's instrument batch (full set, or a capped unique
+                        // subset drawn circularly from the per-epoch shuffle — same cursor
+                        // the set-phase advanced).
+                        let iter_instr = select_instr_batch(
+                            instr_input,
+                            instr_shuffle,
+                            instr_cursor,
+                            config.wide_phase_max_batch,
+                        );
+                        // wide-silence trains the silent notes too (note_loss_scale = 1);
+                        // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
+                        // silence is data-coherent and gets a cacheless shortcut.
+                        let (model_, f32_loss, accs) =
+                            wide_phase_step(model, optim, null_input, &iter_instr, 1., true, lr);
+                        model = model_;
+                        *wide_silence_phase_step += 1;
+
+                        // avg (note-on/off/instr) acc over both ticks.
+                        let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
+                        let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
+                        last_acc = (a2 + a3) / 2.;
+
+                        if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < acc_target) {
+                            log::info!(
+                                "  wide-silence-phase ({when}) it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
+                                last_acc * 100.,
+                                a2 * 100.,
+                                a3 * 100.,
+                            );
+                        }
+                        if last_acc >= acc_target {
+                            break;
+                        }
+                    }
+                    log::info!(
+                        "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:.2}%",
+                        last_acc * 100.,
+                    );
+                }
+            }
+            (model, last_acc)
         };
 
         // Per-phase skip schedulers (persist across epochs). One per call site so the
@@ -1836,6 +1926,7 @@ pub async fn train(
                         &mut wide_instr_cursor,
                         epoch,
                         "pre-silence",
+                        config.instrument_pretrain_acc_target,
                     );
                     phase_perturbed = true;
                 }
@@ -1857,7 +1948,10 @@ pub async fn train(
             // until the avg (note-on/off/instr) acc over both ticks ≥ target. The
             // infinite-hold tick is the true silence-limit that replaced the separate
             // time-deep "deep-silence" phase.
-            if let (Some((null_input, instr_input)), Some((null_v, instr_v))) =
+            // `set_phase_inputs` Some is required (the closure no-ops without it); the
+            // train-backend null/instr tensors are read inside `run_wide_silence_phase`,
+            // here we only need the `valid`-backend pair for the health probe.
+            if let (Some(_), Some((null_v, instr_v))) =
                 (&set_phase_inputs, &set_phase_inputs_valid)
             {
                 if config.wide_silence_phase && config.wide_silence_phase_max_iters > 0 {
@@ -1899,57 +1993,17 @@ pub async fn train(
                         }
                     };
                     if run {
-                        let mut last_acc = 0.0f32;
-                        let mut iters_done = 0usize;
-                        for it in 0..config.wide_silence_phase_max_iters {
-                            iters_done = it + 1;
-                            // per-phase warmup on a global counter (never reset per batch).
-                            let lr = warmup_lr(
-                                config.learning_rate,
-                                wide_silence_phase_step,
-                                config.wide_silence_phase_warmup_steps,
-                            );
-                            // this iteration's instrument batch (full set, or a capped unique
-                            // subset drawn circularly from the per-epoch shuffle — same cursor
-                            // the set-phase advanced).
-                            let iter_instr = select_instr_batch(
-                                instr_input,
-                                &wide_instr_shuffle,
-                                &mut wide_instr_cursor,
-                                config.wide_phase_max_batch,
-                            );
-                            // wide-silence trains the silent notes too (note_loss_scale = 1);
-                            // its hold tick is INFINITE (`tick3_infinite = true`) — sustained
-                            // silence is data-coherent and gets a cacheless shortcut.
-                            let (model_, f32_loss, accs) = wide_phase_step(
-                                model,
-                                &mut optim,
-                                null_input,
-                                &iter_instr,
-                                1.,
-                                true,
-                                lr,
-                            );
-                            model = model_;
-                            wide_silence_phase_step += 1;
-
-                            // avg (note-on/off/instr) acc over both ticks.
-                            let a2 = (accs[0][0] + accs[0][1] + accs[0][2]) / 3.;
-                            let a3 = (accs[1][0] + accs[1][1] + accs[1][2]) / 3.;
-                            last_acc = (a2 + a3) / 2.;
-
-                            if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
-                                log::info!(
-                                    "  wide-silence-phase it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
-                                    last_acc * 100.,
-                                    a2 * 100.,
-                                    a3 * 100.,
-                                );
-                            }
-                            if last_acc >= target {
-                                break;
-                            }
-                        }
+                        let (model_, last_acc) = run_wide_silence_phase(
+                            model,
+                            &mut optim,
+                            &mut wide_silence_phase_step,
+                            &wide_instr_shuffle,
+                            &mut wide_instr_cursor,
+                            epoch,
+                            "epoch",
+                            config.wide_silence_phase_acc_target,
+                        );
+                        model = model_;
                         {
                             let mut log_w: HashMap<String, f32> = HashMap::new();
                             log_w.insert("acc".into(), last_acc * 100.);
@@ -1959,10 +2013,6 @@ pub async fn train(
                                 total_batch_iterations,
                             );
                         }
-                        log::info!(
-                            "e {epoch}: wide-silence-phase: {iters_done} iters → acc {:.2}%",
-                            last_acc * 100.,
-                        );
                         phase_perturbed = true;
                     }
                 }
@@ -2022,6 +2072,7 @@ pub async fn train(
                         &mut wide_instr_cursor,
                         epoch,
                         "pre-main",
+                        config.instrument_pretrain_acc_target,
                     );
                 }
             }
@@ -2595,11 +2646,31 @@ pub async fn train(
                 || epoch == initial_epoch + 1
                 || epoch == config.num_epochs
             {
-                // Re-sharpen the null→instrument transition right before
-                // persisting, so the saved checkpoint (and the reconstruction
-                // sample below) always reflect a freshly-run set-phase. Reuses
-                // this epoch's instrument rotation; the global `set_phase_step`
-                // makes it a quick top-up (converges early once acc ≥ target).
+                // Right before persisting, run an extra wide-silence THEN set-phase at
+                // the elevated `checkpoint_phase_acc_target`. Deactivated lanes are never
+                // seen by the main phase — only by these synthetic phases — so without a
+                // fresh pre-save top-up the saved weights let them drift into a spurious
+                // instrument and notes at sampled reconstruction/generation. Wide-silence
+                // first (it resets caches to a fresh null and trains the sustained-rest
+                // fixed point), then the set-phase re-sharpens the null→instrument
+                // transition the wide-silence pass perturbed — same order as the per-epoch
+                // silence→set repair chain. Same iteration caps as the per-epoch phases;
+                // only the target is higher. Reuses this epoch's instrument rotation; the
+                // global phase steps make these quick top-ups (converge early once at
+                // target).
+                {
+                    let (model_, _acc) = run_wide_silence_phase(
+                        model,
+                        &mut optim,
+                        &mut wide_silence_phase_step,
+                        &wide_instr_shuffle,
+                        &mut wide_instr_cursor,
+                        epoch,
+                        "checkpoint",
+                        config.checkpoint_phase_acc_target,
+                    );
+                    model = model_;
+                }
                 model = run_set_phase(
                     model,
                     &mut optim,
@@ -2608,6 +2679,7 @@ pub async fn train(
                     &mut wide_instr_cursor,
                     epoch,
                     "checkpoint",
+                    config.checkpoint_phase_acc_target,
                 );
                 // checkpoint into fresh per-step binaries (kept as history)
                 // rather than overwriting the fixed model/optim files, and

@@ -130,6 +130,7 @@ pub fn training_config() -> TrainingConfig {
         .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
+        .with_checkpoint_phase_acc_target(0.995)
         // with batch==1, each song's instrument consumes one epoch
         .with_num_epochs(N_SONGS * 10 * 8) // 33200
         .with_max_consecutive_patches(20)
