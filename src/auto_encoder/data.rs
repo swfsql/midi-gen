@@ -85,15 +85,23 @@ pub struct OuterConfig {
     #[config(default = 32)]
     pub patch_dim: usize,
 
-    /// Loss weight on the **active** note fingers (those whose target is a real key,
-    /// not `rest`) relative to the rest fingers (which keep weight `1.0`). Most
-    /// fingers are `rest`, so the per-finger note NLL is dominated by predicting
-    /// silence; raising this focuses gradient on the few sounding keys — the melodic
-    /// accuracy `on*` measures, which actually determines whether the song is right.
-    /// `1.0` reproduces the plain per-finger mean NLL. See
-    /// `loss::fingers::nll_loss_active_weighted`.
+    /// Gate×key split (Ladder-A · Step A): positive-weight on the **gate** head's rare
+    /// *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`). The gate
+    /// decides "is this finger on?"; most fingers are `rest`, so a plain BCE collapses to
+    /// all-off (missed notes) — raising this up-weights active detection (gate recall),
+    /// fighting that collapse exactly like `restrike_pos_weight`. `1.0` is a plain gate BCE.
+    /// See `loss::gate_key::loss`.
     #[config(default = 1.0)]
-    pub note_active_loss_weight: f32,
+    pub note_gate_pos_weight: f32,
+
+    /// Gate×key split (Ladder-A · Step A): scale of the **key** head's masked NLL (which
+    /// key, over the 128 keys, trained only on active fingers) relative to the gate BCE in
+    /// the per-finger note loss. Decoupled from `note_gate_pos_weight` so silence
+    /// suppression (gate) and melodic learning speed (key, the `on*` accuracy) tune
+    /// independently. `1.0` weights the key NLL equally with the gate. See
+    /// `loss::gate_key::loss`.
+    #[config(default = 1.0)]
+    pub note_key_loss_weight: f32,
 
     /// Loss weight on the rare **restrike** positives (a key re-articulated while it
     /// keeps sounding — note-on stays high) inside the masked per-finger restrike BCE.

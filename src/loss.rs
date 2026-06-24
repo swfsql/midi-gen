@@ -215,7 +215,7 @@ pub mod categorical {
     /// argmax class equals the target's argmax class, else `0.0`. Unlike the soft
     /// [`acc_target`] (which reads `E[p(true class)]`), this is the exact match the
     /// greedy decode actually emits — used to compose per-tick joint correctness
-    /// across heads (see [`fingers::all_correct_per_tick`]).
+    /// across heads (see [`gate_key::all_correct_per_tick`]).
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, classes]`
@@ -239,7 +239,9 @@ pub mod fingers {
     use super::*;
     /// Reshape a `[batch, sequence, fingers * classes]` finger segment into
     /// `[batch, sequence * fingers, classes]` (finger-major, contiguity preserved).
-    fn split_fingers(x: Tensor<3>, fingers: usize) -> Tensor<3> {
+    /// Shared with the [`super::gate_key`] submodule (the gate×key reinterpretation
+    /// of this same per-finger segment).
+    pub fn split_fingers(x: Tensor<3>, fingers: usize) -> Tensor<3> {
         let [batch, sequence, width] = x.dims();
         assert_eq!(
             width % fingers,
@@ -248,164 +250,6 @@ pub mod fingers {
         );
         let classes = width / fingers;
         x.reshape([batch, sequence * fingers, classes])
-    }
-
-    /// Summed per-finger categorical NLL. See [`categorical::nll_loss`].
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output `[1]`
-    pub fn nll_loss(logits: Tensor<3>, targets: Tensor<3>, fingers: usize) -> Tensor<1> {
-        categorical::nll_loss(
-            split_fingers(logits, fingers),
-            split_fingers(targets, fingers),
-        )
-    }
-
-    /// Per-finger categorical NLL with the **active** fingers (target ≠ `rest`)
-    /// up-weighted relative to the `rest` fingers. A weighted mean: rest fingers keep
-    /// weight `1.0`, active fingers get `active_weight`, and the total is normalized
-    /// by the summed weight — so `active_weight == 1.0` reproduces [`nll_loss`]
-    /// exactly (plain per-finger mean). Most fingers are `rest`, so raising
-    /// `active_weight` shifts gradient onto the few sounding keys (the melodic
-    /// accuracy `on*` measures) instead of the abundant silence. The weight is built
-    /// from the (constant) one-hot targets, so it carries no gradient.
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output `[1]`
-    pub fn nll_loss_active_weighted(
-        logits: Tensor<3>,
-        targets: Tensor<3>,
-        fingers: usize,
-        active_weight: f32,
-    ) -> Tensor<1> {
-        let logits = split_fingers(logits, fingers); // [b, rows, classes]
-        let targets = split_fingers(targets, fingers);
-        let log_probs = burn::tensor::activation::log_softmax(logits, 2);
-        let nll = -(targets.clone() * log_probs).sum_dim(2); // [b, rows, 1]
-        // per-finger weight: rest → 1.0, active → active_weight (targets are one-hot,
-        // so class-0 mass is exactly 1.0 on rest fingers and 0.0 on active ones).
-        let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
-        let weight = (rest.clone().neg() + 1.) * active_weight + rest; // active→aw, rest→1
-        let dtype = weight.dtype();
-        let loss = (nll * weight.clone()).sum() / (weight.sum() + div_eps(dtype));
-        assert_eq!([1], loss.dims());
-        loss
-    }
-
-    /// Mean per-finger categorical accuracy. See [`categorical::acc_target`].
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output `[1]`
-    pub fn acc_target(logits: Tensor<3>, targets: Tensor<3>, fingers: usize) -> Tensor<1> {
-        categorical::acc_target(
-            split_fingers(logits, fingers),
-            split_fingers(targets, fingers),
-        )
-    }
-
-    /// Per-finger categorical accuracy restricted to one half of the fingers, split
-    /// by whether the *target* is `rest` (class 0) or a real key. `keep_rest = false`
-    /// keeps the **active** fingers (real keys); `keep_rest = true` keeps the
-    /// **rest** fingers. The two masks (`1 − rest` and `rest`) partition every
-    /// finger, so [`active_acc_target`] and [`rest_acc_target`] are exact
-    /// complements — each measures the mean E[p(true class)] over its half, plus the
-    /// count of fingers in that half (so callers can skip the metric when `count==0`).
-    fn masked_finger_acc(
-        logits: Tensor<3>,
-        targets: Tensor<3>,
-        fingers: usize,
-        keep_rest: bool,
-    ) -> (Tensor<1>, Tensor<1>) {
-        let logits = split_fingers(logits, fingers); // [b, rows, classes]
-        let targets = split_fingers(targets, fingers);
-        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
-        let mask = if keep_rest { rest } else { rest.neg() + 1. };
-        // E[p(true class)] per finger (targets are one-hot).
-        let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
-        let row_acc = (targets * probs).sum_dim(2); // [b, rows, 1]
-        let count = mask.clone().sum(); // [1]
-        let dtype = mask.dtype();
-        let acc = (row_acc * mask).sum() / (count.clone() + div_eps(dtype));
-        (acc, count)
-    }
-
-    /// Per-finger categorical accuracy over the **active** fingers — those whose
-    /// *target* is a real key, not `rest` (class 0). Most fingers are `rest` most of
-    /// the time, so plain [`acc_target`] is rest-dominated and reads high even when
-    /// the few sounding keys are wrong; this isolates the model's *melodic* accuracy
-    /// on the notes that actually sound. Complement of [`rest_acc_target`].
-    ///
-    /// Returns `(active_acc, active_count)`; `count == 0` (an all-rest batch, e.g. a
-    /// silence phase) means the metric is undefined — skip logging it.
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output.0 active_acc `[1]`, output.1 active_count `[1]`
-    pub fn active_acc_target(
-        logits: Tensor<3>,
-        targets: Tensor<3>,
-        fingers: usize,
-    ) -> (Tensor<1>, Tensor<1>) {
-        masked_finger_acc(logits, targets, fingers, false)
-    }
-
-    /// Per-finger categorical accuracy over the **rest** fingers — those whose
-    /// *target* is `rest` (class 0), i.e. silence. The exact complement of
-    /// [`active_acc_target`] (it keeps precisely the fingers the active metric
-    /// skips, and vice-versa): the model's accuracy at reconstructing *silence*.
-    ///
-    /// Returns `(rest_acc, rest_count)`; `count == 0` (a fully-active batch, rare)
-    /// means the metric is undefined — skip logging it.
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output.0 rest_acc `[1]`, output.1 rest_count `[1]`
-    pub fn rest_acc_target(
-        logits: Tensor<3>,
-        targets: Tensor<3>,
-        fingers: usize,
-    ) -> (Tensor<1>, Tensor<1>) {
-        masked_finger_acc(logits, targets, fingers, true)
-    }
-
-    /// Per-tick **joint** (all-fingers) hard correctness: `1.0` at a (batch, tick)
-    /// position only when *every* finger's argmax matches its target's argmax, else
-    /// `0.0`. The per-finger means ([`acc_target`], [`active_acc_target`],
-    /// [`rest_acc_target`]) hide F-way accumulation — a layout with per-finger
-    /// accuracy `p` reads ≈ `p^fingers` here — but this is the audible "is this tick
-    /// fully reconstructed" rate, since the greedy decode emits a wrong note for *any*
-    /// finger that misses. Compose with [`categorical::correct_per_tick`] on the
-    /// instrument for the full joint-tick metric the frontier gate uses.
-    ///
-    /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - output `[batch_size, sequence]`
-    pub fn all_correct_per_tick(
-        logits: Tensor<3>,
-        targets: Tensor<3>,
-        fingers: usize,
-    ) -> Tensor<2> {
-        let logits = split_fingers(logits, fingers); // [b, seq*fingers, classes]
-        let targets = split_fingers(targets, fingers);
-        let [batch_size, rows, _classes] = logits.dims();
-        let sequence = rows / fingers;
-        let pred = logits.argmax(2); // [b, seq*fingers, 1]
-        let tgt = targets.argmax(2);
-        let correct = pred
-            .equal(tgt)
-            .float()
-            .reshape([batch_size, sequence, fingers]);
-        // product over fingers → 1.0 only when ALL fingers are correct at this tick.
-        correct.prod_dim(2).reshape([batch_size, sequence])
     }
 
     /// Per-tick **active** mask: `1.0` at a (batch, tick) where at least one finger's
@@ -440,6 +284,194 @@ pub mod fingers {
     }
 }
 
+/// **Gate×key** reinterpretation of the per-finger note-on head (Ladder-A · Step A).
+///
+/// The note-on segment stays `fingers × classes` wide (`classes = 129`), but each
+/// finger's `classes` logits are read as `[gate_logit(1) , key_logits(128)]` instead of
+/// one softmax over `{rest, key0..key127}`. The gate is a **sigmoid** ("this finger is
+/// on"); the keys are a **128-way softmax** over `key0..key127` ("which key"), supervised
+/// only where the finger is active. The represented per-finger distribution is
+/// `P(rest)=1−σ(g)`, `P(key j)=σ(g)·softmax₁₂₈(key)[j]` — the same family as the old
+/// 129-softmax, just split so "is it on?" and "which key?" decouple into two loss terms /
+/// two weights and the key head trains undiluted by the ~95% rest slots.
+///
+/// Targets are the existing 129-wide one-hot per finger (rest = class 0): the **gate
+/// target** is the active indicator `1 − class0` and the **key target** is the class
+/// `1..128` mass (all-zero, hence masked out, on rest fingers). Reuses
+/// [`fingers::split_fingers`] (finger-major reshape) and [`fingers::active_tick_mask`]
+/// (targets-only, unchanged). All metrics here are gradient-free (callers pass `.inner()`).
+pub mod gate_key {
+    use super::*;
+
+    /// Split a finger-major `[b, rows, classes]` tensor into `(gate_logit [b,rows,1],
+    /// key_logits [b,rows,128])` — `classes = 1 + 128`.
+    fn gate_keys(x: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
+        let [_b, _rows, classes] = x.dims();
+        let keys = classes - 1;
+        (x.clone().narrow(2, 0, 1), x.narrow(2, 1, keys))
+    }
+
+    /// Combined per-finger note loss: a positive-weighted **gate BCE** over *all* fingers
+    /// plus a **masked key NLL** over the active fingers, scaled by `key_loss_weight`.
+    ///
+    /// - gate BCE: target = active indicator (1 on sounding fingers, 0 on rest); per-finger
+    ///   weight `gate_pos_weight` on the rare active positives, `1.0` on rest — fights the
+    ///   rest-dominated all-off collapse, exactly like the restrike head's `pos_weight`.
+    ///   `gate_pos_weight == 1.0` is a plain gate BCE.
+    /// - key NLL: per-finger categorical NLL over the 128 key logits, normalized over the
+    ///   active fingers only (rest fingers contribute nothing). `key_loss_weight == 1.0`
+    ///   weights it equally with the gate.
+    ///
+    /// At `gate_pos_weight == key_loss_weight == 1.0` the sum equals the (unit-weight)
+    /// 129-way per-finger NLL term-for-term.
+    ///
+    /// # Shapes
+    ///   - logits `[batch_size, sequence, fingers * classes]`
+    ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[1]`
+    pub fn loss(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+        gate_pos_weight: f32,
+        key_loss_weight: f32,
+    ) -> Tensor<1> {
+        let logits = fingers::split_fingers(logits, fingers); // [b, rows, classes]
+        let targets = fingers::split_fingers(targets, fingers);
+        let (gate_logit, key_logits) = gate_keys(logits);
+        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
+        let active = rest.neg() + 1.; // 1.0 on active fingers
+        let (_, key_target) = gate_keys(targets); // [b, rows, 128], zero on rest rows
+
+        // gate BCE (positive = active). `(1−z)·logit − log σ(logit)` (see `restrike`).
+        let bce = (active.clone().neg() + 1.) * gate_logit.clone()
+            - burn::tensor::activation::log_sigmoid(gate_logit);
+        let gate_weight = active.clone() * (gate_pos_weight - 1.) + 1.; // active→pw, rest→1
+        let dtype = gate_weight.dtype();
+        let gate_loss = (bce * gate_weight.clone()).sum() / (gate_weight.sum() + div_eps(dtype));
+
+        // masked key NLL over active fingers (key_target is zero on rest rows, so only the
+        // normalization by the active count differs from a sum).
+        let key_log_probs = burn::tensor::activation::log_softmax(key_logits, 2);
+        let key_nll_row = -(key_target * key_log_probs).sum_dim(2); // [b, rows, 1]
+        let active_count = active.clone().sum();
+        let key_loss = (key_nll_row * active).sum() / (active_count + div_eps(dtype));
+
+        let total = gate_loss + key_loss * key_loss_weight;
+        assert_eq!([1], total.dims());
+        total
+    }
+
+    /// `on*`: the **key head's** confidence on the true key, averaged over the **active**
+    /// fingers — `E[softmax₁₂₈(true key)]`. Undiluted by the gate / rest slots (the whole
+    /// point of the split). Returns `(acc, active_count)`; `count == 0` ⇒ skip logging.
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    pub fn key_acc_active(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let logits = fingers::split_fingers(logits, fingers);
+        let targets = fingers::split_fingers(targets, fingers);
+        let (_, key_logits) = gate_keys(logits);
+        let rest = targets.clone().narrow(2, 0, 1);
+        let active = rest.neg() + 1.; // [b, rows, 1]
+        let (_, key_target) = gate_keys(targets);
+        let probs = burn::tensor::activation::log_softmax(key_logits, 2).exp();
+        let row_acc = (key_target * probs).sum_dim(2); // [b, rows, 1], 0 on rest rows
+        let count = active.clone().sum();
+        let dtype = active.dtype();
+        let acc = (row_acc * active).sum() / (count.clone() + div_eps(dtype));
+        (acc, count)
+    }
+
+    /// Gate **recall**: `E[σ(gate)]` over the **active** fingers (did the gate fire for the
+    /// fingers that should sound). The omission-detection signal — low recall is missed
+    /// notes (it directly drags the joint `act` half). Returns `(recall, active_count)`;
+    /// `count == 0` ⇒ skip logging.
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    pub fn gate_recall(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let logits = fingers::split_fingers(logits, fingers);
+        let targets = fingers::split_fingers(targets, fingers);
+        let (gate_logit, _) = gate_keys(logits);
+        let rest = targets.narrow(2, 0, 1);
+        let active = rest.neg() + 1.; // [b, rows, 1]
+        let p = burn::tensor::activation::sigmoid(gate_logit);
+        let count = active.clone().sum();
+        let dtype = active.dtype();
+        let recall = (p * active).sum() / (count.clone() + div_eps(dtype));
+        (recall, count)
+    }
+
+    /// `sil*`: gate **specificity** — `E[1 − σ(gate)]` over the **rest** fingers (gate
+    /// correctly off on silence). Replaces the old rest-finger softmax accuracy (the same
+    /// quantity, now read straight off the gate). Returns `(spec, rest_count)`;
+    /// `count == 0` ⇒ skip logging.
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    pub fn gate_specificity(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let logits = fingers::split_fingers(logits, fingers);
+        let targets = fingers::split_fingers(targets, fingers);
+        let (gate_logit, _) = gate_keys(logits);
+        let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
+        let p = burn::tensor::activation::sigmoid(gate_logit);
+        let count = rest.clone().sum();
+        let dtype = rest.dtype();
+        let spec = ((p.neg() + 1.) * rest).sum() / (count.clone() + div_eps(dtype));
+        (spec, count)
+    }
+
+    /// Per-tick **joint** (all-fingers) hard correctness under the **gate+key argmax
+    /// decode** — the analog of the old `fingers::all_correct_per_tick`, recomputed for the
+    /// split. Per finger the greedy decode emits `rest` when `σ(gate) < 0.5` (i.e.
+    /// `gate ≤ 0`) else `key = argmax(key_logits)`; a finger is correct iff that symbol
+    /// matches the target (both rest, or both on with the same key). `1.0` at a (batch,
+    /// tick) only when *every* finger is correct. Compose with
+    /// [`categorical::correct_per_tick`] on the instrument for the frontier gate metric.
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    ///   - output `[batch_size, sequence]`
+    pub fn all_correct_per_tick(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+    ) -> Tensor<2> {
+        let logits = fingers::split_fingers(logits, fingers); // [b, rows, classes]
+        let targets = fingers::split_fingers(targets, fingers);
+        let [batch_size, rows, _classes] = logits.dims();
+        let sequence = rows / fingers;
+        let (gate_logit, key_logits) = gate_keys(logits);
+        // predicted: on iff σ(gate) ≥ 0.5 ⇔ gate ≥ 0; key = argmax over the 128 keys.
+        let pred_on = gate_logit.greater_equal_elem(0.0).float(); // [b, rows, 1]
+        let pred_key = key_logits.argmax(2).float(); // [b, rows, 1], 0..127
+        // target: rest at class 0; key index within the 128-key block (only valid when on).
+        let (tgt_rest, tgt_keys) = gate_keys(targets);
+        let tgt_active = tgt_rest.clone().neg() + 1.; // 1.0 on active
+        let tgt_key = tgt_keys.argmax(2).float(); // [b, rows, 1], 0..127 (junk on rest rows)
+        let key_match = pred_key.equal(tgt_key).float(); // [b, rows, 1]
+        // correct = (pred rest AND target rest) OR (pred on AND target on AND key matches).
+        let both_rest = (pred_on.clone().neg() + 1.) * tgt_rest;
+        let both_on_match = pred_on * tgt_active * key_match;
+        let correct = (both_rest + both_on_match).reshape([batch_size, sequence, fingers]);
+        // product over fingers → 1.0 only when ALL fingers are correct at this tick.
+        correct.prod_dim(2).reshape([batch_size, sequence])
+    }
+}
+
 /// Per-finger **restrike** bit: a masked, positive-weighted binary head.
 ///
 /// The restrike segment is `note_on_fingers` sigmoid logits (one per note-on finger).
@@ -447,7 +479,7 @@ pub mod fingers {
 /// *now*" (a legato re-strike while note-on stays high). It is only meaningful where a
 /// note actually sounds, so loss and metrics run over an **active mask** (1.0 on
 /// fingers whose note-on target is a real key, 0.0 on rest fingers) — built from the
-/// one-hot note-on target exactly like `fingers::nll_loss_active_weighted`'s weight.
+/// one-hot note-on target's `1 − class0` mass, exactly like the [`gate_key`] gate target.
 ///
 /// Restrike=1 is rare even among active fingers (sustains and clean onsets are
 /// restrike=0), so a plain masked BCE collapses to all-zero and merges repeated notes /

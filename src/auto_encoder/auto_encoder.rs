@@ -1118,24 +1118,26 @@ impl SoftVqVaeModel {
         let [notes_on, restrike_logits, instruments] = config.split(reconstructed);
 
         // acc + note loss
-        // Notes are modelled as a small set of polyphonic "fingers", each a softmax
-        // over `{rest, key0..key127}` (see `OuterConfig::note_on_fingers` and
-        // `note_sequence::sorted_finger_slots`). So the note-on head uses *per-finger
-        // categorical* accuracy/loss, focused on the few sounding keys via
-        // `note_active_loss_weight`, rather than a 129-way multi-hot swamped by silence.
-        // Finger *i* is supervised against target finger *i* (the sticky layout keeps
-        // that pairing stable across ticks). The instrument stays a single one-hot.
-        let notes_on_acc = loss::fingers::acc_target(
+        // Notes are modelled as a small set of polyphonic "fingers". Each finger's 129
+        // logits are read as a **gate×key split** (Ladder-A · Step A, see `loss::gate_key`):
+        // a sigmoid gate ("this finger is on") + a 128-way key softmax ("which key",
+        // supervised only on active fingers). Finger *i* is supervised against target finger
+        // *i* (the sticky/moving-hand layout keeps that pairing stable across ticks). The
+        // three soft metrics read one head each: `on*` = key-head confidence on active
+        // fingers (undiluted by silence), `sil*` = gate specificity on rest fingers, and the
+        // gate recall on active fingers = the omission-detection signal. Instrument stays a
+        // single one-hot.
+        let (notes_on_active_acc, notes_on_active_count) = loss::gate_key::key_acc_active(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
             config.note_on_fingers,
         );
-        let (notes_on_active_acc, notes_on_active_count) = loss::fingers::active_acc_target(
+        let (notes_on_rest_acc, notes_on_rest_count) = loss::gate_key::gate_specificity(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
             config.note_on_fingers,
         );
-        let (notes_on_rest_acc, notes_on_rest_count) = loss::fingers::rest_acc_target(
+        let (notes_on_gate_recall, notes_on_gate_recall_count) = loss::gate_key::gate_recall(
             notes_on.clone().set_require_grad(false).detach(),
             targets_notes_on.clone().set_require_grad(false).detach(),
             config.note_on_fingers,
@@ -1158,11 +1160,11 @@ impl SoftVqVaeModel {
         ) = {
             let recon_on = notes_on.clone().set_require_grad(false).detach();
             let tgt_on = targets_notes_on.clone().set_require_grad(false).detach();
-            let fingers_ok = loss::fingers::all_correct_per_tick(
+            let fingers_ok = loss::gate_key::all_correct_per_tick(
                 recon_on,
                 tgt_on.clone(),
                 config.note_on_fingers,
-            ); // [b, seq], 1.0 where all note-on fingers argmax-correct
+            ); // [b, seq], 1.0 where all note-on fingers (gate+key) decode-correct
             let instr_ok = loss::categorical::correct_per_tick(
                 instruments.clone().set_require_grad(false).detach(),
                 targets_instruments.clone().set_require_grad(false).detach(),
@@ -1190,11 +1192,12 @@ impl SoftVqVaeModel {
             let (silent_acc, silent_count) = masked_mean(full_ok, silent);
             (active_acc, active_count, silent_acc, silent_count)
         };
-        let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
+        let notes_on_bce_loss = loss::gate_key::loss(
             notes_on,
             targets_notes_on.clone(),
             config.note_on_fingers,
-            config.note_active_loss_weight,
+            config.note_gate_pos_weight,
+            config.note_key_loss_weight,
         );
 
         // Restrike head: one sigmoid bit per note-on finger ("the note in this finger
@@ -1290,12 +1293,13 @@ impl SoftVqVaeModel {
             notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
             restrike_loss: restrike_loss.set_require_grad(false).detach(),
             instruments_loss: instrument_loss.set_require_grad(false).detach(),
-            notes_on_acc,
             instruments_acc,
             notes_on_active_acc,
             notes_on_active_count,
             notes_on_rest_acc,
             notes_on_rest_count,
+            notes_on_gate_recall,
+            notes_on_gate_recall_count,
             notes_on_joint_active_acc: notes_on_joint_active_acc
                 .set_require_grad(false)
                 .detach(),
@@ -1426,27 +1430,33 @@ pub struct RegressionOutputVae {
     /// Masked, positive-weighted BCE of the per-finger restrike head. See [`loss::restrike`].
     pub restrike_loss: Tensor<1>,
     pub instruments_loss: Tensor<1>,
-    pub notes_on_acc: Tensor<1>,
     pub instruments_acc: Tensor<1>,
-    /// Note-on accuracy over *active* fingers only (target ≠ rest) — the true melodic
-    /// accuracy, undiluted by the many rest fingers. See [`loss::fingers::active_acc_target`].
+    /// `on*`: the gate×key **key head's** confidence on the true key, averaged over the
+    /// *active* fingers (`E[softmax₁₂₈(true key)]`) — the melodic accuracy, undiluted by the
+    /// gate / rest slots. See [`loss::gate_key::key_acc_active`].
     pub notes_on_active_acc: Tensor<1>,
     /// Number of active fingers (target ≠ rest) the accuracy above was averaged
     /// over. `0` means the metric is undefined for this batch (all-rest, e.g. the
     /// silence phase) — callers should skip logging it rather than read it as 0%.
     pub notes_on_active_count: Tensor<1>,
-    /// Silence accuracy: the exact complement of the active acc above, over the
-    /// *rest* fingers (target == rest). Measures how well the model reconstructs
-    /// silence. See [`loss::fingers::rest_acc_target`].
+    /// `sil*`: the gate×key **gate specificity** — `E[1 − σ(gate)]` over the *rest* fingers
+    /// (gate correctly off on silence). The successor to the old rest-finger softmax acc.
+    /// See [`loss::gate_key::gate_specificity`].
     pub notes_on_rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging, a fully-active batch).
     pub notes_on_rest_count: Tensor<1>,
+    /// Gate×key **gate recall**: `E[σ(gate)]` over the *active* fingers (did the gate fire
+    /// for the fingers that should sound). The omission-detection signal — low recall is
+    /// missed notes, the part that drags the joint `act` half while the key head reads high.
+    /// See [`loss::gate_key::gate_recall`]. `notes_on_gate_recall_count == 0` ⇒ skip logging.
+    pub notes_on_gate_recall: Tensor<1>,
+    pub notes_on_gate_recall_count: Tensor<1>,
     /// Per-tick **joint** correctness over the **note-bearing** ticks (≥1 active
     /// finger): fraction where every note-on finger AND the instrument are
     /// argmax-correct (≈ `p^fingers`). The audible "this chord was fully reconstructed"
     /// rate; catches **missed notes** (low `on*`) that the rest-dominated all-ticks
     /// rate hides. Vacuously `1.0` on an all-silent batch. The frontier gate advances on
-    /// `min(active, silent)`. See [`loss::fingers::all_correct_per_tick`] /
+    /// `min(active, silent)`. See [`loss::gate_key::all_correct_per_tick`] /
     /// [`active_tick_mask`](loss::fingers::active_tick_mask).
     pub notes_on_joint_active_acc: Tensor<1>,
     /// Number of **note-bearing** ticks the joint-active acc was averaged over. `0`

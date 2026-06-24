@@ -244,25 +244,18 @@ impl<'a> SmfState<'a> {
                 // sample each note-on finger to a key and its restrike bit together,
                 // collapsing both to flat per-channel multi-hots (`16 * note_on_bins`)
                 // that stay key-aligned, so the MIDI-emission logic below is unchanged.
-                // Decode all three heads of this tick in ONE device sync. The note-on,
-                // restrike and instrument reads are independent, so apply each head's
-                // activation on-device, batch the reads into a single `Transaction`,
-                // then run the host-side sampling. (Inlined rather than calling
-                // `sample_on_and_restrike` + `multinomial_class_batch` separately, which
-                // would be three device->host syncs per tick.)
+                // Decode all three heads of this tick in ONE device sync: batch the raw
+                // note-on + restrike reads and the softmaxed instrument read into a single
+                // `Transaction`, then run the host-side gate×key collapse / instrument pick
+                // (one device->host sync per tick instead of three).
+                // The note-on (gate×key split) and restrike heads are decoded from RAW
+                // logits inside `collapse_on_and_restrike_host` (gate σ-threshold/Bernoulli
+                // + key argmax/softmax-draw, restrike σ-threshold/Bernoulli), so pass them
+                // through un-activated regardless of `apply_activations`. Only the
+                // instrument head is softmaxed here (its sampled draw needs probabilities).
                 let on_p =
                     channels_notes_on.reshape([16 * outer_io.note_on_fingers, outer_io.note_on_bins]);
-                let on_p = if apply_activations {
-                    burn::tensor::activation::softmax(on_p, 1)
-                } else {
-                    on_p
-                };
                 let restrike_p = channels_restrike.reshape([16 * outer_io.note_on_fingers]);
-                let restrike_p = if apply_activations {
-                    burn::tensor::activation::sigmoid(restrike_p)
-                } else {
-                    restrike_p
-                };
                 let instr_p = channels_instruments.reshape([16, outer_io.instrument_bins]);
                 let instr_p = if apply_activations {
                     burn::tensor::activation::softmax(instr_p, 1)

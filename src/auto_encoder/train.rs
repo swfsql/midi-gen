@@ -641,7 +641,7 @@ impl MiniEpoch {
     ///   - `active_channel_weight` on ticks that carry a sounding note
     ///     ([`SingleTickNotes::has_any_note`]); silent ticks keep weight `1.0` (they
     ///     are **not** masked — the AR must still learn to predict silence, just not be
-    ///     drowned by it). Mirrors the AE's `note_active_loss_weight`.
+    ///     drowned by it). Mirrors the spirit of the AE's gate `note_gate_pos_weight`.
     ///   - `transition_weight` on ticks whose content changed vs the previous tick
     ///     ([`SingleTickNotes::same_content`] is false: onset / release / instrument
     ///     change); holds keep weight `1.0`.
@@ -1183,13 +1183,17 @@ fn wide_phase_step(
             out3
         };
         let loss = out2.loss.clone() + out3.loss.clone();
-        // Batch the 6 accuracy reads into one device sync (was 6).
+        // Batch the 6 accuracy reads into one device sync. These synthetic phases are
+        // silence/instrument-only (no active notes ever), so the gate×key split's standalone
+        // note-on soft acc is gone: both the (formerly "on") and "rest" columns track gate
+        // **specificity** (`notes_on_rest_acc`) — silence reconstruction quality, all these
+        // probes care about; col 2 stays instrument acc.
         let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
             6] = burn::tensor::Transaction::default()
-            .register(out2.notes_on_acc.clone())
+            .register(out2.notes_on_rest_acc.clone())
             .register(out2.notes_on_rest_acc.clone())
             .register(out2.instruments_acc.clone())
-            .register(out3.notes_on_acc.clone())
+            .register(out3.notes_on_rest_acc.clone())
             .register(out3.notes_on_rest_acc.clone())
             .register(out3.instruments_acc.clone())
             .execute()
@@ -1328,13 +1332,14 @@ fn probe_wide_acc(
         );
         out3
     };
-    // Batch the 6 accuracy reads into one device sync (was 6).
+    // Batch the 6 accuracy reads into one device sync. Silence/instrument-only phases →
+    // both note columns track gate specificity (`notes_on_rest_acc`); see `wide_phase_step`.
     let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData; 6] =
         burn::tensor::Transaction::default()
-            .register(out2.notes_on_acc)
+            .register(out2.notes_on_rest_acc.clone())
             .register(out2.notes_on_rest_acc)
             .register(out2.instruments_acc)
-            .register(out3.notes_on_acc)
+            .register(out3.notes_on_rest_acc.clone())
             .register(out3.notes_on_rest_acc)
             .register(out3.instruments_acc)
             .execute()
@@ -2299,12 +2304,13 @@ pub async fn train(
                     d_notes_on_loss,
                     d_restrike_loss,
                     d_instr_loss,
-                    d_acc_note_on,
                     d_acc_instr,
                     d_acc_note_on_active,
                     d_active_on_count,
                     d_acc_note_on_rest,
                     d_rest_on_count,
+                    d_acc_note_on_gate_recall,
+                    d_gate_recall_count,
                     d_acc_note_on_joint_active,
                     d_acc_note_on_joint_active_count,
                     d_acc_note_on_joint_silent,
@@ -2315,18 +2321,19 @@ pub async fn train(
                     d_restrike_specificity_count,
                     d_codebook_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 21] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 22] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().detach())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
                     .register(output.restrike_loss)
                     .register(output.instruments_loss)
-                    .register(output.notes_on_acc)
                     .register(output.instruments_acc)
                     .register(output.notes_on_active_acc)
                     .register(output.notes_on_active_count)
                     .register(output.notes_on_rest_acc)
                     .register(output.notes_on_rest_count)
+                    .register(output.notes_on_gate_recall)
+                    .register(output.notes_on_gate_recall_count)
                     .register(output.notes_on_joint_active_acc)
                     .register(output.notes_on_joint_active_count)
                     .register(output.notes_on_joint_silent_acc)
@@ -2351,18 +2358,22 @@ pub async fn train(
                 let f32_notes_on_loss = scalar(d_notes_on_loss);
                 let f32_restrike_loss = scalar(d_restrike_loss);
                 let f32_instr_loss = scalar(d_instr_loss);
-                let f32_acc_note_on = scalar(d_acc_note_on);
                 let f32_acc_instr = scalar(d_acc_instr);
-                // melodic accuracy on sounding keys only (rest fingers excluded) —
-                // the honest signal behind the rest-dominated note accuracy above.
+                // `on*`: gate×key KEY-head confidence on sounding keys only (active fingers),
+                // undiluted by the gate / rest slots.
                 let f32_acc_note_on_active = scalar(d_acc_note_on_active);
                 // active-finger count: when 0 (an all-rest batch), the active-acc
                 // above is undefined and must NOT be logged as 0% (it would pollute
                 // the trend with spurious zeros).
                 let f32_active_on_count = scalar(d_active_on_count);
-                // silence accuracy: complement of the active metric (rest fingers).
+                // `sil*`: gate specificity on rest fingers (gate correctly off on silence).
                 let f32_acc_note_on_rest = scalar(d_acc_note_on_rest);
                 let f32_rest_on_count = scalar(d_rest_on_count);
+                // gate RECALL: σ(gate) on active fingers (did the gate fire for sounding
+                // fingers) — the omission-detection signal. `*_count == 0` (all-rest batch)
+                // ⇒ undefined, skip logging (same mechanic as on*/sil*).
+                let f32_acc_note_on_gate_recall = scalar(d_acc_note_on_gate_recall);
+                let f32_gate_recall_count = scalar(d_gate_recall_count);
                 // per-tick JOINT correctness (every finger + instrument argmax-correct;
                 // ≈ p^fingers, far stricter than the per-finger means), split by tick
                 // population: `active` over note-bearing ticks (catches missed notes),
@@ -2404,9 +2415,6 @@ pub async fn train(
                 let loss: Tensor<1> = output.loss;
                 assert_eq!([1], loss.dims());
 
-                // TODO: this will be different when patches are read sequentially
-                let avg_acc = (f32_acc_note_on + f32_acc_instr) / 2.;
-                let avg_acc_perc = avg_acc * 100.;
                 // Advance the curriculum frontier on the per-tick JOINT correctness — the
                 // fraction of ticks fully reconstructed (every finger + instrument argmax
                 // -correct) — gated on the WORSE of the note-bearing and silent populations
@@ -2442,8 +2450,6 @@ pub async fn train(
                     log_loss_write.insert("loss_notes_on".into(), f32_notes_on_loss);
                     log_loss_write.insert("loss_restrike".into(), f32_restrike_loss);
                     log_loss_write.insert("loss_instr".into(), f32_instr_loss);
-                    log_acc_write.insert("acc_avg".into(), avg_acc_perc);
-                    log_acc_write.insert("acc_note_on".into(), f32_acc_note_on * 100.);
                     log_acc_write.insert("acc_instr".into(), f32_acc_instr * 100.);
                     // skip count==0 batches so the active/silence/restrike trends aren't polluted.
                     if f32_active_on_count > 0. {
@@ -2453,6 +2459,13 @@ pub async fn train(
                     if f32_rest_on_count > 0. {
                         log_acc_write
                             .insert("acc_note_on_silence".into(), f32_acc_note_on_rest * 100.);
+                    }
+                    // gate recall (active-finger detection) — the omission-detection signal.
+                    if f32_gate_recall_count > 0. {
+                        log_acc_write.insert(
+                            "acc_note_on_gate_recall".into(),
+                            f32_acc_note_on_gate_recall * 100.,
+                        );
                     }
                     // per-tick joint correctness: the gated `min` is always defined →
                     // always logged (`acc_note_on_joint` is the frontier gate metric).
@@ -2515,6 +2528,12 @@ pub async fn train(
                 } else {
                     "--".to_string()
                 };
+                // gate recall (active-finger detection), grouped with the `on` (key) metric.
+                let gate_recall_str = if f32_gate_recall_count > 0. {
+                    format!("{:.1}%", f32_acc_note_on_gate_recall * 100.)
+                } else {
+                    "--".to_string()
+                };
                 let on_silence_str = if f32_rest_on_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_rest * 100.)
                 } else {
@@ -2534,7 +2553,7 @@ pub async fn train(
                     "--".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:2.4}; instr {:3.1}; on {on_active_str:3.1}:{joint_act_str:3.1}; sil {on_silence_str:3.1}:{joint_sil_str:3.1}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:2.4}; instr {:3.1}; on {on_active_str:3.1}:{joint_act_str:3.1} g{gate_recall_str}; sil {on_silence_str:3.1}:{joint_sil_str:3.1}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),

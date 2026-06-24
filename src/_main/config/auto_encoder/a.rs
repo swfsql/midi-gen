@@ -28,7 +28,11 @@ pub fn outer() -> OuterConfig {
     OuterConfig::new()
         .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
-        .with_note_active_loss_weight(4.)
+        // Gate×key note head (Ladder-A · Step A). The gate (active-finger detection) keeps
+        // the silence-suppression / graceful-degradation strength of the old active weight=4;
+        // the key head (which-note) trains undiluted at weight 1.
+        .with_note_gate_pos_weight(4.)
+        .with_note_key_loss_weight(1.)
         // Restrike head (replaces the old note-off head): up-weight the rare re-strike
         // positives so the model doesn't collapse to all-zero (which would merge
         // repeated notes / drum rolls). Watch the logged restrike recall.

@@ -150,142 +150,89 @@ pub mod categorical {
 pub mod fingers {
     use super::*;
 
-    /// Samples a per-finger categorical and collapses the chosen key-classes back
-    /// into a flat per-channel multi-hot `Vec<bool>` (the shape the MIDI-emitting
-    /// decode logic consumes).
-    ///
-    /// Each of the `fingers` per channel is sampled independently over `classes`
-    /// (`{rest, key0..key127}`); the rest/sentinel class at index 0 is never set
-    /// true, and two fingers landing on the same key collapse to a single note.
-    ///
-    /// `greedy` is forwarded to [`super::categorical::multinomial_class_batch`]:
-    /// `true` picks each finger's argmax (faithful reconstruction), `false` samples
-    /// (generation).
-    ///
-    /// # Shapes
-    ///   - Input logits `[channels, fingers, classes]`.
-    ///   - Output `[channels * classes]`.
-    pub fn sample_to_multihot<R: Rng + ?Sized>(
-        logits: Tensor<3>,
-        apply_softmax: bool,
-        greedy: bool,
-        rng: &mut R,
-    ) -> Vec<bool> {
-        let [channels, fingers, classes] = logits.dims();
-        let picks = super::categorical::multinomial_class_batch(
-            logits.reshape([channels * fingers, classes]),
-            apply_softmax,
-            greedy,
-            rng,
-        );
-        let mut out = vec![false; channels * classes];
-        for (idx, class) in picks.into_iter().enumerate() {
-            if class != 0 {
-                let channel = idx / fingers;
-                out[channel * classes + class] = true;
-            }
-        }
-        out
+    /// Numerically-plain logistic sigmoid for a single host-side logit.
+    fn sigmoid_f32(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
     }
 
-    /// Samples the per-finger note-on key categorical AND its per-finger **restrike**
-    /// sigmoid bit together, collapsing both to flat per-channel multi-hots that stay
-    /// **key-aligned** (so the MIDI-emitting decode can read "is key `k` re-struck this
-    /// tick?" without finger bookkeeping). A finger's restrike bit applies to the key
-    /// that finger picked; rest fingers (key 0) emit nothing. Two fingers landing on
-    /// the same key collapse to a single note, OR-ing their restrike bits.
+    /// Host-side collapse of the per-finger note-on head — read as a **gate×key split**
+    /// (Ladder-A · Step A) — together with the per-finger restrike head, into the two
+    /// key-aligned per-channel multi-hots the MIDI-emitting decode consumes. Inputs are
+    /// **raw logits** (no pre-applied activation): each finger's `classes = 1 + 128`
+    /// values are a sigmoid **gate** (column 0) + 128 **key** logits (columns 1..). The
+    /// caller reads the note-on, restrike (and instrument) heads in a single device sync
+    /// and hands the raw rows here.
     ///
-    /// `greedy = true` (faithful reconstruction): argmax per note-on finger, restrike
-    /// bit thresholded at 0.5. `greedy = false` (generation): sample both.
+    /// Per finger: it sounds iff the gate is on — greedy `σ(gate) ≥ 0.5` ⇔ `gate ≥ 0`,
+    /// sampled `Bernoulli(σ(gate))` — and then picks a key (greedy = argmax of the 128 key
+    /// logits, sampled = softmax-weighted draw). The emitted class is `key + 1`, so index 0
+    /// stays the unused rest slot and the `channels * classes` layout is unchanged. The
+    /// restrike bit (raw sigmoid logit) applies to the key that finger picked; rest fingers
+    /// emit nothing. Two fingers landing on the same key collapse to one note, OR-ing their
+    /// restrike bits.
     ///
     /// # Shapes
-    ///   - on_logits `[channels, fingers, classes]`
-    ///   - restrike_logits `[channels, fingers]`
+    ///   - `on_logits_flat` `[channels*fingers, classes]` raw, gate at column 0
+    ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
     ///   - output.0 note-on `[channels * classes]`, output.1 restrike `[channels * classes]`
-    pub fn sample_on_and_restrike<R: Rng + ?Sized>(
-        on_logits: Tensor<3>,
-        restrike_logits: Tensor<2>,
-        apply_activations: bool,
-        greedy: bool,
-        rng: &mut R,
-    ) -> (Vec<bool>, Vec<bool>) {
-        let [channels, fingers, classes] = on_logits.dims();
-        assert_eq!([channels, fingers], restrike_logits.dims());
-
-        // Read the note-on (softmax) and restrike (sigmoid) heads in ONE device sync,
-        // then collapse on the host.
-        let on_p = on_logits.reshape([channels * fingers, classes]);
-        let on_p = if apply_activations {
-            burn::tensor::activation::softmax(on_p, 1)
-        } else {
-            on_p
-        };
-        let restrike_p = restrike_logits.reshape([channels * fingers]);
-        let restrike_p = if apply_activations {
-            burn::tensor::activation::sigmoid(restrike_p)
-        } else {
-            restrike_p
-        };
-        assert!(
-            !on_p.device().is_autodiff(),
-            "uses into_data, autodiff device is not allowed"
-        );
-        let [d_on, d_restrike]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
-            .register(on_p)
-            .register(restrike_p)
-            .execute()
-            .try_into()
-            .expect("transaction returned the wrong number of tensors");
-        let on_flat = d_on.to_vec::<f32>().unwrap();
-        let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
-        collapse_on_and_restrike_host(
-            &on_flat,
-            &restrike_flat,
-            channels,
-            fingers,
-            classes,
-            greedy,
-            rng,
-        )
-    }
-
-    /// Host-side collapse of ALREADY-materialized note-on probabilities (`on_flat`,
-    /// row-major `[channels*fingers, classes]`) and restrike probabilities
-    /// (`restrike_flat`, `[channels*fingers]`) into the two key-aligned per-channel
-    /// multi-hots. Split out from [`sample_on_and_restrike`] so the generation decode
-    /// can read the note-on, restrike AND instrument heads in a single device sync and
-    /// still reuse this exact collapse. Semantics identical to the inlined original.
     pub fn collapse_on_and_restrike_host<R: Rng + ?Sized>(
-        on_flat: &[f32],
-        restrike_flat: &[f32],
+        on_logits_flat: &[f32],
+        restrike_logits_flat: &[f32],
         channels: usize,
         fingers: usize,
         classes: usize,
         greedy: bool,
         rng: &mut R,
     ) -> (Vec<bool>, Vec<bool>) {
-        let on_picks = super::categorical::multinomial_pick_host(
-            on_flat,
-            channels * fingers,
-            classes,
-            greedy,
-            rng,
-        );
+        let keys = classes - 1;
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
-        for (idx, class) in on_picks.into_iter().enumerate() {
-            if class != 0 {
-                let channel = idx / fingers;
-                on[channel * classes + class] = true;
-                let p = restrike_flat[idx];
-                let strike = if greedy {
-                    p >= 0.5
-                } else {
-                    rng.random_bool(p.to_f64().clamp(0., 1.))
-                };
-                if strike {
-                    restrike[channel * classes + class] = true;
-                }
+        for row in 0..channels * fingers {
+            let base = row * classes;
+            // gate: is this finger on?
+            let gate_logit = on_logits_flat[base];
+            let gate_on = if greedy {
+                gate_logit >= 0.0 // σ(gate) ≥ 0.5
+            } else {
+                rng.random_bool(sigmoid_f32(gate_logit).to_f64().clamp(0., 1.))
+            };
+            if !gate_on {
+                continue; // rest finger emits nothing
+            }
+            // key: which key (within the 128-key block); emitted class = key + 1.
+            let key_logits = &on_logits_flat[base + 1..base + 1 + keys];
+            let key = if greedy {
+                key_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap()
+            } else {
+                // softmax-weighted draw (shift by max for numerical stability).
+                let max = key_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let weights: Vec<f64> =
+                    key_logits.iter().map(|&l| ((l - max) as f64).exp()).collect();
+                rand::seq::index::sample_weighted(rng, keys, |i| weights[i], 1)
+                    .unwrap()
+                    .iter()
+                    .next()
+                    .unwrap()
+            };
+            let class = key + 1; // 1..=128
+            let channel = row / fingers;
+            on[channel * classes + class] = true;
+            // restrike bit for the key this finger picked.
+            let rp = restrike_logits_flat[row];
+            let strike = if greedy {
+                rp >= 0.0 // σ(restrike) ≥ 0.5
+            } else {
+                rng.random_bool(sigmoid_f32(rp).to_f64().clamp(0., 1.))
+            };
+            if strike {
+                restrike[channel * classes + class] = true;
             }
         }
         (on, restrike)

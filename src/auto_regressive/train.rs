@@ -109,7 +109,7 @@ pub struct TrainingConfig {
     /// ones (weight `1.0`). Silent channel-ticks are deliberately **not** masked —
     /// the AR must learn to predict silence too — only down-weighted so the abundant
     /// silence doesn't drown the sounding parts. `1.0` = uniform (no-op). Mirrors the
-    /// AE's `note_active_loss_weight`. See `MiniEpoch::patch_range_ar_weights`.
+    /// spirit of the AE's gate `note_gate_pos_weight`. See `MiniEpoch::patch_range_ar_weights`.
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 

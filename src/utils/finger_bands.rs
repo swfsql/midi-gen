@@ -38,11 +38,13 @@ struct Stats {
     active: Vec<u64>,
     /// `[finger]` count of readable ticks where the finger is at rest (slot == rest).
     /// Together with `active` this gives the per-finger active fraction — and the corpus
-    /// `rest/active` ratio is the loss weight that *equalises* the active-vs-rest note NLL
-    /// (`OuterConfig::note_active_loss_weight`). A layout that spreads activity across more
-    /// fingers (MovingHand) is far more balanced, so its equalising weight is much lower:
-    /// reusing Sticky's high weight on it makes the active term a false-positive incentive
-    /// (cheap to hallucinate a note, expensive to miss one) that runs away.
+    /// `rest/active` ratio is the gate pos-weight that *equalises* the active-vs-rest
+    /// contribution of the gate×key gate BCE (`OuterConfig::note_gate_pos_weight`; the gate
+    /// is the per-finger active-vs-rest decision this balance measures). A layout that
+    /// spreads activity across more fingers (MovingHand) is far more balanced, so its
+    /// equalising weight is much lower: reusing Sticky's high weight on it makes the active
+    /// term a false-positive incentive (cheap to hallucinate a note, expensive to miss one)
+    /// that runs away.
     rest: Vec<u64>,
     /// `[finger]` count of **finger replacements** *initiated* by this finger: ticks where
     /// this finger becomes active on a key that a **different** finger currently owns. A
@@ -127,8 +129,8 @@ pub async fn finger_bands(
         pct(s.2, m.2),
     );
     log::info!(
-        "=== balancing note_active_loss_weight (= rest/active slot ratio; equalises the \
-         active-vs-rest note NLL) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
+        "=== balancing note_gate_pos_weight (= rest/active slot ratio; equalises the \
+         active-vs-rest gate BCE) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
          (active frac {:.1}%). MovingHand's is lower because it spreads activity across more \
          fingers; reusing Sticky's weight on it over-incentivises notes (false-positive runaway).",
         s.3,
@@ -217,7 +219,7 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
 /// finger replacements, plus the corpus aggregates. Returns `(count_weighted_entropy,
 /// total_movement, mean_jump_per_repress, balancing_weight, active_fraction,
 /// total_replacements, replacements_per_tick)` where `balancing_weight = total_rest /
-/// total_active` (the `note_active_loss_weight` that equalises the note NLL).
+/// total_active` (the `note_gate_pos_weight` that equalises the gate BCE).
 fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     log::info!("=== {name} per-finger pitch bands + movement ===");
     let mut tot_n = 0u64;
