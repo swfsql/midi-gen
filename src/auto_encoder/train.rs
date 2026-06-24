@@ -1772,6 +1772,7 @@ pub async fn train(
                 let _ = std::fs::write(&complete_path, b"done\n");
                 break;
             }
+            log::info!("---");
 
             // Per-epoch instrument shuffle for the all-instruments phases' batch
             // selection (when `wide_phase_max_batch` caps below `instrument_bins`).
@@ -2332,127 +2333,8 @@ pub async fn train(
 
                 use burn::optim::GradientsParams;
                 let grads_params = GradientsParams::from_module(&mut grads, &model);
-                let grads_len = grads_params.len();
-
-                // let ei = model.encoder.in_proj.weight.id; // 2d
-                // let eib = model.encoder.in_proj.bias.as_ref().unwrap().id; // 1d
-                // let elayers: Vec<_> = model.decoder.layers.iter().map(|l| {
-                //     let n = l.norm.gamma.id; // 1d
-                //     let block = &l.mamba_block;
-                //     let bi = block.in_proj.weight.id; // 2d
-                //     let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
-                //     let bc = block.conv1d.weight.id; // 2d
-                //     let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
-                //     let bdtb = block.dt_bias.id; // 1d
-                //     let ba = block.a_log.id; // 1d
-                //     let bd = block.d.id; // 1d
-                //     let bn = block.norm.gamma.id; // 1d
-                //     let bo = block.out_proj.weight.id; // 2d
-                //     let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
-                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                // }).collect();
-                // let el = model.encoder.latent.weight.id; // 2d
-                // let elb = model.encoder.latent.bias.as_ref().unwrap().id; // 1d
-                // let cc = model.codebook.codebook.id; // 2d
-                // let ct = model.codebook.tau_logit.id; // 1d
-                // let di = model.decoder.in_proj.weight.id; // 2d
-                // let dib = model.decoder.in_proj.bias.as_ref().unwrap().id; // 1d
-                // let dlayers: Vec<_> = model.decoder.layers.iter().map(|l| {
-                //     let n = l.norm.gamma.id; // 1d
-                //     let block = &l.mamba_block;
-                //     let bi = block.in_proj.weight.id; // 2d
-                //     let bib = block.in_proj.bias.as_ref().unwrap().id; // 1d
-                //     let bc = block.conv1d.weight.id; // 2d
-                //     let bcb = block.conv1d.bias.as_ref().unwrap().id; // 1d
-                //     let bdtb = block.dt_bias.id; // 1d
-                //     let ba = block.a_log.id; // 1d
-                //     let bd = block.d.id; // 1d
-                //     let bn = block.norm.gamma.id; // 1d
-                //     let bo = block.out_proj.weight.id; // 2d
-                //     let bob = block.out_proj.bias.as_ref().unwrap().id; // 1d
-                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                // }).collect();
-                // let do_ = model.decoder.out_proj.weight.id;
-                // let dob = model.decoder.out_proj.bias.as_ref().unwrap().id;
-
-                // let gg1 = |id: burn::module::ParamId| {
-                //     grads_params.get::<1>(id).unwrap()
-                // };
-                // let gg2 = |id: burn::module::ParamId| {
-                //     grads_params.get::<2>(id).unwrap()
-                // };
-
-                // let gei = gg2(ei);
-                // let geib = gg1(eib);
-                // let gelayers: Vec<_> = elayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
-                //     let n = gg1(n);
-                //     let bi = gg2(bi);
-                //     let bib = gg1(bib);
-                //     let bc = gg2(bc);
-                //     let bcb = gg1(bcb);
-                //     let bdtb = gg1(bdtb);
-                //     let ba = gg1(ba);
-                //     let bd = gg1(bd);
-                //     let bn = gg1(bn);
-                //     let bo = gg2(bo);
-                //     let bob = gg1(bob);
-                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                // }).collect();
-                // let gel = gg2(el);
-                // let gelb = gg1(elb);
-                // let gcc = gg2(cc);
-                // let gct = gg1(ct);
-                // let gdi = gg2(di);
-                // let gdib = gg1(dib);
-                // let gdlayers: Vec<_> = dlayers.into_iter().map(|(n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)| {
-                //     let n = gg1(n);
-                //     let bi = gg2(bi);
-                //     let bib = gg1(bib);
-                //     let bc = gg2(bc);
-                //     let bcb = gg1(bcb);
-                //     let bdtb = gg1(bdtb);
-                //     let ba = gg1(ba);
-                //     let bd = gg1(bd);
-                //     let bn = gg1(bn);
-                //     let bo = gg2(bo);
-                //     let bob = gg1(bob);
-                //     (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob)
-                // }).collect();
-                // let gdo = gg2(do_);
-                // let gdob = gg1(dob);
-
-                // san(&gdob);
-                // san(&gdo);
-                // for (l, gdlayer) in gdlayers.into_iter().enumerate().rev() {
-                //     let (n, bi, bib, bc, bcb, bdtb, ba, bd, bn, bo, bob) = gdlayer;
-                //     san(&bob);
-                //     san(&bo);
-                //     san(&bn);
-                //     san(&bd);
-                //     san(&ba);
-                //     san(&bdtb);
-                //     san(&bcb);
-                //     san(&bc);
-                //     san(&bib);
-                //     san(&bi);
-                //     san(&n);
-                //     // --- repeated checks
-                //     san(&bdtb);
-                // }
-                // san(&gdib);
-                // san(&gdi);
-                // san(&gct);
-                // san(&gcc);
-                // san(&gelb);
-                // san(&gel);
-                // san(&geib);
-                // san(&gei);
-
-                // let grads_in_proj_w = grads_params.get::<AutoB::InnerBackend, 2>(model.encoder.in_proj.weight.id).unwrap();
-                // let grads_in_proj_b = grads_params.get::<AutoB::InnerBackend, 1>(model.encoder.in_proj.bias.as_ref().unwrap().id).unwrap();
-
-                // let grads = GradientsParams::from_grads(grads, &model);
-                // let grads_len = grads.len();
+                // let grads_len = grads_params.len();
+                // log::info!("grads_len: {grads_len}");
 
                 // per-step learning rate from the schedule (warmup + cosine decay).
                 // `total_batch_iterations` is the global, 0-indexed optimizer step.
@@ -2559,12 +2441,11 @@ pub async fn train(
                     "--".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}% [act {joint_act_str} sil {joint_sil_str}]); grads {grads_len}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:2.4}; instr {:3.1}; on {on_active_str:3.1}:{joint_act_str:3.1}; sil {on_silence_str:3.1}:{joint_sil_str:3.1}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     f32_acc_instr * 100.,
-                    f32_acc_note_on_joint * 100.,
                 );
 
                 {
