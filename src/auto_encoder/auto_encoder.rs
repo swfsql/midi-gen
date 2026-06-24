@@ -1150,7 +1150,12 @@ impl SoftVqVaeModel {
         // notes, `silent` catches the F-way silence accumulation (90% per-finger ⇒ ~45%
         // clean rest ticks). An empty population is vacuously 1.0 (nothing to get wrong),
         // so a pure-silence patch is gated by `silent` alone and never stalls on `active`.
-        let (notes_on_joint_active_acc, notes_on_joint_silent_acc) = {
+        let (
+            notes_on_joint_active_acc,
+            notes_on_joint_active_count,
+            notes_on_joint_silent_acc,
+            notes_on_joint_silent_count,
+        ) = {
             let recon_on = notes_on.clone().set_require_grad(false).detach();
             let tgt_on = targets_notes_on.clone().set_require_grad(false).detach();
             let fingers_ok = loss::fingers::all_correct_per_tick(
@@ -1170,16 +1175,20 @@ impl SoftVqVaeModel {
             let full_ok: Tensor<2> =
                 Tensor::from_data(full_ok.into_data(), &infer_device);
             // masked mean over each population; empty population → vacuous 1.0 (the
-            // `clamp_min(1)` only guards the dead `has==0` branch's divide).
+            // `clamp_min(1)` only guards the dead `has==0` branch's divide). The count
+            // is returned too so callers can print "--"/skip the vacuous 1.0 (a
+            // pure-silence patch has count==0 active ticks) instead of polluting the
+            // `act`/`sil` trend with spurious 100%s — same mechanic as on*/sil*.
             let masked_mean = |full: Tensor<2>, mask: Tensor<2>| {
                 let count = mask.clone().sum(); // [1]
                 let has = count.clone().greater_elem(0.5).float();
-                has.clone() * ((full * mask).sum() / count.clamp_min(1.)) + (has.neg() + 1.)
+                let mean = has.clone() * ((full * mask).sum() / count.clone().clamp_min(1.))
+                    + (has.neg() + 1.);
+                (mean, count)
             };
-            (
-                masked_mean(full_ok.clone(), active),
-                masked_mean(full_ok, silent),
-            )
+            let (active_acc, active_count) = masked_mean(full_ok.clone(), active);
+            let (silent_acc, silent_count) = masked_mean(full_ok, silent);
+            (active_acc, active_count, silent_acc, silent_count)
         };
         let notes_on_bce_loss = loss::fingers::nll_loss_active_weighted(
             notes_on,
@@ -1290,7 +1299,13 @@ impl SoftVqVaeModel {
             notes_on_joint_active_acc: notes_on_joint_active_acc
                 .set_require_grad(false)
                 .detach(),
+            notes_on_joint_active_count: notes_on_joint_active_count
+                .set_require_grad(false)
+                .detach(),
             notes_on_joint_silent_acc: notes_on_joint_silent_acc
+                .set_require_grad(false)
+                .detach(),
+            notes_on_joint_silent_count: notes_on_joint_silent_count
                 .set_require_grad(false)
                 .detach(),
             restrike_recall,
@@ -1434,12 +1449,20 @@ pub struct RegressionOutputVae {
     /// `min(active, silent)`. See [`loss::fingers::all_correct_per_tick`] /
     /// [`active_tick_mask`](loss::fingers::active_tick_mask).
     pub notes_on_joint_active_acc: Tensor<1>,
+    /// Number of **note-bearing** ticks the joint-active acc was averaged over. `0`
+    /// (a pure-silence patch) ⇒ the acc above is the vacuous `1.0`; callers print "--"
+    /// / skip logging it rather than read it as 100% (same as `notes_on_active_count`).
+    pub notes_on_joint_active_count: Tensor<1>,
     /// Per-tick **joint** correctness over the **silent** ticks (all fingers at rest):
     /// fraction where every finger predicts rest AND the instrument is argmax-correct.
     /// Catches **bad silence** — the F-way accumulation (90% per-finger ⇒ ~45% clean
     /// rest ticks) the product of per-finger means hid. Vacuously `1.0` on a fully-active
     /// batch. The frontier gate advances on `min(active, silent)`.
     pub notes_on_joint_silent_acc: Tensor<1>,
+    /// Number of **silent** ticks the joint-silent acc was averaged over. `0` (a
+    /// fully note-bearing patch) ⇒ the acc above is the vacuous `1.0`; callers print
+    /// "--" / skip logging it (same mechanic as the active count).
+    pub notes_on_joint_silent_count: Tensor<1>,
     /// Restrike **recall**: mean predicted prob over active fingers whose target is
     /// restrike=1 (of true re-strikes, the fraction predicted) — the honest guard
     /// against the all-zero collapse. `restrike_recall_count == 0` ⇒ skip logging.

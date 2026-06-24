@@ -2212,14 +2212,16 @@ pub async fn train(
                     d_acc_note_on_rest,
                     d_rest_on_count,
                     d_acc_note_on_joint_active,
+                    d_acc_note_on_joint_active_count,
                     d_acc_note_on_joint_silent,
+                    d_acc_note_on_joint_silent_count,
                     d_restrike_recall,
                     d_restrike_recall_count,
                     d_restrike_specificity,
                     d_restrike_specificity_count,
                     d_codebook_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 19] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 21] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().detach())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
@@ -2232,7 +2234,9 @@ pub async fn train(
                     .register(output.notes_on_rest_acc)
                     .register(output.notes_on_rest_count)
                     .register(output.notes_on_joint_active_acc)
+                    .register(output.notes_on_joint_active_count)
                     .register(output.notes_on_joint_silent_acc)
+                    .register(output.notes_on_joint_silent_count)
                     .register(output.restrike_recall)
                     .register(output.restrike_recall_count)
                     .register(output.restrike_specificity)
@@ -2274,6 +2278,13 @@ pub async fn train(
                 // silence-dominated and PASS a missed-notes lane.
                 let f32_acc_note_on_joint_active = scalar(d_acc_note_on_joint_active);
                 let f32_acc_note_on_joint_silent = scalar(d_acc_note_on_joint_silent);
+                // Tick-population counts: `act`/`sil` are vacuously 100% when their
+                // population is empty (active==0 on a pure-silence patch, the common
+                // case). Used to print "--" / skip logging, NOT to gate the frontier —
+                // there the vacuous 1.0 is intentional (the `min` falls to the other
+                // half). Mirrors the on*/sil* count mechanic.
+                let f32_acc_note_on_joint_active_count = scalar(d_acc_note_on_joint_active_count);
+                let f32_acc_note_on_joint_silent_count = scalar(d_acc_note_on_joint_silent_count);
                 let f32_acc_note_on_joint =
                     f32_acc_note_on_joint_active.min(f32_acc_note_on_joint_silent);
                 // restrike head: recall (of true re-strikes, the fraction predicted —
@@ -2468,19 +2479,25 @@ pub async fn train(
                         log_acc_write
                             .insert("acc_note_on_silence".into(), f32_acc_note_on_rest * 100.);
                     }
-                    // per-tick joint correctness, both populations + the gated min (every
-                    // finger + instrument argmax-correct on the tick). Always defined →
-                    // always logged. `acc_note_on_joint` is the frontier gate metric.
+                    // per-tick joint correctness: the gated `min` is always defined →
+                    // always logged (`acc_note_on_joint` is the frontier gate metric).
+                    // The `active`/`silent` halves are vacuously 100% on an empty
+                    // population (pure-silence patch ⇒ no note-bearing ticks), so skip
+                    // those — count==0 — to keep the trend clean, same as on*/sil*.
                     log_acc_write
                         .insert("acc_note_on_joint".into(), f32_acc_note_on_joint * 100.);
-                    log_acc_write.insert(
-                        "acc_note_on_joint_active".into(),
-                        f32_acc_note_on_joint_active * 100.,
-                    );
-                    log_acc_write.insert(
-                        "acc_note_on_joint_silent".into(),
-                        f32_acc_note_on_joint_silent * 100.,
-                    );
+                    if f32_acc_note_on_joint_active_count > 0. {
+                        log_acc_write.insert(
+                            "acc_note_on_joint_active".into(),
+                            f32_acc_note_on_joint_active * 100.,
+                        );
+                    }
+                    if f32_acc_note_on_joint_silent_count > 0. {
+                        log_acc_write.insert(
+                            "acc_note_on_joint_silent".into(),
+                            f32_acc_note_on_joint_silent * 100.,
+                        );
+                    }
                     // restrike recall is the honest #4 collapse guard (mostly-zeros target);
                     // specificity is its complement. Both only over active fingers.
                     if f32_restrike_recall_count > 0. {
@@ -2528,15 +2545,26 @@ pub async fn train(
                 } else {
                     "--".to_string()
                 };
+                // `act`/`sil` (the joint halves) are vacuously 100% on an empty
+                // population — print "--" instead, same as on*/sil* above. A
+                // pure-silence patch shows `act --`; `joint*` (the min) stays real.
+                let joint_act_str = if f32_acc_note_on_joint_active_count > 0. {
+                    format!("{:.1}%", f32_acc_note_on_joint_active * 100.)
+                } else {
+                    "--".to_string()
+                };
+                let joint_sil_str = if f32_acc_note_on_joint_silent_count > 0. {
+                    format!("{:.1}%", f32_acc_note_on_joint_silent * 100.)
+                } else {
+                    "--".to_string()
+                };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}% [act {:.1}% sil {:.1}%]); grads {grads_len}",
+                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:.4} (instr {:.1}%, on* {on_active_str}, sil* {on_silence_str}, joint* {:.1}% [act {joint_act_str} sil {joint_sil_str}]); grads {grads_len}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     f32_acc_instr * 100.,
                     f32_acc_note_on_joint * 100.,
-                    f32_acc_note_on_joint_active * 100.,
-                    f32_acc_note_on_joint_silent * 100.,
                 );
 
                 {
