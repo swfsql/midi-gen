@@ -1169,13 +1169,21 @@ impl SoftVqVaeModel {
                 instruments.clone().set_require_grad(false).detach(),
                 targets_instruments.clone().set_require_grad(false).detach(),
             ); // [b, seq], 1.0 where instrument argmax-correct
-            let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
             let active = loss::fingers::active_tick_mask(tgt_on, config.note_on_fingers);
             // [b, seq], 1.0 on note-bearing ticks
             let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
+            // `fingers_ok` and `instr_ok` can land on different backends here — in the
+            // inference-only lane sweep the reconstruction rides the autodiff device while
+            // the targets don't, so the two hard metrics disagree on backend and a direct
+            // `*` panics. Normalize BOTH onto the (non-autodiff) targets/metric device via a
+            // host round-trip (strips autodiff) before combining; this keeps the joint metric
+            // entirely off the autodiff backend.
             let infer_device = active.device();
-            let full_ok: Tensor<2> =
-                Tensor::from_data(full_ok.into_data(), &infer_device);
+            let fingers_ok: Tensor<2> =
+                Tensor::from_data(fingers_ok.into_data(), &infer_device);
+            let instr_ok: Tensor<2> =
+                Tensor::from_data(instr_ok.into_data(), &infer_device);
+            let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
             // masked mean over each population; empty population → vacuous 1.0 (the
             // `clamp_min(1)` only guards the dead `has==0` branch's divide). The count
             // is returned too so callers can print "--"/skip the vacuous 1.0 (a

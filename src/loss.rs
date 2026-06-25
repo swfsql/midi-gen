@@ -455,18 +455,31 @@ pub mod gate_key {
         let [batch_size, rows, _classes] = logits.dims();
         let sequence = rows / fingers;
         let (gate_logit, key_logits) = gate_keys(logits);
-        // predicted: on iff σ(gate) ≥ 0.5 ⇔ gate ≥ 0; key = argmax over the 128 keys.
+        // Encode each finger's decoded SYMBOL as one number: `0` = rest, else `key + 1`
+        // (1..=128). Predicted on iff σ(gate) ≥ 0.5 ⇔ gate ≥ 0; predicted key = argmax over
+        // the 128 keys. Computing each side's symbol keeps every op within one source's
+        // backend (no cross-backend mix), and a single per-finger `.equal()` then folds gate
+        // + key + rest into one comparison.
         let pred_on = gate_logit.greater_equal_elem(0.0).float(); // [b, rows, 1]
         let pred_key = key_logits.argmax(2).float(); // [b, rows, 1], 0..127
-        // target: rest at class 0; key index within the 128-key block (only valid when on).
+        let pred_symbol = pred_on * (pred_key + 1.); // on→key+1, off→0
         let (tgt_rest, tgt_keys) = gate_keys(targets);
-        let tgt_active = tgt_rest.clone().neg() + 1.; // 1.0 on active
+        let tgt_active = tgt_rest.neg() + 1.; // 1.0 on active
         let tgt_key = tgt_keys.argmax(2).float(); // [b, rows, 1], 0..127 (junk on rest rows)
-        let key_match = pred_key.equal(tgt_key).float(); // [b, rows, 1]
-        // correct = (pred rest AND target rest) OR (pred on AND target on AND key matches).
-        let both_rest = (pred_on.clone().neg() + 1.) * tgt_rest;
-        let both_on_match = pred_on * tgt_active * key_match;
-        let correct = (both_rest + both_on_match).reshape([batch_size, sequence, fingers]);
+        let tgt_symbol = tgt_active * (tgt_key + 1.); // active→key+1, rest→0
+        // The two symbols may live on different backends — in the inference-only lane sweep
+        // the reconstruction rides the autodiff device while the targets don't, and a float
+        // `.equal()` across `Autodiff(Cuda)`/`Cuda` panics (whereas the soft metrics' `*`
+        // and the old Int `argmax().equal()` tolerated it). Round-trip the logits-derived
+        // symbol onto the targets' device (host data strips autodiff), exactly like the
+        // `full_ok` normalization in `regression_loss`. Metric only, so the sync is fine.
+        let infer_device = tgt_symbol.device();
+        let pred_symbol: Tensor<3> = Tensor::from_data(pred_symbol.into_data(), &infer_device);
+        // symbols are exact small integers in f32 (0..=128), so float `.equal()` is exact.
+        let correct = pred_symbol
+            .equal(tgt_symbol)
+            .float()
+            .reshape([batch_size, sequence, fingers]);
         // product over fingers → 1.0 only when ALL fingers are correct at this tick.
         correct.prod_dim(2).reshape([batch_size, sequence])
     }
