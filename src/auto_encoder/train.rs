@@ -1720,6 +1720,7 @@ pub async fn train(
         // hunter doesn't stream songs, so `sample_song_path` is REQUIRED: it's loaded
         // once here (fixed & comparable across runs); there's no "first streamed song"
         // fallback any more.
+        #[allow(unused_assignments)]
         let mut sample_mini_epoch: Option<MiniEpoch> = None;
         if let Some(sample_path) = &config.sample_song_path {
             let bytes = std::fs::read(sample_path)

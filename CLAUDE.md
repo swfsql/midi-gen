@@ -254,3 +254,45 @@ streamed in patches carrying SSM caches forward.
 - `crate::Error` (`lib.rs`, `thiserror`) wraps IO / `midly` / `soundfont` / glob / tokio
   errors; `crate::Result<E>` is the alias.
 - `src/_main/` is binary-only (experiment configs); everything else is the `midi_gen` lib.
+
+### Autodiff device discipline (gradient-free work)
+
+**Policy: the autodiff device is touched ONLY by the model forward, the loss terms that feed
+`loss.backward()`, and SSM cache carry. Everything gradient-free — metrics, logged-scalar
+copies, sanity checks, diagnostics — must run on the inner (plain) backend.** Stray
+gradient-free work on the autodiff device accumulates autograd-graph nodes that are never
+backpropped (slower; a suspected contributor to the long-run host-RAM leak).
+
+How to produce gradient-free work correctly:
+
+- **`.detach()` / `.set_require_grad(false)` do NOT move a tensor off the autodiff device** —
+  they only drop the grad graph. They are *not* a backend strip; never rely on them to make a
+  metric "plain."
+- **The strip is `.inner()`** (device-side, no host sync) — but it **panics if the tensor is
+  already off the autodiff backend**, so it can't be called blindly. `Device::inner()` /
+  `Device::is_autodiff()` are safe on any device.
+- **Minimise the runtime check.** The only genuinely dual-topology function is the AE
+  `regression_loss` (called by autodiff *training* and the plain-backend lane *sweep*). There,
+  capture the topology **once** — `let is_ad = reconstructed.device().is_autodiff();` — and
+  strip via `crate::utils::strip_if(t, is_ad)` (no-op when `!is_ad`). Everywhere else (all of
+  `train.rs`, AR training) is **statically autodiff** → call `.inner()` directly, no check.
+  `crate::utils::debug_assert_inner(&t)` audits "this should be plain" in dev (compiled out in
+  release).
+- **`Transaction` must be homogeneous.** The Dispatch transaction dispatches on the FIRST
+  registered tensor's kind and unwraps the rest as that kind (`burn-dispatch` `unwrap_vec!`),
+  so it **panics if you mix autodiff + plain**. Register only inner tensors (strip the logged
+  `loss` copy and any param `.val()` read).
+- **The only legitimate non-cache grad-strips** are the loss *target* constant
+  (`inputs.clone().detach()`, kept on the logits' device so the loss op doesn't cross backends)
+  and *frozen parameters* (`Param::from_tensor(... .set_require_grad(false))`, e.g. the
+  tau-anneal). SSM cache detach between segments lives in `utils::cache`.
+
+**Live burn bug to be aware of** (issue filed upstream; tests in `loss.rs`
+`mod autodiff_implicit_recast`): an **Int/Bool → Float cast** (`argmax(..).float()`,
+`bool.float()`) **implicitly re-promotes** a tensor that reports `is_autodiff() == false` back
+onto the autodiff backend, because the Int/Bool intermediate silently inherits a `checkpointing`
+marker from its autodiff source. The current burn's `.inner()` **does** clear that marker, so
+**the rule of thumb is: strip with `.inner()` BEFORE any `argmax/comparison → .float()` chain**
+(as `regression_loss` does for its metric inputs). A plain-origin tensor never re-promotes. If a
+metric ever panics with *"tensors are not on the same backend: Autodiff(Cuda) and Cuda"*, this
+cast re-promotion is the first suspect — strip the inputs, don't normalize after.
