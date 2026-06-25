@@ -212,13 +212,14 @@ impl AutoRegressive {
         );
 
         // per-(batch, tick, channel) CE; reduced for the loss, and also returned
-        // (detached) so training can log an active/transition-only accuracy.
+        // returned on the INNER backend (this fn is autodiff-only — training), so the caller's
+        // logging reductions run off the autodiff device; `loss` keeps the autodiff clone.
         let ce_per_channel = codebook_ce_per_channel(early_output, targets_narrow, &io_config);
         let loss = weighted_mean(ce_per_channel.clone(), weight);
 
         (
             RegressionOutput2::new(loss),
-            ce_per_channel.detach(),
+            ce_per_channel.inner(),
             caches,
         )
     }

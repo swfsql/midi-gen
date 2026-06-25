@@ -1108,14 +1108,29 @@ impl SoftVqVaeModel {
         san(&reconstructed);
         san(&probabilities);
 
-        let targets_detached = inputs.set_require_grad(false).detach();
-        let [
-            targets_notes_on,
-            targets_restrike,
-            targets_instruments,
-        ] = config.split(targets_detached);
+        // One topology query for this dual-purpose fn: in training every tensor here rides the
+        // autodiff device; in the forward-only lane sweep (`model.valid()`) they are all plain.
+        // Metrics/diagnostics must run OFF the autodiff device (no autograd-graph accumulation,
+        // no host round-trips), so we strip the two forward tensors to the inner backend ONCE
+        // via this bool and derive every metric from the `_m` copies; the loss terms keep the
+        // autodiff tensors. See [`crate::utils::strip_if`].
+        let is_ad = reconstructed.device().is_autodiff();
+        debug_assert_eq!(
+            is_ad,
+            inputs.device().is_autodiff(),
+            "regression_loss: inputs and reconstruction must share autodiff topology"
+        );
 
-        let [notes_on, restrike_logits, instruments] = config.split(reconstructed);
+        // Targets for the LOSS: grad-free but on the logits' device (autodiff in training).
+        let [targets_notes_on, targets_restrike, targets_instruments] =
+            config.split(inputs.clone().detach());
+        // Logits for the LOSS (grad-carrying in training).
+        let [notes_on, restrike_logits, instruments] = config.split(reconstructed.clone());
+
+        // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
+        let [notes_on_m, restrike_m, instruments_m] =
+            config.split(crate::utils::strip_if(reconstructed, is_ad));
+        let [tgt_on_m, tgt_re_m, tgt_in_m] = config.split(crate::utils::strip_if(inputs, is_ad));
 
         // acc + note loss
         // Notes are modelled as a small set of polyphonic "fingers". Each finger's 129
@@ -1128,18 +1143,18 @@ impl SoftVqVaeModel {
         // gate recall on active fingers = the omission-detection signal. Instrument stays a
         // single one-hot.
         let (notes_on_active_acc, notes_on_active_count) = loss::gate_key::key_acc_active(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
+            notes_on_m.clone(),
+            tgt_on_m.clone(),
             config.note_on_fingers,
         );
         let (notes_on_rest_acc, notes_on_rest_count) = loss::gate_key::gate_specificity(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
+            notes_on_m.clone(),
+            tgt_on_m.clone(),
             config.note_on_fingers,
         );
         let (notes_on_gate_recall, notes_on_gate_recall_count) = loss::gate_key::gate_recall(
-            notes_on.clone().set_require_grad(false).detach(),
-            targets_notes_on.clone().set_require_grad(false).detach(),
+            notes_on_m.clone(),
+            tgt_on_m.clone(),
             config.note_on_fingers,
         );
         // Per-tick JOINT correctness, split into its NOTE-BEARING and SILENT populations
@@ -1158,31 +1173,20 @@ impl SoftVqVaeModel {
             notes_on_joint_silent_acc,
             notes_on_joint_silent_count,
         ) = {
-            let recon_on = notes_on.clone().set_require_grad(false).detach();
-            let tgt_on = targets_notes_on.clone().set_require_grad(false).detach();
             let fingers_ok = loss::gate_key::all_correct_per_tick(
-                recon_on,
-                tgt_on.clone(),
+                notes_on_m.clone(),
+                tgt_on_m.clone(),
                 config.note_on_fingers,
             ); // [b, seq], 1.0 where all note-on fingers (gate+key) decode-correct
-            let instr_ok = loss::categorical::correct_per_tick(
-                instruments.clone().set_require_grad(false).detach(),
-                targets_instruments.clone().set_require_grad(false).detach(),
-            ); // [b, seq], 1.0 where instrument argmax-correct
-            let active = loss::fingers::active_tick_mask(tgt_on, config.note_on_fingers);
+            let instr_ok =
+                loss::categorical::correct_per_tick(instruments_m.clone(), tgt_in_m.clone());
+            // [b, seq], 1.0 where instrument argmax-correct
+            let active = loss::fingers::active_tick_mask(tgt_on_m.clone(), config.note_on_fingers);
             // [b, seq], 1.0 on note-bearing ticks
             let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
-            // `fingers_ok` and `instr_ok` can land on different backends here — in the
-            // inference-only lane sweep the reconstruction rides the autodiff device while
-            // the targets don't, so the two hard metrics disagree on backend and a direct
-            // `*` panics. Normalize BOTH onto the (non-autodiff) targets/metric device via a
-            // host round-trip (strips autodiff) before combining; this keeps the joint metric
-            // entirely off the autodiff backend.
-            let infer_device = active.device();
-            let fingers_ok: Tensor<2> =
-                Tensor::from_data(fingers_ok.into_data(), &infer_device);
-            let instr_ok: Tensor<2> =
-                Tensor::from_data(instr_ok.into_data(), &infer_device);
+            // Every input above is already on the inner (non-autodiff) backend (the `_m`
+            // copies), so the two hard metrics share a backend and combine directly — no host
+            // round-trip / device normalization needed (the whole metric is off autodiff).
             let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
             // masked mean over each population; empty population → vacuous 1.0 (the
             // `clamp_min(1)` only guards the dead `has==0` branch's divide). The count
@@ -1214,6 +1218,7 @@ impl SoftVqVaeModel {
         // active mask is the one-hot note-on target's non-rest (1 − class-0) mass per
         // finger; `restrike_pos_weight` fights the all-zero collapse, and the masked
         // positive recall (below) is the honest guard. See `loss::restrike`.
+        // Active mask for the restrike LOSS (autodiff device, from the loss targets).
         let restrike_active_mask = {
             let f = config.note_on_fingers;
             let bins = config.note_on_bins;
@@ -1224,25 +1229,33 @@ impl SoftVqVaeModel {
             rest.neg() + 1. // 1.0 on active fingers, 0.0 on rest
         };
         let restrike_loss = loss::restrike::bce_loss_masked_pos_weighted(
-            restrike_logits.clone(),
-            targets_restrike.clone(),
-            restrike_active_mask.clone(),
+            restrike_logits,
+            targets_restrike,
+            restrike_active_mask,
             config.restrike_pos_weight,
         );
+        // Restrike recall/specificity METRIC — all inner: the stripped restrike head + target,
+        // and an inner active mask rebuilt from the stripped note-on target.
         let (
             restrike_recall,
             restrike_recall_count,
             restrike_specificity,
             restrike_specificity_count,
-        ) = loss::restrike::recall_specificity(
-            restrike_logits.set_require_grad(false).detach(),
-            targets_restrike.set_require_grad(false).detach(),
-            restrike_active_mask.set_require_grad(false).detach(),
-        );
-        let instruments_acc = loss::categorical::acc_target(
-            instruments.clone().set_require_grad(false).detach(),
-            targets_instruments.clone().set_require_grad(false).detach(),
-        );
+        ) = {
+            let active_mask_m = {
+                let f = config.note_on_fingers;
+                let bins = config.note_on_bins;
+                let rest = tgt_on_m
+                    .clone()
+                    .reshape([batch_size, sequence_len, f, bins])
+                    .narrow(3, 0, 1)
+                    .reshape([batch_size, sequence_len, f]);
+                rest.neg() + 1.
+            };
+            loss::restrike::recall_specificity(restrike_m, tgt_re_m, active_mask_m)
+        };
+        let instruments_acc =
+            loss::categorical::acc_target(instruments_m.clone(), tgt_in_m.clone());
 
         // codebook usage diagnostic: perplexity of the *batch-averaged* soft
         // assignment, exp(H(mean_b probs)). ~1 means collapse (every input maps to
@@ -1253,7 +1266,9 @@ impl SoftVqVaeModel {
             .clone()
             .reshape([batch_size * sequence_len, codebook_size]);
         let codebook_perplexity = {
-            let p_bar = probs2d.clone().mean_dim(0); // [1, codebook_size]
+            // Diagnostic ⇒ inner backend; `probs2d` itself stays autodiff for the KL loss below.
+            let probs2d_m = crate::utils::strip_if(probs2d.clone(), is_ad);
+            let p_bar = probs2d_m.mean_dim(0); // [1, codebook_size]
             let dtype = p_bar.dtype();
             let ent = -(p_bar.clone() * (p_bar + div_eps(dtype)).log()).sum_dim(1); // [1, 1]
             ent.reshape([1]).exp()
@@ -1295,12 +1310,15 @@ impl SoftVqVaeModel {
             + kl_loss.clone();
         san(&loss);
 
+        // `loss` stays autodiff (it feeds `.backward()`); every other field is gradient-free
+        // and already on the inner backend — the metrics are computed from the `_m` copies, and
+        // the logged loss terms are stripped once here via the captured topology bool.
         RegressionOutputVae {
+            kl_loss: crate::utils::strip_if(kl_loss, is_ad),
+            notes_on_loss: crate::utils::strip_if(notes_on_bce_loss, is_ad),
+            restrike_loss: crate::utils::strip_if(restrike_loss, is_ad),
+            instruments_loss: crate::utils::strip_if(instrument_loss, is_ad),
             loss,
-            kl_loss: kl_loss.set_require_grad(false).detach(),
-            notes_on_loss: notes_on_bce_loss.set_require_grad(false).detach(),
-            restrike_loss: restrike_loss.set_require_grad(false).detach(),
-            instruments_loss: instrument_loss.set_require_grad(false).detach(),
             instruments_acc,
             notes_on_active_acc,
             notes_on_active_count,
@@ -1308,23 +1326,15 @@ impl SoftVqVaeModel {
             notes_on_rest_count,
             notes_on_gate_recall,
             notes_on_gate_recall_count,
-            notes_on_joint_active_acc: notes_on_joint_active_acc
-                .set_require_grad(false)
-                .detach(),
-            notes_on_joint_active_count: notes_on_joint_active_count
-                .set_require_grad(false)
-                .detach(),
-            notes_on_joint_silent_acc: notes_on_joint_silent_acc
-                .set_require_grad(false)
-                .detach(),
-            notes_on_joint_silent_count: notes_on_joint_silent_count
-                .set_require_grad(false)
-                .detach(),
+            notes_on_joint_active_acc,
+            notes_on_joint_active_count,
+            notes_on_joint_silent_acc,
+            notes_on_joint_silent_count,
             restrike_recall,
             restrike_recall_count,
             restrike_specificity,
             restrike_specificity_count,
-            codebook_perplexity: codebook_perplexity.set_require_grad(false).detach(),
+            codebook_perplexity,
         }
     }
 

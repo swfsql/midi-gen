@@ -423,6 +423,7 @@ pub async fn train(
                 // dominate the corpus and tend to be peaked, so this mean is biased
                 // toward "hard"; a diffuse reading here is a strong soft signal.
                 // Batch the entropy + top-1 mass reads into one device sync (was 2).
+                crate::utils::debug_assert_inner(&probs); // AE encode/codebook ⇒ inner backend
                 let (probs_entropy, probs_top1) = {
                     let eps = 1e-9f32;
                     let h = -(probs.clone() * (probs.clone() + eps).log()).sum_dim(2); // [b*16, t, 1] nats
@@ -506,13 +507,16 @@ pub async fn train(
                                 .unsqueeze_dim::<3>(0) // [1, T-1, 16]
                         })
                         .collect();
-                    let m = Tensor::cat(per_b, 0); // [b, T-1, 16]
-                    Tensor::from_data(m.into_data(), &train_device)
+                    // Metric-only (never fed to the forward), so keep it on the INNER
+                    // (inference) device — the masked reductions below then run off autodiff.
+                    Tensor::cat(per_b, 0) // [b, T-1, 16], on inference_device
                 };
                 // per-(batch, target-tick, channel) target entropy H (nats): the
                 // irreducible part of the CE, so KL = CE - H per channel-tick.
                 let target_entropy_pc: Tensor<3> = {
-                    let tn = target_probs.clone().narrow(1, 1, t - 1).reshape([
+                    // Diagnostic ⇒ inner backend; `target_probs` itself stays on the autodiff
+                    // device as the forward's (constant) loss target.
+                    let tn = target_probs.clone().inner().narrow(1, 1, t - 1).reshape([
                         config.batch_size,
                         t - 1,
                         16,
@@ -555,12 +559,16 @@ pub async fn train(
                 assert_eq!([1], loss.dims());
 
                 // Batch the loss read + the three active-masked reductions into ONE
-                // device sync (was 4 separate `into_scalar` syncs). `loss` keeps the
-                // graph clone for `backward()`; the transaction reads the detached one.
+                // device sync (was 4 separate `into_scalar` syncs). `loss` keeps the autodiff
+                // graph clone for `backward()`; the transaction reads `output.loss.inner()`.
+                // `ce_per_channel`, `target_entropy_pc` and `active_mask` are all on the inner
+                // backend, so `kl_pc` and the reductions run off autodiff → the Transaction is
+                // homogeneous-inner (audited in debug).
                 let kl_pc = (ce_per_channel.clone() - target_entropy_pc.clone()).clamp_min(0.0);
+                crate::utils::debug_assert_inner(&kl_pc);
                 let [d_loss, d_masked_kl, d_sum_masked_h, d_active_count]: [burn::tensor::TensorData;
                     4] = burn::tensor::Transaction::default()
-                    .register(output.loss.detach())
+                    .register(output.loss.clone().inner())
                     .register((kl_pc * active_mask.clone()).sum())
                     .register((target_entropy_pc.clone() * active_mask.clone()).sum())
                     .register(active_mask.clone().sum())

@@ -52,3 +52,31 @@ pub fn configure_dtype(device: &mut Device) {
         let _ = device;
     }
 }
+
+/// Move a gradient-free tensor to the inner (non-autodiff) backend **iff** `is_autodiff`.
+///
+/// `.inner()` unwraps the autodiff wrapper device-side (no host sync) but **panics** when the
+/// tensor is already off the autodiff backend, so the caller passes the topology it computed
+/// **once** (e.g. `let is_ad = reconstructed.device().is_autodiff();`) rather than this
+/// re-querying per tensor. Use at the single dual-topology boundary
+/// ([`crate::auto_encoder::auto_encoder`]'s `regression_loss`, shared by autodiff training and
+/// the plain-backend lane sweep). At statically-autodiff sites (the training loops) call
+/// `.inner()` directly. This — together with direct `.inner()` — is what keeps all
+/// gradient-free work (metrics, logged scalars, sanity checks) off the autodiff device; the
+/// ONLY other legitimate grad-strip is SSM cache detachment between segments ([`super::cache`]).
+#[inline]
+pub fn strip_if<const D: usize>(t: Tensor<D>, is_autodiff: bool) -> Tensor<D> {
+    if is_autodiff { t.inner() } else { t }
+}
+
+/// Debug-only audit (compiled out in release): assert a tensor is OFF the autodiff backend, so
+/// a metric / log tensor that should have been stripped is caught in dev/CI. Drop it on the
+/// first registration of each `Transaction` (which must be homogeneous — the Dispatch
+/// transaction dispatches on the first tensor's kind and unwraps the rest as that kind).
+#[inline]
+pub fn debug_assert_inner<const D: usize>(t: &Tensor<D>) {
+    debug_assert!(
+        !t.device().is_autodiff(),
+        "tensor expected on the inner (gradient-free) backend"
+    );
+}

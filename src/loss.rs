@@ -275,7 +275,8 @@ pub mod fingers {
         let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
         let active = (rest.neg() + 1.).reshape([batch_size, sequence, fingers]);
         // ≥1 active finger ⇒ the tick bears a note. (Like all the joint helpers this is a
-        // gradient-free metric; the caller passes inner-backend tensors via `.inner()`.)
+        // gradient-free metric; callers pass inner-backend tensors — stripped once via
+        // `crate::utils::strip_if` — so every op here runs off the autodiff device.)
         active
             .sum_dim(2)
             .reshape([batch_size, sequence])
@@ -299,7 +300,8 @@ pub mod fingers {
 /// target** is the active indicator `1 − class0` and the **key target** is the class
 /// `1..128` mass (all-zero, hence masked out, on rest fingers). Reuses
 /// [`fingers::split_fingers`] (finger-major reshape) and [`fingers::active_tick_mask`]
-/// (targets-only, unchanged). All metrics here are gradient-free (callers pass `.inner()`).
+/// (targets-only, unchanged). All metrics here are gradient-free: callers pass inner-backend
+/// tensors (stripped once via `crate::utils::strip_if`), so nothing here touches autodiff.
 pub mod gate_key {
     use super::*;
 
@@ -467,15 +469,9 @@ pub mod gate_key {
         let tgt_active = tgt_rest.neg() + 1.; // 1.0 on active
         let tgt_key = tgt_keys.argmax(2).float(); // [b, rows, 1], 0..127 (junk on rest rows)
         let tgt_symbol = tgt_active * (tgt_key + 1.); // active→key+1, rest→0
-        // The two symbols may live on different backends — in the inference-only lane sweep
-        // the reconstruction rides the autodiff device while the targets don't, and a float
-        // `.equal()` across `Autodiff(Cuda)`/`Cuda` panics (whereas the soft metrics' `*`
-        // and the old Int `argmax().equal()` tolerated it). Round-trip the logits-derived
-        // symbol onto the targets' device (host data strips autodiff), exactly like the
-        // `full_ok` normalization in `regression_loss`. Metric only, so the sync is fine.
-        let infer_device = tgt_symbol.device();
-        let pred_symbol: Tensor<3> = Tensor::from_data(pred_symbol.into_data(), &infer_device);
-        // symbols are exact small integers in f32 (0..=128), so float `.equal()` is exact.
+        // Callers pass inner-backend tensors (this is a gradient-free metric), so both symbols
+        // share the (non-autodiff) backend and the strict float `.equal()` is safe — no device
+        // normalization. Symbols are exact small integers in f32 (0..=128), so it is exact.
         let correct = pred_symbol
             .equal(tgt_symbol)
             .float()

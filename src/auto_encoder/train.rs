@@ -1188,6 +1188,10 @@ fn wide_phase_step(
         // note-on soft acc is gone: both the (formerly "on") and "rest" columns track gate
         // **specificity** (`notes_on_rest_acc`) — silence reconstruction quality, all these
         // probes care about; col 2 stays instrument acc.
+        // A Transaction must be homogeneous (the Dispatch transaction dispatches on the first
+        // tensor and unwraps the rest as that kind); these are all gradient-free metric fields
+        // and must be off the autodiff backend — audited in debug.
+        crate::utils::debug_assert_inner(&out2.notes_on_rest_acc);
         let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
             6] = burn::tensor::Transaction::default()
             .register(out2.notes_on_rest_acc.clone())
@@ -1224,7 +1228,7 @@ fn wide_phase_step(
     // for this knob).
     if !config.wide_phase_grad_accum {
         let (loss, a2, a3) = forward_slice(&model, 0, n);
-        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+        let f32_loss = loss.clone().inner().into_scalar::<f32>().to_f32();
         if f32_loss.is_nan() || f32_loss.is_infinite() {
             panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
         }
@@ -1248,7 +1252,7 @@ fn wide_phase_step(
         // weight so the accumulated grad == the full-`n` mean.
         let w = m as f32 / n as f32;
         let loss = loss_raw * w;
-        let f32_loss = loss.clone().detach().into_scalar::<f32>().to_f32();
+        let f32_loss = loss.clone().inner().into_scalar::<f32>().to_f32();
         if f32_loss.is_nan() || f32_loss.is_infinite() {
             panic!("wide-phase (note_loss_scale {note_loss_scale}): NAN or infinite loss");
         }
@@ -1334,6 +1338,7 @@ fn probe_wide_acc(
     };
     // Batch the 6 accuracy reads into one device sync. Silence/instrument-only phases →
     // both note columns track gate specificity (`notes_on_rest_acc`); see `wide_phase_step`.
+    crate::utils::debug_assert_inner(&out2.notes_on_rest_acc); // homogeneous-inner Transaction
     let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData; 6] =
         burn::tensor::Transaction::default()
             .register(out2.notes_on_rest_acc.clone())
@@ -2252,7 +2257,10 @@ pub async fn train(
                 // scheduled (geometric) inverse temperature, sharpening the per-tick
                 // code assignment so the codebook becomes a more discrete vocabulary for
                 // the AR prior. `tau_logit` is set as a frozen constant (the schedule, not
-                // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`.
+                // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`. The
+                // `set_require_grad(false)` here is a legitimate FROZEN PARAMETER (on the
+                // train device, by design) — not the gradient-free-metric strip handled by
+                // `crate::utils::strip_if` elsewhere.
                 if config.tau_anneal {
                     let t = (total_batch_iterations as f32 / config.tau_anneal_steps.max(1) as f32)
                         .clamp(0.0, 1.0);
@@ -2296,8 +2304,11 @@ pub async fn train(
                 // `into_scalar` is a blocking sync that stalls the GPU pipeline; a
                 // `Transaction` registers all the scalars and reads them in a single
                 // sync (17→1 per logged step). REGISTRATION ORDER below MUST match the
-                // destructuring order. `loss` is clone+detached so the graph tensor
-                // survives for `backward()` further down.
+                // destructuring order. `loss` is clone+`.inner()`'d so the autodiff graph
+                // tensor survives for `backward()` further down. Every registered tensor is on
+                // the inner backend (metrics from `regression_loss`, loss/tau via `.inner()`) →
+                // the Transaction is homogeneous (audited in debug).
+                crate::utils::debug_assert_inner(&output.instruments_acc);
                 let [
                     d_loss,
                     d_kl_loss,
@@ -2322,7 +2333,7 @@ pub async fn train(
                     d_codebook_perplexity,
                     d_tau_logit,
                 ]: [burn::tensor::TensorData; 22] = burn::tensor::Transaction::default()
-                    .register(output.loss.clone().detach())
+                    .register(output.loss.clone().inner())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
                     .register(output.restrike_loss)
@@ -2343,7 +2354,7 @@ pub async fn train(
                     .register(output.restrike_specificity)
                     .register(output.restrike_specificity_count)
                     .register(output.codebook_perplexity)
-                    .register(model.codebook.tau_logit.val())
+                    .register(model.codebook.tau_logit.val().inner())
                     .execute()
                     .try_into()
                     .expect("transaction returned the wrong number of tensors");
@@ -2561,7 +2572,7 @@ pub async fn train(
                 );
 
                 {
-                    let in_proj = model.encoder.in_proj.weight.val().no_grad();
+                    let in_proj = model.encoder.in_proj.weight.val().inner();
                     san(&in_proj);
                 }
 
@@ -2570,7 +2581,7 @@ pub async fn train(
                 model = optim.step(lr, model, grads_params);
 
                 {
-                    let in_proj = model.encoder.in_proj.weight.val().no_grad();
+                    let in_proj = model.encoder.in_proj.weight.val().inner();
                     san(&in_proj);
                 }
 
@@ -2663,10 +2674,12 @@ pub async fn train(
                     decoder_caches,
                     &config.outer_io,
                 );
-                // Batch the loss + instr-acc reads into one device sync (was 2).
+                // Batch the loss + instr-acc reads into one device sync (was 2). Both inner →
+                // homogeneous Transaction (audited in debug).
+                crate::utils::debug_assert_inner(&output.instruments_acc);
                 let [d_loss, d_acc]: [burn::tensor::TensorData; 2] =
                     burn::tensor::Transaction::default()
-                        .register(output.loss.clone().detach())
+                        .register(output.loss.clone().inner())
                         .register(output.instruments_acc)
                         .execute()
                         .try_into()
