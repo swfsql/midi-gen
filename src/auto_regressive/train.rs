@@ -228,13 +228,12 @@ pub async fn train(
         // load (or init and save) the AR model and its optimizer.
         let mut model: AutoRegressive = app_args.load_or_save_model(&model_config, &train_device);
         log::info!("Number of parameters: {}", model.num_params());
-        let mut optim = app_args.load_or_save_optim::<AutoRegressive>(&config.optimizer);
+        let mut optim = app_args.load_or_save_optim(&config.optimizer);
 
         let mut loss_metric = LossMetric::new();
         let mut iter_speed_metric = IterationSpeedMetric::new();
         let mut metric_meta = MetricMetadata {
-            progress: Progress::new(0, 1),
-            global_progress: Progress::new(0, 1),
+            progress: Progress::new(0, 1, None),
             iteration: Some(0),
             lr: Some(config.lr.get_lr(0)),
         };
@@ -645,7 +644,6 @@ pub async fn train(
                 metric_meta.iteration = Some(total_batch_iterations + 1);
                 metric_meta.lr = Some(lr);
                 metric_meta.progress.items_processed += 1;
-                metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
@@ -658,7 +656,6 @@ pub async fn train(
                 );
 
                 // Update the model using the optimizer.
-                use burn::optim::Optimizer;
                 model = optim.step(lr, model, grads);
 
                 // Periodically checkpoint model + optimizer and emit a generated

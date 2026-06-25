@@ -3,16 +3,13 @@
 //! Parses arguments into [`AppArgs`] (including a [`Stage`] selector, since
 //! midi-gen is a single binary with several tasks), manages the artifacts
 //! directory, and loads/saves the training config, model config, model weights,
-//! and optimizer state. All on-disk state uses [`RecorderTy`]
-//! ([`NamedMpkFileRecorder`](burn::record::NamedMpkFileRecorder)).
+//! and optimizer state. Model and optimizer state is persisted with the burnpack
+//! [`store`](burn::store) format.
 
-use crate::utils::device::RecorderTy;
-use burn::optim::AdamWConfig;
-use burn::optim::Optimizer;
-use burn::optim::adaptor::OptimizerAdaptor;
+use burn::optim::{AdamWConfig, ModuleOptimizer};
 use burn::prelude::*;
-use burn::record::{FileRecorder, Recorder};
-use burn::{module::AutodiffModule, module::Module};
+use burn::store::ModuleRecord;
+use burn::module::Module;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -333,7 +330,7 @@ impl AppArgs {
     }
 
     /// Save the optimizer state into the artifacts directory.
-    pub fn save_optim<M: AutodiffModule>(&self, optim: &OptimizerAdaptor<burn::optim::AdamW, M>) {
+    pub fn save_optim(&self, optim: &ModuleOptimizer) {
         save_optim(
             &self.artifacts_path,
             &format!("{}{OPTIM_NAME}", self.prefix()),
@@ -356,11 +353,7 @@ impl AppArgs {
     /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), stage-prefixed like the
     /// canonical [`OPTIM_NAME`] file but kept separate from it. Written read-only
     /// (see [`Self::save_model_as`]).
-    pub fn save_optim_as<M: AutodiffModule>(
-        &self,
-        name: &str,
-        optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
-    ) {
+    pub fn save_optim_as(&self, name: &str, optim: &ModuleOptimizer) {
         let base = format!("{}{name}", self.prefix());
         save_optim(&self.artifacts_path, &base, optim);
         set_readonly(&record_path(&self.artifacts_path.join(&base)));
@@ -377,7 +370,7 @@ impl AppArgs {
         if limit == 0 {
             return;
         }
-        let ext = <RecorderTy as FileRecorder>::file_extension();
+        let ext = RECORD_EXT;
         let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
         let suffix = format!(".{ext}");
 
@@ -441,7 +434,7 @@ impl AppArgs {
     /// files are the mutable "latest" pointer; the history snapshots stay
     /// read-only and immutable.
     pub fn update_canonical(&self, ckpt: &str) {
-        let ext = <RecorderTy as FileRecorder>::file_extension();
+        let ext = RECORD_EXT;
         for base in [MODEL_NAME, OPTIM_NAME] {
             let src = self
                 .artifacts_path
@@ -467,7 +460,7 @@ impl AppArgs {
     /// the newest (largest `step`), or `None` when there is no history to resume
     /// from. Used to continue a run started against a pre-existing directory.
     pub fn latest_checkpoint(&self) -> Option<(usize, usize)> {
-        let ext = <RecorderTy as FileRecorder>::file_extension();
+        let ext = RECORD_EXT;
         let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
         let suffix = format!(".{ext}");
         let mut best: Option<(usize, usize)> = None;
@@ -508,10 +501,7 @@ impl AppArgs {
     }
 
     /// Load optimizer state from the artifacts directory, if present.
-    pub fn load_optim<M: AutodiffModule>(
-        &self,
-        optim_config: &AdamWConfig,
-    ) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
+    pub fn load_optim(&self, optim_config: &AdamWConfig) -> Option<ModuleOptimizer> {
         load_optim(
             &self.artifacts_path,
             &format!("{}{OPTIM_NAME}", self.prefix()),
@@ -520,13 +510,10 @@ impl AppArgs {
     }
 
     /// Load the optimizer if saved, otherwise initialise a new one and save it.
-    pub fn load_or_save_optim<M: AutodiffModule>(
-        &self,
-        optim_config: &AdamWConfig,
-    ) -> OptimizerAdaptor<burn::optim::AdamW, M> {
-        self.load_optim::<M>(optim_config).unwrap_or_else(|| {
+    pub fn load_or_save_optim(&self, optim_config: &AdamWConfig) -> ModuleOptimizer {
+        self.load_optim(optim_config).unwrap_or_else(|| {
             println!("Initializing new optim");
-            let optim_init = optim_config.init::<M>();
+            let optim_init = optim_config.init();
             self.save_optim(&optim_init);
             optim_init
         })
@@ -613,13 +600,19 @@ pub struct TrainingState {
 pub const MODEL_NAME: &str = "model";
 /// Base filename (without extension) for the persisted optimizer state.
 pub const OPTIM_NAME: &str = "optim";
+/// Canonical burnpack file extension appended to the model/optim records.
+///
+/// `ModuleRecord`/`ModuleOptimizer` save/load auto-append this when the path
+/// carries no extension; spelling it out lets the existence checks, pruning, and
+/// canonical-copy logic match the files actually written.
+pub const RECORD_EXT: &str = "bpk";
 
 /// Append the recorder's file extension to a base path (avoids relying on the
 /// unstable `Path::with_added_extension`).
 fn record_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".");
-    s.push(<RecorderTy as FileRecorder>::file_extension());
+    s.push(RECORD_EXT);
     PathBuf::from(s)
 }
 
@@ -667,14 +660,15 @@ fn load_config<C: Config>(path: &Path, what: &str) -> Option<C> {
     }
 }
 
-/// Save model weights into `artifact_dir` under `name` using [`RecorderTy`].
+/// Save model weights into `artifact_dir` under `name` as a burnpack record.
 pub fn save_model(artifact_dir: &Path, name: &str, model: &impl Module) {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     println!("Saving model to {path_ext:?}");
     model
         .clone()
-        .save_file(path, &RecorderTy::new()) // ext added automatically
+        .into_record()
+        .save(path) // ext added automatically
         .expect("Failed to save the model");
 }
 
@@ -690,47 +684,38 @@ pub fn load_model<C: ModelConfigExt>(
     let exists = std::fs::exists(&path_ext).expect("failed to check model path");
     if exists {
         println!("Loading model from {path_ext:?}");
-        let model_init = model_config.init(device);
-        let model = model_init
-            .load_file(path, &RecorderTy::new(), device) // ext added automatically
-            .expect("Failed to load the model");
+        let record = ModuleRecord::load(path).expect("Failed to load the model record"); // ext added automatically
+        let model = model_config.init(device).load_record(record);
         Some(model)
     } else {
         None
     }
 }
 
-/// Save optimizer state into `artifact_dir` under `name` using [`RecorderTy`].
-pub fn save_optim<M: AutodiffModule>(
-    artifact_dir: &Path,
-    name: &str,
-    optim: &OptimizerAdaptor<burn::optim::AdamW, M>,
-) {
+/// Save optimizer state into `artifact_dir` under `name` as a burnpack record.
+pub fn save_optim(artifact_dir: &Path, name: &str, optim: &ModuleOptimizer) {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     println!("Saving optim to {path_ext:?}");
-    let record = optim.to_record();
-    RecorderTy::new()
-        .record(record, path) // ext added automatically
-        .expect("Failed to save the optim");
+    optim.save(path).expect("Failed to save the optim"); // ext added automatically
 }
 
 /// Load optimizer state from `artifact_dir`/`name`, or `None` if absent.
-pub fn load_optim<M: AutodiffModule>(
+pub fn load_optim(
     artifact_dir: &Path,
     name: &str,
     optim_config: &AdamWConfig,
-) -> Option<OptimizerAdaptor<burn::optim::AdamW, M>> {
+) -> Option<ModuleOptimizer> {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     let exists = std::fs::exists(&path_ext).expect("failed to check optim path");
     if exists {
         println!("Loading optim from {path_ext:?}");
-        let optim_init = optim_config.init::<M>();
-        let record = RecorderTy::new()
-            .load(path, &Device::default()) // ext added automatically
+        let optim = optim_config
+            .init()
+            .load(path) // ext added automatically
             .expect("Failed to load the optim");
-        Some(optim_init.load_record(record))
+        Some(optim)
     } else {
         None
     }

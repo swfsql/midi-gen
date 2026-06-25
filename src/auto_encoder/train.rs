@@ -15,7 +15,7 @@ use burn::module::AutodiffModule;
 use burn::prelude::*;
 use burn::{
     data::dataloader::Progress,
-    optim::{AdamWConfig, Optimizer, adaptor::OptimizerAdaptor},
+    optim::{AdamWConfig, ModuleOptimizer},
     train::metric::{IterationSpeedMetric, LossInput, LossMetric, Metric, MetricMetadata, Numeric},
 };
 use burn_mamba::mamba3::single_ssd::cache;
@@ -956,7 +956,7 @@ fn run_lane_sweep(
     log_acc_writer.add_scalars("lane_sweep_score", &score_w, step);
     log_acc_writer.flush();
     log::info!(
-        "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}, mean {:.3}",
+        "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3}, mean {:0>2.3}",
         loss_pcts[0],
         loss_pcts[2],
         loss_pcts[3],
@@ -987,7 +987,7 @@ fn log_frontier(
     w.insert("avg_pct".into(), avg_pct);
     writer.add_scalars("frontier", &w, step);
     writer.flush();
-    log::info!("frontier: avg {avg_pct:.1}% trained-depth over {n} catalogued lanes");
+    log::info!("frontier: avg {avg_pct:0>3.1}% trained-depth over {n} catalogued lanes");
 }
 
 /// Per-phase skip scheduler for the synthetic instrument phases (see
@@ -1108,7 +1108,7 @@ fn build_decoder_caches(model_config: &SoftVqVaeConfig, batch: usize, device: &D
 /// from multiple call sites.
 fn wide_phase_step(
     mut model: SoftVqVaeModel,
-    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    optim: &mut ModuleOptimizer,
     null_input: &Tensor<2>,
     instr_input: &Tensor<2>,
     note_loss_scale: f32,
@@ -1371,7 +1371,7 @@ fn probe_wide_acc(
 /// `set_phase_inputs`.
 fn run_set_phase(
     mut model: SoftVqVaeModel,
-    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    optim: &mut ModuleOptimizer,
     set_phase_step: &mut usize,
     instr_shuffle: &[usize],
     instr_cursor: &mut usize,
@@ -1417,7 +1417,7 @@ fn run_set_phase(
 
             if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                 log::info!(
-                    "  set-phase ({when}) it {it}: loss {f32_loss:.4}; instr acc {:.2}% (set {:.1} hold {:.1})",
+                    "  set-phase ({when}) it {it}: loss {f32_loss:0>2.4}; instr acc {:0>3.1}% (set {:0>3.1} hold {:0>3.1})",
                     last_acc * 100.,
                     a2 * 100.,
                     a3 * 100.,
@@ -1428,7 +1428,7 @@ fn run_set_phase(
             }
         }
         log::info!(
-            "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:.2}%",
+            "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:0>3.2}%",
             last_acc * 100.,
         );
     }
@@ -1444,7 +1444,7 @@ fn run_set_phase(
 /// (model unchanged, acc 0) when the phase is disabled or there are no `set_phase_inputs`.
 fn run_wide_silence_phase(
     mut model: SoftVqVaeModel,
-    optim: &mut OptimizerAdaptor<burn::optim::AdamW, SoftVqVaeModel>,
+    optim: &mut ModuleOptimizer,
     wide_silence_phase_step: &mut usize,
     instr_shuffle: &[usize],
     instr_cursor: &mut usize,
@@ -1491,7 +1491,7 @@ fn run_wide_silence_phase(
 
                 if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < acc_target) {
                     log::info!(
-                        "  wide-silence-phase ({when}) it {it}: loss {f32_loss:.4}; acc {:.2}% (t2 {:.1} t3 {:.1})",
+                        "  wide-silence-phase ({when}) it {it}: loss {f32_loss:0>2.4}; acc {:0>3.2}% (t2 {:0>3.1} t3 {:0>3.1})",
                         last_acc * 100.,
                         a2 * 100.,
                         a3 * 100.,
@@ -1502,7 +1502,7 @@ fn run_wide_silence_phase(
                 }
             }
             log::info!(
-                "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:.2}%",
+                "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:0>3.2}%",
                 last_acc * 100.,
             );
         }
@@ -1555,14 +1555,13 @@ pub async fn train(
         // load (or init and save) model and optimizer.
         let mut model: SoftVqVaeModel = app_args.load_or_save_model(&model_config, &train_device);
         log::info!("Number of parameters: {}", model.num_params());
-        let mut optim = app_args.load_or_save_optim::<SoftVqVaeModel>(&config.optimizer);
+        let mut optim = app_args.load_or_save_optim(&config.optimizer);
 
         // structured metrics (loss + iteration speed), mirroring the burn-mamba examples.
         let mut loss_metric = LossMetric::new();
         let mut iter_speed_metric = IterationSpeedMetric::new();
         let mut metric_meta = MetricMetadata {
-            progress: Progress::new(0, 1),
-            global_progress: Progress::new(0, 1),
+            progress: Progress::new(0, 1, None),
             iteration: Some(0),
             lr: Some(config.lr.get_lr(0)),
         };
@@ -1949,7 +1948,7 @@ pub async fn train(
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_silence.record(true);
                                 log::info!(
-                                    "e {epoch}: set-phase (pre-silence): probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                    "e {epoch}: set-phase (pre-silence): probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
                                     acc * 100.,
                                     gate_set_pre_silence.skip_remaining,
                                 );
@@ -2028,7 +2027,7 @@ pub async fn train(
                         if acc >= target {
                             gate_wide_silence.record(true);
                             log::info!(
-                                "e {epoch}: wide-silence-phase: probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                "e {epoch}: wide-silence-phase: probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
                                 acc * 100.,
                                 gate_wide_silence.skip_remaining,
                             );
@@ -2099,7 +2098,7 @@ pub async fn train(
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_main.record(true);
                                 log::info!(
-                                    "e {epoch}: set-phase (pre-main): probe {:.2}% ≥ target → skipped (next {} epoch(s))",
+                                    "e {epoch}: set-phase (pre-main): probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
                                     acc * 100.,
                                     gate_set_pre_main.skip_remaining,
                                 );
@@ -2529,7 +2528,6 @@ pub async fn train(
                 metric_meta.iteration = Some(total_batch_iterations + 1);
                 metric_meta.lr = Some(lr);
                 metric_meta.progress.items_processed += 1;
-                metric_meta.global_progress.items_processed += 1;
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 // active note-on acc (`on*`) and its silence complement (`sil*`), or
@@ -2564,7 +2562,7 @@ pub async fn train(
                     "--".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {}/{patches_maxlen}; loss {:2.4}; instr {:3.1}; on {on_active_str:3.1}:{joint_act_str:3.1} g{gate_recall_str}; sil {on_silence_str:3.1}:{joint_sil_str:3.1}",
+                    "e {epoch}/{}; it {:0>2}/{patches_maxlen}; loss {:0>2.4}; instr {:0>3.1}; on {on_active_str:0>3.1}:{joint_act_str:0>3.1} gate {gate_recall_str:0>3.1}; sil {on_silence_str:0>3.1}:{joint_sil_str:0>3.1}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
@@ -2577,7 +2575,6 @@ pub async fn train(
                 }
 
                 // Update the model using the optimizer.
-                use burn::optim::Optimizer;
                 model = optim.step(lr, model, grads_params);
 
                 {
@@ -2709,7 +2706,7 @@ pub async fn train(
                     log_acc_writer.add_scalars("change", &log_change_write, total_batch_iterations);
                 }
                 log::info!(
-                    "e {epoch}: instrument change-phase: loss {f32_loss:.4}; instr acc {:.2}%",
+                    "e {epoch}: instrument change-phase: loss {f32_loss:0>2.4}; instr acc {:0>3.2}%",
                     f32_acc * 100.,
                 );
             }
@@ -2843,7 +2840,7 @@ pub async fn train(
                         }
                         log_acc_writer.add_scalars("lane_score", &score_w, total_batch_iterations);
                         log::info!(
-                            "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:.3}/{:.3}/{:.3}/{:.3}/{:.3} over {} lanes",
+                            "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3} over {} lanes",
                             loss_pcts[0],
                             loss_pcts[1],
                             loss_pcts[2],
