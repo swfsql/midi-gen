@@ -29,9 +29,15 @@ pub fn outer() -> OuterConfig {
         .with_latent_dim(32)
         .with_patch_dim(256 + 64 + 32)
         // Gate×key note head (Ladder-A · Step A). The gate (active-finger detection) keeps
-        // the silence-suppression / graceful-degradation strength of the old active weight=4;
+        // the silence-suppression / graceful-degradation strength of the old active weight;
         // the key head (which-note) trains undiluted at weight 1.
-        .with_note_gate_pos_weight(4.)
+        // pos-weight 4→12 for HAR-09: the decoupled gate cold-starts uncalibrated and lags
+        // ~1k steps behind the old coupled softmax's detection (gate_recall < on*), an
+        // early-quiet window the decoder learns recon against (over-silencing by ear). The
+        // higher pos-weight front-loads the active-positive gradient so the gate calibrates
+        // sooner, without diluting the key head. Watch `g{…}` closing on `on*`, `sil*` for
+        // overshoot.
+        .with_note_gate_pos_weight(20.)
         .with_note_key_loss_weight(1.)
         // Restrike head (replaces the old note-off head): up-weight the rare re-strike
         // positives so the model doesn't collapse to all-zero (which would merge

@@ -40,11 +40,16 @@ struct Stats {
     /// Together with `active` this gives the per-finger active fraction — and the corpus
     /// `rest/active` ratio is the gate pos-weight that *equalises* the active-vs-rest
     /// contribution of the gate×key gate BCE (`OuterConfig::note_gate_pos_weight`; the gate
-    /// is the per-finger active-vs-rest decision this balance measures). A layout that
-    /// spreads activity across more fingers (MovingHand) is far more balanced, so its
-    /// equalising weight is much lower: reusing Sticky's high weight on it makes the active
-    /// term a false-positive incentive (cheap to hallucinate a note, expensive to miss one)
-    /// that runs away.
+    /// is the per-finger active-vs-rest decision this balance measures). The *aggregate*
+    /// ratio is layout-INVARIANT (the note count is fixed; redistributing the same notes
+    /// across fingers can't change total active vs total rest), so both layouts report the
+    /// same equalising weight (~20.5 on this corpus). MovingHand's win is per-finger
+    /// UNIFORMITY: every finger sits near that one ratio, so a single global pos-weight
+    /// balances them all — whereas Sticky's per-finger ratios fan from ~4 (the busy low
+    /// finger) to thousands (the near-idle high fingers), so no single weight balances them
+    /// (low fingers run toward false-positives long before the high fingers ever fire). Read
+    /// the per-finger active% column for that spread; under MovingHand the aggregate weight
+    /// IS the per-finger target.
     rest: Vec<u64>,
     /// `[finger]` count of **finger replacements** *initiated* by this finger: ticks where
     /// this finger becomes active on a key that a **different** finger currently owns. A
@@ -131,8 +136,10 @@ pub async fn finger_bands(
     log::info!(
         "=== balancing note_gate_pos_weight (= rest/active slot ratio; equalises the \
          active-vs-rest gate BCE) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
-         (active frac {:.1}%). MovingHand's is lower because it spreads activity across more \
-         fingers; reusing Sticky's weight on it over-incentivises notes (false-positive runaway).",
+         (active frac {:.1}%). Aggregate ratio is layout-INVARIANT (same note count), so both \
+         match; MovingHand's win is per-finger UNIFORMITY — every finger sits near this ratio so \
+         one global weight balances all, whereas Sticky fans from ~4 (busy low finger) to \
+         thousands (idle high fingers). Under MovingHand this aggregate IS the per-finger target.",
         s.3,
         s.4 * 100.,
         m.3,
@@ -282,7 +289,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     log::info!(
         "  -- count-weighted entropy={went:.3} bits, TOTAL movement={tot_move:.0}, mean \
          jump/re-press={jump:.3} semitones, active frac={afrac_pct:.1}%, balancing \
-         note_active_loss_weight={balance_w:.2}",
+         note_gate_pos_weight={balance_w:.2}",
         afrac_pct = afrac * 100.,
     );
     log::info!(

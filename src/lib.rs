@@ -8,11 +8,6 @@ pub mod loss;
 pub mod sampling;
 pub mod utils;
 
-// pub const DENY_INF: bool = true;
-// pub const DENY_NAN: bool = true;
-pub const DENY_INF: bool = false;
-pub const DENY_NAN: bool = false;
-
 pub type Precision = f32;
 // pub type Precision = half::f16;
 
@@ -39,3 +34,20 @@ pub enum Error {
     #[error(transparent)]
     JoinError(#[from] tokio::task::JoinError),
 }
+
+/// When `true`, [`modules::sanity`] panics if it observes a `NaN`.
+///
+/// Compiled-in guard (off by default) for debugging numerical issues; leaving
+/// it `false` removes the check entirely.
+#[cfg(feature = "check-nan")]
+pub const DENY_NAN: bool = true;
+#[cfg(not(feature = "check-nan"))]
+pub const DENY_NAN: bool = false;
+
+/// When `true`, [`modules::sanity`] panics if it observes an `Inf`.
+///
+/// Compiled-in guard (off by default), companion to [`DENY_NAN`].
+#[cfg(feature = "check-inf")]
+pub const DENY_INF: bool = true;
+#[cfg(not(feature = "check-inf"))]
+pub const DENY_INF: bool = false;
