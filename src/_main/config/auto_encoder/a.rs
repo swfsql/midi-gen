@@ -37,7 +37,7 @@ pub fn outer() -> OuterConfig {
         // higher pos-weight front-loads the active-positive gradient so the gate calibrates
         // sooner, without diluting the key head. Watch `g{…}` closing on `on*`, `sil*` for
         // overshoot.
-        .with_note_gate_pos_weight(20.)
+        .with_note_gate_pos_weight(8.)
         .with_note_key_loss_weight(1.)
         // Restrike head (replaces the old note-off head): up-weight the rare re-strike
         // positives so the model doesn't collapse to all-zero (which would merge

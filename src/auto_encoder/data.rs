@@ -85,21 +85,26 @@ pub struct OuterConfig {
     #[config(default = 32)]
     pub patch_dim: usize,
 
-    /// Gate×key split (Ladder-A · Step A): positive-weight on the **gate** head's rare
-    /// *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`). The gate
-    /// decides "is this finger on?"; most fingers are `rest`, so a plain BCE collapses to
-    /// all-off (missed notes) — raising this up-weights active detection (gate recall),
-    /// fighting that collapse exactly like `restrike_pos_weight`. `1.0` is a plain gate BCE.
-    /// See `loss::gate_key::loss`.
+    /// **Silence↔detection axis** of the gate×key note loss. Positive-weight on the **gate**
+    /// head's rare *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`).
+    /// The gate decides "is this finger on?"; most fingers are `rest`, so a plain BCE
+    /// collapses to all-off (missed notes) — raising this up-weights active detection (gate
+    /// recall) against silence, exactly like `restrike_pos_weight`. Higher → fires more
+    /// (recall↑, specificity/silence↓); too low over-silences, too high over-fires spurious
+    /// fingers. `1.0` is a plain gate BCE. Lives in the gate term's *weighted mean*, so it
+    /// barely changes total loss scale — only which slots dominate. Working default ~8×.
+    /// Orthogonal to `note_key_loss_weight` (touches only the gate). See `loss::gate_key::loss`.
     #[config(default = 1.0)]
     pub note_gate_pos_weight: f32,
 
-    /// Gate×key split (Ladder-A · Step A): scale of the **key** head's masked NLL (which
-    /// key, over the 128 keys, trained only on active fingers) relative to the gate BCE in
-    /// the per-finger note loss. Decoupled from `note_gate_pos_weight` so silence
-    /// suppression (gate) and melodic learning speed (key, the `on*` accuracy) tune
-    /// independently. `1.0` weights the key NLL equally with the gate. See
-    /// `loss::gate_key::loss`.
+    /// **Whether-note↔which-note axis** of the gate×key note loss: scale of the **key** head's
+    /// masked 128-way NLL (which key, trained only on active fingers) relative to the gate BCE.
+    /// `1.0` weights pitch equally with detection. Orthogonal to `note_gate_pos_weight` — does
+    /// NOT affect silence, so leave it at `1.0` unless `on*` (`key_acc_active`) specifically
+    /// lags an already-calibrated gate, then raise to give which-note more gradient share.
+    /// Lowering relaxes the demand that `z` disambiguate all 128 pitches → a *lossy* codebook-
+    /// ppl lever (discards pitch detail); prefer the tau-squeeze for AR-friendly ppl instead.
+    /// See `loss::gate_key::loss`.
     #[config(default = 1.0)]
     pub note_key_loss_weight: f32,
 

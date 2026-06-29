@@ -21,9 +21,16 @@ cargo check --features "backend-cuda,fusion" \
 
 # Compile ONCE, then run a frozen copy from the artifacts dir so later relaunches
 # reuse this exact binary (no recompile) and it's archived next to its output.
-echo "building release binary…"
+
+# echo "building debug binary…"
+# cargo build --features "backend-cuda" \
+#   || { echo "build failed, stopping"; exit 1; }
+
+echo "building release (fusion) binary…"
 cargo build --release --features "backend-cuda,fusion" \
   || { echo "build failed, stopping"; exit 1; }
+ 
+# echo "building release (fusion+autotune) binary…"
 # cargo build --release --features "backend-cuda,fusion,dev-autotune" \
 #   || { echo "build failed, stopping"; exit 1; }
 
