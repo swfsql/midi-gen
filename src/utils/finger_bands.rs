@@ -14,6 +14,18 @@
 //! keeps owning its last key through rests). This is the cost the original sorted→sticky move
 //! was about — sticky keeps each pitch on its finger, sorted/MovingHand re-shuffles them
 //! every chord change — so we expect MovingHand to rack up far more replacements than Sticky.
+//!
+//! It *also* reports **transition-symbol rarity** — a model-free proxy for the codebook
+//! (perplexity) demand. Each tick is encoded as a transposition-invariant symbol of its
+//! *change from the previous tick* (per-finger onset/move/release/hold, relativized so a
+//! transposed repeat collapses to one symbol); the corpus frequency table then gives each
+//! tick's self-information `−log₂ freq(symbol)`, the exact model-free analog of code
+//! self-information. Its bucket means decompose the "input-transition perplexity" across a
+//! (churn × prior-occupancy) grid, the cheap no-forward gate on whether the peak-transition
+//! hypothesis holds and which idea owns the mass: rare mass in COLD-onset cells → pre-drift
+//! (C) reaches it; in WARM-dense cells → phantom-ticks (D) only; near-REST → parked-key (B).
+//! It's an UPPER BOUND on code rarity (the encoder/codebook may compress structured
+//! transitions away), so a forward `code_attribution` pass is the confirmation step.
 //! No model, no tensors, read-only.
 
 use crate::auto_encoder::data::OuterConfig;
@@ -89,6 +101,8 @@ pub async fn finger_bands(
     let nbins = io_config.note_on_bins; // 129: index 0 = rest, 1..=128 = key.
     let mut sticky = Stats::new(fingers, nbins);
     let mut moving = Stats::new(fingers, nbins);
+    let mut sticky_t = TransStats::default();
+    let mut moving_t = TransStats::default();
     let mut song_count = 0usize;
 
     let () = tokio::task::block_in_place(|| -> crate::Result<()> {
@@ -107,9 +121,11 @@ pub async fn finger_bands(
                 let mut s = channel.notes.clone();
                 assign_sticky_fingers(&mut s, io_config);
                 accumulate(&s, fingers, &mut sticky);
+                accumulate_transitions(&s, fingers, &mut sticky_t);
                 let mut m = channel.notes.clone();
                 assign_moving_hand_fingers(&mut m, io_config);
                 accumulate(&m, fingers, &mut moving);
+                accumulate_transitions(&m, fingers, &mut moving_t);
             }
         }
         Ok(())
@@ -155,6 +171,18 @@ pub async fn finger_bands(
         m.5,
         m.6,
         pct(s.6, m.6),
+    );
+    let (sp, fp) = report_transitions("Sticky", &sticky_t);
+    let (mp, mfp) = report_transitions("MovingHand", &moving_t);
+    log::info!(
+        "=== transition-rarity verdict === input-transition perplexity: Sticky {sp:.1} (floor \
+         {fp:.1}) → MovingHand {mp:.1} (floor {mfp:.1}). SENSITIVE = the finger-indexed symbol \
+         the codebook actually sees (layout-dependent); FLOOR = finger-order-sorted (musical \
+         content, layout-invariant), so (sensitive−floor) in bits is the rarity the LAYOUT adds. \
+         This is a pure-data UPPER BOUND on code rarity — the codebook may compress structured \
+         transitions away — so read the per-cell grid for WHERE the rare mass sits (cold→C, \
+         warm-dense→D, near-rest→B) and only then pay for a forward `code_attribution` to confirm \
+         the codebook doesn't just absorb it.",
     );
     Ok(())
 }
@@ -297,4 +325,322 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
          {repl_pct_active:.1}% of active note-slots (lower = cheaper for the SSM)"
     );
     (went, tot_move, jump, balance_w, afrac, tot_repl as f64, repl_per_tick)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Transition-symbol rarity (model-free codebook-demand proxy). See the module docs.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Coarse bass-register bin (5 bins over the 1..=128 key range; 5 = silent tick) appended to
+/// build the **register-folded** symbol variants. Each tick is counted in BOTH a shape-only
+/// (transposition-invariant) and a shape+register form, so one pass reports how much absolute
+/// register inflates the perplexity — the cheap test for "is register (not transitions) the
+/// codebook-ppl driver." If `floor`'s ppl barely moves when register is folded in, register
+/// isn't the driver (the demand is carried state → only a forward pass can see it).
+fn register_bin(bass_cur: Option<usize>) -> u8 {
+    bass_cur
+        .map(|b| (b.saturating_sub(1) / 26).min(4) as u8)
+        .unwrap_or(5)
+}
+
+// churn rows: 0,1,2,3,4,5+ ; prior-occupancy cols: cold(0), low(1-2), mid(3-4), high(5+).
+const CHURN_BUCKETS: usize = 6;
+const OCC_BUCKETS: usize = 4;
+const OCC_LABELS: [&str; OCC_BUCKETS] = ["cold", "low1-2", "mid3-4", "high5+"];
+
+fn churn_bucket(churn: usize) -> usize {
+    churn.min(CHURN_BUCKETS - 1)
+}
+fn occ_bucket(occ: usize) -> usize {
+    match occ {
+        0 => 0,
+        1..=2 => 1,
+        3..=4 => 2,
+        _ => 3,
+    }
+}
+
+// per-finger event types (high 3 bits of the packed byte, so a byte-sort groups by type).
+const EV_REST: u8 = 0;
+const EV_HOLD: u8 = 1;
+const EV_RELEASE: u8 = 2;
+const EV_ONSET: u8 = 3;
+const EV_MOVE: u8 = 4;
+const EV_REGISTER: u8 = 7; // marker byte appended to build the register-folded variant
+
+fn pack(ev: u8, valbin: u8) -> u8 {
+    (ev << 5) | (valbin & 0x1f)
+}
+
+/// Signed interval/Δ → a small bin (0..=16): exact for |d|≤4, signed coarse bands beyond
+/// (5-7, 8-12, 13-19, ≥20). Keeps common melodic steps distinct while collapsing rare leaps
+/// so the symbol alphabet doesn't fragment into all-unique (hence all-"rare") tokens.
+fn quant_delta(d: i32) -> u8 {
+    let a = d.abs();
+    if a <= 4 {
+        (d + 4) as u8 // 0..=8, centered at 4
+    } else {
+        let band = if a <= 7 {
+            0
+        } else if a <= 12 {
+            1
+        } else if a <= 19 {
+            2
+        } else {
+            3
+        };
+        let base = 9 + band * 2; // 9,11,13,15
+        (if d > 0 { base + 1 } else { base }) as u8 // pos → even+1, neg → base
+    }
+}
+
+/// Interns symbol byte-vectors → dense ids and counts their corpus frequency.
+#[derive(Default)]
+struct Interner {
+    map: std::collections::HashMap<Vec<u8>, u32>,
+    counts: Vec<u64>,
+}
+impl Interner {
+    fn intern(&mut self, sym: Vec<u8>) -> u32 {
+        if let Some(&id) = self.map.get(&sym) {
+            self.counts[id as usize] += 1;
+            return id;
+        }
+        let id = self.counts.len() as u32;
+        self.map.insert(sym, id);
+        self.counts.push(1);
+        id
+    }
+    fn freq(&self, id: u32, total: u64) -> f64 {
+        self.counts[id as usize] as f64 / total.max(1) as f64
+    }
+    /// Shannon entropy (bits) of the interned distribution ⇒ perplexity = `2^H`.
+    fn entropy_bits(&self, total: u64) -> f64 {
+        let t = total.max(1) as f64;
+        self.counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| {
+                let p = c as f64 / t;
+                -p * p.log2()
+            })
+            .sum()
+    }
+}
+
+/// Bucket-row label: `0..4` literal, last row is `N+`.
+fn churn_label(c: usize) -> String {
+    if c + 1 == CHURN_BUCKETS { format!("{c}+") } else { c.to_string() }
+}
+
+/// One counted record: an interned symbol/event id + its (churn, prior-occupancy) grid bucket.
+/// Used for both the JOINT per-tick symbol (`recs`) and the PER-FINGER change events (`pf_recs`,
+/// many per tick), so the same `mass_grid`/`log_mass_grid` helpers serve both.
+struct Rec {
+    id: u32,
+    churn: u8,
+    occ: u8,
+}
+
+/// Per-layout transition accumulators.
+///
+/// JOINT per-tick symbols (one per tick, the codebook-faithful granularity): the
+/// {finger-indexed `sensitive`, finger-sorted `floor`} shape symbol × {shape-only,
+/// shape+register}, plus the raw `absolute` slots. Shape-only is transposition-invariant; the
+/// `_reg` pair folds in absolute bass register (`floor_reg` vs `floor` isolates register's ppl
+/// inflation free of any layout artifact); `absolute` is the true stateless input ceiling.
+///
+/// PER-FINGER change events (`per_finger`/`pf_recs`, one per moving finger ⇒ a multi-finger tick
+/// counts as a MULTIPLE): each onset/move is `(event_type, ABSOLUTE key)` — no relativization, no
+/// continuous-Δ assumption on the categorical key bins. Rests/holds aren't events. Its perplexity
+/// is the per-finger-movement demand, weighting busy ticks by how many fingers actually moved.
+#[derive(Default)]
+struct TransStats {
+    /// finger-indexed shape symbol (what the codebook sees) — layout-dependent.
+    sensitive: Interner,
+    /// finger-order-sorted shape symbol (musical content) — layout-invariant floor.
+    floor: Interner,
+    /// `sensitive` + absolute bass register.
+    sensitive_reg: Interner,
+    /// `floor` + absolute bass register.
+    floor_reg: Interner,
+    /// raw per-tick `slots` (absolute keys, no relativization/quantization) — the true
+    /// STATELESS input ceiling. If the realized codebook ppl ≫ this, the codebook ppl is
+    /// driven by carried state, not by any per-tick input property (the airtight closer).
+    absolute: Interner,
+    /// per-finger onset/move events `(type, absolute key)` — one per moving finger.
+    per_finger: Interner,
+    /// joint per-tick records (one per tick).
+    recs: Vec<Rec>,
+    /// per-finger change-event records (one per moving finger; tagged with its tick's buckets).
+    pf_recs: Vec<Rec>,
+}
+
+/// Walk one lane, encoding each tick's transposition-invariant transition symbol. `prev`
+/// holds the previous tick's slots; the first readable tick has no genuine predecessor (the
+/// all-rest init is a lane boundary, not real silence) so it is skipped. Moves use the
+/// per-finger Δ (anchor-free); onsets reference the previous tick's bass when warm, else
+/// their own chord's bass when cold — both transposition-invariant. Sorting the per-finger
+/// bytes yields the layout-invariant "floor" symbol (musical content sans finger identity).
+fn accumulate_transitions(notes: &[SingleTickNotes], fingers: usize, stats: &mut TransStats) {
+    let mut prev = vec![0usize; fingers];
+    let mut have_prev = false;
+    for tick in notes {
+        let Some(slots) = &tick.note_on_finger_slots else {
+            continue;
+        };
+        let prior_occ = prev.iter().filter(|&&k| k != 0).count();
+        let bass_prev = prev.iter().copied().filter(|&k| k != 0).min();
+        let bass_cur = slots.iter().copied().filter(|&k| k != 0).min();
+        let mut sens = vec![0u8; fingers];
+        let mut n_onset = 0usize;
+        let mut n_move = 0usize;
+        // per-finger change events for this tick: (type, ABSOLUTE key), one per moving finger.
+        let mut pf_events: Vec<[u8; 2]> = Vec::new();
+        for f in 0..fingers {
+            let p = prev[f];
+            let c = slots[f];
+            sens[f] = if c == 0 {
+                if p == 0 {
+                    pack(EV_REST, 0)
+                } else {
+                    pack(EV_RELEASE, 0)
+                }
+            } else if p == 0 {
+                n_onset += 1;
+                pf_events.push([EV_ONSET, c as u8]);
+                // warm: relative to the previous bass; cold (no prior note): own chord's bass.
+                let anchor = if prior_occ > 0 { bass_prev } else { bass_cur };
+                pack(EV_ONSET, quant_delta(c as i32 - anchor.unwrap_or(c) as i32))
+            } else if p == c {
+                pack(EV_HOLD, 0)
+            } else {
+                n_move += 1;
+                pf_events.push([EV_MOVE, c as u8]);
+                pack(EV_MOVE, quant_delta(c as i32 - p as i32))
+            };
+        }
+        if have_prev {
+            let mut floor = sens.clone();
+            floor.sort_unstable();
+            // register-folded variants: append the bass-register byte (sorts last, type 7).
+            let reg_byte = pack(EV_REGISTER, register_bin(bass_cur));
+            let mut sens_reg = sens.clone();
+            sens_reg.push(reg_byte);
+            let mut floor_reg = floor.clone();
+            floor_reg.push(reg_byte);
+            // raw absolute per-tick input (exact keys, no relativization) — stateless ceiling.
+            let abs: Vec<u8> = slots.iter().map(|&k| k as u8).collect();
+            let churn = n_onset + n_move;
+            let churn_b = churn_bucket(churn) as u8;
+            let occ_b = occ_bucket(prior_occ) as u8;
+            let sid = stats.sensitive.intern(sens);
+            stats.floor.intern(floor);
+            stats.sensitive_reg.intern(sens_reg);
+            stats.floor_reg.intern(floor_reg);
+            stats.absolute.intern(abs);
+            stats.recs.push(Rec { id: sid, churn: churn_b, occ: occ_b });
+            // one record per moving finger ⇒ multi-finger churn counts as a multiple.
+            for ev in &pf_events {
+                let id = stats.per_finger.intern(ev.to_vec());
+                stats.pf_recs.push(Rec { id, churn: churn_b, occ: occ_b });
+            }
+        }
+        prev.copy_from_slice(slots);
+        have_prev = true;
+    }
+}
+
+/// Accumulate the (churn × prior-occupancy) self-information MASS grid from a record set:
+/// `sum[c][o]` = Σ `−log₂ freq(id)`, `cnt[c][o]` = count. Returns `(sum, cnt, total_mass)`.
+fn mass_grid(recs: &[Rec], interner: &Interner, total: u64) -> (Vec<Vec<f64>>, Vec<Vec<u64>>, f64) {
+    let mut sum = vec![vec![0f64; OCC_BUCKETS]; CHURN_BUCKETS];
+    let mut cnt = vec![vec![0u64; OCC_BUCKETS]; CHURN_BUCKETS];
+    let mut total_mass = 0f64;
+    for r in recs {
+        let rarity = -interner.freq(r.id, total).log2();
+        sum[r.churn as usize][r.occ as usize] += rarity;
+        cnt[r.churn as usize][r.occ as usize] += 1;
+        total_mass += rarity;
+    }
+    (sum, cnt, total_mass)
+}
+
+/// Log the mass grid (`cells = %mass (mean bits)`) + the top-3 cells by mass (the priority signal).
+fn log_mass_grid(name: &str, sum: &[Vec<f64>], cnt: &[Vec<u64>], total_mass: f64) {
+    let tm = total_mass.max(1e-9);
+    log::info!(
+        "  {:>9} {:>14} {:>14} {:>14} {:>14}",
+        "churn\\occ", OCC_LABELS[0], OCC_LABELS[1], OCC_LABELS[2], OCC_LABELS[3],
+    );
+    for c in 0..CHURN_BUCKETS {
+        let cell = |o: usize| -> String {
+            let n = cnt[c][o];
+            if n == 0 {
+                return format!("{:>14}", "·");
+            }
+            format!("{:>14}", format!("{:4.1}% {:4.1}b", sum[c][o] / tm * 100., sum[c][o] / n as f64))
+        };
+        log::info!("  {:>9} {} {} {} {}", churn_label(c), cell(0), cell(1), cell(2), cell(3));
+    }
+    let mut cells: Vec<(f64, usize, usize, u64, f64)> = Vec::new();
+    for c in 0..CHURN_BUCKETS {
+        for o in 0..OCC_BUCKETS {
+            if cnt[c][o] > 0 {
+                cells.push((sum[c][o] / tm * 100., c, o, cnt[c][o], sum[c][o] / cnt[c][o] as f64));
+            }
+        }
+    }
+    cells.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let top: Vec<String> = cells
+        .iter()
+        .take(3)
+        .map(|(mass, c, o, n, mean)| {
+            format!("[churn {}, {}] {mass:.1}% ({mean:.1}b, n={n})", churn_label(*c), OCC_LABELS[*o])
+        })
+        .collect();
+    log::info!("  top mass cells ({name}): {}", top.join("  |  "));
+}
+
+/// Report the layout's perplexities — the JOINT per-tick symbols (shape-only / +register /
+/// absolute ceiling) and the PER-FINGER change-event statistic — each with its
+/// (churn × prior-occupancy) MASS grid. Returns `(ppl_sens, ppl_floor)` (shape-only joint) for
+/// the cross-layout verdict.
+fn report_transitions(name: &str, stats: &TransStats) -> (f64, f64) {
+    let total = stats.recs.len() as u64;
+    let ppl_sens = stats.sensitive.entropy_bits(total).exp2();
+    let ppl_floor = stats.floor.entropy_bits(total).exp2();
+    let ppl_sens_reg = stats.sensitive_reg.entropy_bits(total).exp2();
+    let ppl_floor_reg = stats.floor_reg.entropy_bits(total).exp2();
+    let ppl_abs = stats.absolute.entropy_bits(total).exp2();
+    // bits absolute register adds, isolated from the layout (floor is layout-invariant).
+    let reg_bits = ppl_floor_reg.max(1.0).log2() - ppl_floor.max(1.0).log2();
+
+    log::info!(
+        "=== transition-symbol rarity ({name}) === JOINT per-tick ppl — shape-only: sensitive \
+         {ppl_sens:.1}, floor {ppl_floor:.1} (layout adds {:.2} bits); +register: sensitive \
+         {ppl_sens_reg:.1}, floor {ppl_floor_reg:.1} (register adds {reg_bits:.2} bits over the \
+         floor, layout-free). ABSOLUTE raw-slots ceiling (exact keys, no relativization): \
+         {ppl_abs:.1} = the true STATELESS per-tick input ppl; realized codebook ppl ≫ this ⇒ \
+         state-driven. {total} ticks. Grid = shape-only %mass (mean bits), WHERE the demand sits.",
+        ppl_sens.max(1.0).log2() - ppl_floor.max(1.0).log2(),
+    );
+    let (jsum, jcnt, jtm) = mass_grid(&stats.recs, &stats.sensitive, total);
+    log_mass_grid(name, &jsum, &jcnt, jtm);
+
+    // Per-finger change-event statistic: one event per moving finger (multi-finger = multiple),
+    // absolute key, no relativization. Bucketed by the EVENT's tick (so a 5-move tick drops 5
+    // events into the churn-5 row). Perplexity is over the per-finger onset/move event alphabet.
+    let total_pf = stats.pf_recs.len() as u64;
+    let ppl_pf = stats.per_finger.entropy_bits(total_pf).exp2();
+    log::info!(
+        "=== per-finger change-event rarity ({name}) === per-finger-event ppl {ppl_pf:.1} over \
+         {total_pf} onset/move events (each moving finger = 1 event ⇒ multi-finger churn counts \
+         as a MULTIPLE; absolute key, no relativization/Δ on the categorical bins). Grid = %mass \
+         (mean bits) by the event's tick.",
+    );
+    let (psum, pcnt, ptm) = mass_grid(&stats.pf_recs, &stats.per_finger, total_pf);
+    log_mass_grid(name, &psum, &pcnt, ptm);
+
+    (ppl_sens, ppl_floor)
 }
