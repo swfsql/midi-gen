@@ -1194,6 +1194,10 @@ impl SoftVqVaeModel {
             notes_on_joint_active_count,
             notes_on_joint_silent_acc,
             notes_on_joint_silent_count,
+            notes_on_joint_active_settled_acc,
+            notes_on_joint_active_settled_count,
+            notes_on_joint_silent_settled_acc,
+            notes_on_joint_silent_settled_count,
         ) = {
             let fingers_ok = loss::gate_key::all_correct_per_tick(
                 notes_on_m.clone(),
@@ -1206,6 +1210,27 @@ impl SoftVqVaeModel {
             let active = loss::fingers::active_tick_mask(tgt_on_m.clone(), config.note_on_fingers);
             // [b, seq], 1.0 on note-bearing ticks
             let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
+            // SETTLED-tick mask: the last tick of each clock run (= one musical step, the
+            // only tick that renders). A tick is settled iff the NEXT tick does not FREEZE
+            // the clock (its stack bit is 0), or it is the last tick. This makes the
+            // joint-active/silent rates comparable ACROSS representations: V1 (no stacks)
+            // had every tick settled, so its joint == its settled-joint; V2's settled-joint
+            // is the per-musical-step rate, apples-to-apples with V1 (the all-tick rate is
+            // inflated by the abundant easy stack-continuation ticks). `tgt_stack_m` is the
+            // (inner) target stack bit [b, seq, 1].
+            let settled = {
+                let stack = tgt_stack_m.clone().reshape([batch_size, sequence_len]);
+                let next_stack = if sequence_len > 1 {
+                    let shifted = stack.clone().narrow(1, 1, sequence_len - 1); // ticks 1..seq
+                    let pad = Tensor::<2>::zeros([batch_size, 1], &stack.device()); // last → settled
+                    Tensor::cat(vec![shifted, pad], 1)
+                } else {
+                    Tensor::<2>::zeros([batch_size, sequence_len], &stack.device())
+                };
+                next_stack.neg() + 1. // 1.0 where the next tick advances the clock (settled)
+            };
+            let active_settled = active.clone() * settled.clone();
+            let silent_settled = silent.clone() * settled;
             // Every input above is already on the inner (non-autodiff) backend (the `_m`
             // copies), so the two hard metrics share a backend and combine directly — no host
             // round-trip / device normalization needed (the whole metric is off autodiff).
@@ -1223,8 +1248,20 @@ impl SoftVqVaeModel {
                 (mean, count)
             };
             let (active_acc, active_count) = masked_mean(full_ok.clone(), active);
-            let (silent_acc, silent_count) = masked_mean(full_ok, silent);
-            (active_acc, active_count, silent_acc, silent_count)
+            let (silent_acc, silent_count) = masked_mean(full_ok.clone(), silent);
+            let (active_settled_acc, active_settled_count) =
+                masked_mean(full_ok.clone(), active_settled);
+            let (silent_settled_acc, silent_settled_count) = masked_mean(full_ok, silent_settled);
+            (
+                active_acc,
+                active_count,
+                silent_acc,
+                silent_count,
+                active_settled_acc,
+                active_settled_count,
+                silent_settled_acc,
+                silent_settled_count,
+            )
         };
         let notes_on_bce_loss = loss::gate_key::loss(
             notes_on,
@@ -1373,6 +1410,10 @@ impl SoftVqVaeModel {
             notes_on_joint_active_count,
             notes_on_joint_silent_acc,
             notes_on_joint_silent_count,
+            notes_on_joint_active_settled_acc,
+            notes_on_joint_active_settled_count,
+            notes_on_joint_silent_settled_acc,
+            notes_on_joint_silent_settled_count,
             restrike_recall,
             restrike_recall_count,
             restrike_specificity,
@@ -1538,6 +1579,16 @@ pub struct RegressionOutputVae {
     /// fully note-bearing patch) ⇒ the acc above is the vacuous `1.0`; callers print
     /// "--" / skip logging it (same mechanic as the active count).
     pub notes_on_joint_silent_count: Tensor<1>,
+    /// Per-tick joint correctness over **settled** note-bearing ticks (the last tick of
+    /// each clock run = one musical step, the only tick that renders). Comparable ACROSS
+    /// representations: V1 (no stacks) had every tick settled, so this equals its
+    /// joint-active; V2's all-tick joint-active is inflated by easy stack-continuation
+    /// ticks, so THIS is the apples-to-apples number. `count == 0` ⇒ skip logging.
+    pub notes_on_joint_active_settled_acc: Tensor<1>,
+    pub notes_on_joint_active_settled_count: Tensor<1>,
+    /// Per-tick joint correctness over **settled silent** ticks (the analog for silence).
+    pub notes_on_joint_silent_settled_acc: Tensor<1>,
+    pub notes_on_joint_silent_settled_count: Tensor<1>,
     /// Restrike **recall**: mean predicted prob over active fingers whose target is
     /// restrike=1 (of true re-strikes, the fraction predicted) — the honest guard
     /// against the all-zero collapse. `restrike_recall_count == 0` ⇒ skip logging.

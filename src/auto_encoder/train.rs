@@ -2353,6 +2353,10 @@ pub async fn train(
                     d_acc_note_on_joint_active_count,
                     d_acc_note_on_joint_silent,
                     d_acc_note_on_joint_silent_count,
+                    d_acc_note_on_joint_active_settled,
+                    d_acc_note_on_joint_active_settled_count,
+                    d_acc_note_on_joint_silent_settled,
+                    d_acc_note_on_joint_silent_settled_count,
                     d_restrike_recall,
                     d_restrike_recall_count,
                     d_restrike_specificity,
@@ -2364,7 +2368,7 @@ pub async fn train(
                     d_stack_specificity_count,
                     d_codebook_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 27] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 31] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().inner())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
@@ -2381,6 +2385,10 @@ pub async fn train(
                     .register(output.notes_on_joint_active_count)
                     .register(output.notes_on_joint_silent_acc)
                     .register(output.notes_on_joint_silent_count)
+                    .register(output.notes_on_joint_active_settled_acc)
+                    .register(output.notes_on_joint_active_settled_count)
+                    .register(output.notes_on_joint_silent_settled_acc)
+                    .register(output.notes_on_joint_silent_settled_count)
                     .register(output.restrike_recall)
                     .register(output.restrike_recall_count)
                     .register(output.restrike_specificity)
@@ -2440,6 +2448,16 @@ pub async fn train(
                 let f32_acc_note_on_joint_silent_count = scalar(d_acc_note_on_joint_silent_count);
                 let f32_acc_note_on_joint =
                     f32_acc_note_on_joint_active.min(f32_acc_note_on_joint_silent);
+                // SETTLED-tick joint correctness (per musical step = what renders): the
+                // apples-to-apples number vs pre-stack runs. The all-tick versions above are
+                // inflated by the easy stack-continuation ticks; these count only the last
+                // tick of each clock run. `*_count == 0` ⇒ skip logging (vacuous 1.0).
+                let f32_acc_note_on_joint_active_settled = scalar(d_acc_note_on_joint_active_settled);
+                let f32_acc_note_on_joint_active_settled_count =
+                    scalar(d_acc_note_on_joint_active_settled_count);
+                let f32_acc_note_on_joint_silent_settled = scalar(d_acc_note_on_joint_silent_settled);
+                let f32_acc_note_on_joint_silent_settled_count =
+                    scalar(d_acc_note_on_joint_silent_settled_count);
                 // restrike head: recall (of true re-strikes, the fraction predicted —
                 // the honest #4 collapse guard) and specificity, each over active
                 // fingers. The *_count == 0 cases (no active re-strike / no active
@@ -2540,6 +2558,19 @@ pub async fn train(
                         log_acc_write.insert(
                             "acc_note_on_joint_silent".into(),
                             f32_acc_note_on_joint_silent * 100.,
+                        );
+                    }
+                    // settled-tick joint (per musical step) — comparable across reps.
+                    if f32_acc_note_on_joint_active_settled_count > 0. {
+                        log_acc_write.insert(
+                            "acc_note_on_joint_active_settled".into(),
+                            f32_acc_note_on_joint_active_settled * 100.,
+                        );
+                    }
+                    if f32_acc_note_on_joint_silent_settled_count > 0. {
+                        log_acc_write.insert(
+                            "acc_note_on_joint_silent_settled".into(),
+                            f32_acc_note_on_joint_silent_settled * 100.,
                         );
                     }
                     // restrike recall is the honest #4 collapse guard (mostly-zeros target);

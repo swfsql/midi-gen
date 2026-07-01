@@ -75,17 +75,43 @@ pub fn reconstruct_mini_epoch(
 ) {
     std::fs::create_dir_all(out_dir).ok();
     let batch_size = 1;
+    let patch_dim = outer_io.patch_dim;
     let patches_maxlen = mini_epoch.channels[0].len().min(SAMPLE_PATCHES);
+    // cap in MUSICAL STEPS (not expanded ticks), so every lane covers the same
+    // musical-step range → their settled ticks stay aligned after collapse.
+    let max_steps = patches_maxlen * patch_dim;
 
     // CPU device where the per-lane decodes are gathered and combined.
     let mut cpu_device = Device::flex();
     crate::utils::device::configure_dtype(&mut cpu_device);
 
-    // Phase 1 (on `device`, e.g. CUDA): decode each lane on its own, batch=1, with
-    // its own caches; ship each decoded tick to the CPU and drop the GPU tensor.
-    // `lane_decoded[lane][j]` is a `[1, patch_dim, io_dim]` CPU tensor.
-    let mut lane_decoded: Vec<Vec<Tensor<3>>> = Vec::with_capacity(16);
+    let clock_enabled = model_config.common.clock.enabled;
+    let clock_periods = &model_config.common.clock.periods;
+
+    // Phase 1 (on `device`): decode each lane INDEPENDENTLY on the in-distribution
+    // **stacked** stream (the model learned to build chords one finger per tick — a
+    // full simultaneous chord would be out-of-distribution), then keep only the
+    // **settled** decoded tick of each clock run (= one musical step, the only tick
+    // that renders). Each lane yields exactly `n_steps` settled `[1, 1, io]` CPU tensors
+    // (same across lanes: they share the song's musical steps), so the collapse re-aligns
+    // the ragged expanded lanes back onto the musical-step grid.
+    let mut lane_settled: Vec<Vec<Tensor<3>>> = Vec::with_capacity(16);
+    let mut n_steps_ref: Option<usize> = None;
     for lane in 0..16 {
+        // this lane's musical-step ticks (flatten patches), capped, then stack-expanded.
+        let steps: Vec<crate::auto_encoder::note_sequence::SingleTickNotes> = mini_epoch.channels
+            [lane]
+            .iter()
+            .flat_map(|p| p.patch.iter().cloned())
+            .take(max_steps)
+            .collect();
+        let expanded = crate::auto_encoder::note_sequence::expand_lane(&steps, outer_io);
+        // settled[i] = last tick of its clock run = the next tick does not freeze the
+        // clock (or `i` is the last). Its count equals the musical-step count.
+        let settled: Vec<bool> = (0..expanded.len())
+            .map(|i| i + 1 == expanded.len() || !expanded[i + 1].stack_bit)
+            .collect();
+
         let mut encoder_caches: Mamba3Caches =
             cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                 model_config.encoder.n_layer,
@@ -102,27 +128,21 @@ pub fn reconstruct_mini_epoch(
             )
             .init(device)
             .into();
-
-        // Per-lane positional-clock cursor, advanced across this lane's patches
-        // (transparent null/instrument ticks don't advance). `None` when disabled.
+        // Per-lane positional-clock cursor, advanced across the expanded stream (frozen
+        // across stacks via `stack_bit`), carried over the patch_dim decode windows.
         let mut clock_cursor = crate::auto_encoder::clock::ClockCursor::default();
-        let clock_enabled = model_config.common.clock.enabled;
-        let clock_periods = &model_config.common.clock.periods;
 
-        let mut decoded_ticks: Vec<Tensor<3>> = Vec::with_capacity(patches_maxlen);
-        for j in 0..patches_maxlen {
-            let ipatch: Tensor<3> = mini_epoch
-                .single_lane_patch_to_tensor(lane, j, outer_io, device)
-                .unsqueeze_dim::<3>(0); // [1, patch_dim, io_dim]
-            assert_eq!(
-                [batch_size, outer_io.patch_dim, outer_io.io_dim()],
-                ipatch.dims()
-            );
+        let mut settled_ticks: Vec<Tensor<3>> = Vec::new();
+        // decode the expanded stream in patch_dim windows (truncated BPTT; caches carry).
+        for (w, chunk) in expanded.chunks(patch_dim).enumerate() {
+            let off = w * patch_dim;
+            let len = chunk.len();
+            let ticks: Vec<Tensor<1>> = chunk.iter().map(|t| t.to_tensor(device, outer_io)).collect();
+            let ipatch: Tensor<3> = Tensor::stack::<2>(ticks, 0).unsqueeze_dim::<3>(0); // [1, len, io]
+            assert_eq!([batch_size, len, outer_io.io_dim()], ipatch.dims());
 
-            // Positional clock for this patch (fed to encoder + decoder, bypassing the
-            // codebook), matching the AE training convention exactly.
             let clock_3: Option<Tensor<3>> = clock_enabled.then(|| {
-                let positions = clock_cursor.positions_ticks(&mini_epoch.channels[lane][j].patch);
+                let positions = clock_cursor.positions_ticks(chunk);
                 crate::auto_encoder::clock::clock_signals(clock_periods, &positions, device)
             });
 
@@ -134,10 +154,6 @@ pub fn reconstruct_mini_epoch(
                 );
             encoder_caches = encoder_caches_;
             let (_probs, z): (_, Tensor<3>) = model.codebook.forward(z_hat);
-            assert_eq!(
-                [batch_size, outer_io.patch_dim, outer_io.latent_dim],
-                z.dims()
-            );
             let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) = model
                 .decoder
                 .forward_with_caches(
@@ -146,45 +162,59 @@ pub fn reconstruct_mini_epoch(
                 );
             decoder_caches = decoder_caches_;
 
-            // move this lane's decoded tick to the CPU; the GPU tensor is freed.
+            // move to CPU, then keep only this window's settled ticks.
             let reconstructed_cpu: Tensor<3> =
                 Tensor::from_data(reconstructed.into_data(), &cpu_device);
-            decoded_ticks.push(reconstructed_cpu);
+            for k in 0..len {
+                if settled[off + k] {
+                    settled_ticks.push(reconstructed_cpu.clone().narrow(1, k, 1)); // [1, 1, io]
+                }
+            }
         }
-        lane_decoded.push(decoded_ticks);
+        if let Some(n) = n_steps_ref {
+            assert_eq!(n, settled_ticks.len(), "lanes disagree on musical-step count");
+        } else {
+            n_steps_ref = Some(settled_ticks.len());
+        }
+        lane_settled.push(settled_ticks);
     }
+    let n_steps = n_steps_ref.unwrap_or(0);
 
-    // Phase 2 (CPU): recombine the 16 lanes per tick and run the MIDI-emitting
-    // cleanup, which maintains per-channel state across ticks.
+    // Phase 2 (CPU): recombine the 16 lanes at MUSICAL-STEP granularity and run the
+    // MIDI-emitting cleanup in patch_dim windows. Only settled ticks are fed, so
+    // `clean_decoded_latents` renders each as one musical step (one clock advance) —
+    // intermediate stack ticks contribute no events and no duration (frozen clock).
     let mut smfs = SmfState::new(batch_size, note_sequence_config);
-    for j in 0..patches_maxlen {
-        let channels_ipatch: Vec<Tensor<3>> =
-            (0..16).map(|lane| lane_decoded[lane][j].clone()).collect();
-        let channels_ipatch = Tensor::cat(channels_ipatch, 0); // [16, patch_dim, io_dim]
+    let mut s = 0usize;
+    while s < n_steps {
+        let win = (n_steps - s).min(patch_dim);
+        // [16, win, io]: for each lane cat its settled ticks [s, s+win) along time.
+        let channels: Vec<Tensor<3>> = (0..16)
+            .map(|lane| Tensor::cat(lane_settled[lane][s..s + win].to_vec(), 1))
+            .collect();
+        let channels_ipatch = Tensor::cat(channels, 0); // [16, win, io]
         assert_eq!(
-            [batch_size * 16, outer_io.patch_dim, outer_io.io_dim()],
+            [batch_size * 16, win, outer_io.io_dim()],
             channels_ipatch.dims()
         );
 
         let apply_activations = true;
-        // reconstruction is a faithfulness test → decode greedily (argmax), not
-        // sampled, so a ~99%-accurate model isn't flickered into wrong instruments/
-        // notes by per-tick stochastic sampling.
+        // reconstruction is a faithfulness test → decode greedily (argmax), not sampled.
         let greedy = true;
-        // reconstruction's first patch (j==0) holds the song's real opening after the
-        // 2 lead-in ticks — keep its note-ons (the iteration>0 guard is generation-only).
+        // keep the opening note-ons (the iteration>0 guard is generation-only).
         let allow_first_iter_notes = true;
         let _clean = smfs.clean_decoded_latents(
             channels_ipatch,
             apply_activations,
             greedy,
             allow_first_iter_notes,
-            j,
+            s, // iteration: 0 on the first window only
             batch_size,
             outer_io,
             note_sequence_config.quantization,
             rng,
         );
+        s += win;
     }
 
     for (s, smf) in smfs.smfs.iter().enumerate() {
