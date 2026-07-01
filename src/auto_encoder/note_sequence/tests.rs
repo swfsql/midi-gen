@@ -1,0 +1,221 @@
+//! Tests for the note-sequence representation.
+//!
+//! The centrepiece is [`expand_lane`] — the V2 stack serialization that turns a
+//! simultaneous multi-finger change into a run of atomic single-change ticks with a
+//! look-ahead stack bit. Its invariants are subtle and load-bearing for both the AE
+//! grammar and generation freeze:
+//!   - exactly one **settled** tick (stack bit `0`) per musical step,
+//!   - the settled tick reconstructs the step's note content,
+//!   - a cold chord serializes instrument-first then fingers ascending,
+//!   - Phase-B held keys persist across rests.
+//! We also pin [`sorted_finger_slots`], the [`SingleTickNotes::to_tensor`] io layout
+//! (stack bit + Phase-B overlay), and the tick predicates.
+
+use super::*;
+
+fn cfg() -> OuterConfig {
+    OuterConfig::new()
+}
+
+/// A musical step: an instrument plus a set of sounding keys (finger slots left `None`
+/// so `expand_lane` derives them via the pitch sort).
+fn step(c: &OuterConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
+    let mut t = SingleTickNotes::new(c);
+    t.set_instrument(instr.map(InstrumentIndex));
+    for &k in keys {
+        t.set_on(u7::new(k));
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// sorted_finger_slots
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sorted_finger_slots_sorts_ascending_and_pads_with_rest() {
+    // note_on is 129-wide: index 0 is the rest sentinel, key `k` lives at `k+1`.
+    let mut multi = vec![0f32; 129];
+    multi[68] = 1.; // key 67
+    multi[61] = 1.; // key 60
+    multi[65] = 1.; // key 64
+    // ascending by class index, unused fingers = rest (0).
+    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], sorted_finger_slots(&multi, 8));
+}
+
+#[test]
+fn sorted_finger_slots_drops_highest_pitched_overflow() {
+    let mut multi = vec![0f32; 129];
+    for &c in &[11usize, 21, 31] {
+        multi[c] = 1.;
+    }
+    // only 2 fingers ⇒ the highest class (31) is dropped.
+    assert_eq!(vec![11, 21], sorted_finger_slots(&multi, 2));
+}
+
+// ---------------------------------------------------------------------------
+// expand_lane
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expand_lane_leaves_single_changes_as_normal_ticks() {
+    let c = cfg();
+    // instrument-set, then a single note, then a sustain: each step changes ≤1 thing.
+    let lane = vec![
+        step(&c, Some(0), &[]),
+        step(&c, Some(0), &[60]),
+        step(&c, Some(0), &[60]),
+    ];
+    let out = expand_lane(&lane, &c);
+    // no stacking ⇒ one tick per step, every stack bit 0 (all settled).
+    assert_eq!(3, out.len());
+    assert!(out.iter().all(|t| !t.stack_bit));
+}
+
+#[test]
+fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
+    let c = cfg();
+    // one step: set instrument AND strike a C-major triad from silence ⇒ 3 fingers + 1
+    // instrument = 4 changes ⇒ a stack of 4 ticks.
+    let lane = vec![step(&c, Some(0), &[60, 64, 67])];
+    let out = expand_lane(&lane, &c);
+    assert_eq!(4, out.len());
+
+    // look-ahead stack bits: "more coming" on the first three, 0 on the settled tick.
+    let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
+    assert_eq!(vec![true, true, true, false], bits);
+
+    // instrument is slotted first, so every emitted tick already carries it.
+    assert!(out.iter().all(|t| t.get_instrument() == Some(InstrumentIndex(0))));
+
+    // fingers apply one per tick, ascending: {} → {60} → {60,64} → {60,64,67}.
+    let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
+    assert_eq!(vec![0, 0, 0, 0, 0, 0, 0, 0], slots(0)); // instrument-only tick
+    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], slots(1));
+    assert_eq!(vec![61, 65, 0, 0, 0, 0, 0, 0], slots(2));
+    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], slots(3)); // settled: full chord
+}
+
+#[test]
+fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
+    let c = cfg();
+    let lane = vec![
+        step(&c, Some(0), &[]),           // instrument set, silent
+        step(&c, Some(0), &[60]),         // single note
+        step(&c, Some(0), &[60, 64, 67]), // cold chord
+        step(&c, Some(0), &[60]),         // release two voices
+        step(&c, Some(0), &[]),           // release all
+    ];
+    let out = expand_lane(&lane, &c);
+
+    // exactly one settled (stack bit 0) tick per musical step.
+    let settled: Vec<&SingleTickNotes> = out.iter().filter(|t| !t.stack_bit).collect();
+    assert_eq!(lane.len(), settled.len());
+
+    // and each settled tick reproduces that step's note-on + instrument (polyphony is
+    // within the finger budget, so nothing is dropped).
+    for (orig, got) in lane.iter().zip(settled.iter()) {
+        assert_eq!(orig.note_on, got.note_on);
+        assert_eq!(orig.get_instrument(), got.get_instrument());
+    }
+}
+
+#[test]
+fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
+    let c = cfg();
+    let lane = vec![
+        step(&c, Some(0), &[60, 64, 67]), // strike the triad
+        step(&c, Some(0), &[]),           // release everything
+    ];
+    let out = expand_lane(&lane, &c);
+    let last = out.last().unwrap();
+    assert!(!last.stack_bit); // settled rest tick
+    // no fingers sounding...
+    assert_eq!(vec![0; 8], last.note_on_finger_slots.clone().unwrap());
+    // ...but each finger still remembers its last-struck key (Phase-B).
+    assert_eq!(
+        vec![61, 65, 68, 0, 0, 0, 0, 0],
+        last.note_on_finger_held.clone().unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// to_tensor io layout
+// ---------------------------------------------------------------------------
+
+#[test]
+fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
+    let c = cfg();
+    let bins = c.note_on_bins; // 129
+    let device = Device::default();
+
+    let mut t = SingleTickNotes::new(&c);
+    t.note_on_finger_slots = Some(vec![61, 0, 0, 0, 0, 0, 0, 0]); // finger0 plays key60
+    // finger0 held (ignored: it's active), finger1 rests on a known key70, finger2 never struck
+    t.note_on_finger_held = Some(vec![61, 71, 0, 0, 0, 0, 0, 0]);
+    t.stack_bit = true;
+
+    let v: Vec<f32> = t.to_tensor(&device, &c).into_data().iter::<f32>().collect();
+    assert_eq!(c.io_dim(), v.len());
+
+    // finger0 active ⇒ one-hot on its key, rest sentinel off.
+    assert_eq!(1., v[61]);
+    assert_eq!(0., v[0]);
+
+    // finger1 rests ⇒ sentinel on, held key70 overlaid onto its key channel.
+    assert_eq!(1., v[bins]); // finger1 rest sentinel (index 1*129 + 0)
+    assert_eq!(1., v[bins + 71]); // held key70
+
+    // finger2 never struck ⇒ sentinel on + UNIFORM ("position unknown") over the 128 keys.
+    assert_eq!(1., v[2 * bins]);
+    let u = 1.0 / (bins - 1) as f32;
+    assert!((v[2 * bins + 1] - u).abs() < 1e-6);
+    assert!((v[2 * bins + 64] - u).abs() < 1e-6);
+
+    // stack bit is the final feature.
+    assert_eq!(1., v[c.io_dim() - 1]);
+
+    // and it is 0 when the tick is settled.
+    let mut t0 = t.clone();
+    t0.stack_bit = false;
+    let v0: Vec<f32> = t0.to_tensor(&device, &c).into_data().iter::<f32>().collect();
+    assert_eq!(0., v0[c.io_dim() - 1]);
+}
+
+// ---------------------------------------------------------------------------
+// instrument set/get + tick predicates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn instrument_set_get_roundtrips() {
+    let c = cfg();
+    let mut t = SingleTickNotes::new(&c);
+    assert_eq!(None, t.get_instrument()); // fresh = no-instrument
+    t.set_instrument(Some(InstrumentIndex(42)));
+    assert_eq!(Some(InstrumentIndex(42)), t.get_instrument());
+    t.set_instrument(None);
+    assert_eq!(None, t.get_instrument());
+}
+
+#[test]
+fn empty_and_note_predicates() {
+    let c = cfg();
+    let empty = SingleTickNotes::new(&c);
+    assert!(empty.is_empty());
+    assert!(!empty.has_any_note());
+
+    let mut noted = SingleTickNotes::new(&c);
+    noted.set_on(u7::new(60));
+    assert!(!noted.is_empty());
+    assert!(noted.has_any_note());
+
+    // same_content ignores finger-slot bookkeeping, compares musical content only.
+    let mut a = SingleTickNotes::new(&c);
+    a.set_on(u7::new(60));
+    let mut b = SingleTickNotes::new(&c);
+    b.set_on(u7::new(60));
+    b.note_on_finger_slots = Some(vec![61, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(a.same_content(&b));
+    b.set_on(u7::new(64));
+    assert!(!a.same_content(&b));
+}

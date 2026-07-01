@@ -213,3 +213,6 @@ impl OuterConfig {
         [notes_on, restrike, instruments, stack]
     }
 }
+
+#[cfg(test)]
+mod tests;

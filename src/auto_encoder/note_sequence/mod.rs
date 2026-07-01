@@ -1462,3 +1462,6 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
 
     res
 }
+
+#[cfg(test)]
+mod tests;

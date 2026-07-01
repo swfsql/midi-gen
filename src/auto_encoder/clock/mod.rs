@@ -191,3 +191,6 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, outer_io: &OuterCo
         .map(|b| (0..16).all(|c| nonrest[b * 16 + c] < 0.5 && no_instr[b * 16 + c] > 0.5))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

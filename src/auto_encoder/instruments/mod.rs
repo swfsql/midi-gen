@@ -123,3 +123,6 @@ impl InstrumentIndex {
         self.drum_program().is_some()
     }
 }
+
+#[cfg(test)]
+mod tests;
