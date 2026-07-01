@@ -8,6 +8,9 @@ pub mod loss;
 pub mod sampling;
 pub mod utils;
 
+#[cfg(test)]
+mod integration;
+
 pub type Precision = f32;
 // pub type Precision = half::f16;
 
