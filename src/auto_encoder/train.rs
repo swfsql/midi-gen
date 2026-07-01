@@ -1748,7 +1748,7 @@ pub async fn train(
         // once here (fixed & comparable across runs); there's no "first streamed song"
         // fallback any more.
         #[allow(unused_assignments)]
-        let mut sample_mini_epoch: Option<MiniEpoch> = None;
+        let mut sample_channels: Option<ChannelsNotes> = None;
         if let Some(sample_path) = &config.sample_song_path {
             let bytes = std::fs::read(sample_path)
                 .unwrap_or_else(|e| panic!("sample_song_path {sample_path:?}: {e}"));
@@ -1756,13 +1756,12 @@ pub async fn train(
                 .unwrap_or_else(|e| panic!("sample_song_path {sample_path:?}: parse failed: {e}"))
                 .make_static();
             // Match the AE reader's channel convention (unsorted, like the streamed
-            // samples) so the fixed sample renders the same way they would.
+            // samples) so the fixed sample renders the same way they would. Kept as the
+            // raw musical-step `ChannelsNotes`: `reconstruct_song` stack-expands each lane
+            // itself (exactly as training), so no `from_single_song` lead-in is prepended.
             let channels_notes =
                 smf_to_channels_notes(smf, &config.note_sequence_config, &config.outer_io, false);
-            sample_mini_epoch = Some(MiniEpoch::from_single_song(
-                &channels_notes,
-                &config.outer_io,
-            ));
+            sample_channels = Some(channels_notes);
             log::info!("using fixed reconstruction sample song: {sample_path}");
         } else {
             panic!(
@@ -2864,7 +2863,7 @@ pub async fn train(
                 // side-by-side against the actual (quantized) input.
                 if epoch == initial_epoch + 1 {
                     crate::utils::auto_encode::emit_quantized_song(
-                        sample_mini_epoch.as_ref().unwrap(),
+                        sample_channels.as_ref().unwrap(),
                         &config.note_sequence_config,
                         &app_args
                             .artifacts_path
@@ -2875,10 +2874,10 @@ pub async fn train(
                 let sample_dir = app_args
                     .artifacts_path
                     .join(format!("{}sample-{ckpt}", app_args.prefix()));
-                crate::utils::auto_encode::reconstruct_mini_epoch(
+                crate::utils::auto_encode::reconstruct_song(
                     &model.valid(),
                     &model_config,
-                    sample_mini_epoch.as_ref().unwrap(),
+                    sample_channels.as_ref().unwrap(),
                     &config.outer_io,
                     &config.note_sequence_config,
                     &valid_device,
@@ -3020,33 +3019,27 @@ pub async fn infer(
         false,
         songs_tx,
     ));
-    let (mini_epoch_tx, mini_epoch_rx): (
-        async_channel::Sender<MiniEpoch>,
-        async_channel::Receiver<MiniEpoch>,
-    ) = async_channel::bounded::<MiniEpoch>(2);
-    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder_worker(
-        config.outer_io.clone(),
-        songs_rx,
-        mini_epoch_tx,
-    ));
-
     let () = tokio::task::block_in_place(move || {
         let mut rng = rng;
         let model: SoftVqVaeModel = app_args
             .load_model(&model_config, &device)
             .expect("no trained auto-encoder model found in the artifacts directory");
         for k in 0..items {
-            let mini_epoch = match tokio::runtime::Handle::current()
-                .block_on(async { mini_epoch_rx.clone().recv().await })
+            // Reconstruct from the raw musical-step `ChannelsNotes` (the reconstruct path
+            // does its own per-lane stack expansion, matching training) — no
+            // `mini_epoch_builder_worker` (which prepends the pre-stack null/instrument
+            // lead-in the V2 AE never sees).
+            let channels_notes = match tokio::runtime::Handle::current()
+                .block_on(async { songs_rx.recv().await })
             {
-                Ok(m) => m,
+                Ok(c) => c,
                 Err(_) => break,
             };
             let out_dir = app_args.artifacts_path.join(format!("inference/song-{k}"));
-            crate::utils::auto_encode::reconstruct_mini_epoch(
+            crate::utils::auto_encode::reconstruct_song(
                 &model,
                 &model_config,
-                &mini_epoch,
+                &channels_notes,
                 &config.outer_io,
                 &config.note_sequence_config,
                 &device,
@@ -3057,7 +3050,6 @@ pub async fn infer(
         }
     });
     midi_reader_handle.abort();
-    mini_epoch_builder_handle.abort();
 
     Ok(())
 }

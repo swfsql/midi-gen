@@ -1,14 +1,13 @@
 //! Reconstruct a song through the trained VQ-VAE and write it out as `.mid`.
 //!
-//! [`reconstruct_mini_epoch`] runs encode → codebook → decode over every patch
-//! of one song (16 channels in parallel, `batch_size = 1`), cleans the decoded
-//! tick events with the generation heuristics ([`SmfState::clean_decoded_latents`]),
-//! and saves the resulting MIDI. It is reused both as a sanity check and as the
-//! periodic sampling step during auto-encoder training.
+//! [`reconstruct_song`] stack-expands each lane (as training does), runs encode →
+//! codebook → decode, collapses to the settled tick of each clock run (one musical
+//! step), cleans the decoded tick events with the generation heuristics
+//! ([`SmfState::clean_decoded_latents`]), and saves the resulting MIDI. It is reused
+//! both as a sanity check and as the periodic sampling step during auto-encoder training.
 
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequence, NoteSequenceConfig};
-use crate::auto_encoder::train::MiniEpoch;
+use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequenceConfig};
 use crate::auto_encoder::{SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::SmfState;
 use burn::prelude::*;
@@ -30,56 +29,53 @@ pub const SAMPLE_PATCHES: usize = 16;
 /// reconstructions (capped at [`SAMPLE_PATCHES`] for VRAM/time), this is the full
 /// song so it is actually listenable.
 pub fn emit_quantized_song(
-    mini_epoch: &MiniEpoch,
+    channels_notes: &ChannelsNotes,
     note_sequence_config: &NoteSequenceConfig,
     out_dir: &Path,
 ) {
     std::fs::create_dir_all(out_dir).ok();
-    let patches = mini_epoch.channels[0].len();
-    // flatten the per-channel patches back into a contiguous tick sequence.
-    let channels: [NoteSequence; 16] = core::array::from_fn(|ch| {
-        let mut notes = Vec::new();
-        for p in 0..patches {
-            notes.extend(mini_epoch.channels[ch][p].patch.iter().cloned());
-        }
-        NoteSequence { notes }
-    });
-    let channels_notes = ChannelsNotes {
-        channels,
-        song_id: 0,
-    };
+    // The ground truth is the raw musical-step song (no stacks — those live only in the
+    // AE's per-lane encode grammar; rendering is always at musical-step granularity).
     let smf = channels_notes.to_smf(note_sequence_config);
     smf.save(out_dir.join("quantized-song.mid"))
         .expect("failed to save the quantized ground-truth song");
 }
 
-/// Reconstruct a single song ([`MiniEpoch`], 16 channels) with the (non-autodiff)
-/// auto-encoder `model` and write the reconstruction(s) as `.mid` into `out_dir`.
+/// Reconstruct a single song (raw musical-step [`ChannelsNotes`], 16 channels) with the
+/// (non-autodiff) auto-encoder `model` and write the reconstruction(s) as `.mid`.
 ///
 /// `model` must live on `device` (e.g. `model.valid()` for the inner backend).
 ///
-/// To keep peak VRAM low (burn does not reclaim the 16-lane peak), each MIDI
-/// channel (lane) is decoded **independently** on `device` and its decoded ticks
-/// are moved to the CPU immediately, so only one lane is resident on the GPU at a
-/// time. The 16 lanes are then recombined on the CPU, where the MIDI-emitting
-/// cleanup (which carries per-channel state across ticks) runs.
-pub fn reconstruct_mini_epoch(
+/// Each lane is stack-**expanded exactly as training does** (`expand_lane` on the raw
+/// lane — the model learned to build chords one finger per tick, so a full simultaneous
+/// chord or a lead-in it never saw would be out-of-distribution), decoded independently
+/// (low peak VRAM: one lane resident at a time, moved to CPU immediately), and then
+/// collapsed to its **settled** ticks (the last tick of each clock run = one musical
+/// step). Every lane yields the same `n_steps` settled `[1,1,io]` tensors (they share the
+/// song's musical steps), re-aligning the ragged expanded lanes onto the musical-step grid
+/// for the CPU MIDI cleanup. Note-less lanes are decoded like any other (the AE learns to
+/// hold them silent in the wide-silence phase — a capability the AR relies on, so it is
+/// exactly what the recon should surface).
+pub fn reconstruct_song(
     model: &SoftVqVaeModel,
     model_config: &SoftVqVaeConfig,
-    mini_epoch: &MiniEpoch,
+    channels_notes: &ChannelsNotes,
     outer_io: &OuterConfig,
     note_sequence_config: &NoteSequenceConfig,
     device: &Device,
     out_dir: &Path,
     rng: &mut ChaCha8Rng,
 ) {
+    use crate::auto_encoder::note_sequence::{SingleTickNotes, expand_lane};
     std::fs::create_dir_all(out_dir).ok();
     let batch_size = 1;
     let patch_dim = outer_io.patch_dim;
-    let patches_maxlen = mini_epoch.channels[0].len().min(SAMPLE_PATCHES);
-    // cap in MUSICAL STEPS (not expanded ticks), so every lane covers the same
-    // musical-step range → their settled ticks stay aligned after collapse.
-    let max_steps = patches_maxlen * patch_dim;
+    // cap in MUSICAL STEPS, so every lane covers the same musical-step range → their
+    // settled ticks stay aligned after collapse. All lanes share the song's step count.
+    let n_steps = channels_notes.channels[0]
+        .notes
+        .len()
+        .min(SAMPLE_PATCHES * patch_dim);
 
     // CPU device where the per-lane decodes are gathered and combined.
     let mut cpu_device = Device::flex();
@@ -88,24 +84,20 @@ pub fn reconstruct_mini_epoch(
     let clock_enabled = model_config.common.clock.enabled;
     let clock_periods = &model_config.common.clock.periods;
 
-    // Phase 1 (on `device`): decode each lane INDEPENDENTLY on the in-distribution
-    // **stacked** stream (the model learned to build chords one finger per tick — a
-    // full simultaneous chord would be out-of-distribution), then keep only the
-    // **settled** decoded tick of each clock run (= one musical step, the only tick
-    // that renders). Each lane yields exactly `n_steps` settled `[1, 1, io]` CPU tensors
-    // (same across lanes: they share the song's musical steps), so the collapse re-aligns
-    // the ragged expanded lanes back onto the musical-step grid.
     let mut lane_settled: Vec<Vec<Tensor<3>>> = Vec::with_capacity(16);
-    let mut n_steps_ref: Option<usize> = None;
     for lane in 0..16 {
-        // this lane's musical-step ticks (flatten patches), capped, then stack-expanded.
-        let steps: Vec<crate::auto_encoder::note_sequence::SingleTickNotes> = mini_epoch.channels
-            [lane]
+        // this lane's first `n_steps` raw musical-step ticks, stack-expanded exactly as
+        // training (`from_single_song_stacked`) — the raw lane, no null/instrument lead-in.
+        // Note-less lanes go through the same path (all-rest ⇒ every tick settled): the
+        // recon should show whether the AE holds them silent (a wide-silence capability
+        // the AR relies on), not hide them.
+        let steps: Vec<SingleTickNotes> = channels_notes.channels[lane]
+            .notes
             .iter()
-            .flat_map(|p| p.patch.iter().cloned())
-            .take(max_steps)
+            .take(n_steps)
+            .cloned()
             .collect();
-        let expanded = crate::auto_encoder::note_sequence::expand_lane(&steps, outer_io);
+        let expanded = expand_lane(&steps, outer_io);
         // settled[i] = last tick of its clock run = the next tick does not freeze the
         // clock (or `i` is the last). Its count equals the musical-step count.
         let settled: Vec<bool> = (0..expanded.len())
@@ -171,14 +163,53 @@ pub fn reconstruct_mini_epoch(
                 }
             }
         }
-        if let Some(n) = n_steps_ref {
-            assert_eq!(n, settled_ticks.len(), "lanes disagree on musical-step count");
-        } else {
-            n_steps_ref = Some(settled_ticks.len());
+        assert_eq!(
+            n_steps,
+            settled_ticks.len(),
+            "settled-tick count must equal the musical-step count"
+        );
+        // Instrument majority vote (reconstruction faithfulness): the instrument is a
+        // per-tick head (~92% accurate) that is CONSTANT per lane, but the MIDI emitter
+        // LOCKS each channel to its FIRST settled tick's decoded instrument (a
+        // generation-robustness heuristic that, at a fresh-state opening, is unreliable —
+        // it made recon instruments look random). Overwrite every settled tick's
+        // instrument segment with the per-lane majority one-hot so the lock (and the
+        // null-block detection) see the robust value. Class 0 (no-instrument) can win for
+        // a genuinely silent lane, which correctly renders it empty.
+        if !settled_ticks.is_empty() {
+            let instr_off = outer_io.note_on_width() + outer_io.restrike_width();
+            let instr_bins = outer_io.instrument_bins;
+            let classes: Vec<f32> = Tensor::cat(settled_ticks.clone(), 1) // [1, n_steps, io]
+                .narrow(2, instr_off, instr_bins)
+                .argmax(2)
+                .reshape([n_steps])
+                .float()
+                .into_data()
+                .iter::<f32>()
+                .collect();
+            let mut counts = vec![0usize; instr_bins];
+            for c in classes {
+                counts[c as usize] += 1;
+            }
+            let maj = counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &n)| n)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let mut oh = vec![0f32; instr_bins];
+            oh[maj] = 1.;
+            let oh_t =
+                Tensor::<1>::from_floats(oh.as_slice(), &cpu_device).reshape([1, 1, instr_bins]);
+            for t in settled_ticks.iter_mut() {
+                *t = t.clone().slice_assign(
+                    [0..1, 0..1, instr_off..instr_off + instr_bins],
+                    oh_t.clone(),
+                );
+            }
         }
         lane_settled.push(settled_ticks);
     }
-    let n_steps = n_steps_ref.unwrap_or(0);
 
     // Phase 2 (CPU): recombine the 16 lanes at MUSICAL-STEP granularity and run the
     // MIDI-emitting cleanup in patch_dim windows. Only settled ticks are fed, so
