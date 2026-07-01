@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::SoftVqVaeModel;
+use crate::auto_encoder::auto_encoder::RegressionOutputVae;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::lane_score::{LaneCatalog, LaneId, LaneScores};
 use crate::auto_encoder::instruments::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS};
@@ -231,9 +232,10 @@ pub struct TrainingConfig {
     /// which zeroes notes), (3) an **infinite-hold** tick — the cacheless constant-
     /// input fixed point ([`SoftVqVaeModel::step_infinite_regression`]) of feeding
     /// that silent instrument tick *forever* — so the model learns to sustain rest
-    /// indefinitely after setting any instrument, not just for one extra step. This
-    /// infinite tick is the true silence-limit, which is why the separate time-deep
-    /// "deep-silence" phase was removed. Runs after the pre-silence set-phase.
+    /// indefinitely after setting any instrument, not just for one extra step. Its
+    /// shallow (2-3 tick) recurrent `step` chain covers the constant-input silence limit
+    /// but not the clock⇄state dynamics of a silent lane over a real forward window — see
+    /// the (d2) [`Self::deep_silence_phase`] for that. Runs after the pre-silence set-phase.
     #[config(default = true)]
     pub wide_silence_phase: bool,
 
@@ -250,6 +252,35 @@ pub struct TrainingConfig {
     /// persistent optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
     #[config(default = 500)]
     pub wide_silence_phase_warmup_steps: usize,
+
+    /// (d2) synthetic "deep-silence"-phase — enable.
+    ///
+    /// Focused on **forever-silent, no-instrument** lanes. The (d1) wide-silence phase
+    /// covers sustained rest via a 2-3 tick recurrent `step` chain (null → select →
+    /// infinite-hold), but that shallow path never exercises the **clock ⇄ state
+    /// dynamics over a real forward window** — a silent lane whose clock keeps advancing
+    /// tick after tick while the state must keep emitting rest + no-instrument. This
+    /// phase closes that gap: it runs **one `forward` iteration in the main-phase mode**
+    /// (the chunked/parallel path, sequence length = [`OuterConfig::patch_dim`]) over an
+    /// all-rest, no-instrument input (the first — no-instrument — slot of wide-silence)
+    /// with the silent notes trained (`note_loss_scale = 1`), the clock advancing every
+    /// tick. Runs **after** the wide-silence phase, and like it requires a set-phase
+    /// before it (the null→instrument transition must be sharp first). Probe-gated per
+    /// epoch like the other synthetic phases; runs **mandatorily before every
+    /// checkpoint**. `false` disables it entirely.
+    #[config(default = true)]
+    pub deep_silence_phase: bool,
+
+    /// (d2) deep-silence probe target accuracy (0..1), averaged over silence gate
+    /// specificity and instrument accuracy over the forward window. Below this, the
+    /// per-epoch phase runs its single iteration; at/above it, the phase is probe-skipped.
+    #[config(default = 0.99)]
+    pub deep_silence_phase_acc_target: f32,
+
+    /// Linear LR-warmup length for the (d2) deep-silence-phase, in its own global,
+    /// persistent optimizer steps. Same rationale as [`Self::set_phase_warmup_steps`].
+    #[config(default = 500)]
+    pub deep_silence_phase_warmup_steps: usize,
 
     /// Elevated accuracy target (0..1) for the two **pre-checkpoint** synthetic phases
     /// (an extra wide-silence then an extra set-phase, run right before each checkpoint
@@ -1537,6 +1568,126 @@ fn run_wide_silence_phase(
     (model, last_acc)
 }
 
+/// Build the (d2) deep-silence forward input + advancing clock on `device` from the
+/// null (all-rest, no-instrument) tick row `[1, io_dim]`: repeat it into a `[1,
+/// patch_dim, io_dim]` window and, when the clock is enabled, an advancing `[1,
+/// patch_dim, clock_dim]` clock (positions `0..patch_dim` — every rest tick is settled,
+/// so the clock advances once per tick). This is the whole point of the phase: a
+/// forever-silent lane whose clock keeps ticking while the state must keep emitting rest.
+fn deep_silence_input_and_clock(
+    null_row: &Tensor<2>,
+    device: &Device,
+    ctx: &PhaseCtx,
+) -> (Tensor<3>, Option<Tensor<3>>) {
+    let seq = ctx.config.outer_io.patch_dim;
+    let input = null_row.clone().unsqueeze_dim::<3>(1).repeat_dim(1, seq); // [1, seq, io]
+    let clock = ctx.model_config.common.clock.enabled.then(|| {
+        let positions: Vec<usize> = (0..seq).collect();
+        crate::auto_encoder::clock::clock_signals(
+            &ctx.model_config.common.clock.periods,
+            &positions,
+            device,
+        )
+    });
+    (input, clock)
+}
+
+/// Combined silence-health accuracy for the deep-silence forward output: the mean of the
+/// silence gate specificity (`notes_on_rest_acc` — correctly rest) and the instrument
+/// accuracy (`instruments_acc` — correctly no-instrument), the two things a forever-
+/// silent no-instrument lane must get right. Both metrics are already on the inner
+/// backend (`regression_loss` strips them); registers them in one homogeneous sync.
+fn deep_silence_acc(output: &RegressionOutputVae) -> f32 {
+    crate::utils::debug_assert_inner(&output.notes_on_rest_acc); // homogeneous-inner Transaction
+    let [d_rest, d_instr]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
+        .register(output.notes_on_rest_acc.clone())
+        .register(output.instruments_acc.clone())
+        .execute()
+        .try_into()
+        .expect("transaction returned the wrong number of tensors");
+    let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+    (sc(d_rest) + sc(d_instr)) / 2.
+}
+
+/// (d2) synthetic "deep-silence"-phase — ONE forward iteration in the main-phase mode.
+///
+/// Runs a single `forward_regression_prefix` over a `[1, patch_dim, io_dim]` all-rest,
+/// no-instrument window (advancing clock, `note_loss_scale = 1`) then a backward + step
+/// — the chunked/parallel forward path the main phase uses, which the recurrent (d1)
+/// wide-silence `step` chain never exercises over a real window. `null_row` is the
+/// all-rest no-instrument tick on the train device. Unlike the converge-to-target
+/// phases this always does exactly one iteration (the probe decides *whether* to run it).
+/// Returns the model and the combined silence-health acc for logging.
+fn run_deep_silence_phase(
+    mut model: SoftVqVaeModel,
+    optim: &mut ModuleOptimizer,
+    deep_silence_phase_step: &mut usize,
+    epoch: usize,
+    when: &str,
+    null_row: &Tensor<2>,
+    ctx: &PhaseCtx,
+) -> (SoftVqVaeModel, f32) {
+    let config = ctx.config;
+    let (input, clock) = deep_silence_input_and_clock(null_row, ctx.train_device, ctx);
+    let enc = build_encoder_caches(ctx.model_config, 1, ctx.train_device);
+    let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
+    let (output, ..) = model.forward_regression_prefix(
+        input,
+        clock,
+        None,
+        config.neg_kl,
+        1.0, // note_loss_scale: train the silent notes (like wide-silence)
+        1,   // n_valid (batch = 1)
+        enc,
+        dec,
+        &config.outer_io,
+    );
+    let acc = deep_silence_acc(&output);
+    let f32_loss = output.loss.clone().inner().into_scalar::<f32>().to_f32();
+    if f32_loss.is_nan() || f32_loss.is_infinite() {
+        panic!("deep-silence-phase ({when}): NAN or infinite loss");
+    }
+    // per-phase warmup on a global counter (never reset per batch).
+    let lr = warmup_lr(
+        config.learning_rate,
+        *deep_silence_phase_step,
+        config.deep_silence_phase_warmup_steps,
+    );
+    let mut grads = output.loss.backward();
+    let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
+    model = optim.step(lr, model, grads_params);
+    *deep_silence_phase_step += 1;
+    log::info!(
+        "e {epoch}: deep-silence-phase ({when}): loss {f32_loss:0>7.4}; acc {:0>6.2}% (rest+instr)",
+        acc * 100.,
+    );
+    (model, acc)
+}
+
+/// Cheap forward-only HEALTH PROBE for the (d2) deep-silence phase on the non-autodiff
+/// `valid` backend (`model.valid()`) — no autograd graph, no step. Mirrors
+/// [`run_deep_silence_phase`]'s forward and returns the same combined silence-health acc
+/// the per-epoch gate reduces against `deep_silence_phase_acc_target`.
+fn probe_deep_silence_acc(model: &SoftVqVaeModel, null_row_v: &Tensor<2>, ctx: &PhaseCtx) -> f32 {
+    let config = ctx.config;
+    let model_v = model.valid();
+    let (input, clock) = deep_silence_input_and_clock(null_row_v, ctx.valid_device, ctx);
+    let enc = build_encoder_caches(ctx.model_config, 1, ctx.valid_device);
+    let dec = build_decoder_caches(ctx.model_config, 1, ctx.valid_device);
+    let (output, ..) = model_v.forward_regression_prefix(
+        input,
+        clock,
+        None,
+        config.neg_kl,
+        1.0,
+        1,
+        enc,
+        dec,
+        &config.outer_io,
+    );
+    deep_silence_acc(&output)
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: SoftVqVaeConfig,
@@ -1871,6 +2022,7 @@ pub async fn train(
         let mut set_phase_step: usize = 0;
         let mut change_phase_step: usize = 0;
         let mut wide_silence_phase_step: usize = 0;
+        let mut deep_silence_phase_step: usize = 0;
 
         // ===== all-instruments phase: ONE micro-batched, grad-accumulated step =====
         //
@@ -1921,6 +2073,8 @@ pub async fn train(
         // own cadence, and an earlier phase running forces the later ones to re-probe.
         let mut gate_set_pre_silence = PhaseGate::new(config.phase_skip_max_epochs);
         let mut gate_wide_silence = PhaseGate::new(config.phase_skip_max_epochs);
+        let mut gate_set_pre_deep = PhaseGate::new(config.phase_skip_max_epochs);
+        let mut gate_deep_silence = PhaseGate::new(config.phase_skip_max_epochs);
         let mut gate_set_pre_main = PhaseGate::new(config.phase_skip_max_epochs);
 
         log::info!("starting training loop");
@@ -2083,6 +2237,132 @@ pub async fn train(
                             log_w.insert("acc".into(), last_acc * 100.);
                             log_acc_writer.add_scalars(
                                 "wide_silence",
+                                &log_w,
+                                total_batch_iterations,
+                            );
+                        }
+                        phase_perturbed = true;
+                    }
+                }
+            }
+
+            // (b) set-phase (pre-deep-silence) — the (d2) deep-silence phase, like
+            // wide-silence, starts from a fresh null state and must reconstruct the
+            // no-instrument slot, so re-sharpen the null→instrument transition first
+            // (wide-silence just before it perturbed the weights). Gated behind
+            // `deep_silence_phase` so a disabled deep phase adds no extra set-phase.
+            if config.instrument_pretrain_max_iters > 0 && config.deep_silence_phase {
+                let run = match &set_phase_inputs_valid {
+                    _ if config.phase_skip_max_epochs == 0 => true,
+                    None => true,
+                    Some((null_v, instr_v)) => {
+                        if phase_perturbed {
+                            gate_set_pre_deep.force_probe();
+                        }
+                        if gate_set_pre_deep.take_skip() {
+                            log::info!(
+                                "e {epoch}: set-phase (pre-deep-silence): skipped (healthy; {} more before re-probe)",
+                                gate_set_pre_deep.skip_remaining,
+                            );
+                            false
+                        } else {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &wide_instr_shuffle,
+                                &mut wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
+                            let acc = (accs[0][2] + accs[1][2]) / 2.;
+                            if acc >= config.instrument_pretrain_acc_target {
+                                gate_set_pre_deep.record(true);
+                                log::info!(
+                                    "e {epoch}: set-phase (pre-deep-silence): probe {:0>6.2}% ≥ target → skipped (next {} epoch(s))",
+                                    acc * 100.,
+                                    gate_set_pre_deep.skip_remaining,
+                                );
+                                false
+                            } else {
+                                gate_set_pre_deep.record(false);
+                                true
+                            }
+                        }
+                    }
+                };
+                if run {
+                    model = run_set_phase(
+                        model,
+                        &mut optim,
+                        &mut set_phase_step,
+                        &wide_instr_shuffle,
+                        &mut wide_instr_cursor,
+                        epoch,
+                        "pre-deep-silence",
+                        config.instrument_pretrain_acc_target,
+                        &set_phase_inputs,
+                        &ctx,
+                    );
+                    phase_perturbed = true;
+                }
+            }
+
+            // ===== (d2) synthetic "deep-silence"-phase — one forward iteration =====
+            //
+            // Forever-silent, no-instrument lanes over a real forward window: one
+            // `forward_regression_prefix` over `[1, patch_dim, io_dim]` all-rest,
+            // no-instrument ticks with an advancing clock (see `run_deep_silence_phase`).
+            // Complements the (d1) wide-silence `step` chain, which never exercises the
+            // clock⇄state dynamics of a silent lane over a forward window. Probe-gated
+            // per epoch (forced to re-probe if an earlier phase ran); when it runs it does
+            // exactly one iteration. `set_phase_inputs` Some is required (it supplies the
+            // null tick row); the valid pair drives the health probe.
+            if config.deep_silence_phase {
+                if let (Some((null_t, _)), Some((null_v, _))) =
+                    (&set_phase_inputs, &set_phase_inputs_valid)
+                {
+                    let target = config.deep_silence_phase_acc_target;
+                    if phase_perturbed {
+                        gate_deep_silence.force_probe();
+                    }
+                    let run = if config.phase_skip_max_epochs == 0 {
+                        true
+                    } else if gate_deep_silence.take_skip() {
+                        log::info!(
+                            "e {epoch}: deep-silence-phase: skipped (healthy; {} more before re-probe)",
+                            gate_deep_silence.skip_remaining,
+                        );
+                        false
+                    } else {
+                        let acc = probe_deep_silence_acc(&model, null_v, &ctx);
+                        if acc >= target {
+                            gate_deep_silence.record(true);
+                            log::info!(
+                                "e {epoch}: deep-silence-phase: probe {:0>6.2}% ≥ target → skipped (next {} epoch(s))",
+                                acc * 100.,
+                                gate_deep_silence.skip_remaining,
+                            );
+                            false
+                        } else {
+                            gate_deep_silence.record(false);
+                            true
+                        }
+                    };
+                    if run {
+                        let (model_, acc) = run_deep_silence_phase(
+                            model,
+                            &mut optim,
+                            &mut deep_silence_phase_step,
+                            epoch,
+                            "epoch",
+                            null_t,
+                            &ctx,
+                        );
+                        model = model_;
+                        {
+                            let mut log_w: HashMap<String, f32> = HashMap::new();
+                            log_w.insert("acc".into(), acc * 100.);
+                            log_acc_writer.add_scalars(
+                                "deep_silence",
                                 &log_w,
                                 total_batch_iterations,
                             );
@@ -2845,6 +3125,37 @@ pub async fn train(
                     &set_phase_inputs,
                     &ctx,
                 );
+                // (d2) deep-silence runs MANDATORILY before every checkpoint (one forward
+                // iteration), so forever-silent no-instrument lanes are pinned over a full
+                // window in the saved weights — then a final set-phase re-sharpens the
+                // null→instrument transition the deep pass may have perturbed, matching the
+                // per-epoch set→deep→set bracket.
+                if config.deep_silence_phase {
+                    if let Some((null_t, _)) = &set_phase_inputs {
+                        let (model_, _acc) = run_deep_silence_phase(
+                            model,
+                            &mut optim,
+                            &mut deep_silence_phase_step,
+                            epoch,
+                            "checkpoint",
+                            null_t,
+                            &ctx,
+                        );
+                        model = model_;
+                    }
+                    model = run_set_phase(
+                        model,
+                        &mut optim,
+                        &mut set_phase_step,
+                        &wide_instr_shuffle,
+                        &mut wide_instr_cursor,
+                        epoch,
+                        "checkpoint (post-deep)",
+                        config.checkpoint_phase_acc_target,
+                        &set_phase_inputs,
+                        &ctx,
+                    );
+                }
                 // checkpoint into fresh per-step binaries (kept as history)
                 // rather than overwriting the fixed model/optim files, and
                 // persist the step that drives the LR schedule (resume).
