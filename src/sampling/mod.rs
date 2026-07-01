@@ -1,6 +1,22 @@
 use burn::prelude::*;
 use rand::Rng;
 
+/// Argmax of a slice, returning the **first** index on ties. `std`'s `Iterator::max_by`
+/// returns the *last* maximum on ties, so we fold with a strict `>` to keep the earliest
+/// (the documented greedy-decode contract). NaNs never win (`v > best` is false for NaN),
+/// so ties among real values resolve to the lowest index. Empty slice → `0`.
+fn argmax_first(vals: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in vals.iter().enumerate() {
+        if v > best_v {
+            best = i;
+            best_v = v;
+        }
+    }
+    best
+}
+
 pub mod binary_classification {
     use super::*;
 
@@ -102,13 +118,7 @@ pub mod categorical {
                 let row = &flat[b * num_classes..(b + 1) * num_classes];
                 if greedy {
                     // argmax (ties → first index).
-                    row.iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| {
-                            a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap()
+                    argmax_first(row)
                 } else {
                     let get_weight = |index: usize| -> f64 { row[index].to_f64() };
                     rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1)
@@ -202,14 +212,8 @@ pub mod fingers {
             // key: which key (within the 128-key block); emitted class = key + 1.
             let key_logits = &on_logits_flat[base + 1..base + 1 + keys];
             let key = if greedy {
-                key_logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| {
-                        a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap()
+                // argmax of the 128 key logits (ties → first index).
+                argmax_first(key_logits)
             } else {
                 // softmax-weighted draw (shift by max for numerical stability).
                 let max = key_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -238,3 +242,6 @@ pub mod fingers {
         (on, restrike)
     }
 }
+
+#[cfg(test)]
+mod tests;

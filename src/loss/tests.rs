@@ -1,5 +1,162 @@
 //! Tests for `crate::loss`.
 
+/// Hand-computable numeric checks of the loss/accuracy heads (flex/CPU tensors). Every
+/// expected value is derived by hand from the head's documented formula (e.g. a BCE at a
+/// zero logit is `ln 2`), so a regression in the math — not just a shape change — trips.
+mod numeric {
+    use crate::loss::*;
+
+    const LN2: f32 = core::f32::consts::LN_2;
+    const TOL: f32 = 1e-5;
+
+    fn scalar(t: Tensor<1>) -> f32 {
+        t.into_scalar::<f32>()
+    }
+
+    // ---- binary cross-entropy ----
+
+    #[test]
+    fn bce_loss_at_zero_logit_is_ln2_regardless_of_target() {
+        // `(1−t)·0 − log σ(0)` = `−ln 0.5` = `ln 2`, for either target.
+        let logits = Tensor::<3>::zeros([1, 1, 4], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0., 1., 0.]]], &Device::default());
+        assert!((scalar(binary_cross_entropy::bce_loss(logits, targets)) - LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn bce_loss_is_near_zero_for_a_confident_correct_prediction() {
+        let logits = Tensor::<3>::from_floats([[[20., -20.]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
+        assert!(scalar(binary_cross_entropy::bce_loss(logits, targets)) < 1e-4);
+    }
+
+    #[test]
+    fn bce_acc_maps_random_guess_to_zero_and_perfect_to_one() {
+        // acc = 1 − (bce − 0)/(neg_entropy − 0); a random-guess bce == neg_entropy → 0.
+        assert!((binary_cross_entropy::acc(LN2, LN2) - 0.0).abs() < TOL);
+        assert!((binary_cross_entropy::acc(0.0, LN2) - 1.0).abs() < TOL);
+        assert_eq!(LN2, binary_cross_entropy::rangom_guess_bce(LN2));
+    }
+
+    // ---- categorical NLL ----
+
+    #[test]
+    fn nll_loss_of_uniform_logits_is_ln_of_class_count() {
+        // 2 equal logits ⇒ softmax 0.5 ⇒ NLL of the true class = ln 2.
+        let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
+        assert!((scalar(categorical::nll_loss(logits, targets)) - LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn nll_acc_maps_random_guess_to_zero_and_perfect_to_one() {
+        assert!((categorical::acc(LN2, LN2) - 0.0).abs() < TOL);
+        assert!((categorical::acc(0.0, LN2) - 1.0).abs() < TOL);
+    }
+
+    #[test]
+    fn correct_per_tick_is_the_argmax_match() {
+        // tick0 pred argmax=1 == tgt argmax=1 → 1; tick1 pred argmax=0 != tgt=1 → 0.
+        let logits = Tensor::<3>::from_floats([[[0.1, 0.9], [0.8, 0.2]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0., 1.], [0., 1.]]], &Device::default());
+        let got = categorical::correct_per_tick(logits, targets);
+        assert_eq!([1, 2], got.dims());
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        assert_eq!(vec![1.0, 0.0], v);
+    }
+
+    // ---- per-finger note-on helpers ----
+
+    #[test]
+    fn split_fingers_reshapes_finger_major() {
+        // [b=1, seq=1, fingers*classes = 2*3] → [1, seq*fingers=2, classes=3].
+        let x = Tensor::<3>::from_floats([[[0., 1., 2., 3., 4., 5.]]], &Device::default());
+        let got = fingers::split_fingers(x, 2);
+        assert_eq!([1, 2, 3], got.dims());
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        // finger0 = [0,1,2], finger1 = [3,4,5].
+        assert_eq!(vec![0., 1., 2., 3., 4., 5.], v);
+    }
+
+    #[test]
+    fn active_tick_mask_flags_only_ticks_with_a_sounding_finger() {
+        // 2 fingers, 3 classes (rest at 0). tick0: both rest → inactive; tick1: finger0
+        // sounds key → active.
+        let targets = Tensor::<3>::from_floats(
+            [[
+                [1., 0., 0., 1., 0., 0.], // both rest
+                [0., 1., 0., 1., 0., 0.], // finger0 on key, finger1 rest
+            ]],
+            &Device::default(),
+        );
+        let got = fingers::active_tick_mask(targets, 2);
+        assert_eq!([1, 2], got.dims());
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        assert_eq!(vec![0.0, 1.0], v);
+    }
+
+    // ---- gate×key head ----
+
+    /// One finger, `classes = 1 + 2` (gate + 2 key logits). tick0 target active (key1),
+    /// tick1 target rest — the layout every gate_key metric consumes.
+    fn gate_key_sample() -> (Tensor<3>, Tensor<3>) {
+        let logits = Tensor::<3>::from_floats(
+            [[
+                [0., 0., 5.], // gate 0 (σ=0.5), keys [0,5] → key1
+                [0., 5., 0.], // gate 0, keys [5,0] → key0
+            ]],
+            &Device::default(),
+        );
+        let targets = Tensor::<3>::from_floats(
+            [[
+                [0., 0., 1.], // active, key1
+                [1., 0., 0.], // rest
+            ]],
+            &Device::default(),
+        );
+        (logits, targets)
+    }
+
+    #[test]
+    fn gate_recall_is_mean_sigmoid_over_active_fingers() {
+        let (logits, targets) = gate_key_sample();
+        // only tick0 is active; its gate logit is 0 → σ(0) = 0.5.
+        let (recall, count) = gate_key::gate_recall(logits, targets, 1);
+        assert!((scalar(recall) - 0.5).abs() < TOL);
+        assert_eq!(1.0, scalar(count));
+    }
+
+    #[test]
+    fn gate_specificity_is_mean_one_minus_sigmoid_over_rest_fingers() {
+        let (logits, targets) = gate_key_sample();
+        // only tick1 rests; gate logit 0 → 1 − σ(0) = 0.5.
+        let (spec, count) = gate_key::gate_specificity(logits, targets, 1);
+        assert!((scalar(spec) - 0.5).abs() < TOL);
+        assert_eq!(1.0, scalar(count));
+    }
+
+    #[test]
+    fn all_correct_per_tick_matches_the_greedy_gate_key_decode() {
+        // tick0: gate 0 ⇒ on, key argmax=1 ⇒ symbol 2; target active key1 ⇒ symbol 2 → correct.
+        // tick1: gate 0 ⇒ on, key argmax=0 ⇒ symbol 1; target rest ⇒ symbol 0 → wrong.
+        let (logits, targets) = gate_key_sample();
+        let got = gate_key::all_correct_per_tick(logits, targets, 1);
+        assert_eq!([1, 2], got.dims());
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        assert_eq!(vec![1.0, 0.0], v);
+    }
+
+    #[test]
+    fn restrike_pos_weight_of_one_reduces_to_a_plain_masked_bce() {
+        // all-active mask, zero logits, all targets 0 ⇒ every element is `ln 2`.
+        let logits = Tensor::<3>::zeros([1, 1, 3], &Device::default());
+        let targets = Tensor::<3>::zeros([1, 1, 3], &Device::default());
+        let mask = Tensor::<3>::ones([1, 1, 3], &Device::default());
+        let loss = restrike::bce_loss_masked_pos_weighted(logits, targets, mask, 1.0);
+        assert!((scalar(loss) - LN2).abs() < TOL);
+    }
+}
+
 /// Characterization of the **current burn behavior** around an Int/Bool → Float cast and the
 /// autodiff backend (see the "Autodiff device discipline" section of `CLAUDE.md`). These tests
 /// **all pass** and intentionally pin today's behavior — they are NOT failing/red TODOs.

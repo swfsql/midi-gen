@@ -420,3 +420,6 @@ impl LaneCatalog {
         catalog
     }
 }
+
+#[cfg(test)]
+mod tests;

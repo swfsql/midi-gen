@@ -1,0 +1,108 @@
+//! Tests for the host-side sampling/collapse helpers.
+//!
+//! We exercise the **deterministic** branches (greedy argmax; weighted draws with a
+//! degenerate one-hot weight vector) so the assertions are exact despite the RNG — the
+//! greedy path is what reconstruction uses, and `collapse_on_and_restrike_host` is the
+//! finger→multi-hot decode the MIDI emitter consumes, so its gate/key/restrike logic
+//! and same-key collapse must be pinned.
+
+use super::*;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+
+fn rng() -> ChaCha8Rng {
+    ChaCha8Rng::seed_from_u64(0)
+}
+
+#[test]
+fn multinomial_pick_host_greedy_is_row_argmax() {
+    // row-major [batch=2, classes=2]: row0 argmax=1, row1 argmax=0.
+    let flat = [0.1f32, 0.9, 0.8, 0.2];
+    let picks = categorical::multinomial_pick_host(&flat, 2, 2, true, &mut rng());
+    assert_eq!(vec![1, 0], picks);
+}
+
+#[test]
+fn multinomial_pick_host_greedy_breaks_ties_to_first_index() {
+    // documented contract: greedy argmax resolves ties to the lowest index.
+    let flat = [0.5f32, 0.5, 0.5];
+    let picks = categorical::multinomial_pick_host(&flat, 1, 3, true, &mut rng());
+    assert_eq!(vec![0], picks);
+}
+
+#[test]
+fn multinomial_pick_host_weighted_draw_lands_on_the_only_nonzero_weight() {
+    // a one-hot weight vector makes the (otherwise random) weighted draw deterministic.
+    let flat = [0.0f32, 1.0, 0.0];
+    let picks = categorical::multinomial_pick_host(&flat, 1, 3, false, &mut rng());
+    assert_eq!(vec![1], picks);
+}
+
+#[test]
+fn binary_class_is_deterministic_at_probability_extremes() {
+    use burn::prelude::*;
+    let device = Device::default();
+    // apply_sigmoid = false ⇒ the value IS the probability. p=1 always true, p=0 always false.
+    let always = binary_classification::binary_class(
+        Tensor::<1>::from_floats([1.0], &device),
+        false,
+        &mut rng(),
+    );
+    let never = binary_classification::binary_class(
+        Tensor::<1>::from_floats([0.0], &device),
+        false,
+        &mut rng(),
+    );
+    assert!(always);
+    assert!(!never);
+}
+
+#[test]
+fn collapse_greedy_gates_keys_and_restrike() {
+    // channels=1, fingers=2, classes=3 (keys=2). finger0 on (gate>0), key argmax=0 ⇒
+    // class 1, restrike on; finger1 off ⇒ emits nothing.
+    let on_logits = [
+        1.0f32, 5.0, 0.0, // finger0: gate 1, keys [5,0] → key0 → class 1
+        -1.0, 0.0, 5.0, // finger1: gate -1 (off)
+    ];
+    let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
+    let (on, restrike) =
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, true, &mut rng());
+    // class layout is [rest, key0→class1, key1→class2].
+    assert_eq!(vec![false, true, false], on);
+    assert_eq!(vec![false, true, false], restrike);
+}
+
+#[test]
+fn collapse_greedy_key_tie_breaks_to_first_key() {
+    // equal key logits ⇒ lowest key wins (key0 → class 1), same first-index contract.
+    let on_logits = [1.0f32, 5.0, 5.0]; // gate on, keys [5,5]
+    let restrike_logits = [-5.0f32];
+    let (on, _restrike) =
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, true, &mut rng());
+    assert_eq!(vec![false, true, false], on);
+}
+
+#[test]
+fn collapse_off_finger_emits_nothing() {
+    let on_logits = [-3.0f32, 5.0, 0.0]; // single finger, gate off
+    let restrike_logits = [5.0f32];
+    let (on, restrike) =
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, true, &mut rng());
+    assert_eq!(vec![false, false, false], on);
+    assert_eq!(vec![false, false, false], restrike);
+}
+
+#[test]
+fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
+    // both fingers land on key0 (class 1); finger0 restrikes, finger1 doesn't → OR = strike.
+    let on_logits = [
+        1.0f32, 5.0, 0.0, // finger0 → class 1
+        1.0, 5.0, 0.0, // finger1 → class 1
+    ];
+    let restrike_logits = [3.0f32, -3.0];
+    let (on, restrike) =
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, true, &mut rng());
+    assert_eq!(vec![false, true, false], on); // collapsed to one note
+    assert_eq!(vec![false, true, false], restrike); // OR of the two bits
+}

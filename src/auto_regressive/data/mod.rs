@@ -45,3 +45,6 @@ impl InnerConfig {
         vec![self.codebook_size; 16]
     }
 }
+
+#[cfg(test)]
+mod tests;
