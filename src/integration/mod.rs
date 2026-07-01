@@ -13,13 +13,21 @@ use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig;
 use burn_mamba::prelude::*;
 
+use crate::auto_encoder::data::{FingerLayout, OuterConfig};
+use crate::auto_encoder::note_sequence::{
+    NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
+};
 use crate::auto_encoder::{
     CodebookConfig, CommonConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig,
 };
 use crate::auto_regressive::AutoRegressiveConfig;
 use crate::auto_regressive::data::InnerConfig;
+use midly::num::*;
+use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
+mod ae_regression;
 mod ae_roundtrip;
+mod ar_regression;
 mod ar_roundtrip;
 mod data_pipeline;
 
@@ -104,4 +112,66 @@ pub(super) fn ar_caches(cfg: &AutoRegressiveConfig, batch: usize, device: &Devic
 /// forward pass through a freshly-initialized tiny model.
 pub(super) fn all_finite<const D: usize>(t: &Tensor<D>) -> bool {
     t.clone().into_data().iter::<f32>().all(|v| v.is_finite())
+}
+
+// ---- shared in-memory MIDI + parse helpers (no filesystem) ----
+
+const TPQN: u16 = 960;
+
+fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
+    TrackEvent { delta: u28::new(delta), kind }
+}
+fn note(ch: u8, key: u8, on: bool) -> TrackEventKind<'static> {
+    TrackEventKind::Midi {
+        channel: u4::new(ch),
+        message: if on {
+            MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(64) }
+        } else {
+            MidiMessage::NoteOff { key: u7::new(key), vel: u7::new(0) }
+        },
+    }
+}
+fn tempo(us_per_qn: u32) -> TrackEventKind<'static> {
+    TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_qn)))
+}
+fn eot() -> TrackEventKind<'static> {
+    TrackEventKind::Meta(MetaMessage::EndOfTrack)
+}
+
+/// A short two-note melody on channel 0 (nothing on any other channel), as an in-memory `Smf`.
+pub(super) fn two_note_song() -> Smf<'static> {
+    Smf {
+        header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
+        tracks: vec![vec![
+            ev(0, tempo(500_000)), // 120 bpm
+            ev(0, note(0, 60, true)),
+            ev(192, note(0, 60, false)),
+            ev(0, note(0, 64, true)),
+            ev(192, note(0, 64, false)),
+            ev(0, eot()),
+        ]],
+    }
+}
+
+/// The production (MovingHand) finger layout at a **tiny** latent width (`latent_dim = 2`,
+/// `note_on_fingers = 2`) so the io width stays small and — crucially — `latent_dim` matches
+/// the tiny model's codebook (the `regression_loss` layout assertions require this).
+pub(super) fn outer_tiny() -> OuterConfig {
+    OuterConfig::new()
+        .with_note_on_fingers(2)
+        .with_finger_layout(FingerLayout::MovingHand)
+        .with_latent_dim(2)
+}
+
+/// Stack a lane's expanded ticks into a `[1, seq, io_dim]` model input.
+pub(super) fn lane_tensor(ticks: &[SingleTickNotes], outer: &OuterConfig, device: &Device) -> Tensor<3> {
+    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(device, outer)).collect();
+    Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(0)
+}
+
+/// Parse [`two_note_song`] and serialize channel 0 into the model's `[1, seq, io_dim]` input.
+pub(super) fn parsed_lane_input(outer: &OuterConfig, device: &Device) -> Tensor<3> {
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
+    let ticks = expand_lane(&cn.channels[0].notes, outer);
+    lane_tensor(&ticks, outer, device)
 }
