@@ -1613,3 +1613,6 @@ pub struct RegressionOutputVae {
     // /// The targets.
     // pub targets: Tensor<3>,
 }
+
+#[cfg(test)]
+mod tests;

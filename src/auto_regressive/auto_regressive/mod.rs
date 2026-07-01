@@ -224,3 +224,6 @@ impl AutoRegressive {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
