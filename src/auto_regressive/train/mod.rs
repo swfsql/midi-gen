@@ -690,7 +690,7 @@ pub async fn train(
                 }
                 let grads = loss.backward();
                 let grads = burn::optim::GradientsParams::from_grads(grads, &model);
-                let grads_len = grads.len();
+                let _grads_len = grads.len();
 
                 // per-step learning rate from the schedule (warmup + cosine decay).
                 // `total_batch_iterations` is the global, 0-indexed optimizer step.
@@ -720,12 +720,11 @@ pub async fn train(
                 loss_metric.update(&LossInput::new(loss.clone()), &metric_meta);
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
-                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:.4} (acc {acc_perc:.1}%, active {acc_active_perc:.1}%); code ppl {probs_ppl:.1}/{k} (top1 {probs_top1:.2}); lr {:.2e}; grads {grads_len}; it/s {:.2}",
+                    "e {epoch}/{}; it {}/{max_patch_index}; loss {:0>7.4} (acc {acc_perc:0>5.1}%, active {acc_active_perc:0>5.1}%); code ppl {probs_ppl:0>5.1}/{k} (top1 {probs_top1:0>5.2}); lr {:.2e}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     lr,
-                    iter_speed_metric.value().current(),
                 );
 
                 // Update the model using the optimizer.

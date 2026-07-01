@@ -983,7 +983,7 @@ fn run_lane_sweep(
     log_acc_writer.add_scalars("lane_sweep_score", &score_w, step);
     log_acc_writer.flush();
     log::info!(
-        "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3}, mean {:0>2.3}",
+        "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3}, mean {:0>6.3}",
         loss_pcts[0],
         loss_pcts[2],
         loss_pcts[3],
@@ -1014,7 +1014,7 @@ fn log_frontier(
     w.insert("avg_pct".into(), avg_pct);
     writer.add_scalars("frontier", &w, step);
     writer.flush();
-    log::info!("frontier: avg {avg_pct:0>3.1}% trained-depth over {n} catalogued lanes");
+    log::info!("frontier: avg {avg_pct:0>5.1}% trained-depth over {n} catalogued lanes");
 }
 
 /// Per-phase skip scheduler for the synthetic instrument phases (see
@@ -1444,7 +1444,7 @@ fn run_set_phase(
 
             if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < target) {
                 log::info!(
-                    "  set-phase ({when}) it {it}: loss {f32_loss:0>2.4}; instr acc {:0>3.1}% (set {:0>3.1} hold {:0>3.1})",
+                    "  set-phase ({when}) it {it}: loss {f32_loss:0>7.4}; instr acc {:0>5.1}% (set {:0>5.1} hold {:0>5.1})",
                     last_acc * 100.,
                     a2 * 100.,
                     a3 * 100.,
@@ -1455,7 +1455,7 @@ fn run_set_phase(
             }
         }
         log::info!(
-            "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:0>3.2}%",
+            "e {epoch}: instrument set-phase ({when}): {iters_done} iters → instr acc {:0>6.2}%",
             last_acc * 100.,
         );
     }
@@ -1518,7 +1518,7 @@ fn run_wide_silence_phase(
 
                 if it % 10 == 0 && (it > 0 || epoch == 1 || last_acc < acc_target) {
                     log::info!(
-                        "  wide-silence-phase ({when}) it {it}: loss {f32_loss:0>2.4}; acc {:0>3.2}% (t2 {:0>3.1} t3 {:0>3.1})",
+                        "  wide-silence-phase ({when}) it {it}: loss {f32_loss:0>7.4}; acc {:0>6.2}% (t2 {:0>5.1} t3 {:0>5.1})",
                         last_acc * 100.,
                         a2 * 100.,
                         a3 * 100.,
@@ -1529,7 +1529,7 @@ fn run_wide_silence_phase(
                 }
             }
             log::info!(
-                "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:0>3.2}%",
+                "e {epoch}: wide-silence-phase ({when}): {iters_done} iters → acc {:0>6.2}%",
                 last_acc * 100.,
             );
         }
@@ -1975,7 +1975,7 @@ pub async fn train(
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_silence.record(true);
                                 log::info!(
-                                    "e {epoch}: set-phase (pre-silence): probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
+                                    "e {epoch}: set-phase (pre-silence): probe {:0>6.2}% ≥ target → skipped (next {} epoch(s))",
                                     acc * 100.,
                                     gate_set_pre_silence.skip_remaining,
                                 );
@@ -2054,7 +2054,7 @@ pub async fn train(
                         if acc >= target {
                             gate_wide_silence.record(true);
                             log::info!(
-                                "e {epoch}: wide-silence-phase: probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
+                                "e {epoch}: wide-silence-phase: probe {:0>6.2}% ≥ target → skipped (next {} epoch(s))",
                                 acc * 100.,
                                 gate_wide_silence.skip_remaining,
                             );
@@ -2125,7 +2125,7 @@ pub async fn train(
                             if acc >= config.instrument_pretrain_acc_target {
                                 gate_set_pre_main.record(true);
                                 log::info!(
-                                    "e {epoch}: set-phase (pre-main): probe {:0>3.2}% ≥ target → skipped (next {} epoch(s))",
+                                    "e {epoch}: set-phase (pre-main): probe {:0>6.2}% ≥ target → skipped (next {} epoch(s))",
                                     acc * 100.,
                                     gate_set_pre_main.skip_remaining,
                                 );
@@ -2624,18 +2624,18 @@ pub async fn train(
                 let on_active_str = if f32_active_on_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_active * 100.)
                 } else {
-                    "--".to_string()
+                    "-----".to_string()
                 };
                 // gate recall (active-finger detection), grouped with the `on` (key) metric.
                 let gate_recall_str = if f32_gate_recall_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_gate_recall * 100.)
                 } else {
-                    "--".to_string()
+                    "-----".to_string()
                 };
                 let on_silence_str = if f32_rest_on_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_rest * 100.)
                 } else {
-                    "--".to_string()
+                    "-----".to_string()
                 };
                 // `act`/`sil` (the joint halves) are vacuously 100% on an empty
                 // population — print "--" instead, same as on*/sil* above. A
@@ -2643,15 +2643,15 @@ pub async fn train(
                 let joint_act_str = if f32_acc_note_on_joint_active_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_joint_active * 100.)
                 } else {
-                    "--".to_string()
+                    "-----".to_string()
                 };
                 let joint_sil_str = if f32_acc_note_on_joint_silent_count > 0. {
                     format!("{:.1}%", f32_acc_note_on_joint_silent * 100.)
                 } else {
-                    "--".to_string()
+                    "-----".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {:0>2}/{patches_maxlen}; loss {:0>2.4}; instr {:0>3.1}; on {on_active_str:0>3.1}:{joint_act_str:0>3.1} gate {gate_recall_str:0>3.1}; sil {on_silence_str:0>3.1}:{joint_sil_str:0>3.1}",
+                    "e {epoch}/{}; it {:0>6}/{patches_maxlen}; loss {:0>7.4}; instr {:0>5.1}; on {on_active_str:0>5.1}:{joint_act_str:0>5.1} gate {gate_recall_str:0>5.1}; sil {on_silence_str:0>5.1}:{joint_sil_str:0>5.1}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
@@ -2795,7 +2795,7 @@ pub async fn train(
                     log_acc_writer.add_scalars("change", &log_change_write, total_batch_iterations);
                 }
                 log::info!(
-                    "e {epoch}: instrument change-phase: loss {f32_loss:0>2.4}; instr acc {:0>3.2}%",
+                    "e {epoch}: instrument change-phase: loss {f32_loss:0>7.4}; instr acc {:0>6.2}%",
                     f32_acc * 100.,
                 );
             }
@@ -2929,7 +2929,7 @@ pub async fn train(
                         }
                         log_acc_writer.add_scalars("lane_score", &score_w, total_batch_iterations);
                         log::info!(
-                            "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3}/{:0>2.3} over {} lanes",
+                            "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3} over {} lanes",
                             loss_pcts[0],
                             loss_pcts[1],
                             loss_pcts[2],
