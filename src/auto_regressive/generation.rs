@@ -873,15 +873,18 @@ pub fn build_aligned_seed_patches(
     let expanded: Vec<Vec<SingleTickNotes>> = (0..16)
         .map(|c| expand_lane(&seed_song.channels[c].notes, outer_io))
         .collect();
-    // segment each lane into musical steps (runs by stack_bit).
+    // segment each lane into musical steps (look-ahead stack bit: a run of "more coming"
+    // ticks terminated by the settled/last tick with bit=0; a normal tick is a 1-tick step).
     let seg = |e: &[SingleTickNotes]| -> Vec<(usize, usize)> {
         let mut steps = Vec::new();
         let mut i = 0;
         while i < e.len() {
             let s = i;
-            i += 1;
             while i < e.len() && e[i].stack_bit {
                 i += 1;
+            }
+            if i < e.len() {
+                i += 1; // the settled (bit=0) tick that ends the step
             }
             steps.push((s, i - s));
         }

@@ -98,10 +98,10 @@ pub fn reconstruct_song(
             .cloned()
             .collect();
         let expanded = expand_lane(&steps, outer_io);
-        // settled[i] = last tick of its clock run = the next tick does not freeze the
-        // clock (or `i` is the last). Its count equals the musical-step count.
+        // settled[i] = the last tick of its clock run = a tick whose (look-ahead) stack
+        // bit is 0 ("no more coming"). Its count equals the musical-step count.
         let settled: Vec<bool> = (0..expanded.len())
-            .map(|i| i + 1 == expanded.len() || !expanded[i + 1].stack_bit)
+            .map(|i| !expanded[i].stack_bit)
             .collect();
 
         let mut encoder_caches: Mamba3Caches =

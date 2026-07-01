@@ -169,9 +169,13 @@ fn segment_steps(expanded: &[crate::auto_encoder::note_sequence::SingleTickNotes
     let mut i = 0;
     while i < expanded.len() {
         let start = i;
-        i += 1; // the step's first tick (stack_bit=false by construction)
+        // look-ahead stack bit: a step is a run of "more coming" (bit=1) ticks terminated
+        // by the settled/last tick (bit=0). A normal single tick has bit=0 (a 1-tick step).
         while i < expanded.len() && expanded[i].stack_bit {
             i += 1;
+        }
+        if i < expanded.len() {
+            i += 1; // consume the settled (bit=0) tick that ends the step
         }
         steps.push((start, i - start));
     }

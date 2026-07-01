@@ -112,6 +112,10 @@ pub fn cat_clock2(x: Tensor<2>, clock: &Option<Tensor<2>>) -> Tensor<2> {
 pub struct ClockCursor {
     pub pos: usize,
     pub prev_null: bool,
+    /// **V2 stack timing**: whether the PREVIOUS tick's stack bit said "more coming"
+    /// (a continuation follows). The clock holds on a tick iff its previous tick set this
+    /// (so the freeze is known one tick ahead). Carried across patches like [`Self::pos`].
+    pub prev_more: bool,
 }
 
 impl ClockCursor {
@@ -132,23 +136,26 @@ impl ClockCursor {
     }
 
     /// Per-tick clock positions for a lane's **expanded** tick window (AE lane training).
-    /// The clock advances once per musical step and **freezes** across a stack: a tick
-    /// with [`SingleTickNotes::stack_bit`] set holds the previous tick's clock value
-    /// (frozen continuation), a tick with it clear takes a fresh value. [`Self::pos`] is
-    /// the next clock value and carries across patches (like the SSM caches), so a stack
-    /// split over a patch boundary stays consistent.
+    /// The clock advances once per musical step and **freezes** across a stack. With the
+    /// look-ahead stack bit, a tick **holds** the clock iff the PREVIOUS tick said "more
+    /// coming" ([`SingleTickNotes::stack_bit`] set), else it advances. [`Self::pos`] and
+    /// [`Self::prev_more`] carry across patches (like the SSM caches), so a stack split
+    /// over a patch boundary stays consistent. (Emits the same clock values as the old
+    /// "this-tick-held" convention — only the derivation shifts by one.)
     pub fn positions_ticks(&mut self, ticks: &[SingleTickNotes]) -> Vec<usize> {
         ticks
             .iter()
             .map(|t| {
-                if t.stack_bit {
-                    // frozen: hold the last-assigned clock value.
+                let clk = if self.prev_more {
+                    // previous said "more coming" → this tick continues the step (hold).
                     self.pos.saturating_sub(1)
                 } else {
                     let p = self.pos;
                     self.pos += 1;
                     p
-                }
+                };
+                self.prev_more = t.stack_bit;
+                clk
             })
             .collect()
     }

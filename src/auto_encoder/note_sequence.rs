@@ -66,12 +66,15 @@ pub struct SingleTickNotes {
     /// pre-Phase-B behavior).
     pub note_on_finger_held: Option<Vec<usize>>,
 
-    /// **Stack bit**: `1` iff this tick **holds** the previous tick's clock value (a
-    /// frozen continuation tick of a serialized `c≥2` multi-finger change — a "stack");
-    /// `false` on first-of-stack and normal ticks. An input feature *and* a reconstructed
-    /// output head (see [`OuterConfig::stack_width`]); also drives the positional clock
-    /// freeze ([`crate::auto_encoder::clock::ClockCursor::positions_ticks`]). Set by the
-    /// stack-expansion pass; `false` on parse/seed/AR ticks (no stacks there).
+    /// **Stack bit** (look-ahead): `1` iff **more stack ticks follow** this one (this is
+    /// NOT the settled/last tick of a serialized `c≥2` multi-finger change — a "stack");
+    /// `false` on the **last** stacked tick and on normal single ticks. An input feature
+    /// *and* a reconstructed output head (see [`OuterConfig::stack_width`]). Drives the
+    /// positional clock ([`crate::auto_encoder::clock::ClockCursor::positions_ticks`]): the
+    /// clock advances at a tick iff the PREVIOUS tick's stack bit was `0` (so a stack is
+    /// known at its first tick — no circularity — and a lane's `0` marks it settled ⇒
+    /// freezable at generation). Set by the stack-expansion pass; `false` on
+    /// parse/seed/AR ticks (no stacks there).
     pub stack_bit: bool,
 }
 
@@ -691,7 +694,12 @@ pub fn expand_lane(lane: &[SingleTickNotes], config: &OuterConfig) -> Vec<Single
         // emit ticks: `c <= 1` → one tick (all changes applied); `c >= 2` → ticks j=1..=c.
         let js: Vec<usize> = if c <= 1 { vec![c] } else { (1..=c).collect() };
         for &j in &js {
-            let stack_bit = j > 1;
+            // Stack bit = "MORE stack ticks follow this one" (this is NOT the settled/last
+            // tick): `1` for j < c, `0` on the last tick (j == c) and normal single ticks.
+            // A look-ahead of "is the next tick a continuation", so generation learns of a
+            // stack at its FIRST tick (clock advances there, then holds to the stack end)
+            // and a lane's `0` marks it settled → freezable.
+            let stack_bit = j < c;
             let applied_instr = instr_changed && j >= 1;
             let applied_finger_count = j.saturating_sub(instr_offset);
             let applied_set: std::collections::HashSet<usize> =
