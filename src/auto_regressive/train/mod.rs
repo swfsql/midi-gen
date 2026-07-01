@@ -146,25 +146,25 @@ pub struct TrainingConfig {
 /// caller). See [`build_aligned_ar_song`]. All per-tick arrays are over the shared GLOBAL
 /// grid (`t_global` ticks); the feature/channel order is channel-major, matching the AR
 /// model's `[b, t, 16·]` layout.
-struct AlignedArSong {
-    t_global: usize,
+pub(crate) struct AlignedArSong {
+    pub(crate) t_global: usize,
     /// `[t_global * 16 * latent]` — the AR input `z` (channel-major per tick).
-    z: Vec<f32>,
+    pub(crate) z: Vec<f32>,
     /// `[t_global * 16 * k]` — the AR target soft code distribution (channel-major).
-    probs: Vec<f32>,
+    pub(crate) probs: Vec<f32>,
     /// `[t_global]` — the musical-step index of each global tick (the frozen clock value).
-    clock_positions: Vec<usize>,
+    pub(crate) clock_positions: Vec<usize>,
     /// `[t_global * 16]` — 1.0 where the channel bears a note at that global tick.
-    active: Vec<f32>,
+    pub(crate) active: Vec<f32>,
     /// `[t_global * 16]` — 1.0 where the channel's content changed vs the previous global
     /// tick (a serialize step; a freeze tick repeats the settled state ⇒ no transition).
-    transition: Vec<f32>,
+    pub(crate) transition: Vec<f32>,
 }
 
 /// Segment a lane's **expanded** stream into musical steps: each step is the run
 /// `[stack_bit=false, stack_bit=true…]` starting at a non-frozen tick. Returns
 /// `(start, len)` per step; `len` = `cᵢ(s)` (the number of serialized changes).
-fn segment_steps(expanded: &[crate::auto_encoder::note_sequence::SingleTickNotes]) -> Vec<(usize, usize)> {
+pub(crate) fn segment_steps(expanded: &[crate::auto_encoder::note_sequence::SingleTickNotes]) -> Vec<(usize, usize)> {
     let mut steps = Vec::new();
     let mut i = 0;
     while i < expanded.len() {
@@ -234,7 +234,8 @@ fn encode_lane_z_probs(
 /// then **freezes** (repeats its settled z/probs) for `D(s) − cᵢ(s)` ticks — so a frozen
 /// lane is literally static (same z, same target code). Only the first `needed_global_ticks`
 /// of the grid are built + encoded (a curriculum prefix; bounds the encode cost).
-fn build_aligned_ar_song(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_aligned_ar_song(
     song: &ChannelsNotes,
     encoder: &Encoder,
     codebook: &Codebook,

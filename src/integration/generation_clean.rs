@@ -1,0 +1,107 @@
+//! The generation/reconstruction cleaning stage: [`SmfState::clean_decoded_latents`] turns a
+//! decoder's raw per-tick output into the canonical, re-encodable "clean" tick stream (and
+//! emits MIDI into the carried `SmfState`). It is the stateful heart of both reconstruction
+//! and the AR rollout's decode→clean→re-encode loop.
+//!
+//! Rather than assert specific emitted notes (whose gate×key polarity is subtle), we pin the
+//! robust contract on a real (tiny) decoder output: the cleaned tensor keeps the
+//! `[16, seq, io_dim]` shape and stays finite, the carried `SmfState` remains a well-formed
+//! SMF, and — since greedy cleaning is deterministic — the same decoded input cleans to the
+//! byte-identical tensor twice.
+
+use super::*;
+use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence};
+use crate::auto_regressive::generation::SmfState;
+use midly::TrackEventKind;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+
+/// Decode a 16-channel patch (channel 0 = a real parsed lane, the rest silent) through a tiny
+/// AE, returning the reconstruction `[16, seq, io_dim]` that the cleaning stage consumes.
+fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
+    let ticks0 = expand_lane(&cn.channels[0].notes, outer);
+    let seq = ticks0.len();
+    let rest = SingleTickNotes::new(outer);
+
+    let lanes: Vec<Tensor<2>> = (0..16)
+        .map(|c| {
+            let rows: Vec<Tensor<1>> = (0..seq)
+                .map(|i| {
+                    if c == 0 {
+                        ticks0[i].to_tensor(device, outer)
+                    } else {
+                        rest.to_tensor(device, outer)
+                    }
+                })
+                .collect();
+            Tensor::stack::<2>(rows, 0) // [seq, io]
+        })
+        .collect();
+    let x = Tensor::stack::<3>(lanes, 0); // [16, seq, io]
+
+    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let model = cfg.init(device);
+    let out = model.forward_with_caches(
+        x,
+        None,
+        encoder_caches(&cfg, 16, device),
+        decoder_caches(&cfg, 16, device),
+    );
+    (out.reconstructed, seq)
+}
+
+/// Clean a decoded tensor with the reconstruction-path arguments (mirrors `reconstruct_song`).
+fn clean(state: &mut SmfState, decoded: Tensor<3>, seq: usize, outer: &OuterConfig, rng: &mut ChaCha8Rng) -> Tensor<3> {
+    let _ = seq;
+    state.clean_decoded_latents(
+        decoded,
+        true,  // apply_activations (input is logits)
+        true,  // greedy (deterministic, faithfulness decode)
+        true,  // allow_first_iter_notes
+        false, // recon path (pre-collapsed settled ticks)
+        &[],   // no frozen lanes
+        0,     // iteration
+        1,     // batch_size
+        outer,
+        NoteSequenceConfig::new().quantization,
+        rng,
+    )
+}
+
+#[test]
+fn clean_decoded_latents_preserves_shape_and_stays_finite() {
+    let device = Device::default();
+    let outer = outer_tiny();
+    let (decoded, seq) = decoded_16ch(&outer, &device);
+
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let cleaned = clean(&mut state, decoded, seq, &outer, &mut rng);
+
+    // the cleaned stream keeps the decoder's [16, seq, io] layout and is finite.
+    assert_eq!([16, seq, outer.io_dim()], cleaned.dims());
+    assert!(all_finite(&cleaned));
+
+    // the carried SmfState is a well-formed SMF (the tempo meta-event seeded at construction
+    // survives — the emission never corrupted the track).
+    let has_tempo = state.smfs[0].tracks[0]
+        .iter()
+        .any(|e| matches!(e.kind, TrackEventKind::Meta(midly::MetaMessage::Tempo(_))));
+    assert!(has_tempo, "the seeded tempo event must remain in the emitted track");
+}
+
+#[test]
+fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
+    let device = Device::default();
+    let outer = outer_tiny();
+    let (decoded, seq) = decoded_16ch(&outer, &device);
+
+    // clean the identical decoded tensor twice with fresh state + equal rng seeds.
+    let a = clean(&mut SmfState::new(1, &NoteSequenceConfig::new()), decoded.clone(), seq, &outer, &mut ChaCha8Rng::seed_from_u64(1));
+    let b = clean(&mut SmfState::new(1, &NoteSequenceConfig::new()), decoded, seq, &outer, &mut ChaCha8Rng::seed_from_u64(1));
+
+    let va: Vec<f32> = a.into_data().iter::<f32>().collect();
+    let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
+    assert_eq!(va, vb, "greedy cleaning must be deterministic");
+}

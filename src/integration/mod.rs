@@ -27,9 +27,11 @@ use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, T
 
 mod ae_regression;
 mod ae_roundtrip;
+mod ar_alignment;
 mod ar_regression;
 mod ar_roundtrip;
 mod data_pipeline;
+mod generation_clean;
 mod training_step;
 
 /// The smallest valid Mamba-3 block (Complex2D, one head of width 1). Enough to init and run
@@ -149,6 +151,26 @@ pub(super) fn two_note_song() -> Smf<'static> {
             ev(192, note(0, 60, false)),
             ev(0, note(0, 64, true)),
             ev(192, note(0, 64, false)),
+            ev(0, eot()),
+        ]],
+    }
+}
+
+/// A song with a **2-note chord on channel 0** (both struck on the same step ⇒ that step
+/// serializes into a stack of ≥2 ticks) and a **single note on channel 1** (1 tick). The
+/// per-step change counts differ across lanes, so the AR global grid must widen that step to
+/// `D = max cᵢ` and freeze channel 1 for the extra ticks — the alignment behavior under test.
+pub(super) fn chord_plus_single_song() -> Smf<'static> {
+    Smf {
+        header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
+        tracks: vec![vec![
+            ev(0, tempo(500_000)),
+            ev(0, note(0, 60, true)), // chord on ch0
+            ev(0, note(0, 64, true)),
+            ev(0, note(1, 67, true)), // single note on ch1
+            ev(192, note(0, 60, false)),
+            ev(0, note(0, 64, false)),
+            ev(0, note(1, 67, false)),
             ev(0, eot()),
         ]],
     }
