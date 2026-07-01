@@ -155,6 +155,66 @@ mod numeric {
         let loss = restrike::bce_loss_masked_pos_weighted(logits, targets, mask, 1.0);
         assert!((scalar(loss) - LN2).abs() < TOL);
     }
+
+    // ---- accuracy readouts ----
+
+    #[test]
+    fn bce_acc_target_is_half_at_a_zero_logit() {
+        // σ(0)=0.5 ⇒ E[correct] = 0.5·t + 0.5·(1−t) = 0.5 for any target.
+        let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
+        assert!((scalar(binary_cross_entropy::acc_target(logits, targets)) - 0.5).abs() < TOL);
+    }
+
+    #[test]
+    fn categorical_acc_target_is_expected_true_class_prob() {
+        // uniform 2-way logits ⇒ softmax 0.5 on the true class.
+        let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0., 1.]]], &Device::default());
+        assert!((scalar(categorical::acc_target(logits, targets)) - 0.5).abs() < TOL);
+    }
+
+    #[test]
+    fn nll_loss_masked_with_all_ones_mask_equals_plain_nll() {
+        let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
+        let mask = Tensor::<3>::ones([1, 1, 2], &Device::default());
+        assert!((scalar(categorical::nll_loss_masked(logits, targets, mask)) - LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn key_acc_active_reads_the_true_key_softmax_over_active_fingers() {
+        // one active finger with EQUAL key logits ⇒ softmax 0.5 on the true key.
+        let logits = Tensor::<3>::from_floats([[[0.0, 2.0, 2.0]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0., 1., 0.]]], &Device::default()); // active, key0
+        let (acc, count) = gate_key::key_acc_active(logits, targets, 1);
+        assert!((scalar(acc) - 0.5).abs() < TOL);
+        assert_eq!(1.0, scalar(count));
+    }
+
+    #[test]
+    fn gate_key_loss_is_gate_bce_plus_masked_key_nll() {
+        // one active finger, all logits 0: gate BCE = −log σ(0) = ln2; key NLL over the 2
+        // equal key logits = −log 0.5 = ln2 ⇒ total = 2·ln2. (The gate×key head's loss is
+        // gate-sigmoid-BCE + key-softmax-NLL, NOT a single 129-way softmax NLL.)
+        let logits = Tensor::<3>::zeros([1, 1, 3], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0., 1., 0.]]], &Device::default()); // active, key0
+        let loss = gate_key::loss(logits, targets, 1, 1.0, 1.0);
+        assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn restrike_recall_specificity_split_active_positives_and_negatives() {
+        // 2 active fingers: finger0 restrike=1, finger1 restrike=0; both gate logits 0.
+        let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
+        let mask = Tensor::<3>::ones([1, 1, 2], &Device::default());
+        let (recall, pos, spec, neg) = restrike::recall_specificity(logits, targets, mask);
+        assert!((scalar(recall) - 0.5).abs() < TOL); // σ(0) over the one positive
+        assert_eq!(1.0, scalar(pos));
+        assert!((scalar(spec) - 0.5).abs() < TOL); // 1−σ(0) over the one negative
+        assert_eq!(1.0, scalar(neg));
+    }
 }
 
 /// Characterization of the **current burn behavior** around an Int/Bool → Float cast and the

@@ -58,6 +58,31 @@ fn binary_class_is_deterministic_at_probability_extremes() {
 }
 
 #[test]
+fn multinomial_class_batch_greedy_is_per_row_argmax() {
+    use burn::prelude::*;
+    // [batch=2, classes=2]: row0 argmax=1, row1 argmax=0. apply_softmax irrelevant to argmax.
+    let t = Tensor::<2>::from_floats([[0.1, 0.9], [0.8, 0.2]], &Device::default());
+    let picks = categorical::multinomial_class_batch(t, false, true, &mut rng());
+    assert_eq!(vec![1, 0], picks);
+}
+
+#[test]
+fn multinomial_class_weighted_draw_lands_on_the_only_nonzero_weight() {
+    use burn::prelude::*;
+    let t = Tensor::<1>::from_floats([0.0, 1.0, 0.0], &Device::default());
+    assert_eq!(1, categorical::multinomial_class(t, false, &mut rng()));
+}
+
+#[test]
+fn binary_class_batch_is_deterministic_at_probability_extremes() {
+    use burn::prelude::*;
+    // apply_sigmoid=false ⇒ values are probabilities; 1→always true, 0→always false.
+    let t = Tensor::<1>::from_floats([1.0, 0.0, 1.0], &Device::default());
+    let bits = binary_classification::binary_class_batch(t, false, &mut rng());
+    assert_eq!(vec![true, false, true], bits);
+}
+
+#[test]
 fn collapse_greedy_gates_keys_and_restrike() {
     // channels=1, fingers=2, classes=3 (keys=2). finger0 on (gate>0), key argmax=0 ⇒
     // class 1, restrike on; finger1 off ⇒ emits nothing.

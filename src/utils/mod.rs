@@ -78,3 +78,6 @@ pub fn create_artifact_sub_dir(artifact_sub_dir: &Path) {
 //         }
 //     }
 // }
+
+#[cfg(test)]
+mod tests;
