@@ -77,3 +77,62 @@ fn l2_normalize_rows_floors_a_zero_row_by_div_eps_instead_of_dividing_by_zero() 
     assert!(v.iter().all(|e| e.is_finite()));
     assert!(v.iter().all(|e| e.abs() < 1e-3));
 }
+
+// ---- Decoder::init silence-gate dim recovery (integration: builds a tiny Decoder) ----
+
+/// The smallest valid Mamba-3 block (Complex2D, one head of width 1) — enough to run
+/// `Decoder::init`, which is all we need to exercise the silence-gate dim recovery.
+fn tiny_mamba3(d_model: usize) -> Mamba3Config {
+    Mamba3Config::new(d_model)
+        .with_state_rank(2)
+        .with_expand(1)
+        .with_per_head_dim(1) // d_inner = d_model, nheads = d_model
+        .with_ngroups(1)
+        .with_mimo_rank(1)
+        .with_rope_fraction(1.0)
+        .with_rotation(RotationKind::Complex2D)
+}
+
+/// A `CommonConfig` carrying an io layout of `fingers·note_on_bins + fingers +
+/// instrument_bins + stack_bins`. `note_on_bins` is not stored on `CommonConfig` (it is
+/// recovered from `input_dim` by the decoder), so it is baked into the caller's `input_dim`;
+/// perturbing `input_dim` by one (the historical 1162-vs-1163 bug) makes the layout
+/// inconsistent. Clock stays default-disabled (so `z_in_proj` reads bare `latent_dim`).
+fn common_for(fingers: usize, instr: usize, stack: usize, input_dim: usize) -> CommonConfig {
+    CommonConfig::new(input_dim, /* latent_dim */ 2)
+        .with_note_on_fingers(fingers)
+        .with_instrument_bins(instr)
+        .with_stack_bins(stack)
+}
+
+#[test]
+fn decoder_silence_gate_recovers_note_on_bins_from_a_consistent_io_layout() {
+    // fingers=2, note_on_bins=5, instr=3, stack=1 ⇒ input_dim = 2·5 + 2 + 3 + 1 = 16.
+    let common = common_for(2, 3, 1, 16);
+    let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2)).with_silence_gate(true);
+    let d = decoder.init(&Device::default());
+    // gate_note_on_bins = (input_dim − fingers − instrument_bins − stack_bins) / fingers.
+    assert_eq!(5, d.gate_note_on_bins);
+    assert_eq!(2, d.gate_fingers);
+    assert_eq!(3, d.gate_instrument_bins);
+    assert_eq!(1, d.gate_stack_bins);
+    assert!(d.gate_proj.is_some()); // silence gate requested + not bypassed ⇒ present.
+}
+
+#[test]
+fn decoder_without_silence_gate_has_no_gate_projection() {
+    let common = common_for(2, 3, 1, 16);
+    let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2)); // silence_gate defaults off
+    let d = decoder.init(&Device::default());
+    assert!(d.gate_proj.is_none());
+}
+
+#[test]
+#[should_panic(expected = "silence gate")]
+fn decoder_silence_gate_panics_on_an_off_by_one_io_layout() {
+    // input_dim one too large (16→17): (17−2−3−1)/2 = 5 truncates, and 2·5+2+3+1 = 16 ≠ 17,
+    // so the gate-layout assertion fires — the 1162-vs-1163 mismatch guard.
+    let common = common_for(2, 3, 1, 17);
+    let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2)).with_silence_gate(true);
+    let _ = decoder.init(&Device::default());
+}

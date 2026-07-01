@@ -644,3 +644,6 @@ fn report_transitions(name: &str, stats: &TransStats) -> (f64, f64) {
 
     (ppl_sens, ppl_floor)
 }
+
+#[cfg(test)]
+mod tests;

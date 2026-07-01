@@ -1020,3 +1020,6 @@ pub async fn generate(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
