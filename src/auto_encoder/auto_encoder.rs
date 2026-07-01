@@ -40,6 +40,13 @@ pub struct CommonConfig {
         default = "1 + crate::auto_encoder::instruments::NON_DRUM_PROGRAMS.len() + crate::auto_encoder::instruments::DRUM_PROGRAMS.len()"
     )]
     pub instrument_bins: usize,
+
+    /// Stack-bit width (see [`OuterConfig::stack_width`], always `1`). Carried here so the
+    /// decoder's silence gate can leave this output tail **ungated** (the stack bit is a
+    /// per-tick clock-freeze flag, not a per-finger note); it sits after the instrument
+    /// tail in the io layout. Unused otherwise.
+    #[config(default = 1)]
+    pub stack_bins: usize,
 }
 
 #[derive(Config, Debug)]
@@ -233,6 +240,7 @@ pub struct Decoder {
     pub gate_fingers: usize,
     pub gate_note_on_bins: usize,
     pub gate_instrument_bins: usize,
+    pub gate_stack_bins: usize,
     /// Fully bypass the temporal decoder, reading `recon` from `z_to_out(z)` alone.
     /// See [`DecoderConfig::bypass`].
     pub bypass: bool,
@@ -360,21 +368,28 @@ impl DecoderConfig {
                 .with_bias(false)
                 .init(device)
         });
-        // Output layout the silence gate broadcasts over: note-on is
-        // `fingers * bins`, restrike is `fingers`, the rest is the instrument tail.
+        // Output layout the silence gate broadcasts over: note-on is `fingers * bins`,
+        // restrike is `fingers`, then the ungated tails (instrument + stack bit).
         let gate_fingers = self.common.note_on_fingers;
         let gate_instrument_bins = self.common.instrument_bins;
-        let gate_note_on_bins =
-            (self.common.input_dim - gate_fingers - gate_instrument_bins) / gate_fingers.max(1);
+        let gate_stack_bins = self.common.stack_bins;
+        let gate_note_on_bins = (self.common.input_dim
+            - gate_fingers
+            - gate_instrument_bins
+            - gate_stack_bins)
+            / gate_fingers.max(1);
         // Independent per-finger silence gate on the temporal path (clock-free). Ignored
         // under `bypass` (there is no temporal path to gate). Init-open: the bias is set
         // to a large positive constant so `sigmoid ≈ 1` and the initial reconstruction
         // matches the no-gate `temporal + skip`; training learns to CLOSE it on silence.
         let gate_proj = (self.silence_gate && !self.bypass).then(|| {
             assert_eq!(
-                gate_fingers * gate_note_on_bins + gate_fingers + gate_instrument_bins,
+                gate_fingers * gate_note_on_bins
+                    + gate_fingers
+                    + gate_instrument_bins
+                    + gate_stack_bins,
                 self.common.input_dim,
-                "silence gate: note_on_fingers/instrument_bins on CommonConfig must match the io layout",
+                "silence gate: note_on_fingers/instrument_bins/stack_bins on CommonConfig must match the io layout",
             );
             const GATE_OPEN_BIAS: f32 = 4.0; // sigmoid(4) ≈ 0.982
             let mut lin = LinearConfig::new(self.common.latent_dim, gate_fingers)
@@ -393,6 +408,7 @@ impl DecoderConfig {
             gate_fingers,
             gate_note_on_bins,
             gate_instrument_bins,
+            gate_stack_bins,
             bypass: self.bypass,
         }
     }
@@ -773,8 +789,11 @@ impl Decoder {
             .expand([b, seq, f, bins])
             .reshape([b, seq, f * bins]);
         let instr = Tensor::<3>::ones([b, seq, self.gate_instrument_bins], &device);
-        // io layout: [note_on (f*bins) | restrike (f) | instrument (ungated, =1)].
-        Some(Tensor::cat(vec![note_on, g, instr], 2))
+        let stack = Tensor::<3>::ones([b, seq, self.gate_stack_bins], &device);
+        // io layout: [note_on (f*bins) | restrike (f) | instrument | stack] — the two
+        // tails ungated (=1): the instrument persists through rests, the stack bit is a
+        // per-tick clock-freeze flag, not a per-finger note.
+        Some(Tensor::cat(vec![note_on, g, instr, stack], 2))
     }
 
     /// Rank-2 (single-tick) variant of [`Self::silence_gate_full3`].
@@ -792,7 +811,8 @@ impl Decoder {
             .expand([b, f, bins])
             .reshape([b, f * bins]);
         let instr = Tensor::<2>::ones([b, self.gate_instrument_bins], &device);
-        Some(Tensor::cat(vec![note_on, g, instr], 1))
+        let stack = Tensor::<2>::ones([b, self.gate_stack_bins], &device);
+        Some(Tensor::cat(vec![note_on, g, instr, stack], 1))
     }
 
     /// Reconstruct one tick per latent: `z [b, seq, latent] → recon [b, seq, io]`.
@@ -1122,15 +1142,17 @@ impl SoftVqVaeModel {
         );
 
         // Targets for the LOSS: grad-free but on the logits' device (autodiff in training).
-        let [targets_notes_on, targets_restrike, targets_instruments] =
+        let [targets_notes_on, targets_restrike, targets_instruments, targets_stack] =
             config.split(inputs.clone().detach());
         // Logits for the LOSS (grad-carrying in training).
-        let [notes_on, restrike_logits, instruments] = config.split(reconstructed.clone());
+        let [notes_on, restrike_logits, instruments, stack_logits] =
+            config.split(reconstructed.clone());
 
         // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
-        let [notes_on_m, restrike_m, instruments_m] =
+        let [notes_on_m, restrike_m, instruments_m, stack_m] =
             config.split(crate::utils::strip_if(reconstructed, is_ad));
-        let [tgt_on_m, tgt_re_m, tgt_in_m] = config.split(crate::utils::strip_if(inputs, is_ad));
+        let [tgt_on_m, tgt_re_m, tgt_in_m, tgt_stack_m] =
+            config.split(crate::utils::strip_if(inputs, is_ad));
 
         // acc + note loss
         // Notes are modelled as a small set of polyphonic "fingers". Each finger's 129
@@ -1254,6 +1276,25 @@ impl SoftVqVaeModel {
             };
             loss::restrike::recall_specificity(restrike_m, tgt_re_m, active_mask_m)
         };
+        // Stack-bit head: one sigmoid bit per tick (1 = frozen continuation of a stack).
+        // Positives are rare (only ticks 2..c of each c≥2 step), so a pos-weighted BCE
+        // fights the all-zero collapse — reuse the restrike helpers with an all-ones mask
+        // (the bit is meaningful on every tick, unlike restrike's active-only mask).
+        let [bsz, slen, stack_w] = stack_logits.dims();
+        let stack_ones = Tensor::<3>::ones([bsz, slen, stack_w], &stack_logits.device());
+        let stack_loss = loss::restrike::bce_loss_masked_pos_weighted(
+            stack_logits,
+            targets_stack,
+            stack_ones,
+            config.stack_pos_weight,
+        );
+        // Stack recall/specificity METRIC (all inner): the stripped stack head + target,
+        // all-ones mask. `recall` = mean σ over true stack ticks (the collapse guard).
+        let (stack_recall, stack_recall_count, stack_specificity, stack_specificity_count) = {
+            let ones_m = Tensor::<3>::ones([bsz, slen, stack_w], &stack_m.device());
+            loss::restrike::recall_specificity(stack_m, tgt_stack_m, ones_m)
+        };
+
         let instruments_acc =
             loss::categorical::acc_target(instruments_m.clone(), tgt_in_m.clone());
 
@@ -1307,6 +1348,7 @@ impl SoftVqVaeModel {
         let loss: Tensor<1> = notes_on_bce_loss.clone() * note_loss_scale
             + restrike_loss.clone() * config.restrike_loss_weight
             + instrument_loss.clone()
+            + stack_loss.clone() * config.stack_loss_weight
             + kl_loss.clone();
         san(&loss);
 
@@ -1318,6 +1360,7 @@ impl SoftVqVaeModel {
             notes_on_loss: crate::utils::strip_if(notes_on_bce_loss, is_ad),
             restrike_loss: crate::utils::strip_if(restrike_loss, is_ad),
             instruments_loss: crate::utils::strip_if(instrument_loss, is_ad),
+            stack_loss: crate::utils::strip_if(stack_loss, is_ad),
             loss,
             instruments_acc,
             notes_on_active_acc,
@@ -1334,6 +1377,10 @@ impl SoftVqVaeModel {
             restrike_recall_count,
             restrike_specificity,
             restrike_specificity_count,
+            stack_recall,
+            stack_recall_count,
+            stack_specificity,
+            stack_specificity_count,
             codebook_perplexity,
         }
     }
@@ -1500,6 +1547,16 @@ pub struct RegressionOutputVae {
     /// target is restrike=0 (sustains/onsets correctly left un-restruck).
     pub restrike_specificity: Tensor<1>,
     pub restrike_specificity_count: Tensor<1>,
+    /// Pos-weighted BCE of the per-tick stack-bit head (1 = frozen stack continuation).
+    /// See [`loss::restrike`] (reused) / [`OuterConfig::stack_pos_weight`].
+    pub stack_loss: Tensor<1>,
+    /// Stack-bit **recall**: mean predicted σ over true stack ticks (the collapse guard,
+    /// like the restrike recall). `stack_recall_count == 0` ⇒ skip logging.
+    pub stack_recall: Tensor<1>,
+    pub stack_recall_count: Tensor<1>,
+    /// Stack-bit **specificity**: mean predicted (1 − σ) over non-stack ticks.
+    pub stack_specificity: Tensor<1>,
+    pub stack_specificity_count: Tensor<1>,
     /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
     pub codebook_perplexity: Tensor<1>,
     // /// The targets.

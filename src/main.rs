@@ -181,6 +181,10 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
 /// round-trips (no training).
 async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_encoder::a::training_config();
+    // stack-grammar dump (one song, fast): eyeball the V2 stacked event serialization
+    // (clock freeze + stack bit + Phase-B held keys) before a run.
+    let () =
+        midi_gen::utils::stack_dump::stack_dump(&tc.note_sequence_config, &tc.outer_io).await?;
     // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
     // Sticky? (Comment the others below to run only this.)
     let () =

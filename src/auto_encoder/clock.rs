@@ -131,11 +131,26 @@ impl ClockCursor {
         p
     }
 
-    /// Per-tick positions for a lane's tick window (AE/AR training, reconstruction).
-    /// A tick is the null marker when [`SingleTickNotes::is_empty`] (no note-on, no
-    /// instrument); the instrument tick is detected as the one right after it.
+    /// Per-tick clock positions for a lane's **expanded** tick window (AE lane training).
+    /// The clock advances once per musical step and **freezes** across a stack: a tick
+    /// with [`SingleTickNotes::stack_bit`] set holds the previous tick's clock value
+    /// (frozen continuation), a tick with it clear takes a fresh value. [`Self::pos`] is
+    /// the next clock value and carries across patches (like the SSM caches), so a stack
+    /// split over a patch boundary stays consistent.
     pub fn positions_ticks(&mut self, ticks: &[SingleTickNotes]) -> Vec<usize> {
-        ticks.iter().map(|t| self.advance(t.is_empty())).collect()
+        ticks
+            .iter()
+            .map(|t| {
+                if t.stack_bit {
+                    // frozen: hold the last-assigned clock value.
+                    self.pos.saturating_sub(1)
+                } else {
+                    let p = self.pos;
+                    self.pos += 1;
+                    p
+                }
+            })
+            .collect()
     }
 }
 
@@ -147,7 +162,7 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, outer_io: &OuterCo
     let [b16, one, _io] = input.dims();
     assert_eq!(one, 1);
     assert_eq!(b16, batch_size * 16);
-    let [notes_on, _restrike, instruments] = outer_io.split(input);
+    let [notes_on, _restrike, instruments, _stack] = outer_io.split(input);
     let f = outer_io.note_on_fingers;
     let bins = outer_io.note_on_bins;
     // non-rest note-on mass per row (sum over the non-sentinel key bins of every finger).

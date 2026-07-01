@@ -230,6 +230,7 @@ impl<'a> SmfState<'a> {
                     channels_notes_on,
                     channels_restrike,
                     channels_instruments,
+                    _channels_stack,
                 ] = outer_io.split(single_batch_decoded_tick);
                 assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
                 assert_eq!(

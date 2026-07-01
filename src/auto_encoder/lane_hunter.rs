@@ -116,7 +116,7 @@ fn ensure_song<'a>(
 ) -> &'a MiniEpoch {
     if cache.get(idx).is_none() {
         let channels = smf_to_channels_notes(songs[idx].smf.clone(), note_cfg, io, false);
-        cache.insert(idx, MiniEpoch::from_single_song(&channels, io));
+        cache.insert(idx, MiniEpoch::from_single_song_stacked(&channels, io));
     }
     cache.get(idx).expect("just inserted")
 }
@@ -240,7 +240,7 @@ impl LaneHunter {
             let song_id = self.songs[idx].song_id;
             let channels =
                 smf_to_channels_notes(self.songs[idx].smf.clone(), &self.note_cfg, &self.io, false);
-            let mini = MiniEpoch::from_single_song(&channels, &self.io);
+            let mini = MiniEpoch::from_single_song_stacked(&channels, &self.io);
             let mut any = false;
             for ch in 0..16 {
                 // Catalog only note-bearing lanes (skip fully-silent AND instrument-only).
@@ -505,7 +505,7 @@ pub fn build_catalog(
         let smf = Smf::parse(&bytes)?.make_static();
         let song_id = LaneId::song_hash(&filename);
         let channels = smf_to_channels_notes(smf, note_cfg, io, false);
-        let mini = MiniEpoch::from_single_song(&channels, io);
+        let mini = MiniEpoch::from_single_song_stacked(&channels, io);
         for ch in 0..16 {
             // Catalog only note-bearing lanes (skip fully-silent AND instrument-only).
             if !mini.lane_has_any_note(ch) {
@@ -595,7 +595,7 @@ pub fn sweep_lanes(
         let smf = Smf::parse(&bytes)?.make_static();
         let song_id = LaneId::song_hash(&filename);
         let channels = smf_to_channels_notes(smf, note_cfg, io, false);
-        let mini = MiniEpoch::from_single_song(&channels, io);
+        let mini = MiniEpoch::from_single_song_stacked(&channels, io);
         for ch in 0..16 {
             // Skip lanes that never sound a note (fully silent OR instrument-only).
             if !mini.lane_has_any_note(ch) {

@@ -55,6 +55,24 @@ pub struct SingleTickNotes {
     /// per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the parse path)
     /// → fall back to the per-tick pitch sort (`sorted_finger_slots`).
     pub note_on_finger_slots: Option<Vec<usize>>,
+
+    /// **Phase-B held keys** for the note-on head's *input* encoding: per finger, the
+    /// finger's last-struck key class (`1..=128`, `0` = never struck yet / no held key),
+    /// length [`OuterConfig::note_on_fingers`]. Set by the stack-expansion pass
+    /// ([`expand_lane`]); `Some` only on expanded (AE-lane) ticks. When `Some`,
+    /// [`Self::to_tensor`] overlays the held key onto a **rest** finger's key channel
+    /// (gate stays `rest`, key carries the held position) — the input-only held-key
+    /// signal. `None` (parse/seed/AR ticks) → no overlay (bare rest sentinel, the
+    /// pre-Phase-B behavior).
+    pub note_on_finger_held: Option<Vec<usize>>,
+
+    /// **Stack bit**: `1` iff this tick **holds** the previous tick's clock value (a
+    /// frozen continuation tick of a serialized `c≥2` multi-finger change — a "stack");
+    /// `false` on first-of-stack and normal ticks. An input feature *and* a reconstructed
+    /// output head (see [`OuterConfig::stack_width`]); also drives the positional clock
+    /// freeze ([`crate::auto_encoder::clock::ClockCursor::positions_ticks`]). Set by the
+    /// stack-expansion pass; `false` on parse/seed/AR ticks (no stacks there).
+    pub stack_bit: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -608,6 +626,139 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &OuterC
     }
 }
 
+/// **Stack-expansion pass** — the always-on event serialization (V2 representation).
+///
+/// Given one lane's **musical-step** ticks (finger slots already assigned by
+/// [`assign_moving_hand_fingers`]), rewrites them into the **expanded** tick stream the
+/// AE consumes. For each musical step let `c` = the number of fingers that change state
+/// (strike / relocation / release / restrike) vs the previous settled step, plus `1` if
+/// the instrument changes:
+/// - `c ≤ 1`: a single **normal tick** (the change, if any, applied in place).
+/// - `c ≥ 2`: a **stack of `c` ticks**, applying one change per tick in apply order (the
+///   instrument change first — notes depend on it — then changed fingers in ascending
+///   finger-index order); at stack tick `j` the first `j` changes are applied and the
+///   rest stay at their previous-step state. The last tick (`j = c`) is the full step.
+///
+/// The per-tick [`SingleTickNotes::stack_bit`] is `true` on the frozen continuation ticks
+/// (`j ≥ 2`) and `false` on first-of-stack / normal ticks, so the clock advances once per
+/// musical step then holds across the stack (see
+/// [`crate::auto_encoder::clock::ClockCursor::positions_ticks`]). Each tick also carries
+/// its Phase-B held keys ([`SingleTickNotes::note_on_finger_held`], the per-finger
+/// last-struck key carried across rests/sustains).
+///
+/// Per-lane / **ragged**: the output is generally longer than the input and is NOT
+/// cross-lane aligned — the AR synthesizes the global grid (and its cross-lane freeze
+/// ticks) later; the AE never sees those. A synthetic all-rest / no-instrument state
+/// seeds `prev`, so the song-start instrument establishment is itself the first change
+/// (a leading instrument-set / no-note tick = the generation seed).
+pub fn expand_lane(lane: &[SingleTickNotes], config: &OuterConfig) -> Vec<SingleTickNotes> {
+    let fingers = config.note_on_fingers;
+    let bins = config.note_on_bins;
+    // previous SETTLED step (a musical step is its own settled tick); synthetic all-rest /
+    // no-instrument before the song so the first instrument set is a change.
+    let mut prev = SingleTickNotes::new(config);
+    let mut prev_slots = vec![0usize; fingers];
+    // Phase-B held key per finger (last-struck key class, 0 = never struck), carried
+    // across the whole expanded lane.
+    let mut held = vec![0usize; fingers];
+    let mut out: Vec<SingleTickNotes> = Vec::with_capacity(lane.len());
+
+    for cur in lane.iter() {
+        let cur_slots: Vec<usize> = match &cur.note_on_finger_slots {
+            Some(s) => {
+                assert_eq!(s.len(), fingers);
+                s.clone()
+            }
+            None => sorted_finger_slots(&cur.note_on, fingers),
+        };
+        // per-finger restrike at this step: finger holds key `k` and `k` is re-articulated
+        // (a note_off_after coincident with the held note_on).
+        let restrike_f: Vec<bool> = (0..fingers)
+            .map(|f| {
+                let k = cur_slots[f];
+                k != 0 && cur.note_off_after.get(k).copied().unwrap_or(0.) != 0.
+            })
+            .collect();
+        let changed_f: Vec<bool> = (0..fingers)
+            .map(|f| prev_slots[f] != cur_slots[f] || restrike_f[f])
+            .collect();
+        let instr_changed = cur.get_instrument() != prev.get_instrument();
+        // changed fingers in ascending index order (the apply order after the instrument).
+        let ordered_fingers: Vec<usize> = (0..fingers).filter(|&f| changed_f[f]).collect();
+        let instr_offset = if instr_changed { 1 } else { 0 };
+        let c = ordered_fingers.len() + instr_offset;
+
+        // emit ticks: `c <= 1` → one tick (all changes applied); `c >= 2` → ticks j=1..=c.
+        let js: Vec<usize> = if c <= 1 { vec![c] } else { (1..=c).collect() };
+        for &j in &js {
+            let stack_bit = j > 1;
+            let applied_instr = instr_changed && j >= 1;
+            let applied_finger_count = j.saturating_sub(instr_offset);
+            let applied_set: std::collections::HashSet<usize> =
+                ordered_fingers[0..applied_finger_count].iter().copied().collect();
+
+            // applied slots: changed-and-applied (or unchanged) fingers take their cur key,
+            // the rest revert to their previous-step key.
+            let mut slots = vec![0usize; fingers];
+            for f in 0..fingers {
+                slots[f] = if !changed_f[f] || applied_set.contains(&f) {
+                    cur_slots[f]
+                } else {
+                    prev_slots[f]
+                };
+            }
+            // Phase-B held key update: a finger holding a real key sets its last-struck key.
+            for f in 0..fingers {
+                if slots[f] != 0 {
+                    held[f] = slots[f];
+                }
+            }
+
+            // rebuild the tick from the applied slots + restrike (rebuild is order-
+            // independent across fingers, which hold distinct keys under MovingHand).
+            let mut t = cur.clone();
+            t.instrument = if applied_instr || !instr_changed {
+                cur.instrument.clone()
+            } else {
+                prev.instrument.clone()
+            };
+            for v in t.note_on.iter_mut() {
+                *v = 0.;
+            }
+            for v in t.note_off_after.iter_mut() {
+                *v = 0.;
+            }
+            let mut any_on = false;
+            let mut any_off = false;
+            for f in 0..fingers {
+                let k = slots[f];
+                if k != 0 {
+                    debug_assert!(k < bins);
+                    t.note_on[k] = 1.;
+                    any_on = true;
+                    // restrike shows only where finger `f` is at its CUR state (applied or
+                    // unchanged) and re-articulates its (held) key this step.
+                    let at_cur = !changed_f[f] || applied_set.contains(&f);
+                    if at_cur && restrike_f[f] && cur_slots[f] == k {
+                        t.note_off_after[k] = 1.;
+                        any_off = true;
+                    }
+                }
+            }
+            t.note_on[0] = if any_on { 0. } else { 1. };
+            t.note_off_after[0] = if any_off { 0. } else { 1. };
+            t.note_on_finger_slots = Some(slots);
+            t.note_on_finger_held = Some(held.clone());
+            t.stack_bit = stack_bit;
+            out.push(t);
+        }
+
+        prev = cur.clone();
+        prev_slots = cur_slots;
+    }
+    out
+}
+
 impl SingleTickNotes {
     /// Creates a new empty note information.
     ///
@@ -620,6 +771,8 @@ impl SingleTickNotes {
             note_off_after: vec![0.; config.note_on_bins],
             instrument: vec![0.; config.instrument_bins],
             note_on_finger_slots: None,
+            note_on_finger_held: None,
+            stack_bit: false,
         };
         _self.note_on[0] = 1.;
         _self.note_off_after[0] = 1.;
@@ -712,6 +865,8 @@ impl SingleTickNotes {
         // any precomputed sticky slots refer to the now-cleared notes; drop them so
         // `to_tensor` re-encodes this (all-rest) tick from scratch.
         self.note_on_finger_slots = None;
+        self.note_on_finger_held = None;
+        self.stack_bit = false;
         self
     }
 
@@ -803,6 +958,35 @@ impl SingleTickNotes {
             config.note_on_bins,
             &mut tensor[skip..skip + config.note_on_width()],
         );
+        // Phase-B held keys (input-only): for each REST finger that has a known
+        // last-struck key, overlay that key bin onto its block while leaving the rest
+        // sentinel (`class0 = 1`) set. The gate then reads `rest` (class0) while the key
+        // head reads the held position — a flat, low-churn positional signal across rests
+        // and sustains. Only present on expanded AE-lane ticks (`note_on_finger_held` is
+        // `Some`); the key-head loss stays rest-masked, so this is supervision-free.
+        if let Some(held) = &self.note_on_finger_held {
+            assert_eq!(held.len(), config.note_on_fingers);
+            let bins = config.note_on_bins;
+            let keys = bins - 1; // 128 real key bins (class 0 is the gate/rest sentinel)
+            for (f, &k) in held.iter().enumerate() {
+                // only resting fingers carry a held key (active fingers write their slot
+                // one-hot above). The key channel is always a distribution summing to 1:
+                // concentrated on the held (last-struck) key when known, else UNIFORM —
+                // "position unknown" as max entropy, not all-zeroes — before the finger's
+                // first strike (`k == 0`). The gate sentinel (`class0 = 1`) stays set.
+                if slots[f] == 0 {
+                    if k != 0 {
+                        debug_assert!(k < bins);
+                        tensor[skip + f * bins + k] = 1.;
+                    } else {
+                        let u = 1. / keys as f32;
+                        for j in 1..bins {
+                            tensor[skip + f * bins + j] = u;
+                        }
+                    }
+                }
+            }
+        }
         skip += config.note_on_width();
         // restrike head: one sigmoid bit per note-on finger, set iff the finger's key
         // `k` (a real key, not the rest sentinel) has a note-off-after this tick — i.e.
@@ -818,6 +1002,10 @@ impl SingleTickNotes {
         skip += config.restrike_width();
         tensor[skip..skip + config.instrument_bins].copy_from_slice(&self.instrument);
         skip += config.instrument_bins;
+        // stack bit: 1.0 iff this tick freezes the previous clock value (a stack
+        // continuation). A single sigmoid feature/head (see `OuterConfig::stack_width`).
+        tensor[skip] = if self.stack_bit { 1. } else { 0. };
+        skip += config.stack_width();
         assert_eq!(skip, config.io_dim());
         Tensor::from_floats(tensor.as_slice(), device)
     }
@@ -858,48 +1046,6 @@ impl NoteSequenceConfig {
         let tpm = self.ticks_per_minute();
         core::time::Duration::from_micros((60_000_000. / tpm).round() as u64)
     }
-}
-
-/// Inserts a **transparent instrument-(re)set block** across all 16 channels before
-/// every tick where any channel's instrument changes vs. the previous tick: a fully
-/// null tick (no notes, no instrument anywhere — the cross-lane "instrument change
-/// imminent" marker) followed by an instrument tick (each channel's *new* instrument
-/// with notes cleared; channels that don't change just repeat their current one). All
-/// 16 channels are shifted together, so the per-tick alignment across lanes is
-/// preserved. The block is rendered with zero added duration and without cutting held
-/// notes (see [`ChannelsNotes::to_smf`] and `SmfState::clean_decoded_latents`), so it
-/// is MIDI-transparent — it exists only as a crisp learning/generation signal for
-/// instrument changes. The all-lanes-null tick is the detectable marker; it never
-/// occurs naturally mid-song, since any channel that ever plays holds an instrument on
-/// every tick.
-fn insert_instrument_change_ticks(
-    channels_notes: &mut [Vec<SingleTickNotes>; 16],
-    io_config: &OuterConfig,
-) {
-    let len = channels_notes[0].len();
-    if len == 0 {
-        return;
-    }
-    let mut out: [Vec<SingleTickNotes>; 16] = core::array::from_fn(|_| Vec::new());
-    for t in 0..len {
-        if t > 0 {
-            let any_change = (0..16).any(|c| {
-                channels_notes[c][t].get_instrument() != channels_notes[c][t - 1].get_instrument()
-            });
-            if any_change {
-                for c in 0..16 {
-                    // null tick (no notes, no instrument) across all lanes.
-                    out[c].push(SingleTickNotes::new(io_config));
-                    // instrument tick: this channel's new instrument, notes cleared.
-                    out[c].push(channels_notes[c][t].clone().clear_notes());
-                }
-            }
-        }
-        for c in 0..16 {
-            out[c].push(channels_notes[c][t].clone());
-        }
-    }
-    *channels_notes = out;
 }
 
 /// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`SingleTickNotes`].
@@ -1115,9 +1261,11 @@ pub fn notes_sequence<'a>(
         }
     }
 
-    // Insert the transparent null+instrument blocks at instrument changes BEFORE
-    // sticky-finger assignment, so the sticky pass runs over the final tick stream.
-    insert_instrument_change_ticks(&mut channels_notes, io_config);
+    // The instrument now stays a sustained per-tick attribute (set on every tick above);
+    // its CHANGE is serialized as a stack event by the per-lane stack expansion
+    // ([`expand_lane`], applied at AE-lane consumption), so no cross-lane null+instrument
+    // block is inserted here. `ChannelsNotes` stays at musical-step granularity (16 lanes
+    // aligned), which `to_smf` (settled-tick rendering) and the AR's global alignment read.
 
     // Per-lane, sequential finger assignment — do it here, where each channel's ticks
     // are whole and contiguous, so a held note keeps its finger across the whole lane

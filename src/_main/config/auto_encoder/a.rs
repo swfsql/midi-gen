@@ -67,6 +67,7 @@ pub fn model_config() -> SoftVqVaeConfig {
         // Layout the decoder's silence gate maps onto (must match `outer`).
         .with_note_on_fingers(outer.note_on_fingers)
         .with_instrument_bins(outer.instrument_bins)
+        .with_stack_bins(outer.stack_width())
         .with_clock(
             midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
         )

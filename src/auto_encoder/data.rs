@@ -123,6 +123,20 @@ pub struct OuterConfig {
     /// `loss::restrike`.
     #[config(default = 1.0)]
     pub restrike_loss_weight: f32,
+
+    /// Loss weight on the rare **stack-bit** positives in the per-tick stack BCE. The
+    /// stack bit is `1` on the frozen continuation ticks of a serialized multi-finger
+    /// change (a "stack"), `0` on first-of-stack and normal ticks — so positives are rare
+    /// (only ticks `2..c` of each `c≥2` step). Up-weights them against the abundant `0`s
+    /// so the head doesn't collapse to all-zero (which would lose the clock-freeze
+    /// grammar). `1.0` is a plain BCE; start near `restrike_pos_weight`. The logged
+    /// stack recall is the collapse guard. See `loss::restrike` (reused).
+    #[config(default = 6.0)]
+    pub stack_pos_weight: f32,
+
+    /// Scale of the stack-bit BCE term in the total AE loss, relative to the other heads.
+    #[config(default = 1.0)]
+    pub stack_loss_weight: f32,
 }
 
 impl OuterConfig {
@@ -158,16 +172,26 @@ impl OuterConfig {
         self.note_on_fingers
     }
 
+    /// Width of the **stack-bit** segment: a single sigmoid bit per tick, `1` iff this
+    /// tick holds the previous tick's clock value (the frozen continuation of a
+    /// serialized multi-finger change). Always `1`. See the stack-expansion pass in
+    /// [`crate::auto_encoder::note_sequence`].
+    pub const fn stack_width(&self) -> usize {
+        1
+    }
+
     /// The input/output ordered lengths.
     ///
     /// - Note-on, see [`Self::note_on_width`] (per-finger categoricals).
     /// - Restrike, see [`Self::restrike_width`] (per-finger sigmoid bits).
     /// - Instrument, see [`Self::instrument_bins`] (single categorical).
+    /// - Stack bit, see [`Self::stack_width`] (single sigmoid bit).
     pub fn io_lengths(&self) -> Vec<usize> {
         vec![
             self.note_on_width(),   // note_on_fingers categoricals
             self.restrike_width(),  // note_on_fingers sigmoid bits
             self.instrument_bins,   // classification
+            self.stack_width(),     // single sigmoid bit
         ]
     }
 
@@ -176,14 +200,16 @@ impl OuterConfig {
     ///   - Output.0 notes_on `[batch_size, sequence, `[Self::note_on_width]`]`.
     ///   - Output.1 restrike `[batch_size, sequence, `[Self::restrike_width]`]`.
     ///   - Output.2 instruments `[batch_size, sequence, `[Self::instrument_bins]`]`.
+    ///   - Output.3 stack `[batch_size, sequence, `[Self::stack_width]`]`.
     ///
     /// See [`Self::io_lengths`] for more info.
-    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 3] {
+    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 4] {
         let mut targets_split = input.split_with_sizes(self.io_lengths(), 2).into_iter();
         let notes_on = targets_split.next().unwrap();
         let restrike = targets_split.next().unwrap();
         let instruments = targets_split.next().unwrap();
+        let stack = targets_split.next().unwrap();
         assert!(targets_split.next().is_none());
-        [notes_on, restrike, instruments]
+        [notes_on, restrike, instruments, stack]
     }
 }

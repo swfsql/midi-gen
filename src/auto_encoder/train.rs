@@ -563,6 +563,33 @@ impl MiniEpoch {
         level0_lanes
     }
 
+    /// Like [`Self::from_single_song`], but rewrites each lane through the **stack
+    /// expansion** ([`crate::auto_encoder::note_sequence::expand_lane`]) — the always-on
+    /// V2 representation the AE per-lane training consumes (the hunter / lane loop). The
+    /// expansion serializes each simultaneous multi-finger change into atomic
+    /// single-change ticks (carrying the stack bit + Phase-B held keys) and folds the
+    /// song-start instrument establishment into the lane's first tick, so no separate
+    /// null/instrument lead-in is prepended. Lanes are independent / **ragged** (different
+    /// expanded lengths) — fine for the per-lane AE, which reads one channel at a time.
+    /// (The AR's 16-lane joint path keeps [`Self::from_single_song`] until its global
+    /// alignment lands.)
+    pub fn from_single_song_stacked(song: &ChannelsNotes, io_config: &OuterConfig) -> Self {
+        let mut level0_lanes: MiniEpoch =
+            MiniEpoch::new(core::array::from_fn(|_i| Vec::new()), song.song_id);
+        for i in 0..16 {
+            assert!(song.channels.len() > i);
+            let ticks = crate::auto_encoder::note_sequence::expand_lane(
+                &song.channels[i].notes,
+                io_config,
+            );
+            let level1_lane = &mut level0_lanes.channels[i];
+            for chunk in ticks.chunks_exact(io_config.patch_dim) {
+                level1_lane.push(NotesPatch::new(chunk.to_vec()));
+            }
+        }
+        level0_lanes
+    }
+
     // TODO: consider doing the tensor preparation in another device
     // https://burn.dev/books/burn/performance/good-practices/asynchronous-execution.html#using-different-backends-for-different-tasks
     // TODO: this will be different when patches are read sequentially
@@ -2330,9 +2357,14 @@ pub async fn train(
                     d_restrike_recall_count,
                     d_restrike_specificity,
                     d_restrike_specificity_count,
+                    d_stack_loss,
+                    d_stack_recall,
+                    d_stack_recall_count,
+                    d_stack_specificity,
+                    d_stack_specificity_count,
                     d_codebook_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 22] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 27] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().inner())
                     .register(output.kl_loss)
                     .register(output.notes_on_loss)
@@ -2353,6 +2385,11 @@ pub async fn train(
                     .register(output.restrike_recall_count)
                     .register(output.restrike_specificity)
                     .register(output.restrike_specificity_count)
+                    .register(output.stack_loss)
+                    .register(output.stack_recall)
+                    .register(output.stack_recall_count)
+                    .register(output.stack_specificity)
+                    .register(output.stack_specificity_count)
                     .register(output.codebook_perplexity)
                     .register(model.codebook.tau_logit.val().inner())
                     .execute()
@@ -2411,6 +2448,14 @@ pub async fn train(
                 let f32_restrike_recall_count = scalar(d_restrike_recall_count);
                 let f32_restrike_specificity = scalar(d_restrike_specificity);
                 let f32_restrike_specificity_count = scalar(d_restrike_specificity_count);
+                // stack-bit head: loss + recall (of true stack/frozen ticks, the fraction
+                // predicted — the collapse guard) and specificity over non-stack ticks.
+                // `*_count == 0` (a patch with no stack / no normal ticks) ⇒ skip logging.
+                let f32_stack_loss = scalar(d_stack_loss);
+                let f32_stack_recall = scalar(d_stack_recall);
+                let f32_stack_recall_count = scalar(d_stack_recall_count);
+                let f32_stack_specificity = scalar(d_stack_specificity);
+                let f32_stack_specificity_count = scalar(d_stack_specificity_count);
                 let f32_codebook_perplexity = scalar(d_codebook_perplexity);
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
                 let f32_tau_inv = {
@@ -2507,6 +2552,19 @@ pub async fn train(
                         log_acc_write.insert(
                             "acc_restrike_specificity".into(),
                             f32_restrike_specificity * 100.,
+                        );
+                    }
+                    // stack-bit head: loss always logged; recall (true frozen ticks
+                    // predicted — the collapse guard) and specificity skipped when their
+                    // population is empty (no stack / no normal ticks in the patch).
+                    log_loss_write.insert("loss_stack".into(), f32_stack_loss);
+                    if f32_stack_recall_count > 0. {
+                        log_acc_write.insert("acc_stack_recall".into(), f32_stack_recall * 100.);
+                    }
+                    if f32_stack_specificity_count > 0. {
+                        log_acc_write.insert(
+                            "acc_stack_specificity".into(),
+                            f32_stack_specificity * 100.,
                         );
                     }
 
