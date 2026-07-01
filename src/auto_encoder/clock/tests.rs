@@ -104,6 +104,68 @@ fn channels_input(c: &OuterConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
 }
 
 #[test]
+fn cat_clock3_appends_the_clock_features_broadcasting_over_batch() {
+    let device = Device::default();
+    // x = [b=2, seq=1, feat=2]; clock = [1, seq=1, k=2] broadcast over the batch.
+    let x = Tensor::<3>::from_floats([[[1., 2.]], [[3., 4.]]], &device);
+    let clock = Some(Tensor::<3>::from_floats([[[7., 8.]]], &device));
+    let out = cat_clock3(x, &clock);
+    assert_eq!([2, 1, 4], out.dims());
+    let v: Vec<f32> = out.into_data().iter::<f32>().collect();
+    // each batch row keeps its own [x…] then the SHARED clock [7,8].
+    assert_eq!(vec![1., 2., 7., 8., 3., 4., 7., 8.], v);
+}
+
+#[test]
+fn cat_clock3_none_is_identity() {
+    let device = Device::default();
+    let x = Tensor::<3>::from_floats([[[1., 2., 3.]]], &device);
+    let out = cat_clock3(x.clone(), &None);
+    assert_eq!(x.dims(), out.dims());
+    assert_eq!(
+        x.into_data().iter::<f32>().collect::<Vec<f32>>(),
+        out.into_data().iter::<f32>().collect::<Vec<f32>>(),
+    );
+}
+
+#[test]
+fn cat_clock2_appends_the_clock_features_broadcasting_over_batch() {
+    let device = Device::default();
+    // rank-2 single-tick variant: x = [b=2, feat=2], clock = [1, k=1] broadcast.
+    let x = Tensor::<2>::from_floats([[1., 2.], [3., 4.]], &device);
+    let clock = Some(Tensor::<2>::from_floats([[9.]], &device));
+    let out = cat_clock2(x, &clock);
+    assert_eq!([2, 3], out.dims());
+    let v: Vec<f32> = out.into_data().iter::<f32>().collect();
+    assert_eq!(vec![1., 2., 9., 3., 4., 9.], v);
+}
+
+#[test]
+fn cat_clock2_none_is_identity() {
+    let device = Device::default();
+    let x = Tensor::<2>::from_floats([[1., 2.]], &device);
+    let out = cat_clock2(x.clone(), &None);
+    assert_eq!(x.dims(), out.dims());
+    assert_eq!(
+        x.into_data().iter::<f32>().collect::<Vec<f32>>(),
+        out.into_data().iter::<f32>().collect::<Vec<f32>>(),
+    );
+}
+
+#[test]
+fn advance_skips_null_and_the_transparent_instrument_tick() {
+    // legacy V1 cursor: a null tick and the instrument tick right after it are
+    // transparent (share the upcoming real position); real ticks each advance by one.
+    let mut cur = ClockCursor::default();
+    // real, null (transparent), instrument-after-null (transparent), real, real.
+    assert_eq!(0, cur.advance(false)); // real → pos 0, then bumps to 1
+    assert_eq!(1, cur.advance(true)); // null → transparent, holds at 1
+    assert_eq!(1, cur.advance(false)); // instrument-after-null → transparent, holds at 1
+    assert_eq!(1, cur.advance(false)); // real → pos 1, then bumps to 2
+    assert_eq!(2, cur.advance(false)); // real → pos 2
+}
+
+#[test]
 fn all_channels_null_detects_the_empty_marker_tick() {
     use crate::auto_encoder::instruments::InstrumentIndex;
     use midly::num::u7;

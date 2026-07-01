@@ -71,3 +71,6 @@ pub fn debug_assert_inner<const D: usize>(t: &Tensor<D>) {
         "tensor expected on the inner (gradient-free) backend"
     );
 }
+
+#[cfg(test)]
+mod tests;

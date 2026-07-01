@@ -38,6 +38,17 @@ mod numeric {
         assert_eq!(LN2, binary_cross_entropy::rangom_guess_bce(LN2));
     }
 
+    #[test]
+    fn bce_loss_masked_averages_only_the_unmasked_elements() {
+        // 3 elements at zero logit (each `ln 2`), but the middle one is masked out.
+        // The masked mean divides the summed `ln 2`s by the mask sum (2), so it stays `ln 2`.
+        let logits = Tensor::<3>::zeros([1, 1, 3], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0., 1.]]], &Device::default());
+        let mask = Tensor::<3>::from_floats([[[1., 0., 1.]]], &Device::default());
+        let got = scalar(binary_cross_entropy::bce_loss_masked(logits, targets, mask));
+        assert!((got - LN2).abs() < TOL);
+    }
+
     // ---- categorical NLL ----
 
     #[test]
@@ -46,6 +57,17 @@ mod numeric {
         let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
         let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
         assert!((scalar(categorical::nll_loss(logits, targets)) - LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn nll_loss_handles_a_soft_blended_target() {
+        // the AR trains on soft targets (a codebook prob distribution, not a one-hot).
+        // logits [ln1, ln3] ⇒ softmax [0.25, 0.75]; soft target [0.5, 0.5].
+        // NLL = −(0.5·ln0.25 + 0.5·ln0.75) = −0.5·(ln0.25 + ln0.75).
+        let logits = Tensor::<3>::from_floats([[[1.0_f32.ln(), 3.0_f32.ln()]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0.5, 0.5]]], &Device::default());
+        let expected = -0.5 * (0.25_f32.ln() + 0.75_f32.ln());
+        assert!((scalar(categorical::nll_loss(logits, targets)) - expected).abs() < TOL);
     }
 
     #[test]
