@@ -55,6 +55,28 @@ fn dequantize_unit_norm_projects_rows_onto_the_unit_sphere_first() {
 }
 
 #[test]
+fn codebook_forward_concentrates_probs_on_the_nearest_entry() {
+    let device = Device::default();
+    // three well-separated entries; z_hat sits exactly on entry 0.
+    let cb = codebook(
+        Tensor::<2>::from_floats([[10., 0.], [-10., 0.], [0., 10.]], &device),
+        false,
+    );
+    let z_hat = Tensor::<3>::from_floats([[[10.0, 0.0]]], &device);
+    let (probs, z) = cb.forward(z_hat);
+
+    assert_eq!([1, 1, 3], probs.dims());
+    assert_eq!([1, 1, 2], z.dims());
+    let p: Vec<f32> = probs.clone().into_data().iter::<f32>().collect();
+    // softmax over −dist·tau_inv (dist 0 for entry 0, 400/200 for the others) ⇒ ~all mass on 0.
+    assert!(p[0] > 0.99, "expected concentration on entry 0, got {p:?}");
+    assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    // z = probs·codebook ≈ entry 0.
+    let zv: Vec<f32> = z.into_data().iter::<f32>().collect();
+    assert!((zv[0] - 10.0).abs() < 0.2 && zv[1].abs() < 0.2, "z ≈ entry 0, got {zv:?}");
+}
+
+#[test]
 fn l2_normalize_rows_makes_each_row_unit_norm() {
     let device = Device::default();
     let x = Tensor::<2>::from_floats([[3., 4.], [0., 5.]], &device);

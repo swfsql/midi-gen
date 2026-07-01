@@ -30,6 +30,7 @@ mod ae_roundtrip;
 mod ar_regression;
 mod ar_roundtrip;
 mod data_pipeline;
+mod training_step;
 
 /// The smallest valid Mamba-3 block (Complex2D, one head of width 1). Enough to init and run
 /// a forward — we test wiring/shapes, not learned behavior.
