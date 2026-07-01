@@ -240,6 +240,7 @@ pub fn reconstruct_song(
             greedy,
             allow_first_iter_notes,
             false, // recon feeds pre-collapsed settled ticks (V1 per-tick timing path)
+            &[],   // no frozen lanes (recon path)
             s,     // iteration: 0 on the first window only
             batch_size,
             outer_io,

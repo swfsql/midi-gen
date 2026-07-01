@@ -114,6 +114,7 @@ pub async fn note_sequence(
                     greedy,
                     allow_first_iter_notes,
                     false, // ground-truth musical-step dump (V1 per-tick timing path)
+                    &[],   // no frozen lanes
                     j,
                     batch_size,
                     &outer_io,

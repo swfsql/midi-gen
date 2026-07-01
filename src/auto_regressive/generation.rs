@@ -2,7 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequenceConfig, SingleTickNotes};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch};
-use crate::auto_encoder::clock::{ClockCursor, cat_clock3};
+use crate::auto_encoder::clock::cat_clock3;
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
@@ -108,6 +108,10 @@ pub struct SmfState<'a> {
     /// per-musical-step clock advance (one quantization at each new step's first tick)
     /// skips the very first tick. See the `generation` branch of `clean_decoded_latents`.
     seen_first: Vec<bool>,
+    /// **V2 generation** per-batch: whether the PREVIOUS emitted tick's (look-ahead) global
+    /// stack bit said "more coming". The musical-time delta advances at a tick iff this is
+    /// `false` (the previous tick settled ⇒ this tick starts a new step).
+    prev_more: Vec<bool>,
     /// **V2 generation** Phase-B held keys: per `(batch, channel)`, each finger's last-
     /// struck key class (`1..=128`, `0` = never struck). Carried across the streaming
     /// calls so the re-encoded feedback writes held keys on resting fingers (matching the
@@ -170,6 +174,7 @@ impl<'a> SmfState<'a> {
             sticky_on: HashMap::new(),
             prev_all_null: vec![false; batch_size],
             seen_first: vec![false; batch_size],
+            prev_more: vec![false; batch_size],
             held_keys: HashMap::new(),
         }
     }
@@ -201,6 +206,11 @@ impl<'a> SmfState<'a> {
         // null-block protocol is skipped, and the re-encoded feedback carries Phase-B held
         // keys + the per-channel stack bit (matching the aligned training input).
         generation: bool,
+        // **V2 generation only.** Per `(batch, channel)` frozen flag (`batch_size*16`): a
+        // frozen lane is settled while another lane still stacks — it emits nothing here
+        // (the caller repeats its stored `z`, and its enc/dec caches are not advanced).
+        // Recon (`generation == false`) passes `&[]` (treated as all-false).
+        frozen: &[bool],
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
@@ -337,16 +347,26 @@ impl<'a> SmfState<'a> {
                     })
                     .collect();
 
-                // V2 generation timing: the clock advances ONE quantization at each new
-                // musical step's first tick (global stack bit 0), except the very first
-                // tick; frozen continuation ticks (stack bit 1) add no duration, so a
-                // stack's per-sub-tick note-ons all land at one musical instant → a
-                // correctly-timed simultaneous chord. (Replaces the V1 null-block timing.)
+                // V2 generation timing (look-ahead stack bit): the clock advances ONE
+                // quantization at each new musical step's first tick — i.e. iff the PREVIOUS
+                // emitted tick did NOT say "more coming" (`prev_more == false`) — except the
+                // very first tick. Continuation ticks (previous said more) add no duration,
+                // so a stack's per-sub-tick note-ons all land at one musical instant → a
+                // correctly-timed simultaneous chord. `_ = global_stack;` (kept for the
+                // recon/legacy null path; the generation timing uses `prev_more`).
+                let _ = global_stack;
                 if generation {
-                    if !global_stack && self.seen_first[ibatch] {
+                    if self.seen_first[ibatch] && !self.prev_more[ibatch] {
                         self.inc_delta(ibatch, quantization as f64);
                     }
                     self.seen_first[ibatch] = true;
+                    // this tick's global "more coming" = any NON-frozen lane still stacking;
+                    // stored for the next tick's advance decision (set after the channel loop).
+                    let more = (0..16).any(|c| {
+                        !frozen.get(ibatch * 16 + c).copied().unwrap_or(false)
+                            && channels_stack_bit[c]
+                    });
+                    self.prev_more[ibatch] = more;
                 }
 
                 // The tick right after a (forced) all-null tick is the INSTRUMENT TICK of
@@ -437,6 +457,12 @@ impl<'a> SmfState<'a> {
                 {
                     assert_eq!(outer_io.note_on_bins, notes_on.len());
                     assert_eq!(outer_io.note_on_bins, restrike.len());
+                    // V2 generation: a frozen lane is settled (nothing new) while another
+                    // lane stacks — it emits nothing and the caller repeats its stored `z`,
+                    // so skip its emission + re-encode entirely.
+                    if frozen.get(ibatch * 16 + ichannel).copied().unwrap_or(false) {
+                        continue;
+                    }
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
 
@@ -673,189 +699,6 @@ impl<'a> SmfState<'a> {
     }
 }
 
-/// This function maps `inputₜ₋₁` to `inputₜ` with the following:
-///
-/// 1. Encodes the `inputₜ₋₁` with the `encoder_model` to `ẑₜ₋₁`.
-/// 2. Encodes `ẑₜ₋₁` with the `codebook_model` to `zₜ₋₁` (latents).
-/// 3. Reshapes the MIDI channel (considered a "batch" dimension for the auto-encoder, but not for the auto-regression).
-/// 4. Predicts the next timestep `źₜ` with the `auto_regressive_model` (early outputs).
-/// 5. Samples from the early prediction `źₜ`, getting `zₜ` latent values -- this is done independently for each channel.
-/// 6. Decode the sampled next-step `zₜ` value with the `decoder_model` to one quantized tick.
-/// 7. Cleans-up the notes information with heuristics, emits MIDI messages and converts that information back to tensors (`inputₜ`).
-///
-/// The rollout is **per tick** (sequence length 1): one latent per channel in, one
-/// reconstructed tick out.
-///
-/// # Shape
-///   - Input input_patch: [[`GenerationConfig::batch_size`] * 16, 1, [`OuterConfig::io_dim`]].
-///   - Output prediction_patch: [[`GenerationConfig::batch_size`] * 16, 1, [`OuterConfig::io_dim`]].
-pub fn generation_step(
-    input_patch: Tensor<3>,
-    mut caches: Mamba3Caches,
-    encoder_caches: Mamba3Caches,
-    decoder_caches: Mamba3Caches,
-    iteration: usize,
-    // When `Some`, teacher-force this REAL tick: emit it (exactly, greedily) and feed
-    // it forward instead of the AR's own sampled prediction. All three caches still
-    // advance through encode → AR.step → decode (so positions stay in lock-step), only
-    // the emitted/returned tick is overridden. Used to prime the rollout with the
-    // song's real `null → instrument → song…` prefix. `None` = free-running generation.
-    teacher_tick: Option<Tensor<3>>,
-    encoder_model: &Encoder,
-    codebook_model: &Codebook,
-    decoder_model: &Decoder,
-    auto_regressive_model: &AutoRegressive,
-    smfs: &mut SmfState,
-    config: &GenerationConfig,
-    rng: &mut ChaCha8Rng,
-    index: &mut usize,
-    indexes: &mut Vec<usize>,
-    // Per-song positional-clock cursors (see [`crate::auto_encoder::clock`]).
-    clock_cursors: &mut Vec<ClockCursor>,
-) -> (Tensor<3>, Mamba3Caches, Mamba3Caches, Mamba3Caches) {
-    // ===== positional clock =====
-    // The encoder/AR see the INPUT tick `t-1` (position `encoder_pos`); the decoder
-    // renders the OUTPUT tick `t` (`decoder_pos` = `encoder_pos` + whether `t-1`
-    // advances). V2: the clock = the MUSICAL STEP index (in training each lane's clock
-    // advances once per step and holds across the stack), so it advances once per step —
-    // driven by the INPUT tick's GLOBAL stack bit (OR over channels of the last io
-    // feature): a frozen continuation tick (stack bit 1) does NOT advance.
-    let device = input_patch.device();
-    let ae_clock = &config.auto_encoder_model.common.clock;
-    let ar_clock = &config.auto_regressive_model.clock;
-    let input_frozen: Vec<bool> = {
-        let io = config.outer_io.io_dim();
-        let stack_col = input_patch
-            .clone()
-            .narrow(2, io - 1, 1)
-            .reshape([config.batch_size * 16]);
-        let v = stack_col.into_data().iter::<f32>().collect::<Vec<_>>();
-        (0..config.batch_size)
-            .map(|b| (0..16).any(|c| v[b * 16 + c] >= 0.5))
-            .collect()
-    };
-    let encoder_pos: Vec<usize> = (0..config.batch_size)
-        .map(|b| clock_cursors[b].advance(input_frozen[b]))
-        .collect();
-    let decoder_pos: Vec<usize> = (0..config.batch_size).map(|b| clock_cursors[b].pos).collect();
-    // AE clock `[b*16, 1, 2K]`: each song's single-tick clock repeated over its 16 channels.
-    let build_ae_clock = |positions: &[usize]| -> Option<Tensor<3>> {
-        ae_clock.enabled.then(|| {
-            let per: Vec<Tensor<3>> = (0..config.batch_size)
-                .map(|b| {
-                    crate::auto_encoder::clock::clock_signals(&ae_clock.periods, &[positions[b]], &device)
-                        .repeat_dim(0, 16)
-                })
-                .collect();
-            Tensor::cat(per, 0)
-        })
-    };
-    let enc_clock = build_ae_clock(&encoder_pos);
-    let dec_clock = build_ae_clock(&decoder_pos);
-    // AR clock `[b, 2K]` at the AR input position (the previous tick `t-1`).
-    let ar_step_clock: Option<Tensor<2>> = ar_clock.enabled.then(|| {
-        let per: Vec<Tensor<2>> = (0..config.batch_size)
-            .map(|b| {
-                crate::auto_encoder::clock::clock_signals(&ar_clock.periods, &[encoder_pos[b]], &device)
-                    .reshape([1, ar_clock.dim()])
-            })
-            .collect();
-        Tensor::cat(per, 0)
-    });
-
-    // 1. Encode the previous tick `inputₜ₋₁` → `ẑₜ₋₁` (one latent per channel).
-    let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
-        encoder_model.forward_with_caches(cat_clock3(input_patch, &enc_clock), encoder_caches);
-    // 2. Quantize `ẑₜ₋₁` → `zₜ₋₁`.
-    let (_probs, z): (_, Tensor<3>) = codebook_model.forward(z_hat);
-    assert_eq!(
-        [config.batch_size * 16, 1, config.outer_io.latent_dim],
-        z.dims()
-    );
-    let z = z.squeeze_dim::<2>(1); // [batch*16, latent]
-    //
-    // 3. Reshapes the MIDI channel (considered a "batch" dimension for the auto-encoder, but not for the auto-regression).
-    let chunk_latents = z.reshape([config.batch_size, 16 * config.outer_io.latent_dim]);
-    assert_eq!(
-        config.batch_size * 16 * config.outer_io.latent_dim,
-        config.auto_regressive_model.inner_io.io_dim()
-    );
-
-    // 4. Predicts the next timestep `źₜ` with the `auto_regressive_model` (early outputs).
-    let (early_output, caches_) =
-        auto_regressive_model.step(chunk_latents, ar_step_clock, caches, index, indexes);
-    caches = caches_;
-    assert_eq!(
-        [
-            config.batch_size,
-            config.auto_regressive_model.inner_io.early_output_dim()
-        ],
-        early_output.dims()
-    );
-
-    // 5. Turn the predicted per-channel code distribution into the next latent `zₜ`:
-    //    softmax over the codebook, then blend it back through the codebook
-    //    (`z = probs·codebook_z`). The blend stays on the convex hull of code
-    //    directions, so `zₜ` is always in-distribution for the decoder.
-    let k = config.auto_regressive_model.inner_io.codebook_size;
-    let bsz = config.batch_size * 16;
-    // [b, 16*K] -> [b*16, 1, K] (one categorical per channel).
-    let logits = early_output.reshape([bsz, 1, k]);
-    // TODO: temperature / sampling for diversity; deterministic soft-blend for now.
-    let probs = burn::tensor::activation::softmax(logits, 2);
-    let channels_latents = codebook_model.dequantize(probs); // [b*16, 1, latent]
-    assert_eq!(
-        [bsz, 1, config.outer_io.latent_dim],
-        channels_latents.dims()
-    );
-
-    // 6. Decode the sampled next-step `zₜ` into one quantized tick.
-    let (decoded, decoder_caches_) =
-        decoder_model.forward_with_caches(cat_clock3(channels_latents, &dec_clock), decoder_caches);
-    assert_eq!(
-        [config.batch_size * 16, 1, config.outer_io.io_dim()],
-        decoded.dims()
-    );
-
-    // 7. Emit the tick and produce `inputₜ` for the next step. During the teacher
-    //    -forced prefix we emit the REAL tick exactly (greedy) and feed it forward;
-    //    otherwise we sample the decoded prediction (diversity). `decoded` (the AR's
-    //    decode) was still computed above so the decoder cache/position advanced.
-    let apply_activations = true;
-    let decoded_clean = match teacher_tick {
-        Some(real_tick) => {
-            assert_eq!(
-                [config.batch_size * 16, 1, config.outer_io.io_dim()],
-                real_tick.dims()
-            );
-            smfs.clean_decoded_latents(
-                real_tick,
-                apply_activations,
-                true, // greedy: reproduce the real tick exactly
-                true, // the seed prefix is trusted real data (allow its notes)
-                true, // generation (V2 stack-bit timing + Phase-B re-encode)
-                iteration,
-                config.batch_size,
-                &config.outer_io,
-                config.note_sequence_config.quantization,
-                rng,
-            )
-        }
-        None => smfs.clean_decoded_latents(
-            decoded,
-            apply_activations,
-            false, // sample (diversity); only AE reconstruction decodes greedily
-            true,  // allow notes every free-run tick (no null-tick-0 seed in V2)
-            true,  // generation (V2 stack-bit timing + Phase-B re-encode)
-            iteration,
-            config.batch_size,
-            &config.outer_io,
-            config.note_sequence_config.quantization,
-            rng,
-        ),
-    };
-    (decoded_clean, caches, encoder_caches_, decoder_caches_)
-}
 
 /// Build the V2 teacher-forcing **seed** for a rollout: the leading `n_ticks` of the seed
 /// song's globally-aligned grid, as `[16, 1, io_dim]` per global tick (the AR INPUT
@@ -976,78 +819,134 @@ pub fn generate_songs(
         // prepare smfs (once per song batch)
         let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
 
-        // null initial tick, without any notes nor any instruments: a common
-        // standard starting point for the per-tick generation rollout.
-        let null_tick: Tensor<1> =
-            SingleTickNotes::new(&config.outer_io).to_tensor(device, &config.outer_io);
-        let null_patch: Tensor<3> = null_tick.reshape([1, 1, config.outer_io.io_dim()]).expand([
-            config.batch_size * 16,
-            1,
-            config.outer_io.io_dim(),
-        ]);
+        // ===== V2 z-space rollout (batch_size == 1) =====
+        // Per-tick 6-step flow: (1) AR(clean_z)→dirty_z; (2) peek-decode dirty_z (state
+        // discarded); (3) clean+emit; (4) encode clean-info→clean_z (advances); (5) real-
+        // decode clean_z (advances); feed clean_z back to (1). A FROZEN lane (settled while
+        // another lane still stacks) re-feeds its stored clean_z and its enc/dec caches are
+        // NOT advanced (`clone_caches`+`blend_caches` revert its slice). Clock/freeze read
+        // `smfs.prev_more`/`seen_first` (both maintained inside `clean_decoded_latents`).
+        let latent = config.outer_io.latent_dim;
+        let io_dim = config.outer_io.io_dim();
+        let k = config.auto_regressive_model.inner_io.codebook_size;
+        let ae_clock_cfg = config.auto_encoder_model.common.clock.clone();
+        let seed_len = seed_patches.len();
+        let null_io: Tensor<3> = SingleTickNotes::new(&config.outer_io)
+            .to_tensor(device, &config.outer_io)
+            .reshape([1, 1, io_dim])
+            .expand([16, 1, io_dim]);
 
-        // Initial AR input: the song's real null tick when seeding, else the synthetic
-        // null. one generation step = one tick. The seed prefix emits `seed_len - 1`
-        // real ticks (seed[0] is only the initial input, never emitted), THEN the AR
-        // free-runs for `max_steps * patch_dim` ticks — so the rollout always renders
-        // the FULL seed regardless of `max_steps`, and `max_steps` is the free-run
-        // length after the prefix. Empty seed → pure free-run of `max_steps` ticks.
-        let mut prediction = seed_patches.first().cloned().unwrap_or(null_patch);
-        let free_run = config.max_steps * config.outer_io.patch_dim;
-        let total = seed_patches.len().saturating_sub(1) + free_run;
+        let mut clean_z: Tensor<2> = Tensor::zeros([16, latent], device); // AR input (per lane)
+        let mut last_clean_z: Tensor<2> = Tensor::zeros([16, latent], device); // frozen repeat
+        let mut settled = vec![false; 16];
+        let mut ae_pos = 0usize; // musical-step clock
 
-        // Per-song positional-clock cursors (transparent null/instrument ticks don't
-        // advance). `generation_step` reads the input tick (t-1) for the encoder/AR
-        // position and the post-advance position (t) for the decoder.
-        let mut clock_cursors: Vec<ClockCursor> = vec![ClockCursor::default(); config.batch_size];
+        // t=0 is the initial input tick (no AR step); t≥1 feeds clean_z_{t-1} to the AR.
+        // Seed ticks (t < seed_len) are teacher-forced (real io, greedy); then the AR
+        // free-runs for `max_steps` ticks. Empty seed → t=0 is a null tick, pure free-run.
+        let total = seed_len + config.max_steps * config.outer_io.patch_dim;
+        for t in 0..total {
+            // ---- clock + freeze for tick t (from the previous tick's `prev_more`) ----
+            let new_step = !smfs.prev_more[0];
+            if new_step {
+                for s in settled.iter_mut() {
+                    *s = false;
+                }
+            }
+            if smfs.seen_first[0] && new_step {
+                ae_pos += 1;
+            }
+            let frozen: Vec<bool> = (0..16).map(|l| smfs.prev_more[0] && settled[l]).collect();
+            let keep_old = Tensor::<1>::from_floats(
+                frozen
+                    .iter()
+                    .map(|&b| if b { 1.0f32 } else { 0.0 })
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                device,
+            );
+            let mask2 = keep_old.clone().reshape([16, 1]); // [16,1] broadcast over latent
+            let ae_clock: Option<Tensor<3>> = ae_clock_cfg.enabled.then(|| {
+                crate::auto_encoder::clock::clock_signals(&ae_clock_cfg.periods, &[ae_pos], device)
+                    .repeat_dim(0, 16)
+            });
 
-        // Emit seed[0] (the first real tick — the instrument-establishment tick in V2)
-        // through the generation emitter. seed[0] is otherwise only the AR INPUT for step
-        // 0 (the loop emits seed[1..]), so without this it would never render. Its
-        // instrument sets the channel; its stack bit drives the initial timing. Skipped
-        // for pure free-run (no seed), where the model bootstraps itself.
-        if !seed_patches.is_empty() {
-            let _ = smfs.clean_decoded_latents(
-                prediction.clone(),
-                true, // apply_activations
-                true, // greedy (real seed tick)
-                true, // allow_first_iter_notes
-                true, // generation (V2 stack-bit timing + Phase-B re-encode)
-                0,    // iteration
+            // ---- AR predict (t≥1) + this tick's io ----
+            let io: Tensor<3> = if t == 0 {
+                seed_patches.first().cloned().unwrap_or_else(|| null_io.clone())
+            } else {
+                let ar_in = clean_z.clone().reshape([config.batch_size, 16 * latent]);
+                let (early, caches_) =
+                    auto_regressive_model.step(ar_in, None, caches, &mut index, &mut indexes);
+                caches = caches_;
+                if t < seed_len {
+                    seed_patches[t].clone() // teacher-forced (AR prediction ignored)
+                } else {
+                    // dequantize the predicted per-lane code → dirty z; PEEK-decode it on a
+                    // clone of the decoder cache (its advanced state is discarded).
+                    let probs = burn::tensor::activation::softmax(early.reshape([16, 1, k]), 2);
+                    let dirty_z = codebook_model.dequantize(probs); // [16, 1, latent]
+                    let (dirty_info, _discard) = decoder_model.forward_with_caches(
+                        cat_clock3(dirty_z, &ae_clock),
+                        crate::utils::cache::clone_caches(&decoder_caches),
+                    );
+                    dirty_info
+                }
+            };
+
+            // ---- 3. clean + emit (frozen lanes skipped) ----
+            let greedy = t < seed_len; // seed reproduced exactly; free-run sampled
+            let clean_info = smfs.clean_decoded_latents(
+                io,
+                true,
+                greedy,
+                true,
+                true, // generation
+                &frozen,
+                t,
                 config.batch_size,
                 &config.outer_io,
                 config.note_sequence_config.quantization,
                 rng,
             );
-        }
 
-        for j in 0..total {
-            // While inside the prefix, emit (and feed forward) the NEXT real tick, so
-            // the AR is fed the real `null → instrument → song…` input sequence; once
-            // the prefix is exhausted `teacher` is `None` and the AR free-runs.
-            let teacher = seed_patches.get(j + 1).cloned();
-            let (prediction_, caches_, encoder_caches_, decoder_caches_) = generation_step(
-                prediction,
-                caches,
-                encoder_caches,
+            // ---- 4. encode clean-info → clean-z (encoder advances; revert frozen) ----
+            let enc_saved = crate::utils::cache::clone_caches(&encoder_caches);
+            let (z_hat, enc_new) = encoder_model
+                .forward_with_caches(cat_clock3(clean_info.clone(), &ae_clock), encoder_caches);
+            let (_p, clean_z3) = codebook_model.forward(z_hat); // [16, 1, latent]
+            encoder_caches =
+                crate::utils::cache::blend_caches(enc_new, enc_saved, keep_old.clone());
+            let decoded_z = clean_z3.reshape([16, latent]);
+            // frozen lanes repeat their stored clean-z; others take the fresh one.
+            let clean_z_new =
+                last_clean_z.clone() * mask2.clone() + decoded_z * (mask2.clone().neg() + 1.);
+
+            // ---- 5. real-decode clean-z (decoder advances; revert frozen) ----
+            let dec_saved = crate::utils::cache::clone_caches(&decoder_caches);
+            let (_d, dec_new) = decoder_model.forward_with_caches(
+                cat_clock3(clean_z_new.clone().reshape([16, 1, latent]), &ae_clock),
                 decoder_caches,
-                j,
-                teacher,
-                encoder_model,
-                codebook_model,
-                decoder_model,
-                auto_regressive_model,
-                &mut smfs,
-                config,
-                rng,
-                &mut index,
-                &mut indexes,
-                &mut clock_cursors,
             );
-            prediction = prediction_;
-            caches = caches_;
-            encoder_caches = encoder_caches_;
-            decoder_caches = decoder_caches_;
+            decoder_caches =
+                crate::utils::cache::blend_caches(dec_new, dec_saved, keep_old.clone());
+
+            // ---- settled + freeze-store update (non-frozen lanes) ----
+            // a lane emitting stack bit 0 ("no more coming") has settled for this step.
+            let stack_col = clean_info
+                .narrow(2, io_dim - 1, 1)
+                .reshape([16])
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>();
+            for l in 0..16 {
+                if !frozen[l] && stack_col[l] < 0.5 {
+                    settled[l] = true;
+                }
+            }
+            last_clean_z =
+                last_clean_z.clone() * mask2.clone() + clean_z_new.clone() * (mask2.neg() + 1.);
+            clean_z = clean_z_new;
         }
 
         for (s, smf) in smfs.smfs.into_iter().enumerate() {
