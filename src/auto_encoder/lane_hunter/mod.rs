@@ -176,9 +176,46 @@ impl LaneHunter {
             songs.push(SongEntry { song_id, smf });
         }
 
+        // The persisted catalog is the only remaining file read; slurp it here so the
+        // in-memory constructor stays effect-free (and unit-testable).
+        let catalog_content = std::fs::read_to_string(persisted_catalog).ok();
+        Ok(Self::from_songs(
+            songs,
+            song_id_to_idx,
+            note_cfg,
+            io,
+            explore_eps,
+            score_beta,
+            starvation_floor,
+            recency_rate,
+            unknown_weight,
+            cache_cap,
+            catalog_content.as_deref(),
+        ))
+    }
+
+    /// In-memory constructor: builds the hunter from already-loaded songs (no filesystem).
+    /// `persisted_catalog_lines` is the *content* of the persisted lane catalog (each line
+    /// `song_id,channel,len_patches`), or `None` for a cold start. Songs referenced by the
+    /// catalog are marked pre-explored; the rest are discovered lazily. This is the effect-free
+    /// core [`Self::new`] delegates to after reading the corpus + catalog off disk.
+    #[allow(clippy::too_many_arguments)]
+    fn from_songs(
+        songs: Vec<SongEntry>,
+        song_id_to_idx: HashMap<u64, usize>,
+        note_cfg: NoteSequenceConfig,
+        io: OuterConfig,
+        explore_eps: f32,
+        score_beta: f32,
+        starvation_floor: f32,
+        recency_rate: f32,
+        unknown_weight: f32,
+        cache_cap: usize,
+        persisted_catalog_lines: Option<&str>,
+    ) -> Self {
         let mut parsed = vec![false; songs.len()];
         let mut catalog: HashMap<LaneId, CatalogEntry> = HashMap::new();
-        if let Ok(content) = std::fs::read_to_string(persisted_catalog) {
+        if let Some(content) = persisted_catalog_lines {
             for line in content.lines() {
                 let mut it = line.split(',').map(str::trim);
                 let parsed_line = (|| {
@@ -213,7 +250,7 @@ impl LaneHunter {
             unexplored.len(),
         );
 
-        Ok(Self {
+        Self {
             songs,
             catalog,
             parsed,
@@ -226,7 +263,7 @@ impl LaneHunter {
             starvation_floor,
             recency_rate,
             unknown_weight,
-        })
+        }
     }
 
     /// Parse the next unexplored song, register its non-empty lanes into the catalog,
@@ -625,3 +662,6 @@ pub fn sweep_lanes(
     );
     Ok(lane_count)
 }
+
+#[cfg(test)]
+mod tests;
