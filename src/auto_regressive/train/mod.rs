@@ -832,3 +832,6 @@ pub async fn train(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

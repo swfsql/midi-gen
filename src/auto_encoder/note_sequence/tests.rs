@@ -219,3 +219,69 @@ fn empty_and_note_predicates() {
     b.set_on(u7::new(64));
     assert!(!a.same_content(&b));
 }
+
+// ---------------------------------------------------------------------------
+// finger layouts
+// ---------------------------------------------------------------------------
+
+/// The finger holding class `key+1` in a tick's slots (panics if absent).
+fn finger_of(t: &SingleTickNotes, key: u8) -> usize {
+    let slots = t.note_on_finger_slots.clone().unwrap();
+    slots.iter().position(|&k| k == key as usize + 1).unwrap()
+}
+
+#[test]
+fn sticky_fingers_keep_a_held_key_on_its_finger() {
+    let c = cfg();
+    let mut lane = vec![
+        step(&c, None, &[60]),     // 60 → finger0
+        step(&c, None, &[60, 64]), // 64 fills the next free finger (1)
+        step(&c, None, &[64]),     // 60 released — 64 STAYS on finger1 (sticky)
+    ];
+    assign_sticky_fingers(&mut lane, &c);
+    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], lane[0].note_on_finger_slots.clone().unwrap());
+    assert_eq!(vec![61, 65, 0, 0, 0, 0, 0, 0], lane[1].note_on_finger_slots.clone().unwrap());
+    // the distinguishing sticky behavior: 64 is on finger1, NOT re-sorted down to finger0.
+    assert_eq!(vec![0, 65, 0, 0, 0, 0, 0, 0], lane[2].note_on_finger_slots.clone().unwrap());
+}
+
+#[test]
+fn moving_hand_relabels_fingers_by_register() {
+    let c = cfg();
+    // two disjoint keys alternating; onset order (70 first) differs from pitch order.
+    let mut lane = vec![
+        step(&c, None, &[70]),
+        step(&c, None, &[60]),
+        step(&c, None, &[70]),
+        step(&c, None, &[60]),
+    ];
+    assign_moving_hand_fingers(&mut lane, &c);
+    // after the register relabel, the LOWER pitch (60) gets the lower finger index
+    // everywhere, regardless of which key sounded first.
+    assert_eq!(0, finger_of(&lane[1], 60));
+    assert_eq!(1, finger_of(&lane[0], 70));
+    assert_eq!(0, finger_of(&lane[3], 60));
+    assert_eq!(1, finger_of(&lane[2], 70));
+}
+
+#[test]
+fn moving_hand_chord_fingers_are_pitch_ordered() {
+    let c = cfg();
+    let mut lane = vec![step(&c, None, &[60, 64, 67])];
+    assign_moving_hand_fingers(&mut lane, &c);
+    // a simultaneous chord lays the three keys onto fingers 0,1,2 ascending by pitch.
+    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], lane[0].note_on_finger_slots.clone().unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// NoteSequenceConfig timing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn note_sequence_config_timing_matches_the_documented_grid() {
+    // defaults: 960 TPQN, 120 bpm, quantization 192 ⇒ 600 ticks/min, 100 ms/tick
+    // (the worked example in note_sequence.rs / CLAUDE.md).
+    let c = NoteSequenceConfig::new();
+    assert!((c.ticks_per_minute() - 600.0).abs() < 1e-9);
+    assert_eq!(core::time::Duration::from_millis(100), c.duration_per_tick());
+}

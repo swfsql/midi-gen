@@ -95,3 +95,31 @@ fn clock_signals_use_integer_phase_and_wrap_without_drift() {
     assert!((vals[0] - vals[8]).abs() < 1e-6);
     assert!((vals[1] - vals[9]).abs() < 1e-6);
 }
+
+/// Build a `[16, 1, io]` generation input from 16 per-channel ticks.
+fn channels_input(c: &OuterConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
+    let device = Device::default();
+    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(&device, c)).collect();
+    Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(1) // [16, io] → [16, 1, io]
+}
+
+#[test]
+fn all_channels_null_detects_the_empty_marker_tick() {
+    use crate::auto_encoder::instruments::InstrumentIndex;
+    use midly::num::u7;
+    let c = OuterConfig::new();
+
+    // all 16 channels rest + no-instrument ⇒ the null marker.
+    let nulls: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
+    assert_eq!(vec![true], all_channels_null(channels_input(&c, nulls), 1, &c));
+
+    // one channel sounding a note breaks the marker.
+    let mut with_note: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
+    with_note[3].set_on(u7::new(60));
+    assert_eq!(vec![false], all_channels_null(channels_input(&c, with_note), 1, &c));
+
+    // an established instrument (no-instrument sentinel off) also breaks it.
+    let mut with_instr: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
+    with_instr[0].set_instrument(Some(InstrumentIndex(0)));
+    assert_eq!(vec![false], all_channels_null(channels_input(&c, with_instr), 1, &c));
+}

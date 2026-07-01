@@ -720,3 +720,6 @@ pub fn load_optim(
         None
     }
 }
+
+#[cfg(test)]
+mod tests;
