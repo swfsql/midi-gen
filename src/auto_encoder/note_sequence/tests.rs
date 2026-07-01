@@ -166,11 +166,11 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     assert_eq!(1., v[bins]); // finger1 rest sentinel (index 1*129 + 0)
     assert_eq!(1., v[bins + 71]); // held key70
 
-    // finger2 never struck ⇒ sentinel on + UNIFORM ("position unknown") over the 128 keys.
+    // finger2 never struck ⇒ sentinel on + key channel ALL-ZEROES ("position unknown" as
+    // no signal, not uniform — uniform note bins dragged instrument accuracy down).
     assert_eq!(1., v[2 * bins]);
-    let u = 1.0 / (bins - 1) as f32;
-    assert!((v[2 * bins + 1] - u).abs() < 1e-6);
-    assert!((v[2 * bins + 64] - u).abs() < 1e-6);
+    assert_eq!(0., v[2 * bins + 1]);
+    assert_eq!(0., v[2 * bins + 64]);
 
     // stack bit is the final feature.
     assert_eq!(1., v[c.io_dim() - 1]);

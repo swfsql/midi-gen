@@ -975,23 +975,17 @@ impl SingleTickNotes {
         if let Some(held) = &self.note_on_finger_held {
             assert_eq!(held.len(), config.note_on_fingers);
             let bins = config.note_on_bins;
-            let keys = bins - 1; // 128 real key bins (class 0 is the gate/rest sentinel)
             for (f, &k) in held.iter().enumerate() {
                 // only resting fingers carry a held key (active fingers write their slot
-                // one-hot above). The key channel is always a distribution summing to 1:
-                // concentrated on the held (last-struck) key when known, else UNIFORM —
-                // "position unknown" as max entropy, not all-zeroes — before the finger's
-                // first strike (`k == 0`). The gate sentinel (`class0 = 1`) stays set.
-                if slots[f] == 0 {
-                    if k != 0 {
-                        debug_assert!(k < bins);
-                        tensor[skip + f * bins + k] = 1.;
-                    } else {
-                        let u = 1. / keys as f32;
-                        for j in 1..bins {
-                            tensor[skip + f * bins + j] = u;
-                        }
-                    }
+                // one-hot above). When the finger's last-struck key is known, concentrate
+                // the key channel on it; before the finger's first strike (`k == 0`) leave
+                // the key bins at ALL-ZEROES ("position unknown" as no signal, not uniform
+                // max entropy — uniform note bins perturb the encoder during the silence /
+                // instrument-set phase and drag instrument accuracy down). The gate
+                // sentinel (`class0 = 1`) stays set either way.
+                if slots[f] == 0 && k != 0 {
+                    debug_assert!(k < bins);
+                    tensor[skip + f * bins + k] = 1.;
                 }
             }
         }
