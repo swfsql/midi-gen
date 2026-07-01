@@ -285,3 +285,91 @@ fn note_sequence_config_timing_matches_the_documented_grid() {
     assert!((c.ticks_per_minute() - 600.0).abs() < 1e-9);
     assert_eq!(core::time::Duration::from_millis(100), c.duration_per_tick());
 }
+
+// ---------------------------------------------------------------------------
+// MIDI merge/parse (merge_events)
+// ---------------------------------------------------------------------------
+
+/// The multi-track merge that turns a raw `Smf` into a single delta-resolved event
+/// stream. We hand-build tiny `Smf`s so tick/µs accumulation, tempo changes, and the
+/// cross-track delta subtraction are all exactly predictable.
+mod merge {
+    use super::*;
+    use midly::{Format, Header, Timing, TrackEvent, TrackEventKind};
+
+    const TPQN: u16 = 960;
+    // default 120 bpm = 500_000 µs/qn ⇒ 500_000 / 960 µs per tick.
+    const US_PER_TICK: f64 = 500_000.0 / TPQN as f64;
+
+    fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
+        TrackEvent { delta: u28::new(delta), kind }
+    }
+    fn note_on(ch: u8, key: u8) -> TrackEventKind<'static> {
+        TrackEventKind::Midi {
+            channel: u4::new(ch),
+            message: MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(64) },
+        }
+    }
+    fn tempo(us_per_qn: u32) -> TrackEventKind<'static> {
+        TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_qn)))
+    }
+    fn eot() -> TrackEventKind<'static> {
+        TrackEventKind::Meta(MetaMessage::EndOfTrack)
+    }
+    fn smf(tracks: Vec<Vec<TrackEvent<'static>>>) -> Smf<'static> {
+        Smf {
+            header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
+            tracks,
+        }
+    }
+    fn ticks(e: &crate::auto_encoder::note_sequence::TickedEvent) -> u32 {
+        e.abs_tick_after_delta.as_int()
+    }
+
+    #[test]
+    fn accumulates_absolute_ticks_and_microseconds() {
+        let s = smf(vec![vec![
+            ev(0, tempo(500_000)),
+            ev(480, note_on(0, 60)),
+            ev(480, note_on(0, 60)),
+            ev(0, eot()),
+        ]]);
+        let res = merge_events(s);
+        // tempo + 2 notes are kept; EndOfTrack is dropped.
+        assert_eq!(3, res.len());
+        assert_eq!(0, ticks(&res[0]));
+        assert_eq!(480, ticks(&res[1]));
+        assert_eq!(960, ticks(&res[2]));
+        assert!((res[2].abs_us_after_delta - 960.0 * US_PER_TICK).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_tempo_change_rescales_later_microseconds_not_ticks() {
+        let s = smf(vec![vec![
+            ev(480, note_on(0, 60)),  // tick 480 @ 500_000 µs/qn
+            ev(0, tempo(250_000)),    // halve the tempo (µs/tick) from here
+            ev(480, note_on(0, 60)),  // tick 960, but only +half the µs
+            ev(0, eot()),
+        ]]);
+        let res = merge_events(s);
+        let last = res.last().unwrap();
+        assert_eq!(960, ticks(last)); // ticks are tempo-independent
+        // µs = 480·(500_000/960) + 480·(250_000/960).
+        let expected = 480.0 * (500_000.0 + 250_000.0) / TPQN as f64;
+        assert!((last.abs_us_after_delta - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interleaves_two_tracks_by_global_tick() {
+        // track0 fires at tick 0, track1 at tick 480 — the merge must subtract the
+        // consumed delta from the other track so the global tick stays monotonic.
+        let s = smf(vec![
+            vec![ev(0, note_on(0, 60)), ev(960, eot())],
+            vec![ev(480, note_on(1, 67)), ev(480, eot())],
+        ]);
+        let res = merge_events(s);
+        assert_eq!(2, res.len());
+        assert_eq!(0, ticks(&res[0]));
+        assert_eq!(480, ticks(&res[1]));
+    }
+}

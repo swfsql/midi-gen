@@ -147,3 +147,6 @@ pub fn unset_grad_and_detach(caches: Mamba3Caches) -> Mamba3Caches {
         caches: detached_caches,
     })
 }
+
+#[cfg(test)]
+mod tests;
