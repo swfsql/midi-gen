@@ -239,7 +239,8 @@ pub fn reconstruct_song(
             apply_activations,
             greedy,
             allow_first_iter_notes,
-            s, // iteration: 0 on the first window only
+            false, // recon feeds pre-collapsed settled ticks (V1 per-tick timing path)
+            s,     // iteration: 0 on the first window only
             batch_size,
             outer_io,
             note_sequence_config.quantization,

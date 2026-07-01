@@ -1,6 +1,6 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes};
+use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequenceConfig, SingleTickNotes};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch};
 use crate::auto_encoder::clock::{ClockCursor, cat_clock3};
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
@@ -102,7 +102,17 @@ pub struct SmfState<'a> {
     /// no-instrument) tick — the marker that the current tick is the **instrument
     /// tick** of a transparent instrument-(re)set block. Carried across the per-tick
     /// `clean_decoded_latents` / `generation_step` calls. See `insert_instrument_change_ticks`.
+    /// V1 path only (the V2 `generation` path drives timing off the stack bit instead).
     prev_all_null: Vec<bool>,
+    /// **V2 generation** per-batch flag: whether any tick has been emitted yet, so the
+    /// per-musical-step clock advance (one quantization at each new step's first tick)
+    /// skips the very first tick. See the `generation` branch of `clean_decoded_latents`.
+    seen_first: Vec<bool>,
+    /// **V2 generation** Phase-B held keys: per `(batch, channel)`, each finger's last-
+    /// struck key class (`1..=128`, `0` = never struck). Carried across the streaming
+    /// calls so the re-encoded feedback writes held keys on resting fingers (matching the
+    /// training input), and so a finger that does not strike repeats its held key.
+    held_keys: HashMap<(Batch, usize), Vec<usize>>,
 }
 
 /// Resolves a decoded instrument class (`0` = none, `n` = [`InstrumentIndex`]`(n-1)`)
@@ -159,6 +169,8 @@ impl<'a> SmfState<'a> {
             delta_acc: vec![0; batch_size],
             sticky_on: HashMap::new(),
             prev_all_null: vec![false; batch_size],
+            seen_first: vec![false; batch_size],
+            held_keys: HashMap::new(),
         }
     }
     pub fn inc_delta(&mut self, i: usize, amount: f64) {
@@ -181,6 +193,14 @@ impl<'a> SmfState<'a> {
         apply_activations: bool,
         greedy: bool,
         allow_first_iter_notes: bool,
+        // **V2 generation mode.** `false` (AE reconstruction): the caller feeds pre-
+        // collapsed settled ticks and timing advances one quantization per tick (the V1
+        // null-block path). `true` (AR rollout): the generated stream still has stacks, so
+        // timing is driven by the decoded **stack bit** (advance one quantization at each
+        // new musical step's first tick; frozen continuation ticks add no duration), the
+        // null-block protocol is skipped, and the re-encoded feedback carries Phase-B held
+        // keys + the per-channel stack bit (matching the aligned training input).
+        generation: bool,
         iteration: usize,
         batch_size: usize,
         outer_io: &OuterConfig,
@@ -230,7 +250,7 @@ impl<'a> SmfState<'a> {
                     channels_notes_on,
                     channels_restrike,
                     channels_instruments,
-                    _channels_stack,
+                    channels_stack,
                 ] = outer_io.split(single_batch_decoded_tick);
                 assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
                 assert_eq!(
@@ -263,21 +283,30 @@ impl<'a> SmfState<'a> {
                 } else {
                     instr_p
                 };
+                // per-channel stack bit (sigmoid of the 1-wide head); only meaningful in
+                // the `generation` path (drives timing + the re-encoded feedback feature).
+                let stack_p = burn::tensor::activation::sigmoid(channels_stack.reshape([16]));
                 assert!(
                     !on_p.device().is_autodiff(),
                     "uses into_data, autodiff device is not allowed"
                 );
-                let [d_on, d_restrike, d_instr]: [burn::tensor::TensorData; 3] =
+                let [d_on, d_restrike, d_instr, d_stack]: [burn::tensor::TensorData; 4] =
                     burn::tensor::Transaction::default()
                         .register(on_p)
                         .register(restrike_p)
                         .register(instr_p)
+                        .register(stack_p)
                         .execute()
                         .try_into()
                         .expect("transaction returned the wrong number of tensors");
                 let on_flat = d_on.to_vec::<f32>().unwrap();
                 let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
                 let instr_flat = d_instr.to_vec::<f32>().unwrap();
+                // per-channel stack bit (`>= 0.5`) and the GLOBAL stack bit (OR over lanes:
+                // the tick freezes the clock iff any lane is mid-stack). Generation only.
+                let channels_stack_bit: Vec<bool> =
+                    d_stack.to_vec::<f32>().unwrap().iter().map(|&v| v >= 0.5).collect();
+                let global_stack = channels_stack_bit.iter().any(|&b| b);
                 let (channels_notes_on, channels_restrike) =
                     crate::sampling::fingers::collapse_on_and_restrike_host(
                         &on_flat,
@@ -307,6 +336,18 @@ impl<'a> SmfState<'a> {
                         on.iter().skip(1).all(|b| !*b) && channels_instr[c] == 0
                     })
                     .collect();
+
+                // V2 generation timing: the clock advances ONE quantization at each new
+                // musical step's first tick (global stack bit 0), except the very first
+                // tick; frozen continuation ticks (stack bit 1) add no duration, so a
+                // stack's per-sub-tick note-ons all land at one musical instant → a
+                // correctly-timed simultaneous chord. (Replaces the V1 null-block timing.)
+                if generation {
+                    if !global_stack && self.seen_first[ibatch] {
+                        self.inc_delta(ibatch, quantization as f64);
+                    }
+                    self.seen_first[ibatch] = true;
+                }
 
                 // The tick right after a (forced) all-null tick is the INSTRUMENT TICK of
                 // the block — the one place an instrument may (re)set. Force no notes
@@ -358,7 +399,10 @@ impl<'a> SmfState<'a> {
                 // block's null tick — force all to null (transparent, no events/duration)
                 // and flag the next tick as the instrument tick. A stray (minority) null
                 // is a glitch, handled per-channel below by the instrument-lock.
-                let block_null = {
+                // Skipped entirely in the V2 generation path (no null-block protocol);
+                // `!generation` short-circuits so `prev_all_null` never sets, which also
+                // makes the `prev_all_null` block above a no-op in generation.
+                let block_null = !generation && {
                     let mut instrumented = 0usize;
                     let mut dropped = 0usize;
                     for c in 0..16 {
@@ -552,19 +596,48 @@ impl<'a> SmfState<'a> {
                         note_clean.assign_sticky_fingers_streaming(prev_on, outer_io);
                     }
 
+                    // V2 generation: carry Phase-B held keys + the per-channel stack bit on
+                    // the re-encoded feedback, matching the aligned training input. The
+                    // sticky slots above already erase movement on non-striking fingers (a
+                    // sustained key keeps its finger/key); here we record each finger's
+                    // last-struck key so `to_tensor` writes it on the RESTING fingers (a
+                    // resting finger repeats its held key, so a lane where nothing strikes
+                    // reproduces its held state ≈ repeat-z — no explicit freeze needed).
+                    if generation {
+                        let fingers = outer_io.note_on_fingers;
+                        let slots = note_clean
+                            .note_on_finger_slots
+                            .clone()
+                            .unwrap_or_else(|| vec![0usize; fingers]);
+                        let held = self
+                            .held_keys
+                            .entry((ibatch, ichannel))
+                            .or_insert_with(|| vec![0usize; fingers]);
+                        for f in 0..fingers {
+                            if slots[f] != 0 {
+                                held[f] = slots[f]; // struck/held real key
+                            }
+                        }
+                        note_clean.note_on_finger_held = Some(held.clone());
+                        note_clean.stack_bit = channels_stack_bit[ichannel];
+                    }
+
                     // TODO: other effects (CC, etc) should continue from here
                     // ...
                 } // channel loop
             } // batch loop
 
-            // advance the tick clock AFTER emitting this tick's events (matching
-            // `ChannelsNotes::to_smf`): an event at this tick carries only the delta
-            // accumulated from *previous* ticks, so the first tick's events land at
-            // time 0 instead of one tick late.
-            for ibatch in 0..batch_size {
-                // transparent block ticks (null / instrument) add no duration.
-                if !transparent[ibatch] {
-                    let () = self.inc_delta(ibatch, quantization as f64);
+            // V1 (recon / non-generation) timing: advance the tick clock AFTER emitting
+            // this tick's events (matching `ChannelsNotes::to_smf`) — an event carries the
+            // delta accumulated from *previous* ticks, so the first tick lands at time 0.
+            // The V2 `generation` path already advanced the clock BEFORE emitting (per the
+            // stack bit), so it is excluded here.
+            if !generation {
+                for ibatch in 0..batch_size {
+                    // transparent block ticks (null / instrument) add no duration.
+                    if !transparent[ibatch] {
+                        let () = self.inc_delta(ibatch, quantization as f64);
+                    }
                 }
             }
         } // tick loop
@@ -643,15 +716,26 @@ pub fn generation_step(
     // ===== positional clock =====
     // The encoder/AR see the INPUT tick `t-1` (position `encoder_pos`); the decoder
     // renders the OUTPUT tick `t` (`decoder_pos` = `encoder_pos` + whether `t-1`
-    // advances). Transparent null/instrument ticks (all 16 channels null) don't advance,
-    // matching training. Built per song; clock value comes from each stage's own knob.
+    // advances). V2: the clock = the MUSICAL STEP index (in training each lane's clock
+    // advances once per step and holds across the stack), so it advances once per step —
+    // driven by the INPUT tick's GLOBAL stack bit (OR over channels of the last io
+    // feature): a frozen continuation tick (stack bit 1) does NOT advance.
     let device = input_patch.device();
     let ae_clock = &config.auto_encoder_model.common.clock;
     let ar_clock = &config.auto_regressive_model.clock;
-    let is_null_in =
-        crate::auto_encoder::clock::all_channels_null(input_patch.clone(), config.batch_size, &config.outer_io);
+    let input_frozen: Vec<bool> = {
+        let io = config.outer_io.io_dim();
+        let stack_col = input_patch
+            .clone()
+            .narrow(2, io - 1, 1)
+            .reshape([config.batch_size * 16]);
+        let v = stack_col.into_data().iter::<f32>().collect::<Vec<_>>();
+        (0..config.batch_size)
+            .map(|b| (0..16).any(|c| v[b * 16 + c] >= 0.5))
+            .collect()
+    };
     let encoder_pos: Vec<usize> = (0..config.batch_size)
-        .map(|b| clock_cursors[b].advance(is_null_in[b]))
+        .map(|b| clock_cursors[b].advance(input_frozen[b]))
         .collect();
     let decoder_pos: Vec<usize> = (0..config.batch_size).map(|b| clock_cursors[b].pos).collect();
     // AE clock `[b*16, 1, 2K]`: each song's single-tick clock repeated over its 16 channels.
@@ -749,6 +833,7 @@ pub fn generation_step(
                 apply_activations,
                 true, // greedy: reproduce the real tick exactly
                 true, // the seed prefix is trusted real data (allow its notes)
+                true, // generation (V2 stack-bit timing + Phase-B re-encode)
                 iteration,
                 config.batch_size,
                 &config.outer_io,
@@ -760,7 +845,8 @@ pub fn generation_step(
             decoded,
             apply_activations,
             false, // sample (diversity); only AE reconstruction decodes greedily
-            false, // free-run drops note-ons on the seeded null tick (iteration 0)
+            true,  // allow notes every free-run tick (no null-tick-0 seed in V2)
+            true,  // generation (V2 stack-bit timing + Phase-B re-encode)
             iteration,
             config.batch_size,
             &config.outer_io,
@@ -769,6 +855,60 @@ pub fn generation_step(
         ),
     };
     (decoded_clean, caches, encoder_caches_, decoder_caches_)
+}
+
+/// Build the V2 teacher-forcing **seed** for a rollout: the leading `n_ticks` of the seed
+/// song's globally-aligned grid, as `[16, 1, io_dim]` per global tick (the AR INPUT
+/// sequence). Each lane is stack-expanded (as training), then the 16 ragged lanes are
+/// aligned onto the shared grid (step `s` spans `D(s)=maxᵢ cᵢ(s)`; a lane serializes its
+/// `cᵢ` changes then repeats its settled expanded tick). The leading ticks are the
+/// instrument-establishment + opening so the AR is primed exactly as it was trained.
+pub fn build_aligned_seed_patches(
+    seed_song: &ChannelsNotes,
+    outer_io: &OuterConfig,
+    n_ticks: usize,
+    device: &Device,
+) -> Vec<Tensor<3>> {
+    use crate::auto_encoder::note_sequence::expand_lane;
+    let expanded: Vec<Vec<SingleTickNotes>> = (0..16)
+        .map(|c| expand_lane(&seed_song.channels[c].notes, outer_io))
+        .collect();
+    // segment each lane into musical steps (runs by stack_bit).
+    let seg = |e: &[SingleTickNotes]| -> Vec<(usize, usize)> {
+        let mut steps = Vec::new();
+        let mut i = 0;
+        while i < e.len() {
+            let s = i;
+            i += 1;
+            while i < e.len() && e[i].stack_bit {
+                i += 1;
+            }
+            steps.push((s, i - s));
+        }
+        steps
+    };
+    let steps: Vec<Vec<(usize, usize)>> = expanded.iter().map(|e| seg(e)).collect();
+    let n_steps = steps.first().map(|s| s.len()).unwrap_or(0);
+    let mut patches: Vec<Tensor<3>> = Vec::with_capacity(n_ticks);
+    'outer: for s in 0..n_steps {
+        let d = (0..16).map(|c| steps[c][s].1).max().unwrap_or(1).max(1);
+        for dd in 0..d {
+            if patches.len() >= n_ticks {
+                break 'outer;
+            }
+            let chans: Vec<Tensor<2>> = (0..16)
+                .map(|c| {
+                    let (start, len) = steps[c][s];
+                    let local = if dd < len { start + dd } else { start + len - 1 };
+                    expanded[c][local]
+                        .to_tensor(device, outer_io)
+                        .reshape([1, outer_io.io_dim()])
+                })
+                .collect();
+            patches.push(Tensor::stack::<3>(chans, 0)); // [16, 1, io]
+        }
+    }
+    patches
 }
 
 /// Roll out the auto-regressive model into `config.items` songs and write each as
@@ -858,19 +998,18 @@ pub fn generate_songs(
         // position and the post-advance position (t) for the decoder.
         let mut clock_cursors: Vec<ClockCursor> = vec![ClockCursor::default(); config.batch_size];
 
-        // Render seed[0] (the start-null lead-in) through emission so the START block is
-        // transparent like mid-song ones: the null tick sets `prev_all_null` (nothing
-        // emitted, no duration), so the next emitted tick (the start instrument tick) is
-        // rendered as the transparent instrument tick rather than adding a stray lead-in
-        // tick. seed[0] is otherwise only an AR input (never emitted by the loop, which
-        // starts at seed[1]). Skipped for free-run (no seed), where the model itself
-        // decides when to emit a bootstrap block.
+        // Emit seed[0] (the first real tick — the instrument-establishment tick in V2)
+        // through the generation emitter. seed[0] is otherwise only the AR INPUT for step
+        // 0 (the loop emits seed[1..]), so without this it would never render. Its
+        // instrument sets the channel; its stack bit drives the initial timing. Skipped
+        // for pure free-run (no seed), where the model bootstraps itself.
         if !seed_patches.is_empty() {
             let _ = smfs.clean_decoded_latents(
                 prediction.clone(),
                 true, // apply_activations
                 true, // greedy (real seed tick)
                 true, // allow_first_iter_notes
+                true, // generation (V2 stack-bit timing + Phase-B re-encode)
                 0,    // iteration
                 config.batch_size,
                 &config.outer_io,

@@ -2,7 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{
-    MiniEpoch, midi_reader_worker, smf_to_channels_notes,
+    midi_reader_worker, smf_to_channels_notes,
 };
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::GenerationConfig;
@@ -340,15 +340,15 @@ pub async fn train(
     // once (sorted channels, matching the AR reader's `sort_channels = true`) so every
     // sample is teacher-forced from the same song. `None` falls back to the current
     // batch's first song at generation time.
-    let sample_mini_epoch: Option<MiniEpoch> = config.sample_song_path.as_ref().map(|p| {
+    // V2 generation seed: the RAW musical-step `ChannelsNotes` (the seed patches are the
+    // aligned-grid leading ticks, built by `build_aligned_seed_patches` at sample time).
+    let sample_channels: Option<ChannelsNotes> = config.sample_song_path.as_ref().map(|p| {
         let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("sample_song_path {p:?}: {e}"));
         let smf = Smf::parse(&bytes)
             .unwrap_or_else(|e| panic!("sample_song_path {p:?}: parse failed: {e}"))
             .make_static();
-        let channels_notes =
-            smf_to_channels_notes(smf, &config.note_sequence_config, &config.outer_io, true);
         log::info!("using fixed generation seed song: {p}");
-        MiniEpoch::from_single_song(&channels_notes, &config.outer_io)
+        smf_to_channels_notes(smf, &config.note_sequence_config, &config.outer_io, true)
     });
 
     let mut inference_device = train_device.clone().inner();
@@ -378,7 +378,7 @@ pub async fn train(
         let mut rng = rng;
         // Mutable so the first streamed song can be captured into it when no fixed
         // `sample_song_path` was given (mirrors the AE's stable held-out sample).
-        let mut sample_mini_epoch = sample_mini_epoch;
+        let mut sample_channels = sample_channels;
         let log_dir_str = log_dir.to_string_lossy().to_string();
         let mut log_writer = SummaryWriter::new(&log_dir_str);
 
@@ -443,12 +443,9 @@ pub async fn train(
         {
             // Capture the first streamed song as the fixed generation seed when no
             // `sample_song_path` was configured, so every checkpoint's sample is
-            // teacher-forced from the SAME song (stable across checkpoints). (Generation
-            // still uses the pre-stack `MiniEpoch` seed; the generation rollout is M2 task
-            // 4 — this only keeps the checkpoint sampler wired.)
-            if sample_mini_epoch.is_none() {
-                sample_mini_epoch =
-                    Some(MiniEpoch::from_single_song(&channels_notes, &config.outer_io));
+            // teacher-forced from the SAME song (stable across checkpoints).
+            if sample_channels.is_none() {
+                sample_channels = Some(channels_notes.clone());
             }
 
             // Buffer `batch_size` songs before processing.
@@ -762,24 +759,22 @@ pub async fn train(
                         "{}sample-e{epoch}-it{total_batch_iterations}",
                         app_args.prefix()
                     ));
-                    // Teacher-forcing seed: the song's first `sample_seed_ticks` real
-                    // ticks (`[null, instrument, song0, …]` by construction) prime the
-                    // AR before it free-runs, matching how it was fed during training.
-                    // The fixed `sample_song_path` song when set, else the first song
-                    // captured from the stream (both stable across checkpoints). Always set
-                    // by the first checkpoint (the capture above ran on the first song).
-                    // NOTE: still the pre-stack `MiniEpoch` seed — the generation rollout is
-                    // M2 task 4; this only keeps the checkpoint sampler wired/compiling.
-                    let seed_song = sample_mini_epoch
+                    // V2 teacher-forcing seed: the first `sample_seed_ticks` of the seed
+                    // song's globally-aligned grid (instrument-establishment + opening),
+                    // priming the AR exactly as it was fed during training before it
+                    // free-runs. The fixed `sample_song_path` song when set, else the first
+                    // streamed song (both stable across checkpoints; set by the first
+                    // checkpoint via the capture above).
+                    let seed_song = sample_channels
                         .as_ref()
                         .expect("generation seed song must be set by the first checkpoint");
-                    let seed_patches: Vec<Tensor<3>> = (0..config
-                        .sample_seed_ticks
-                        .min(seed_song.channels[0].len()))
-                        .map(|j| {
-                            seed_song.single_patch_to_tensor(j, &config.outer_io, &inference_device)
-                        })
-                        .collect();
+                    let seed_patches: Vec<Tensor<3>> =
+                        crate::auto_regressive::generation::build_aligned_seed_patches(
+                            seed_song,
+                            &config.outer_io,
+                            config.sample_seed_ticks,
+                            &inference_device,
+                        );
                     crate::auto_regressive::generation::generate_songs(
                         &ae_model.encoder,
                         &ae_model.codebook,
