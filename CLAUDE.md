@@ -5,8 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What This Project Is
 
 A Rust application that **generates MIDI songs with a Mamba-3 SSM**. It is a two-stage
-model: a VQ-VAE compresses each quantized MIDI tick into a latent code, and an
-autoregressive Mamba-3 predicts the next latent. Both stages use the SSM core from the
+model: a VQ-VAE compresses each tick of an **event-serialized ("stacked") note
+representation** (see Data representation) into a latent code, and an autoregressive
+Mamba-3 predicts the next latent. Both stages use the SSM core from the
 sibling crate [`burn-mamba`](../burn-mamba/CLAUDE.md) (a **path dependency** at
 `../burn-mamba`) on top of the [Burn](https://github.com/tracel-ai/burn/) framework.
 RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib.rs`,
@@ -89,26 +90,27 @@ src/
 │  ├─ clock.rs          # synthetic positional clock conditioning (default-off, AE+AR independent)
 │  ├─ data.rs
 │  ├─ instruments.rs
-│  ├─ lane_hunter.rs    # loss-hunting lane sampler (default-off) + full-corpus startup sweep
+│  ├─ lane_hunter.rs    # loss-hunting lane sampler = the SOLE AE loader (stacked lanes)
 │  ├─ lane_score.rs     # canonical per-(song,channel) lane loss tracker (the sweep/hunter key)
-│  ├─ note_sequence.rs
+│  ├─ note_sequence.rs  # parse → fingers (assign_moving_hand_fingers) → stack expansion (expand_lane)
 │  ├─ train.rs
 │  └─ mod.rs
 ├─ auto_regressive/
 │  ├─ auto_regressive.rs
 │  ├─ data.rs
-│  ├─ generation.rs
+│  ├─ generation.rs     # z-space per-tick rollout w/ per-lane freeze; build_aligned_seed_patches
 │  ├─ regression_output2.rs
-│  ├─ train.rs
+│  ├─ train.rs          # global-grid alignment (build_aligned_ar_song)
 │  └─ mod.rs
 ├─ utils/
-│  ├─ auto_encode.rs
-│  ├─ cache.rs
+│  ├─ auto_encode.rs    # AE reconstruction render (reconstruct_song): stacked → settled-tick collapse
+│  ├─ cache.rs          # SSM cache detach + clone_caches/blend_caches (per-lane freeze)
 │  ├─ device.rs
 │  ├─ finger_count.rs   # `--stage sanity`: corpus-wide max simultaneous note-on (sizes note_on_fingers)
 │  ├─ note_sequence.rs
 │  ├─ quantization.rs
 │  ├─ sanity.rs
+│  ├─ stack_dump.rs     # `--stage sanity`: stacked-grammar dump for one song (temporary diagnostic)
 │  └─ mod.rs
 ├─ cli.rs
 ├─ loss.rs
@@ -150,14 +152,14 @@ Consequences to keep fresh in mind:
   just what fits in the visible I/O width.
 - **So "minimal / sufficient to represent the combinations" is the wrong yardstick.** A
   layout that looks redundant or non-minimal to a stateless counter can be far *easier* for a
-  stateful block, because inertia and continuity across ticks do the work. This is exactly why
-  **sticky-fingers** beat **sorted-fingers** empirically: sorted is minimal over the *set* of
-  simultaneous-note combinations, but sticky keeps each finger↔key assignment *stable across
-  ticks*, which is cheap and natural for an SSM to track and predict (low state churn), whereas
-  sorted forces the state to absorb a re-sort every time the chord changes. We nearly dismissed
-  sticky on minimality grounds and only gave it a chance after remembering the blocks are
-  stateful. Treat that as the cautionary tale: **when a design "feels redundant," check whether
-  it's actually buying state continuity before rejecting it.**
+  stateful block, because inertia and continuity across ticks do the work. Two live examples:
+  the **moving-hand fingers** keep each finger↔key assignment *stable across rests* (a parked
+  finger, not a re-sort every chord — low state churn); and the **stack expansion** turns a
+  simultaneous chord (one big latent jump) into a run of atomic single-finger changes the SSM
+  tracks cheaply. Both look redundant to a stateless counter but buy state continuity.
+  Cautionary tale: **when a design "feels redundant," check whether it's actually buying state
+  continuity before rejecting it** (we nearly rejected the sticky-finger idea on minimality
+  grounds before remembering the blocks are stateful).
 - The AR rarely needs this reminder (autoregressive statefulness is standard practice), but the
   same logic applies — its `z_{t-1}` input is the small part; the rolled state is the rest, and
   the seed exists precisely to put that state somewhere useful before free-running.
@@ -170,40 +172,46 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
 ```
 
 - **Stage 1 — Auto-encoder** (`src/auto_encoder/`, `SoftVqVaeModel`): a soft **VQ-VAE**.
-  `Encoder` (`Linear` in-proj → `Layers<Mamba3>` → latent `Linear`) maps a tick/patch to
-  `ẑ`; `Codebook` does **soft** vector quantization (softmax over squared distances to
-  codebook entries, learnable temperature `tau_logit`) → `z`; `Decoder`
-  (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs. Output splits into note-on /
-  restrike / instrument heads (see `OuterConfig::split`). The note-on head is **polyphony
-  "fingers"**: `note_on_fingers` independent softmaxes over `{rest, key0..key127}` (sticky
-  finger↔key assignment, see `note_sequence::assign_sticky_fingers`), so the loss is
-  per-finger categorical NLL focused on the few sounding keys rather than a 124-of-129-off
-  multi-hot BCE. The **restrike** head is one sigmoid bit per note-on finger ("the note in
-  this finger is re-articulated *now*" — a legato re-strike while note-on stays high); it
-  replaced the former note-off head, whose genuine note-ends are already recoverable from
-  the note-on falling edge (only the re-strike bit was non-redundant). Loss = note-on NLL +
-  restrike masked pos-weighted BCE (`loss::restrike`, guarded against all-zero collapse by
-  `restrike_pos_weight` + a logged recall) + instrument NLL + a KL term toward a uniform
-  codebook prior (`forward_regression`).
+  `Encoder` (`Linear` in-proj → `Layers<Mamba3>` → latent `Linear`) maps a tick to `ẑ`;
+  `Codebook` does **soft** vector quantization (softmax over squared distances to codebook
+  entries, learnable temperature `tau_logit`) → `z` (the AR's input/target is this blended
+  `z` = `probs·codebook`); `Decoder` (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs.
+  Output splits (`OuterConfig::split`, **4-way**) into **note-on / restrike / instrument /
+  stack** heads. The note-on head is **polyphony "fingers"** read as a **gate×key split**:
+  each finger's 129 logits are a sigmoid `gate` ("is this finger on?") × a 128-key softmax
+  ("which key"), so detection and pitch decouple (weights `note_gate_pos_weight`,
+  `note_key_loss_weight`; key NLL is masked to active fingers). **restrike** = one sigmoid
+  bit per finger (re-articulation while note-on stays high). **stack** = one sigmoid bit per
+  tick (the look-ahead stack bit, below). Loss = gate BCE + masked key NLL + restrike +
+  stack masked pos-weighted BCE (`loss::restrike`, reused; each guarded against all-zero
+  collapse by a `*_pos_weight` + a logged recall) + instrument NLL + a KL term toward a
+  uniform codebook prior (`forward_regression`). The AE trains **one lane at a time on its
+  stacked tick stream**; the frontier/quality metric is the per-tick JOINT (all fingers'
+  gate+key AND instrument) correctness, split into note-bearing/silent, and further into
+  **settled-tick** (per-musical-step, the apples-to-apples number).
 - **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
   `Layers<Mamba3>` → `RmsNorm` → out-proj, a **discrete code prior over the soft-VQ
-  codebook ("Regime B")**. Its **input** is the previous tick's continuous latent `z`
-  (`latents_per_channel == latent_dim` per channel); its **output** is, per channel, a
-  categorical over the AE's `codebook_size` codes. The training target is the AE's own
-  soft assignment `probs` (from `Codebook::forward`), and the loss is the per-channel
-  soft-target cross-entropy (`codebook_ce_loss`, == `KL(probs ‖ softmax(logits))` up to
-  the target entropy), optionally re-weighted per channel-tick by active / transition
-  knobs. Operates on all 16 channels at once.
-- **Generation** (`auto_regressive/generation.rs`): loads both trained models, rolls out
-  the AR model, blends each predicted categorical back through the codebook
-  (`z = softmax(logits)·codebook` via `Codebook::dequantize`, always on the convex hull of
-  code directions so the decoder never sees off-manifold input), feeds `z` through the VAE
-  decoder, samples discrete note/instrument events (`sampling::fingers::sample_on_and_restrike`
-  collapses the per-finger note-on categoricals + restrike bits back to a flat per-channel
-  key set, re-strikes rendered as NoteOff+NoteOn), and writes an SMF. A teacher-forced
-  **seed** (`sample_seed_ticks`)
-  feeds the song's first real ticks — null tick, instrument-selection tick, then the first
-  actual song tick — into the AR before free-running, to escape the silence fixed-point.
+  codebook ("Regime B")**. Input = the previous tick's continuous `z` per channel; output =
+  per channel a categorical over the AE's `codebook_size` codes; target = the AE's soft
+  assignment `probs`; loss = per-channel soft-target CE (`codebook_ce_loss`), optionally
+  re-weighted per channel-tick by active/transition knobs. It operates on all 16 channels
+  **globally aligned** (`build_aligned_ar_song`, **batch_size = 1**): each lane's stacked
+  stream is encoded in-distribution, then the 16 ragged lanes are placed on a shared grid
+  where a musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its `cᵢ` change-ticks
+  then **freezes** (repeats its settled `z` + settled target code) for the rest. It reads
+  the raw musical-step `ChannelsNotes` and does the expansion/alignment itself.
+- **Generation** (`auto_regressive/generation.rs`, `generate_songs`): a joint **z-space
+  per-tick rollout** (batch_size = 1). Per tick: `AR(clean_z)` → predicted code →
+  dequantize (`z = probs·codebook`, on the convex hull so the decoder never sees off-manifold
+  input) → **peek-decode** (state discarded) → **clean** (Phase-B: erase non-strike finger
+  movement, force instrument one-hot; emit MIDI via `SmfState::clean_decoded_latents`) →
+  **re-encode** the cleaned tick → next `clean_z` → **real-decode** `clean_z` (this is where
+  the decoder state advances). A **frozen** lane (settled while another lane still stacks)
+  re-feeds its stored `clean_z` and does **not** advance its encoder/decoder cache
+  (`utils::cache::clone_caches`/`blend_caches` revert its per-lane slice). Clock is frozen
+  across a stack (look-ahead bit); only settled ticks render. A teacher-forced **seed**
+  (`build_aligned_seed_patches`, `sample_seed_ticks`) feeds the song's leading aligned ticks
+  (instrument-establishment + opening) before free-running, escaping the silence fixed-point.
 
 ### Mamba-3 usage
 
@@ -216,32 +224,61 @@ between segments. See `../burn-mamba/CLAUDE.md` for the SSM internals and `../bu
 
 ### Data representation
 
-MIDI is turned into a **quantized note sequence** (`auto_encoder/note_sequence.rs`):
-per quantized tick, per each of **16 channels**, a `SingleTickNotes` holding the active
-note-on keys, note-off-after keys (kept **internally only** — derives the restrike bit, no
-longer an IO head), and a one-hot instrument class. Internally the notes are 129-wide
-multi-hots, but `to_tensor` re-encodes the note-on into `note_on_fingers` **sticky** one-hot
-blocks (the polyphony "fingers"; overflow beyond the finger count is dropped) plus a
-per-finger restrike bit (`restrike = note_off_after AND note_on`). Sticky is the only finger
-layout. Run `--stage sanity` to print the corpus-wide max simultaneous note-on count that
-sizes `note_on_fingers` (`utils/finger_count.rs`). `NoteSequenceConfig` sets tick
-quantization / TPQN / tempo (controls ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`)
-sets the bin/finger counts → `io_dim()`, plus `latent_dim` and `patch_dim`. Instrument programs
-are mapped through fixed tables in `auto_encoder/instruments.rs` (114 non-drum + 7 drum).
-`InnerConfig` (`auto_regressive/data.rs`) lays out the AR model's per-channel `z` input
-width (`latents_per_channel`) and code-categorical output width (`codebook_size`), both
-sourced from the trained AE at runtime in `ar_launch`.
+MIDI is parsed (`midly`) into a **quantized note sequence** (`auto_encoder/note_sequence.rs`):
+per quantized **musical step**, per each of **16 channels**, a `SingleTickNotes` (129-wide
+note-on + note-off-after multi-hots — note-off is internal-only, it derives the restrike bit
+— and a one-hot instrument). Per lane, `assign_moving_hand_fingers` assigns each sounding key
+to one of `note_on_fingers` (=8) polyphony **"fingers"**: an offline, movement-minimising
+layout, then register-relabeled so finger index tracks pitch (finger 0 = lowest band). It is
+the layout the stacked representation assumes. (`assign_sticky_fingers` is a causal fallback
+used only for ad-hoc/generation ticks.)
+
+**Stacked event representation (`expand_lane`) — the model does NOT consume musical steps
+directly.** Distinguish **step** (one quantized slice of musical time) from **tick** (one
+position the model consumes). Per lane, a step where `c` fingers change state (strike /
+relocation / release / restrike, plus an instrument change) is **serialized** into a **stack**
+of `c` ticks — one change applied per tick, instrument-change first then fingers ascending —
+so a cold chord onset becomes a run of small, reusable, low-state-churn transitions rather
+than one big latent jump (the SSM-friendly move; cf. the STATEFUL note above). `c ≤ 1` is a
+single normal tick. **A step spans ≥1 ticks; the settled (last) tick is the full step and the
+only one that renders.**
+
+**Stack bit** (look-ahead): a per-tick scalar — an io input feature *and* a sigmoid output
+head — `1` iff **more stack ticks follow** this one (this is not the settled/last tick), `0`
+on the settled/last tick and normal ticks. It drives the frozen **clock** (advances once per
+musical step: `ClockCursor::positions_ticks` advances iff the *previous* tick's bit was `0`,
+so a stack is known at its first tick) and, at generation, per-lane freeze (a lane is settled
+once it emits bit `0`).
+
+`to_tensor` lays out `io_dim` as `[note_on (fingers·129) | restrike (fingers) | instrument |
+stack (1)]` (`OuterConfig::io_lengths`/`split`). It writes each finger's gate×key block, the
+restrike bit, the instrument, and the stack bit. **Phase-B held keys**: a *resting* finger's
+key channel carries its **last-struck key** (input only — the key-head loss stays rest-masked,
+so no supervision), **uniform** ("position unknown") before that finger's first strike. The
+instrument is a **sustained per-tick attribute** (present on every tick); its *change* is a
+stack event, so there is no null/instrument-change block — the leading instrument-set /
+no-note tick is the generation seed.
+
+`--stage sanity` prints the corpus finger histogram (`utils/finger_count.rs`, sizes
+`note_on_fingers`) and a stacked-grammar sample (`utils/stack_dump.rs`). `NoteSequenceConfig`
+sets quantization / TPQN / tempo (ms-per-tick); `OuterConfig` (`auto_encoder/data.rs`) the
+finger/bin counts → `io_dim()`, `latent_dim`, `patch_dim`, and the head weights. Instruments
+map through fixed tables (`instruments.rs`, 114 non-drum + 7 drum). `InnerConfig`
+(`auto_regressive/data.rs`) is the AR's per-channel `z` width (`latents_per_channel`) +
+`codebook_size`, both sourced from the trained AE at runtime in `ar_launch`.
 
 ### Training pipeline (custom, not Burn's `Learner`)
 
 `*/train.rs` run a hand-written **tokio async pipeline**, not `burn::train::Learner`:
 `midi_reader_worker` (glob → parse → note-sequence, with song/channel shuffling) feeds
-`async_channel`s → `MiniEpoch`/`NotesPatch` batching → manual `AdamW` optimizer steps over
-the autodiff backend, with metrics logged to **TensorBoard** (`tensorboard-rs`) and model +
-optimizer state saved via `NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). The AE
-trains **one MIDI channel (lane) at a time** (batch dim = songs, not the 16 channels),
-skipping fully-silent lanes (`MiniEpoch::lane_is_empty`) to save VRAM; sequences are
-streamed in patches carrying SSM caches forward.
+`async_channel`s, then manual `AdamW` optimizer steps over the autodiff backend, with metrics
+logged to **TensorBoard** (`tensorboard-rs`) and model+optim saved via `NamedMpkFileRecorder`
+(`utils/device.rs::RecorderTy`). The **AE** trains **one lane at a time** (batch dim = songs,
+not the 16 channels) on the lane's **stacked** tick stream, built by
+`MiniEpoch::from_single_song_stacked` and served by the loss-hunting `lane_hunter` (the sole
+AE loader; note-less lanes skipped). The **AR** builds its globally-aligned per-song grid with
+`build_aligned_ar_song` (batch_size = 1). Sequences stream in `patch_dim` windows carrying SSM
+caches forward (truncated BPTT).
 
 ## Conventions
 
