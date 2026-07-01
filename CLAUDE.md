@@ -16,15 +16,17 @@ RuneScape `.mid` files are the current test corpus (`MIDI_FILES_PATTERN` in `lib
 AE's per-lane training unit (silent and instrument-only lanes are skipped, see
 `MiniEpoch::lane_has_any_note`).
 
-## Check Command
+## Cargo Commands
 
 ```bash
 # default features = flex (CPU) backend
 cargo check
+cargo check --bins
+cargo test --lib
 ```
 
-- **Manual runs**: Runs are slow and are always executed by the user, via CUDA, e.g.
-  `cargo run --release --features "backend-cuda,fusion" -- --stage ae --training --artifacts-path "$ARTIFACTS"`.
+- **Manual runs**: All non-test runs are slow and are always executed by the user, via CUDA,
+  e.g. `cargo run --release --features "backend-cuda,fusion" -- --stage ae --training --artifacts-path "$ARTIFACTS"`.
   Long runs are wrapped in an outer bash `while` loop: training self-finalizes after
   `max_runtime_secs` (~2h, right after a checkpoint), exits, and the loop relaunches it —
   resuming model/optim/step + lane scores from disk. This sheds the host-RAM leak (below).
@@ -41,7 +43,10 @@ cargo check
   with GPU at **~85%** utilization. Disabling autotune increases these timings by **~1.7x**.
   Probably when on high temperature, GPU utilization often drops to **~60%** and timings
   increase to **~1000ms** (reasonable).
-- **No test suite exists** (no `#[test]`); `cargo test` runs nothing meaningful.
+- **Tests**: `cargo test --lib` runs the whole suite on the **flex/CPU** backend (default
+  features, sub-second). Unit tests live in per-module `tests.rs`; integration tests build
+  *tiny* real models in `src/integration/`. Never test with a `backend-*`/CUDA feature, and
+  never launch training from a test. See **§Tests**.
 - **Backend**: Burn's Dispatch architecture picks the backend at runtime from the
   enabled `backend-*` feature (`Device::default()`, honouring `BURN_DEVICE`). 
   CUDA has priority if enabled, and flex/CPU is always available as a fallback.
@@ -74,47 +79,42 @@ configs are named experiments; artifacts and TensorBoard logs go under `/shared/
 
 ## File Map
 
+A leaf module is either `name.rs` or, when it has tests, `name/mod.rs` + a sibling
+`name/tests.rs` (§Tests); the tree lists modules by name (test files omitted).
+
 ```text
 src/
-├─ lib.rs
-├─ main.rs
-├─ _main/
-│  ├─ config/
-│  │  ├─ auto_encoder/
-│  │  ├─ auto_regressive/
-│  │  ├─ generation/
-│  │  └─ mod.rs
-│  └─ mod.rs
+├─ lib.rs                # crate root: MIDI_FILES_PATTERN, Error/Result, Precision
+├─ main.rs               # dispatcher — uncomment one run_* (see Entry Point)
+├─ _main/config/         # binary-only experiment configs: {auto_encoder,auto_regressive,generation}/a.rs
 ├─ auto_encoder/
-│  ├─ auto_encoder.rs
-│  ├─ clock.rs          # synthetic positional clock conditioning (default-off, AE+AR independent)
-│  ├─ data.rs
-│  ├─ instruments.rs
-│  ├─ lane_hunter.rs    # loss-hunting lane sampler = the SOLE AE loader (stacked lanes)
-│  ├─ lane_score.rs     # canonical per-(song,channel) lane loss tracker (the sweep/hunter key)
-│  ├─ note_sequence.rs  # parse → fingers (assign_moving_hand_fingers) → stack expansion (expand_lane)
-│  ├─ train.rs
-│  └─ mod.rs
+│  ├─ auto_encoder       # SoftVqVaeModel = Encoder → Codebook (soft-VQ) → Decoder; forward_regression + regression_loss
+│  ├─ clock              # synthetic positional clock (default-off, AE+AR independent); ClockCursor stack-bit timing
+│  ├─ data               # OuterConfig: io layout (4-way split), head weights, FingerLayout
+│  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum)
+│  ├─ lane_hunter        # loss-hunting lane sampler = SOLE AE loader; new (file I/O) delegates to from_songs (in-memory)
+│  ├─ lane_score         # per-(song,channel) lane loss tracker + catalog (sweep/hunter key; CSV-persisted)
+│  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane (stack) → to_tensor
+│  └─ train.rs           # tokio AE pipeline: from_single_song_stacked; per-lane batched training
 ├─ auto_regressive/
-│  ├─ auto_regressive.rs
-│  ├─ data.rs
-│  ├─ generation.rs     # z-space per-tick rollout w/ per-lane freeze; build_aligned_seed_patches
-│  ├─ regression_output2.rs
-│  ├─ train.rs          # global-grid alignment (build_aligned_ar_song)
-│  └─ mod.rs
+│  ├─ auto_regressive    # AutoRegressive model; codebook_ce_loss (Regime B); teacher-forced forward_regression
+│  ├─ data               # InnerConfig: per-channel z / codebook widths (×16 channels)
+│  ├─ generation         # z-space per-tick rollout w/ per-lane freeze; SmfState::clean_decoded_latents; build_aligned_seed_patches
+│  ├─ regression_output2.rs  # AR loss wrapper struct
+│  └─ train              # global-grid alignment (build_aligned_ar_song, segment_steps)
 ├─ utils/
-│  ├─ auto_encode.rs    # AE reconstruction render (reconstruct_song): stacked → settled-tick collapse
-│  ├─ cache.rs          # SSM cache detach + clone_caches/blend_caches (per-lane freeze)
-│  ├─ device.rs
-│  ├─ finger_count.rs   # `--stage sanity`: corpus-wide max simultaneous note-on (sizes note_on_fingers)
-│  ├─ note_sequence.rs
+│  ├─ auto_encode.rs     # AE reconstruction render (reconstruct_song): stacked → settled-tick collapse
+│  ├─ cache              # SSM cache detach + clone/blend_caches (per-lane freeze) + broadcast_batch
+│  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
+│  ├─ finger_bands       # `--stage sanity`: transition-rarity symbol/perplexity diagnostic
+│  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on (sizes note_on_fingers)
+│  ├─ note_sequence.rs   # async MIDI reader driver
 │  ├─ quantization.rs
-│  ├─ sanity.rs
-│  ├─ stack_dump.rs     # `--stage sanity`: stacked-grammar dump for one song (temporary diagnostic)
-│  └─ mod.rs
-├─ cli.rs
-├─ loss.rs
-└─ sampling.rs
+│  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
+│  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
+├─ cli                   # AppArgs (pico-args); checkpoint prune/load; Stage::parse
+├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
+└─ sampling              # host + tensor multinomial/binary/finger-collapse decode
 ```
 
 ## Architecture
@@ -324,8 +324,8 @@ How to produce gradient-free work correctly:
   and *frozen parameters* (`Param::from_tensor(... .set_require_grad(false))`, e.g. the
   tau-anneal). SSM cache detach between segments lives in `utils::cache`.
 
-**Live burn bug to be aware of** (issue filed upstream; tests in `loss.rs`
-`mod autodiff_implicit_recast`): an **Int/Bool → Float cast** (`argmax(..).float()`,
+**Live burn bug to be aware of** (issue filed upstream; pinned in
+`loss/tests.rs::autodiff_implicit_recast`): an **Int/Bool → Float cast** (`argmax(..).float()`,
 `bool.float()`) **implicitly re-promotes** a tensor that reports `is_autodiff() == false` back
 onto the autodiff backend, because the Int/Bool intermediate silently inherits a `checkpointing`
 marker from its autodiff source. The current burn's `.inner()` **does** clear that marker, so
@@ -333,3 +333,39 @@ marker from its autodiff source. The current burn's `.inner()` **does** clear th
 (as `regression_loss` does for its metric inputs). A plain-origin tensor never re-promotes. If a
 metric ever panics with *"tensors are not on the same backend: Autodiff(Cuda) and Cuda"*, this
 cast re-promotion is the first suspect — strip the inputs, don't normalize after.
+
+## Tests
+
+Tests runs everything on the **flex/CPU** backend (default features). **Never** add a `backend-*`/CUDA
+feature to a test run, and never launch training from a test — real runs are always user-driven
+(see Cargo Commands).
+
+**Layout.** Two layers, both compiled into the lib under `#[cfg(test)]`:
+- **Unit** — a sibling `name/tests.rs` per module (wired by `#[cfg(test)] mod tests;` at the
+  end of `name/mod.rs`), for pure logic and minimal single-tensor checks. `use super::*`
+  re-exports the parent's imports (so **don't** re-`use burn::prelude::*` — it warns) and
+  reaches the module's private items.
+- **Integration** — `src/integration/` builds *tiny real models* and drives whole paths end
+  to end. `mod.rs` holds the shared builders: `tiny_ae_config`/`tiny_ar_config` (1 Mamba
+  layer, `d_model = 2`, Complex2D 1-head), the `*_caches` helpers
+  (`Mamba3SingleSsdCachesConfig::new_from_block_config`), and the in-memory MIDI/song helpers.
+  Covers AE/AR forward + `step`, the codebook simplex, the parse→stack→tensor→model data
+  path, AE/AR loss + `backward` (plain *and* autodiff), an AdamW convergence loop, the
+  lane-hunter sampler, AR global-grid alignment, and generation cleaning.
+
+**Hints.**
+- Flex tensors: `Device::default()` (plain); `Device::default().autodiff()` for gradient/
+  `backward` tests. Read back via `.into_data().iter::<f32>()` / `.into_scalar::<f32>()`.
+- **Hand-derive** every expected value from the documented formula (BCE@logit 0 = `ln 2`,
+  `σ(0) = 0.5`, uniform-`n` NLL = `ln n`) — never pin whatever the code happens to return.
+- `Tensor::<D>::from_floats` needs a rank-`D` literal; from a flat `&[f32]` build rank-1 then
+  `.reshape([...])`.
+- **Effects are already isolated at the parse boundary** — `notes_sequence` takes an in-memory
+  `Smf` and `LaneHunter::from_songs` an in-memory song list, so tests build these directly
+  (no filesystem). Keep that boundary: push any new file/CUDA effect out of the core so it
+  stays constructible in a test.
+- Autodiff-only fns (e.g. AR `forward_regression`, which calls `.inner()` unconditionally)
+  must run on `.autodiff()`; the AE `regression_loss` works on either backend (§Autodiff
+  device discipline).
+- Prefer **deterministic** assertions: greedy/argmax decode, one-hot weight vectors, or seeded
+  `ChaCha8Rng`. Making an internal item `pub(crate)` to test it is fine.
