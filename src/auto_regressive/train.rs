@@ -2,7 +2,7 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::train::{
-    MiniEpoch, midi_reader_worker, mini_epoch_builder_worker, smf_to_channels_notes,
+    MiniEpoch, midi_reader_worker, smf_to_channels_notes,
 };
 use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::GenerationConfig;
@@ -142,6 +142,178 @@ pub struct TrainingConfig {
     pub max_runtime_secs: Option<u64>,
 }
 
+/// One song's V2-aligned AR training data (host-side; uploaded to the train device by the
+/// caller). See [`build_aligned_ar_song`]. All per-tick arrays are over the shared GLOBAL
+/// grid (`t_global` ticks); the feature/channel order is channel-major, matching the AR
+/// model's `[b, t, 16·]` layout.
+struct AlignedArSong {
+    t_global: usize,
+    /// `[t_global * 16 * latent]` — the AR input `z` (channel-major per tick).
+    z: Vec<f32>,
+    /// `[t_global * 16 * k]` — the AR target soft code distribution (channel-major).
+    probs: Vec<f32>,
+    /// `[t_global]` — the musical-step index of each global tick (the frozen clock value).
+    clock_positions: Vec<usize>,
+    /// `[t_global * 16]` — 1.0 where the channel bears a note at that global tick.
+    active: Vec<f32>,
+    /// `[t_global * 16]` — 1.0 where the channel's content changed vs the previous global
+    /// tick (a serialize step; a freeze tick repeats the settled state ⇒ no transition).
+    transition: Vec<f32>,
+}
+
+/// Segment a lane's **expanded** stream into musical steps: each step is the run
+/// `[stack_bit=false, stack_bit=true…]` starting at a non-frozen tick. Returns
+/// `(start, len)` per step; `len` = `cᵢ(s)` (the number of serialized changes).
+fn segment_steps(expanded: &[crate::auto_encoder::note_sequence::SingleTickNotes]) -> Vec<(usize, usize)> {
+    let mut steps = Vec::new();
+    let mut i = 0;
+    while i < expanded.len() {
+        let start = i;
+        i += 1; // the step's first tick (stack_bit=false by construction)
+        while i < expanded.len() && expanded[i].stack_bit {
+            i += 1;
+        }
+        steps.push((start, i - start));
+    }
+    steps
+}
+
+/// Encode one lane's expanded tick stream through the AE (encoder → codebook), returning
+/// host `(z [len*latent], probs [len*k])` row-major. In-distribution (the same stacked
+/// stream training/recon use); the AE clock is frozen across stacks via `stack_bit`.
+fn encode_lane_z_probs(
+    ticks: &[crate::auto_encoder::note_sequence::SingleTickNotes],
+    encoder: &Encoder,
+    codebook: &Codebook,
+    ae_config: &SoftVqVaeConfig,
+    outer_io: &OuterConfig,
+    device: &Device,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut z_host: Vec<f32> = Vec::new();
+    let mut probs_host: Vec<f32> = Vec::new();
+    if ticks.is_empty() {
+        return (z_host, probs_host);
+    }
+    let mut enc_caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        ae_config.encoder.n_layer,
+        1,
+        ae_config.encoder.mamba_block.clone(),
+    )
+    .init(device)
+    .into();
+    let mut clock_cursor = crate::auto_encoder::clock::ClockCursor::default();
+    let clock_enabled = ae_config.common.clock.enabled;
+    let periods = &ae_config.common.clock.periods;
+    // decode in bounded windows (truncated BPTT; caches carry) to cap VRAM.
+    const CHUNK: usize = 256;
+    for chunk in ticks.chunks(CHUNK) {
+        let ts: Vec<Tensor<1>> = chunk.iter().map(|t| t.to_tensor(device, outer_io)).collect();
+        let ipatch: Tensor<3> = Tensor::stack::<2>(ts, 0).unsqueeze_dim::<3>(0); // [1, len, io]
+        let clock_3: Option<Tensor<3>> = clock_enabled.then(|| {
+            let positions = clock_cursor.positions_ticks(chunk);
+            crate::auto_encoder::clock::clock_signals(periods, &positions, device)
+        });
+        let (z_hat, enc_): (Tensor<3>, Mamba3Caches) = encoder
+            .forward_with_caches(crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3), enc_caches);
+        enc_caches = enc_;
+        let (probs, z): (Tensor<3>, Tensor<3>) = codebook.forward(z_hat);
+        z_host.extend(z.into_data().iter::<f32>());
+        probs_host.extend(probs.into_data().iter::<f32>());
+    }
+    (z_host, probs_host)
+}
+
+/// Build one song's globally-aligned AR training data (§6 of the V2 plan). For each lane
+/// the raw musical-step notes are stack-**expanded** and encoded in-distribution; the 16
+/// ragged lanes are then aligned onto a shared grid where musical step `s` spans
+/// `D(s) = max(1, maxᵢ cᵢ(s))` ticks: lane `i` lays down its `cᵢ(s)` change-tick z/probs,
+/// then **freezes** (repeats its settled z/probs) for `D(s) − cᵢ(s)` ticks — so a frozen
+/// lane is literally static (same z, same target code). Only the first `needed_global_ticks`
+/// of the grid are built + encoded (a curriculum prefix; bounds the encode cost).
+fn build_aligned_ar_song(
+    song: &ChannelsNotes,
+    encoder: &Encoder,
+    codebook: &Codebook,
+    ae_config: &SoftVqVaeConfig,
+    outer_io: &OuterConfig,
+    latent_dim: usize,
+    k: usize,
+    needed_global_ticks: usize,
+    device: &Device,
+) -> AlignedArSong {
+    // 1. expand + segment every lane (cheap, host-side).
+    let expanded: Vec<Vec<crate::auto_encoder::note_sequence::SingleTickNotes>> = (0..16)
+        .map(|c| crate::auto_encoder::note_sequence::expand_lane(&song.channels[c].notes, outer_io))
+        .collect();
+    let steps: Vec<Vec<(usize, usize)>> = expanded.iter().map(|e| segment_steps(e)).collect();
+    let n_steps = steps[0].len();
+    for c in 1..16 {
+        assert_eq!(n_steps, steps[c].len(), "lanes disagree on musical-step count");
+    }
+
+    // 2. how many musical steps fit in the requested global-tick prefix.
+    let d_of = |s: usize| -> usize { (0..16).map(|c| steps[c][s].1).max().unwrap_or(1).max(1) };
+    let mut needed_steps = 0usize;
+    let mut acc = 0usize;
+    while needed_steps < n_steps && acc < needed_global_ticks {
+        acc += d_of(needed_steps);
+        needed_steps += 1;
+    }
+
+    // 3. encode each lane's expanded prefix (up to the step boundary covering the prefix).
+    let mut lane_z: Vec<Vec<f32>> = Vec::with_capacity(16);
+    let mut lane_probs: Vec<Vec<f32>> = Vec::with_capacity(16);
+    for c in 0..16 {
+        let end = if needed_steps == 0 {
+            0
+        } else {
+            let (s, l) = steps[c][needed_steps - 1];
+            s + l
+        };
+        let (z, p) = encode_lane_z_probs(&expanded[c][0..end], encoder, codebook, ae_config, outer_io, device);
+        lane_z.push(z);
+        lane_probs.push(p);
+    }
+
+    // 4. build the global grid (z-level; freeze = repeat the settled local index).
+    let mut z: Vec<f32> = Vec::new();
+    let mut probs: Vec<f32> = Vec::new();
+    let mut clock_positions: Vec<usize> = Vec::new();
+    let mut active: Vec<f32> = Vec::new();
+    let mut transition: Vec<f32> = Vec::new();
+    // previous global tick's local index per channel (for the transition flag).
+    let mut prev_local: [Option<usize>; 16] = [None; 16];
+    for s in 0..needed_steps {
+        let d = d_of(s);
+        for dd in 0..d {
+            clock_positions.push(s);
+            for c in 0..16 {
+                let (start, len) = steps[c][s];
+                let local = if dd < len { start + dd } else { start + len - 1 }; // freeze=settled
+                z.extend_from_slice(&lane_z[c][local * latent_dim..(local + 1) * latent_dim]);
+                probs.extend_from_slice(&lane_probs[c][local * k..(local + 1) * k]);
+                let tick = &expanded[c][local];
+                active.push(if tick.has_any_note() { 1. } else { 0. });
+                let trans = match prev_local[c] {
+                    Some(p) => !tick.same_content(&expanded[c][p]),
+                    None => false, // first global tick: no transition (not a target tick)
+                };
+                transition.push(if trans { 1. } else { 0. });
+                prev_local[c] = Some(local);
+            }
+        }
+    }
+    let t_global = clock_positions.len();
+    AlignedArSong {
+        t_global,
+        z,
+        probs,
+        clock_positions,
+        active,
+        transition,
+    }
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: AutoRegressiveConfig,
@@ -197,17 +369,10 @@ pub async fn train(
         true,
         songs_tx,
     ));
-
-    // a channel for each mini-epoch (a single or a couple of songs)
-    let (mini_epoch_tx, mini_epoch_rx): (
-        async_channel::Sender<MiniEpoch>,
-        async_channel::Receiver<MiniEpoch>,
-    ) = async_channel::bounded::<MiniEpoch>(2);
-    let mini_epoch_builder_handle = tokio::spawn(mini_epoch_builder_worker(
-        config.outer_io.clone(),
-        songs_rx,
-        mini_epoch_tx,
-    ));
+    // V2: the AR consumes the RAW musical-step `ChannelsNotes` directly and does its own
+    // per-lane stack expansion + global alignment (`build_aligned_ar_song`) — no
+    // `mini_epoch_builder_worker` (which prepends the pre-stack null/instrument lead-in the
+    // V2 AE never sees).
 
     let () = tokio::task::block_in_place(move || {
         let mut rng = rng;
@@ -265,25 +430,32 @@ pub async fn train(
             .artifacts_path
             .join(format!("{}COMPLETE", app_args.prefix()));
         let _ = std::fs::remove_file(&complete_path);
-        let mut mini_epochs = Vec::with_capacity(config.batch_size);
+        // V2 AR aligns each song's 16 lanes onto its own global grid (ragged t_global),
+        // so batching different-length songs is not supported — process one song per epoch.
+        assert_eq!(
+            1, config.batch_size,
+            "the V2 AR global-grid alignment requires batch_size == 1"
+        );
+        let mut songs: Vec<ChannelsNotes> = Vec::with_capacity(config.batch_size);
         log::info!("starting training loop");
-        'outer: while let Ok(mini_epoch) =
-            tokio::runtime::Handle::current().block_on(async { mini_epoch_rx.clone().recv().await })
+        'outer: while let Ok(channels_notes) =
+            tokio::runtime::Handle::current().block_on(async { songs_rx.recv().await })
         {
             // Capture the first streamed song as the fixed generation seed when no
             // `sample_song_path` was configured, so every checkpoint's sample is
-            // teacher-forced from the SAME song (stable across checkpoints) instead of
-            // whatever happens to be in the current batch — matching the AE's held-out
-            // reconstruction sample.
+            // teacher-forced from the SAME song (stable across checkpoints). (Generation
+            // still uses the pre-stack `MiniEpoch` seed; the generation rollout is M2 task
+            // 4 — this only keeps the checkpoint sampler wired.)
             if sample_mini_epoch.is_none() {
-                sample_mini_epoch = Some(mini_epoch.clone());
+                sample_mini_epoch =
+                    Some(MiniEpoch::from_single_song(&channels_notes, &config.outer_io));
             }
 
-            // Buffer `batch_size` songs, one per batch element, before processing.
-            mini_epochs.push(mini_epoch);
-            if mini_epochs.len() < config.batch_size {
+            // Buffer `batch_size` songs before processing.
+            songs.push(channels_notes);
+            if songs.len() < config.batch_size {
                 if epoch == 0 {
-                    log::info!("added mini epoch");
+                    log::info!("added song");
                 }
                 continue;
             }
@@ -304,132 +476,98 @@ pub async fn train(
                 )
                 .init(&train_device)
                 .into();
-            let mut encoder_caches: Mamba3Caches =
-                cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-                    ae_config.encoder.n_layer,
-                    config.batch_size * 16,
-                    ae_config.encoder.mamba_block.clone(),
-                )
-                .init(&inference_device)
-                .into();
-            // debug!("e: {epoch}; RAM MIDI data created");
-
-            let patches_maxlen = mini_epochs
-                .iter()
-                .map(|mini_epoch| mini_epoch.channels[0].len())
-                .min()
-                .unwrap();
-            let mut max_patch_index = 1;
-            // Per-song positional-clock cursors, carried across inner-patch ranges
-            // (transparent all-channel null/instrument ticks don't advance). Reused for
-            // BOTH the AE-encoder clock (always built when the AE's own knob is on) and
-            // the AR clock (built when the AR's knob is on).
-            let mut clock_cursors: Vec<crate::auto_encoder::clock::ClockCursor> =
-                vec![Default::default(); config.batch_size];
-            let ae_clock_enabled = ae_config.common.clock.enabled;
+            assert_eq!(
+                1, config.outer_io.patch_dim,
+                "the AR assumes a per-tick auto-encoder (outer patch_dim == 1)"
+            );
+            let latent_dim = config.outer_io.latent_dim;
+            let k = model_config.inner_io.codebook_size;
             let ar_clock_enabled = model_config.clock.enabled;
+
+            // Build this song's globally-aligned AR grid ONCE (§6): each lane's raw
+            // musical-step notes are stack-expanded + encoded IN-DISTRIBUTION, then the 16
+            // ragged lanes are aligned onto a shared grid where step `s` spans
+            // `D(s)=max_i c_i(s)` ticks; a lane serializes its `c_i` changes then FREEZES
+            // (repeat-z + repeat target code). Only the curriculum prefix is built/encoded.
+            let needed_global = config.max_consecutive_inner_patches * config.inner_patch_dim;
+            let aligned = build_aligned_ar_song(
+                &songs[0],
+                encoder_model,
+                codebook_model,
+                &ae_config,
+                &config.outer_io,
+                latent_dim,
+                k,
+                needed_global,
+                &inference_device,
+            );
+            let t_global = aligned.t_global;
+            assert_eq!(16 * latent_dim, model_config.inner_io.io_dim());
+            assert_eq!(16 * k, model_config.inner_io.early_output_dim());
+            // AR input `z` + target `probs` uploaded to the autodiff device once. The host
+            // data is f32; `.cast` to the working dtype (no-op for the f32 default; F16
+            // under `dev-f16`) so it matches the model params.
+            let z_full: Tensor<3> = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(aligned.z, [1, t_global, 16 * latent_dim]),
+                &train_device,
+            )
+            .cast(crate::PRECISION_D_TYPE);
+            let probs_full: Tensor<3> = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(aligned.probs, [1, t_global, 16 * k]),
+                &train_device,
+            )
+            .cast(crate::PRECISION_D_TYPE);
+            // active / transition (loss-weight + metric source), inner device `[1, t, 16]`.
+            let active_full: Tensor<3> = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(aligned.active, [1, t_global, 16]),
+                &inference_device,
+            )
+            .cast(crate::PRECISION_D_TYPE);
+            let transition_full: Tensor<3> = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(aligned.transition, [1, t_global, 16]),
+                &inference_device,
+            )
+            .cast(crate::PRECISION_D_TYPE);
+            // AR clock: one value per global tick (= its musical-step index, frozen across
+            // the step's span); narrowed per inner-patch window below.
+            let ar_clock_full: Option<Tensor<3>> = ar_clock_enabled.then(|| {
+                crate::auto_encoder::clock::clock_signals(
+                    &model_config.clock.periods,
+                    &aligned.clock_positions,
+                    &train_device,
+                )
+            });
+
+            let mut max_patch_index = 1;
             for i in 0.. {
                 if i + 1 > max_patch_index
-                    // TODO: check if tail patches are missed?
-                    || (i + 1) * config.inner_patch_dim > patches_maxlen
+                    || (i + 1) * config.inner_patch_dim > t_global
                     || i >= config.max_consecutive_inner_patches
                 {
                     break;
                 }
+                // slice this inner-patch window from the pre-built aligned grid.
+                let t = config.inner_patch_dim;
+                let start = i * t;
+                let patch_latents: Tensor<3> = z_full.clone().narrow(1, start, t); // [1, t, 16*latent]
+                let target_probs: Tensor<3> = probs_full.clone().narrow(1, start, t); // [1, t, 16*K]
+                let ar_clock: Option<Tensor<3>> =
+                    ar_clock_full.clone().map(|c| c.narrow(1, start, t));
 
-                // Build the whole inner-patch tick sequence and encode it in ONE
-                // parallel SSM scan, rather than `inner_patch_dim` single-tick
-                // forwards. The AE is a per-tick codec (`patch_dim == 1`), so the
-                // inner-patch tick count `T` is just `inner_patch_dim`; the encoder
-                // is `patch_dim`-agnostic (it carries its cache across calls), so a
-                // single length-`T` scan yields the same latents far more cheaply.
-                assert_eq!(
-                    1, config.outer_io.patch_dim,
-                    "the AR assumes a per-tick auto-encoder (outer patch_dim == 1)"
-                );
-                let t = config.inner_patch_dim * config.outer_io.patch_dim;
-
-                let mut channels_seqs = Vec::with_capacity(config.batch_size);
-                for b in 0..config.batch_size {
-                    let channels_seq: Tensor<3> = mini_epochs[b].patch_range_to_tensor(
-                        i * config.inner_patch_dim,
-                        config.inner_patch_dim,
-                        &config.outer_io,
-                        &inference_device,
-                    );
-                    channels_seqs.push(channels_seq);
-                }
-                let channels_seqs = Tensor::cat(channels_seqs, 0);
-                assert_eq!(
-                    [config.batch_size * 16, t, config.outer_io.io_dim()],
-                    channels_seqs.dims()
-                );
-
-                // Per-song duration-bearing tick positions for this inner-patch range
-                // (global all-channel null detection; transparent ticks don't advance).
-                // Shared by the AE-encoder clock and the AR clock.
-                let song_positions: Vec<Vec<usize>> = (0..config.batch_size)
-                    .map(|b| {
-                        (0..t)
-                            .map(|k| {
-                                let tick = i * config.inner_patch_dim + k;
-                                let global_null = (0..16).all(|ch| {
-                                    mini_epochs[b].channels[ch][tick].patch[0].is_empty()
-                                });
-                                clock_cursors[b].advance(global_null)
-                            })
-                            .collect()
-                    })
-                    .collect();
-
-                // AE-encoder clock `[b*16, t, 2K]`: each song's clock repeated over its 16
-                // channels. Always built when the AE's own clock knob is on (the AR "passes
-                // the tick index to the AE" regardless of the AR knob); `None` otherwise.
-                let ae_clock: Option<Tensor<3>> = ae_clock_enabled.then(|| {
-                    let per: Vec<Tensor<3>> = (0..config.batch_size)
-                        .map(|b| {
-                            crate::auto_encoder::clock::clock_signals(
-                                &ae_config.common.clock.periods,
-                                &song_positions[b],
-                                &inference_device,
-                            )
-                            .repeat_dim(0, 16)
-                        })
-                        .collect();
-                    Tensor::cat(per, 0)
-                });
-
-                // Single encoder scan over all T ticks (carry + detach the cache once),
-                // then a single codebook quantization. Keep BOTH the latent `z` (the
-                // AR input) and the soft code distribution `probs` (the AR target).
-                let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) = encoder_model
-                    .forward_with_caches(
-                        crate::auto_encoder::clock::cat_clock3(channels_seqs, &ae_clock),
-                        encoder_caches,
-                    );
-                encoder_caches = unset_grad_and_detach(encoder_caches_);
-                let latent_dim = config.outer_io.latent_dim;
-                let k = model_config.inner_io.codebook_size;
-                let (probs, z): (Tensor<3>, Tensor<3>) = codebook_model.forward(z_hat);
-                assert_eq!([config.batch_size * 16, t, latent_dim], z.dims());
-                assert_eq!([config.batch_size * 16, t, k], probs.dims());
-
-                // Peakedness probe of the AE's per-tick code distribution — the
-                // soft↔hard diagnostic that decides whether hard-sampling at
-                // generation is in-distribution. `ppl` = effective codes per tick
-                // (1 = one-hot/hard, K = uniform/diffuse); `top1` = average mass on
-                // the most-likely code (→1 hard, →1/eff diffuse). NOTE: silent ticks
-                // dominate the corpus and tend to be peaked, so this mean is biased
-                // toward "hard"; a diffuse reading here is a strong soft signal.
-                // Batch the entropy + top-1 mass reads into one device sync (was 2).
-                crate::utils::debug_assert_inner(&probs); // AE encode/codebook ⇒ inner backend
+                // Peakedness probe of the AE per-tick code distribution (soft↔hard): `ppl`
+                // = effective codes per tick (1 = one-hot/hard, K = uniform/diffuse),
+                // `top1` = mean mass on the top code. Read off an inner copy of THIS
+                // window's target `probs` (silent ticks dominate ⇒ biased toward hard, so a
+                // diffuse reading is a strong soft signal). Includes the frozen (repeated)
+                // ticks, which are as peaked as their settled code.
                 let (probs_entropy, probs_top1) = {
+                    let p = target_probs.clone().inner().reshape([t * 16, k]);
                     let eps = 1e-9f32;
-                    let h = -(probs.clone() * (probs.clone() + eps).log()).sum_dim(2); // [b*16, t, 1] nats
+                    let h = -(p.clone() * (p.clone() + eps).log()).sum_dim(1);
                     let [d_h, d_top1]: [burn::tensor::TensorData; 2] =
                         burn::tensor::Transaction::default()
                             .register(h.mean())
-                            .register(probs.clone().max_dim(2).mean())
+                            .register(p.max_dim(1).mean())
                             .execute()
                             .try_into()
                             .expect("transaction returned the wrong number of tensors");
@@ -438,112 +576,45 @@ pub async fn train(
                 };
                 let probs_ppl = probs_entropy.exp();
 
-                // re-layout both to the AR [b, T, 16*·] shape: the 16 channels (in the
-                // batch-major `b*16` dim) move into the per-tick feature vector.
-                let relayout = |x: Tensor<3>, per_channel: usize| -> Tensor<3> {
-                    x.reshape([config.batch_size, 16, t, per_channel])
-                        .permute([0, 2, 1, 3]) // [b, T, 16, per_channel]
-                        .reshape([config.batch_size, t, 16 * per_channel])
-                };
-                let inner_patch_latents = relayout(z, latent_dim); // [b, T, 16*latent]
-                let target_probs = relayout(probs, k); // [b, T, 16*K]
-                assert_eq!(16 * latent_dim, model_config.inner_io.io_dim());
-                assert_eq!(16 * k, model_config.inner_io.early_output_dim());
-
-                // transfer over to the autodiff device
-                assert!(
-                    !inner_patch_latents.device().is_autodiff(),
-                    "uses into_data, autodiff device is not allowed"
-                );
-                let patch_latents: Tensor<3> =
-                    Tensor::from_data(inner_patch_latents.into_data(), &train_device);
-                let target_probs: Tensor<3> =
-                    Tensor::from_data(target_probs.into_data(), &train_device);
-
-                // Per-(batch, target-tick, channel) loss weights: up-weight active /
-                // transition channel-ticks (silence stays at 1.0, never masked). Built
-                // only when a knob is non-default, since uniform weights are a no-op.
+                // Per-target-tick, per-channel loss weights over this window's target
+                // ticks `1..t` (silence stays 1.0, never masked); active/transition come
+                // from the aligned grid. A frozen (repeated) tick is neither note-active-
+                // changed nor a transition, so it keeps weight 1.0.
+                let act_t = active_full.clone().narrow(1, start + 1, t - 1); // [1, t-1, 16]
+                let trans_t = transition_full.clone().narrow(1, start + 1, t - 1);
                 let loss_weight: Option<Tensor<3>> = if config.active_channel_loss_weight == 1.0
                     && config.transition_loss_weight == 1.0
                 {
                     None
                 } else {
-                    let per_b: Vec<Tensor<3>> = (0..config.batch_size)
-                        .map(|b| {
-                            mini_epochs[b]
-                                .patch_range_ar_weights(
-                                    i * config.inner_patch_dim,
-                                    config.inner_patch_dim,
-                                    config.active_channel_loss_weight,
-                                    config.transition_loss_weight,
-                                    &inference_device,
-                                )
-                                .permute([1, 0]) // [16, T-1] -> [T-1, 16]
-                                .unsqueeze_dim::<3>(0) // [1, T-1, 16]
-                        })
-                        .collect();
-                    let w = Tensor::cat(per_b, 0); // [b, T-1, 16]
+                    // (active?acw:1) * (transition?tw:1), built inner then moved to train.
+                    let w = (act_t.clone() * (config.active_channel_loss_weight - 1.0) + 1.0)
+                        * (trans_t.clone() * (config.transition_loss_weight - 1.0) + 1.0);
                     Some(Tensor::from_data(w.into_data(), &train_device))
                 };
 
-                // Diagnostics for the active/transition-only accuracy (computed below,
-                // after the forward). The aggregate `acc` is dominated by — and, under
-                // loss weighting, biased by — the abundant silent channel-ticks, so it
-                // barely moves when the AR fails to learn the sparse note dynamics.
-                // Restrict the KL-normalized accuracy to channel-ticks that are active
-                // or a transition. Built from `target_probs` BEFORE it is moved into the
-                // forward, on the target ticks `1..T` (matching `forward_regression`).
-                let active_mask: Tensor<3> = {
-                    let per_b: Vec<Tensor<3>> = (0..config.batch_size)
-                        .map(|b| {
-                            mini_epochs[b]
-                                .patch_range_ar_active_mask(
-                                    i * config.inner_patch_dim,
-                                    config.inner_patch_dim,
-                                    &inference_device,
-                                )
-                                .permute([1, 0]) // [16, T-1] -> [T-1, 16]
-                                .unsqueeze_dim::<3>(0) // [1, T-1, 16]
-                        })
-                        .collect();
-                    // Metric-only (never fed to the forward), so keep it on the INNER
-                    // (inference) device — the masked reductions below then run off autodiff.
-                    Tensor::cat(per_b, 0) // [b, T-1, 16], on inference_device
-                };
-                // per-(batch, target-tick, channel) target entropy H (nats): the
-                // irreducible part of the CE, so KL = CE - H per channel-tick.
+                // Active-or-transition mask (metric-only, inner device) for the KL-
+                // normalized active accuracy: `1.0` where the channel-tick bears a note OR
+                // its content changed. Both are 0/1, so `min(sum,1)` is the OR.
+                let active_mask: Tensor<3> = (act_t + trans_t).clamp(0.0, 1.0); // [1, t-1, 16]
+                // per-(target-tick, channel) target entropy H (nats): the irreducible part
+                // of the CE, so KL = CE - H per channel-tick. From an inner copy of this
+                // window's target probs at ticks `1..t`.
                 let target_entropy_pc: Tensor<3> = {
-                    // Diagnostic ⇒ inner backend; `target_probs` itself stays on the autodiff
-                    // device as the forward's (constant) loss target.
-                    let tn = target_probs.clone().inner().narrow(1, 1, t - 1).reshape([
-                        config.batch_size,
-                        t - 1,
-                        16,
-                        k,
-                    ]);
+                    let tn = target_probs
+                        .clone()
+                        .inner()
+                        .narrow(1, 1, t - 1)
+                        .reshape([1, t - 1, 16, k]);
                     let eps = 1e-9f32;
                     -(tn.clone() * (tn + eps).log())
                         .sum_dim(3)
-                        .squeeze_dim::<3>(3) // [b, T-1, 16]
+                        .squeeze_dim::<3>(3) // [1, t-1, 16]
                 };
 
                 if epoch == 1 {
                     log::info!("forward training (first epoch)");
                 }
-                // AR clock `[b, t, 2K]` (one per song, not per channel); fed to the AR
-                // input. Independent of the AE clock; `None` when the AR knob is off.
-                let ar_clock: Option<Tensor<3>> = ar_clock_enabled.then(|| {
-                    let per: Vec<Tensor<3>> = (0..config.batch_size)
-                        .map(|b| {
-                            crate::auto_encoder::clock::clock_signals(
-                                &model_config.clock.periods,
-                                &song_positions[b],
-                                &train_device,
-                            )
-                        })
-                        .collect();
-                    Tensor::cat(per, 0)
-                });
                 let (output, ce_per_channel, caches_) = model.forward_regression(
                     patch_latents,
                     ar_clock,
@@ -695,10 +766,13 @@ pub async fn train(
                     // ticks (`[null, instrument, song0, …]` by construction) prime the
                     // AR before it free-runs, matching how it was fed during training.
                     // The fixed `sample_song_path` song when set, else the first song
-                    // captured from the stream (both stable across checkpoints); the
-                    // `mini_epochs[0]` arm is an unreachable safety net (the capture above
-                    // always ran by the first checkpoint).
-                    let seed_song = sample_mini_epoch.as_ref().unwrap_or(&mini_epochs[0]);
+                    // captured from the stream (both stable across checkpoints). Always set
+                    // by the first checkpoint (the capture above ran on the first song).
+                    // NOTE: still the pre-stack `MiniEpoch` seed — the generation rollout is
+                    // M2 task 4; this only keeps the checkpoint sampler wired/compiling.
+                    let seed_song = sample_mini_epoch
+                        .as_ref()
+                        .expect("generation seed song must be set by the first checkpoint");
                     let seed_patches: Vec<Tensor<3>> = (0..config
                         .sample_seed_ticks
                         .min(seed_song.channels[0].len()))
@@ -747,7 +821,7 @@ pub async fn train(
                 }
             }
             drop(caches);
-            mini_epochs.clear();
+            songs.clear();
             // log::debug!("e: {epoch}; end of epoch");
         }
         log::info!("finished training");
@@ -756,7 +830,6 @@ pub async fn train(
     });
     // the data workers loop forever; stop them now that training has finished.
     midi_reader_handle.abort();
-    mini_epoch_builder_handle.abort();
 
     Ok(())
 }
