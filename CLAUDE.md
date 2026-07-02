@@ -164,6 +164,40 @@ Consequences to keep fresh in mind:
   same logic applies — its `z_{t-1}` input is the small part; the rolled state is the rest, and
   the seed exists precisely to put that state somewhere useful before free-running.
 
+### The design hypothesis: `z` is a *command*, not a projection
+
+The whole project is a bet on what the statefulness above lets `z` become. **The hypothesis
+is that the encoder and decoder co-learn a "command grammar": the encoder tracks, in its own
+state, what the decoder's state already holds, and emits only a minimal `z_t` — the *command*
+that moves the decoder from its current reconstruction to the next one. The decoder consumes
+that command, updates its own state, and emits the tick.** This is the opposite of a stateless
+autoencoder, where `z` must be a *projection* — a self-contained bottleneck code carrying the
+full tick, encoded in and decoded out with no shared history to lean on.
+
+Why this matters for how we read every metric and design every representation:
+
+- **`z` is small on purpose.** A command grammar wants a *narrow* `z` (and a *small*
+  codebook): most of what the decoder needs is already latched in its state, so the command
+  only has to name the delta. A wide `z` would be the stateless-projection failure mode —
+  re-transmitting what the decoder already knows. The V2 stack expansion is this hypothesis
+  made literal: it rewrites a big simultaneous change into a run of atomic single-finger
+  *commands*, each one a small reusable delta rather than a fat "here is the whole chord" code.
+- **Codebook usage IS state management, not per-tick description.** This is why the
+  transition-rarity diagnostic found codebook ppl is ~98% *state-addressing* (which command,
+  given the state) and only ~2% raw per-tick input — and why the correct reaction was "good,
+  lean on the state," not "shrink the state." A code's meaning is *contextual*: the same code
+  is a different musical event depending on the decoder state it lands in. Reusable atomic
+  commands are what let a small codebook cover a large event space.
+- **The two states must stay in sync — that's the training job.** Reconstruction quality is
+  the encoder and decoder agreeing on a shared command vocabulary *and* keeping their states
+  aligned tick-to-tick. A cold onset is hard precisely because it is the moment the decoder
+  state is *least* primed (least shared history), so the command must carry the most — the
+  hardest case for a command grammar, and where we watch tail reconstruction.
+- **Consequence for evaluation**: never judge `z`/codebook width by "can this code vector
+  hold one tick's worth of information" (the projection yardstick). Judge it by "is this a
+  sufficient *command alphabet* over the decoder's state trajectory" — the same shift in
+  yardstick the STATEFUL section makes for representations.
+
 ### Two-stage pipeline
 
 ```text
