@@ -209,6 +209,41 @@ fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
     assert_eq!(vec![65, 0, 0, 0, 0, 0, 0, 0], slots(1)); // E (64→class65) on the SAME finger0
 }
 
+#[test]
+fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
+    let c = cfg();
+    // Release the lowest note while striking one ABOVE the sustained note, forcing a full
+    // register re-rank: {C,E} → {E,G} relabels E from finger1 down to finger0 while G takes
+    // finger1, so BOTH finger0 and finger1 change slot ⇒ a 2-tick stack.
+    //
+    // Stack ordering is finger-INDEXED (ascending): at the intermediate tick finger0 has
+    // advanced to its new key (E) while finger1 still holds its previous key (also E, since
+    // the re-rank shifted the register down one) — so two fingers momentarily report the
+    // SAME key. This is ACCEPTED, not a bug: avoiding it would require abandoning the simple
+    // finger-indexed stack order, and the collision only ever lands on a non-rendered
+    // intermediate tick (the settled tick is collision-free and reconstructs correctly).
+    let lane = vec![
+        step(&c, None, &[60]),     // C            → finger0
+        step(&c, None, &[60, 64]), // add E        → finger1 (slots [61,65])
+        step(&c, None, &[64, 67]), // release C, sustain E, strike G → re-rank ⇒ 2-tick stack
+    ];
+    let out = expand_lane(&lane, &c);
+    assert_eq!(4, out.len()); // 1 + 1 + 2
+
+    let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
+    assert_eq!(vec![false, false, true, false], bits);
+
+    let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
+    // intermediate stack tick: finger0 → E (class65 = key64), finger1 still at its prev key,
+    // which is ALSO class65 — the accepted transient two-fingers-one-key collision.
+    assert_eq!(vec![65, 65, 0, 0, 0, 0, 0, 0], slots(2));
+    // but the note-on multi-hot is a plain single key (key64 = class65 on), never doubled.
+    assert_eq!(1., out[2].note_on[65]);
+    assert_eq!(0., out[2].note_on[0]); // not the rest sentinel — a note is sounding
+    // settled tick is collision-free: E on finger0, G (67→class68) on finger1.
+    assert_eq!(vec![65, 68, 0, 0, 0, 0, 0, 0], slots(3));
+}
+
 // ---------------------------------------------------------------------------
 // to_tensor io layout
 // ---------------------------------------------------------------------------

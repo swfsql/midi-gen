@@ -723,7 +723,10 @@ pub fn expand_lane(lane: &[SingleTickNotes], config: &OuterConfig) -> Vec<Single
             }
 
             // rebuild the tick from the applied slots + restrike (rebuild is order-
-            // independent across fingers, which hold distinct keys under MovingHand).
+            // independent across fingers; a settled tick holds distinct keys per finger under
+            // MovingHand, but an intermediate stack tick may transiently place two fingers on
+            // one key during a register re-rank — see the note_on rebuild below, which folds
+            // duplicates into a single note-on, and the collision test in tests.rs).
             let mut t = cur.clone();
             t.instrument = if applied_instr || !instr_changed {
                 cur.instrument.clone()
