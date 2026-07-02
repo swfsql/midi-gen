@@ -139,6 +139,76 @@ fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
     );
 }
 
+#[test]
+fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
+    let c = cfg();
+    // build a 2-note sustain WITHOUT a chord onset (one note per step), then release both at
+    // once — so the only stack under test is the simultaneous *release* (c = 2).
+    let lane = vec![
+        step(&c, None, &[60]),     // strike C            → finger0, normal tick
+        step(&c, None, &[60, 64]), // add E (finger1)     → 1 change, normal tick
+        step(&c, None, &[]),       // release BOTH        → 2 changes ⇒ stack of 2
+    ];
+    let out = expand_lane(&lane, &c);
+    assert_eq!(4, out.len()); // 1 + 1 + 2
+
+    // only the release step stacks; its continuation tick carries the look-ahead bit.
+    let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
+    assert_eq!(vec![false, false, true, false], bits);
+
+    let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
+    // releases apply one-per-tick in ascending finger order: finger0 (C) lets go first while
+    // finger1 (E) still sustains, then finger1 releases on the settled tick.
+    assert_eq!(vec![0, 65, 0, 0, 0, 0, 0, 0], slots(2)); // finger0 released, finger1 (E=64) held
+    assert_eq!(vec![0, 0, 0, 0, 0, 0, 0, 0], slots(3)); // settled: silence
+    // Phase-B: the settled rest tick still remembers both last-struck keys.
+    assert_eq!(
+        vec![61, 65, 0, 0, 0, 0, 0, 0],
+        out[3].note_on_finger_held.clone().unwrap()
+    );
+}
+
+#[test]
+fn expand_lane_treats_a_single_finger_relocation_as_one_tick() {
+    let c = cfg();
+    // one melodic voice C → D. It is the same (lowest) finger relocating, i.e. ONE change,
+    // so it must NOT split — a relocation-strike is a single atomic event.
+    let lane = vec![
+        step(&c, None, &[60]), // C on finger0
+        step(&c, None, &[62]), // D on finger0 (relocation)
+    ];
+    let out = expand_lane(&lane, &c);
+    assert_eq!(2, out.len()); // no stacking
+    assert!(out.iter().all(|t| !t.stack_bit)); // both settled
+
+    let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
+    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], slots(0)); // C (60→class61)
+    assert_eq!(vec![63, 0, 0, 0, 0, 0, 0, 0], slots(1)); // D (62→class63)
+    // Phase-B held key moved with the relocation.
+    assert_eq!(63, out[1].note_on_finger_held.clone().unwrap()[0]);
+}
+
+#[test]
+fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
+    let c = cfg();
+    // "release C, strike D" with nothing else sounding: the register relabel re-ranks the
+    // surviving note back onto finger0, so what sounds like release+strike (two events)
+    // collapses to a single finger0 relocation ⇒ ONE tick, not a stack. (Contrast with the
+    // simultaneous-release test: whether events split is decided by slot changes after the
+    // register relabel, not by counting note-ons/offs.)
+    let lane = vec![
+        step(&c, None, &[60]), // C on finger0
+        step(&c, None, &[64]), // release C, strike E — E re-ranks onto finger0
+    ];
+    let out = expand_lane(&lane, &c);
+    assert_eq!(2, out.len());
+    assert!(out.iter().all(|t| !t.stack_bit)); // no split
+
+    let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
+    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], slots(0)); // C
+    assert_eq!(vec![65, 0, 0, 0, 0, 0, 0, 0], slots(1)); // E (64→class65) on the SAME finger0
+}
+
 // ---------------------------------------------------------------------------
 // to_tensor io layout
 // ---------------------------------------------------------------------------
