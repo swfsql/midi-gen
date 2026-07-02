@@ -60,8 +60,9 @@ fn outer() -> OuterConfig {
 }
 
 /// Cold hunter (no persisted catalog) over the given resident songs, with the greedy-ish
-/// sampler knobs the tests reason about (no exploration, no recency/unknown bonuses).
-fn hunter(songs: Vec<SongEntry>, ids: Vec<u64>) -> LaneHunter {
+/// sampler knobs the tests reason about (no exploration, no recency/unknown bonuses
+/// unless `recency_rate` is set — its unit is score per full lane-corpus epoch).
+fn hunter_with_recency(songs: Vec<SongEntry>, ids: Vec<u64>, recency_rate: f32) -> LaneHunter {
     let song_id_to_idx = ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     LaneHunter::from_songs(
         songs,
@@ -71,11 +72,15 @@ fn hunter(songs: Vec<SongEntry>, ids: Vec<u64>) -> LaneHunter {
         0.0, // explore_eps
         4.0, // score_beta
         0.0, // starvation_floor
-        0.0, // recency_rate
+        recency_rate,
         0.0, // unknown_weight
         4,   // cache_cap
         None,
     )
+}
+
+fn hunter(songs: Vec<SongEntry>, ids: Vec<u64>) -> LaneHunter {
+    hunter_with_recency(songs, ids, 0.0)
 }
 
 #[test]
@@ -124,5 +129,39 @@ fn weighted_pick_strongly_prefers_the_higher_scored_lane() {
     let mut rng = ChaCha8Rng::seed_from_u64(0);
     for _ in 0..50 {
         assert_eq!(high, h.weighted_pick(&scores, 0, &mut rng));
+    }
+}
+
+#[test]
+fn per_lane_recency_rate_divides_by_the_catalog_size() {
+    let (entry, id) = song_entry("a.mid", &[0, 1]);
+    let mut h = hunter_with_recency(vec![entry], vec![id], 0.5);
+    h.discover_one(); // catalogs the 2 note-bearing lanes
+
+    // Configured 0.5 per full lane-corpus epoch over a 2-lane catalog ⇒ 0.25 per lane
+    // trained: after both lanes are trained once (clock += 2), an unvisited lane's
+    // staleness bonus is 2 × 0.25 = the configured 0.5.
+    assert_eq!(0.25, h.per_lane_recency_rate());
+}
+
+#[test]
+fn weighted_pick_revives_the_staler_of_two_learned_lanes() {
+    let (entry, id) = song_entry("a.mid", &[0, 1]);
+    let mut h = hunter_with_recency(vec![entry], vec![id], 1.0);
+    h.discover_one();
+
+    let stale = LaneId { song: id, channel: 0 };
+    let fresh = LaneId { song: id, channel: 1 };
+    let mut scores = LaneScores::default();
+    // Both fully learned (score 0); `stale` last visited at clock 0, `fresh` at clock 2.
+    scores.record(stale, 0.0, 1, 1, 0);
+    scores.record(fresh, 0.0, 1, 1, 2);
+
+    // At clock 2 (= one full 2-lane corpus epoch since `stale`'s visit): stale's bonus is
+    // the full configured rate 1.0 (age 2 × per-lane 0.5) vs fresh's 0 ⇒ weights 1^4 vs
+    // (1e-6)^4 — the stale lane wins every draw.
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    for _ in 0..50 {
+        assert_eq!(stale, h.weighted_pick(&scores, 2, &mut rng));
     }
 }

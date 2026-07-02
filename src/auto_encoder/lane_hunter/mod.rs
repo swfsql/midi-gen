@@ -13,7 +13,7 @@
 //! channel, so the ~200ms song parse overlaps the GPU lane-train instead of stalling it.
 //! The per-lane scores are shared (`Arc<Mutex<LaneScores>>`); the lock is held **only**
 //! across the in-memory weighted pick, never across a parse or a channel send — and the
-//! current epoch/step are read from shared atomics (a couple-batch staleness in the score
+//! current epoch is read from a shared atomic (a couple-batch staleness in the score
 //! feedback is harmless for a sampler). A bounded LRU of parsed songs + parse-on-miss still
 //! backs the worker. The lane **catalog** (the global lane universe) is persisted next to
 //! the scores so a restart — e.g. the 2h RAM-leak relaunch — resumes without re-parsing.
@@ -21,7 +21,8 @@
 //! Selection is score-weighted (`weight = (score + floor)^beta`) with two anti-starvation
 //! terms so a learned lane doesn't just drop in score and stop being drawn: a constant
 //! `starvation_floor` caps the concentration ratio, and a per-lane staleness bonus
-//! (`recency_rate × steps-since-last-visit`, see `LaneScores::effective_score`) revives
+//! (`recency_rate × lane-corpus-epochs-since-last-visit`, normalized live by the catalog
+//! size — see `LaneScores::effective_score` and [`LaneHunter::per_lane_recency_rate`]) revives
 //! long-unvisited lanes. Both default off-effect (`recency_rate = 0`, and the floor is a
 //! configured constant). `beta` controls greediness. Forgetting of
 //! song-idiosyncratic easy lanes is an accepted risk; watch `codebook/perplexity`.
@@ -140,8 +141,12 @@ pub struct LaneHunter {
     /// Constant added to every lane's base before `^beta` (anti-starvation floor): caps
     /// the concentration ratio so a fully-learned (score≈0) lane never decays to weight≈0.
     starvation_floor: f32,
-    /// Per-step per-lane staleness bonus (see [`LaneScores::effective_score`]): revives
-    /// lanes that have gone a long time unvisited. `0` disables it.
+    /// Staleness bonus a lane's score gains per **full lane-corpus epoch** unvisited
+    /// (every catalogued lane trained once). Divided by the catalog size — complete at
+    /// startup, constant during a run — to get the per-lane-trained rate
+    /// ([`Self::per_lane_recency_rate`]), so the configured value is
+    /// corpus-size-independent. Revives lanes that have gone a long time unvisited
+    /// (see [`LaneScores::effective_score`]). `0` disables it.
     recency_rate: f32,
     /// Weight on the unknown-iteration bonus (`× unreached`, see
     /// [`LaneScores::effective_score`]): funds lanes stalled at the 85% frontier. `0` off.
@@ -303,18 +308,34 @@ impl LaneHunter {
         }
     }
 
+    /// The staleness rate per **lane trained**: the configured `recency_rate` (score per
+    /// full lane-corpus epoch) divided by the catalog size, so that after every
+    /// catalogued lane has been trained once (one full epoch of the lanes-trained clock),
+    /// an unvisited lane's bonus has grown by exactly `recency_rate`. The denominator is
+    /// the catalog, never a hardcoded corpus size — and since training always builds the
+    /// FULL catalog before constructing the hunter (`build_catalog` at startup ⇒
+    /// `unexplored` is empty and lazy discovery never fires), it is constant for the
+    /// whole run; it can only differ across startups (songs added to / removed from the
+    /// glob).
+    fn per_lane_recency_rate(&self) -> f32 {
+        self.recency_rate / self.catalog.len().max(1) as f32
+    }
+
     /// Weighted pick over the catalog: `weight = (base + floor)^beta`, where `base` is the
     /// lane's [`LaneScores::effective_score`] (raw score + staleness bonus), or the
     /// optimistic max-score for not-yet-scored lanes (so they're drawn first → coverage).
     /// The `starvation_floor` keeps learned (score≈0) lanes from decaying to weight≈0; the
-    /// staleness term inside `effective_score` revives long-unvisited lanes.
-    fn weighted_pick(&self, scores: &LaneScores, current_step: usize, rng: &mut ChaCha8Rng) -> LaneId {
+    /// staleness term inside `effective_score` revives long-unvisited lanes —
+    /// `lanes_trained` is the lanes-trained clock (`epoch × batch_size`), and the rate is
+    /// normalized per lane trained ([`Self::per_lane_recency_rate`]).
+    fn weighted_pick(&self, scores: &LaneScores, lanes_trained: usize, rng: &mut ChaCha8Rng) -> LaneId {
         let optimistic = scores.max_score().max(1e-3);
+        let per_lane_rate = self.per_lane_recency_rate();
         let mut total = 0.0f32;
         let mut weights: Vec<(LaneId, f32)> = Vec::with_capacity(self.catalog.len());
         for &lane_id in self.catalog.keys() {
             let base = scores
-                .effective_score(&lane_id, current_step, self.recency_rate, self.unknown_weight)
+                .effective_score(&lane_id, lanes_trained, per_lane_rate, self.unknown_weight)
                 .unwrap_or(optimistic);
             let w = (base + self.starvation_floor).max(1e-6).powf(self.score_beta);
             total += w;
@@ -344,7 +365,7 @@ impl LaneHunter {
     fn hunt_one(
         &mut self,
         scores: &Mutex<LaneScores>,
-        current_step: usize,
+        lanes_trained: usize,
         read_ceiling: usize,
         rng: &mut ChaCha8Rng,
     ) -> (LaneId, Vec<NotesPatch>) {
@@ -366,7 +387,7 @@ impl LaneHunter {
             // Lock held ONLY for the weighted pick (in-memory), released before the parse.
             let lane_id = {
                 let scores = scores.lock().expect("lane scores mutex poisoned");
-                self.weighted_pick(&scores, current_step, rng)
+                self.weighted_pick(&scores, lanes_trained, rng)
             };
             let song_idx = self.catalog[&lane_id].song_idx;
             let lane = {
@@ -391,15 +412,14 @@ impl LaneHunter {
     /// Background lane-prefetch worker (design A). Owns the hunter and continuously produces
     /// ready-to-train batches of `batch_size` lanes into `out_tx`, so the ~200ms song parse
     /// overlaps the GPU lane-train. Reads the live per-lane `scores` (locked only across each
-    /// in-memory pick) and the current `epoch`/`step` (shared atomics) to size the
-    /// silence-skip `read_ceiling` and the recency bonus. Exits cleanly when the receiver is
-    /// dropped (the main loop finished or is restarting).
+    /// in-memory pick) and the current `epoch` (a shared atomic) to size the silence-skip
+    /// `read_ceiling` and drive the recency clock (`epoch × batch_size` = lanes trained).
+    /// Exits cleanly when the receiver is dropped (the main loop finished or is restarting).
     #[allow(clippy::too_many_arguments)]
     pub async fn prefetch_worker(
         mut self,
         scores: Arc<Mutex<LaneScores>>,
         epoch: Arc<AtomicUsize>,
-        step: Arc<AtomicUsize>,
         batch_size: usize,
         max_consecutive_patches: usize,
         seed: u64,
@@ -408,14 +428,16 @@ impl LaneHunter {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         loop {
             let ep = epoch.load(Ordering::Relaxed);
-            let st = step.load(Ordering::Relaxed);
+            // The staleness clock: one epoch trains one lane-batch, so lanes trained so far
+            // = epoch × batch_size. Same clock `record` stamps into `last_seen_step`.
+            let lanes_trained = ep * batch_size;
             // Same read-ceiling the main loop used before the worker took over: skip lanes
             // whose entire readable window this epoch is pure note-silence.
             let read_ceiling = (4 + (ep * batch_size * 20) / 341)
                 .min(max_consecutive_patches)
                 .max(1);
             let batch: Vec<(LaneId, Vec<NotesPatch>)> = (0..batch_size)
-                .map(|_| self.hunt_one(&scores, st, read_ceiling, &mut rng))
+                .map(|_| self.hunt_one(&scores, lanes_trained, read_ceiling, &mut rng))
                 .collect();
             // Blocks once the bounded channel is full (the worker runs at most a couple
             // batches ahead); `Err` ⇒ receiver dropped ⇒ shut down.
@@ -449,7 +471,7 @@ fn score_lane_batch(
     model_config: &SoftVqVaeConfig,
     io: &OuterConfig,
     device: &Device,
-    step: usize,
+    lanes_trained: usize,
     batch: &[(LaneId, Vec<NotesPatch>)],
     scores: &Mutex<LaneScores>,
 ) {
@@ -514,7 +536,7 @@ fn score_lane_batch(
         // `unreached` untouched) — the sweep has no 85%-frontier signal and must not pose as
         // training (else it would wipe the curriculum bonus + frontier shortfall at the
         // checkpoint save, and falsely reset the recency clock).
-        scores.record_sweep(batch[j].0, mean_loss, lens[j], step);
+        scores.record_sweep(batch[j].0, mean_loss, lens[j], lanes_trained);
     }
 }
 
@@ -609,7 +631,7 @@ pub fn sweep_lanes(
     seed: u64,
     scores: &Mutex<LaneScores>,
     catalog: &mut LaneCatalog,
-    step: usize,
+    lanes_trained: usize,
 ) -> crate::Result<usize> {
     let batch_size = batch_size.max(1);
     let mut pending: Vec<(LaneId, Vec<NotesPatch>)> = Vec::new();
@@ -630,7 +652,7 @@ pub fn sweep_lanes(
         while pending.len() >= batch_size || (all && !pending.is_empty()) {
             let take = batch_size.min(pending.len());
             let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();
-            score_lane_batch(model, model_config, io, device, step, &batch, scores);
+            score_lane_batch(model, model_config, io, device, lanes_trained, &batch, scores);
         }
     };
 

@@ -1056,18 +1056,27 @@ impl SoftVqVaeModel {
         (regression, output.encoder_caches, output.decoder_caches)
     }
 
-    /// Forward-only **per-lane** total loss for a batch of lanes at one patch step — the
-    /// scoring primitive of the startup corpus sweep
+    /// Forward-only **per-lane reconstruction loss** for a batch of lanes at one patch
+    /// step — the scoring primitive of the startup corpus sweep
     /// ([`crate::auto_encoder::lane_hunter::sweep_lanes`]).
     ///
     /// The expensive SSM forward runs **batched** (`forward_with_caches` over the whole
-    /// `[batch, seq, io]`); each lane's scalar total loss is then recovered by slicing the
+    /// `[batch, seq, io]`); each lane's scalar loss is then recovered by slicing the
     /// batch and running the cheap, elementwise [`Self::regression_loss`] on each
     /// `[1, seq, *]` slice. So batching buys the full SSM parallelism without any
     /// per-batch-element loss plumbing, and the numerics are identical to training.
     /// Returns one loss per batch element plus the advanced caches (carry them forward;
     /// the caller is forward-only so there is no BPTT to truncate). `note_loss_scale`
     /// is fixed at `1.0` (full reconstruction, matching the main-phase score).
+    ///
+    /// The returned value is **recon-only** (`loss − mi_loss`): the codebook
+    /// usage/sharpness regularizer is a global codebook statistic, roughly
+    /// lane-independent and `≤ 0` (usage ≥ sharpness ⇒ `mean H(p_t) ≤ H(p̄)` makes the
+    /// term negative), so including it would shift every lane's score below the
+    /// hunter's starvation floor (weight `(score + floor).max(1e-6)^beta` → learned
+    /// lanes never re-checked) and blur "score 0 = fully reconstructs". Recon-only is a
+    /// sum of BCE/NLL terms, all `≥ 0`, so the score scale stays honest. Must match the
+    /// training-loop accumulation (`lane_loss_sum`) — the two feed the same `LaneScores`.
     pub fn sweep_losses(
         &self,
         inputs: Tensor<3>,
@@ -1085,7 +1094,10 @@ impl SoftVqVaeModel {
             let rec_b = out.reconstructed.clone().narrow(0, b, 1);
             let prob_b = out.probabilities.clone().narrow(0, b, 1);
             let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, config);
-            losses.push(r.loss.into_scalar::<f32>().to_f32());
+            // recon-only: strip the (lane-independent, ≤0) codebook regularizer from the
+            // score — see the doc above. Both tensors are plain here (forward-only sweep),
+            // so the subtraction stays on one backend and syncs once.
+            losses.push((r.loss - r.mi_loss).into_scalar::<f32>().to_f32());
         }
         (losses, out.encoder_caches, out.decoder_caches)
     }

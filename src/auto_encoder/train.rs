@@ -342,11 +342,15 @@ pub struct TrainingConfig {
     #[config(default = 1.0)]
     pub hunt_starvation_floor: f32,
 
-    /// Hunt: per-step per-lane staleness bonus (`score += rate × steps-since-last-visit`,
-    /// see [`crate::auto_encoder::lane_score::LaneScores::effective_score`]). Revives the
-    /// *specific* lanes that have gone a long time unvisited, scaled by how stale they
-    /// are. `0` disables it. Derived from the persisted `last_seen_step`, so it's
-    /// restart-safe and never stored.
+    /// Hunt: staleness bonus a lane's score gains per **full lane-corpus epoch** it goes
+    /// unvisited (every catalogued lane trained once). The hunter divides it live by the
+    /// catalog size to a per-lane-trained rate and ages lanes on the lanes-trained clock
+    /// (`epoch × batch_size`; see
+    /// [`crate::auto_encoder::lane_score::LaneScores::effective_score`]) — so the value is
+    /// corpus-size-independent: `0.25` means an unvisited lane climbs +0.25 per corpus
+    /// pass, +0.75 after three. Revives the *specific* lanes that have gone a long time
+    /// unvisited, scaled by how stale they are. `0` disables it. Derived from the
+    /// persisted `last_seen_step`, so it's restart-safe and never stored.
     #[config(default = 0.0)]
     pub hunt_recency_rate: f32,
 
@@ -936,6 +940,9 @@ fn warmup_lr(base_lr: f64, step: usize, warmup_steps: usize) -> f64 {
 /// `lane_sweep_*` ceiling/score percentiles to TensorBoard. Shared by the startup sweep
 /// and the optional per-checkpoint sweep so both behave identically. Merges into `scores`
 /// and `catalog` but does NOT persist them — the caller decides when/whether to save.
+/// `log_step` is the TensorBoard x-axis (optimizer steps, matching every other chart);
+/// `lanes_trained` is the recency clock (`epoch × batch_size`) stamped into
+/// newly-swept lanes' `last_seen_step`.
 #[allow(clippy::too_many_arguments)]
 fn run_lane_sweep(
     model_v: &SoftVqVaeModel,
@@ -945,7 +952,8 @@ fn run_lane_sweep(
     scores: &Mutex<LaneScores>,
     catalog: &mut LaneCatalog,
     log_acc_writer: &mut SummaryWriter,
-    step: usize,
+    log_step: usize,
+    lanes_trained: usize,
 ) {
     let scope = config
         .lane_sweep_limit
@@ -969,7 +977,7 @@ fn run_lane_sweep(
         config.lane_sweep_seed,
         scores,
         catalog,
-        step,
+        lanes_trained,
     )
     .expect("lane sweep failed");
 
@@ -992,13 +1000,13 @@ fn run_lane_sweep(
     }
     ceil_w.insert("mean".into(), mean_loss);
     ceil_w.insert("lanes".into(), n_lanes as f32);
-    log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, step);
+    log_acc_writer.add_scalars("lane_sweep_ceiling", &ceil_w, log_step);
     let mut score_w: HashMap<String, f32> = HashMap::new();
     for (l, v) in labels.iter().zip(score_pcts.iter()) {
         score_w.insert((*l).to_string(), *v);
     }
     score_w.insert("mean".into(), mean_score);
-    log_acc_writer.add_scalars("lane_sweep_score", &score_w, step);
+    log_acc_writer.add_scalars("lane_sweep_score", &score_w, log_step);
     log_acc_writer.flush();
     log::info!(
         "lane sweep done: {n_lanes} lanes scored; ceiling(mean-loss) p50/p95/p99/max = {:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3}, mean {:0>6.3}",
@@ -1808,6 +1816,7 @@ pub async fn train(
                 &mut lane_catalog,
                 &mut log_acc_writer,
                 total_batch_iterations,
+                epoch * config.batch_size,
             );
             // Persist the freshly-swept scores so the periodic restart resumes them.
             if let Err(e) = lane_scores
@@ -1849,17 +1858,16 @@ pub async fn train(
         // Spawn the background lane-prefetch worker (design A): it owns the hunter and feeds
         // ready-to-train batches into a bounded(2) channel, so the ~200ms song parse overlaps
         // the GPU lane-train rather than stalling it. It reads the live scores (locked only per
-        // pick) and the current epoch/step via shared atomics, kept fresh each batch below.
+        // pick) and the current epoch via a shared atomic, kept fresh each batch below (the
+        // recency clock `epoch × batch_size` and the read-ceiling both derive from it).
         // Spawned via `Handle::current()` because we're inside `block_in_place` (which keeps
         // the runtime context); the worker runs on another runtime thread.
         let (batch_tx, batch_rx) =
             async_channel::bounded::<Vec<(LaneId, Vec<NotesPatch>)>>(2);
         let shared_epoch = Arc::new(AtomicUsize::new(epoch));
-        let shared_step = Arc::new(AtomicUsize::new(total_batch_iterations));
         let _prefetch_handle = tokio::runtime::Handle::current().spawn(lane_hunter.prefetch_worker(
             lane_scores.clone(),
             shared_epoch.clone(),
-            shared_step.clone(),
             config.batch_size,
             config.max_consecutive_patches,
             config.seed ^ 0x1a2e_5c3d_7b9f_4e61,
@@ -2404,12 +2412,12 @@ pub async fn train(
                 }
             }
 
-            // Publish the current epoch/step for the prefetch worker, which uses them to size
-            // the silence-skip `read_ceiling` (`4 + (epoch·batch·20)/341`, capped by
-            // `max_consecutive_patches`) and the recency bonus. A couple-batch staleness in
-            // the worker's view is harmless for a sampler.
+            // Publish the current epoch for the prefetch worker, which uses it to size the
+            // silence-skip `read_ceiling` (`4 + (epoch·batch·20)/341`, capped by
+            // `max_consecutive_patches`) and to derive the recency clock
+            // (`epoch × batch_size` = lanes trained). A couple-batch staleness in the
+            // worker's view is harmless for a sampler.
             shared_epoch.store(epoch, Ordering::Relaxed);
-            shared_step.store(total_batch_iterations, Ordering::Relaxed);
 
             // Assemble this batch's lanes: the background hunter worker has already picked
             // `batch_size` lanes from across the corpus (biased toward the high-loss tail, or
@@ -2443,7 +2451,8 @@ pub async fn train(
             let patches_maxlen: usize =
                 batch_lanes.iter().map(|(_, lane)| lane.len()).max().unwrap();
             let mut max_patch_index = 1;
-            // accumulate this lane-batch's per-iteration loss for the per-lane score
+            // accumulate this lane-batch's per-iteration RECON-ONLY loss (total − the MI
+            // codebook regularizer, see the accumulation site) for the per-lane score
             // (mean over iterations run × the lane's reachable depth). Exact only at
             // `batch_size == 1`, where the batch loss IS the single lane's loss.
             let mut lane_loss_sum = 0f32;
@@ -2656,9 +2665,17 @@ pub async fn train(
                 let scalar = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
 
                 let f32_loss = scalar(d_loss);
-                lane_loss_sum += f32_loss;
-                lane_iters += 1;
                 let f32_mi_loss = scalar(d_mi_loss);
+                // Lane score accumulates the RECON-ONLY loss (total − regularizer): the MI
+                // term is a global codebook statistic (~lane-independent, and ≤ 0 with
+                // usage ≥ sharpness), so keeping it in the score pushes learned lanes below
+                // the hunter's starvation floor (weight `(score+floor).max(1e-6)^beta` ≈ 0
+                // ⇒ never re-checked) and lets the negative regularizer mask real recon
+                // error ("total ≈ 0" ≠ learned). Recon-only is a sum of BCE/NLL terms,
+                // all ≥ 0, so "score 0 = fully reconstructs" stays exact. Must match
+                // `sweep_losses` (both feed the same `LaneScores`).
+                lane_loss_sum += f32_loss - f32_mi_loss;
+                lane_iters += 1;
                 let f32_notes_on_loss = scalar(d_notes_on_loss);
                 let f32_restrike_loss = scalar(d_restrike_loss);
                 let f32_instr_loss = scalar(d_instr_loss);
@@ -2878,18 +2895,18 @@ pub async fn train(
                 let on_active_str = if f32_active_on_count > 0. {
                     format!("{:0>5.1}%", f32_acc_note_on_active * 100.)
                 } else {
-                    "-----".to_string()
+                    "------".to_string()
                 };
                 // gate recall (active-finger detection), grouped with the `on` (key) metric.
                 let gate_recall_str = if f32_gate_recall_count > 0. {
                     format!("{:0>5.1}%", f32_acc_note_on_gate_recall * 100.)
                 } else {
-                    "-----".to_string()
+                    "------".to_string()
                 };
                 let on_silence_str = if f32_rest_on_count > 0. {
                     format!("{:0>5.1}%", f32_acc_note_on_rest * 100.)
                 } else {
-                    "-----".to_string()
+                    "------".to_string()
                 };
                 // `act`/`sil` (the joint halves) are vacuously 100% on an empty
                 // population — print "--" instead, same as on*/sil* above. A
@@ -2897,15 +2914,15 @@ pub async fn train(
                 let joint_act_str = if f32_acc_note_on_joint_active_count > 0. {
                     format!("{:0>5.1}%", f32_acc_note_on_joint_active * 100.)
                 } else {
-                    "-----".to_string()
+                    "------".to_string()
                 };
                 let joint_sil_str = if f32_acc_note_on_joint_silent_count > 0. {
                     format!("{:0>5.1}%", f32_acc_note_on_joint_silent * 100.)
                 } else {
-                    "-----".to_string()
+                    "------".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {:0>6}/{patches_maxlen}; loss {:0>7.4}; instr {:0>5.1}; on {on_active_str}:{joint_act_str} gate {gate_recall_str}; sil {on_silence_str}:{joint_sil_str}",
+                    "e {epoch}/{}; it {:0>2}/{patches_maxlen:0>2}; loss {:0>7.4}; instr {:0>5.1}%; on {on_active_str}:{joint_act_str} gate {gate_recall_str}; sil {on_silence_str}:{joint_sil_str}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
@@ -2952,13 +2969,15 @@ pub async fn train(
                     // `lane_iters` = patches actually run this visit (the 85%-gated reach) ⇒
                     // `unreached = max_iters − lane_iters`, the locked tail the unknown-iter
                     // bonus funds + the frontier shortfall. This is the only `visits`/
-                    // `last_seen_step`-bumping path (the sweep uses `record_sweep`).
+                    // `last_seen_step`-bumping path (the sweep uses `record_sweep`); the
+                    // stamp is the lanes-trained clock (`epoch × batch_size`), the recency
+                    // bonus's time base — NOT optimizer steps.
                     lane_scores.lock().expect("lane scores mutex poisoned").record(
                         *lane_id,
                         mean_loss,
                         max_iters,
                         lane_iters,
-                        total_batch_iterations,
+                        epoch * config.batch_size,
                     );
                 } else if !warned_lane_score_batch {
                     warned_lane_score_batch = true;
@@ -3184,6 +3203,7 @@ pub async fn train(
                         &mut lane_catalog,
                         &mut log_acc_writer,
                         total_batch_iterations,
+                        epoch * config.batch_size,
                     );
                 }
 

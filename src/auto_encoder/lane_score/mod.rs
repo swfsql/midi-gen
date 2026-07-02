@@ -67,8 +67,11 @@ pub struct LaneStat {
     /// lane's first unlearned patch. `0` for fully-unlocked lanes and for the
     /// (ungated, full-depth) sweep, so the bonus is self-extinguishing.
     pub unreached: u32,
-    /// Global optimizer step at which the lane was last visited (staleness / future
-    /// recency-floor key).
+    /// Lanes-trained clock (`epoch × batch_size`, i.e. lane visits corpus-wide) at which
+    /// the lane was last visited (staleness key for the recency bonus). NOTE: the field /
+    /// CSV column keep the historical `step` name; the unit changed from optimizer steps
+    /// to lanes-trained, so scores persisted by older builds carry a ~3× larger clock and
+    /// read as age 0 (no bonus) until their first re-visit.
     pub last_seen_step: usize,
     /// How many times the lane has been visited.
     pub visits: usize,
@@ -94,19 +97,20 @@ impl LaneScores {
     ///
     /// Training is the only path that bumps `visits` and `last_seen_step` — the forward-only
     /// sweep uses [`Self::record_sweep`] instead, so `visits > 0` means "trained at least
-    /// once" and `last_seen_step` is a true training-staleness clock.
-    pub fn record(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, reached: usize, step: usize) {
+    /// once" and `last_seen_step` is a true training-staleness clock. `lanes_trained` is
+    /// the lanes-trained clock (`epoch × batch_size`), the recency bonus's time base.
+    pub fn record(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, reached: usize, lanes_trained: usize) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,
             unreached: 0,
-            last_seen_step: step,
+            last_seen_step: lanes_trained,
             visits: 0,
         });
         e.mean_loss = mean_loss;
         e.score = mean_loss * max_iters as f32;
         e.unreached = max_iters.saturating_sub(reached) as u32;
-        e.last_seen_step = step;
+        e.last_seen_step = lanes_trained;
         e.visits += 1;
     }
 
@@ -119,12 +123,12 @@ impl LaneScores {
     /// shortfall, and the sweep is the only time scores persist). Keeping `visits`/
     /// `last_seen_step` sweep-blind means a sweep-only lane stays `visits == 0` (counts as
     /// 0% frontier / never-trained) and the recency clock only ticks on real training.
-    pub fn record_sweep(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, step: usize) {
+    pub fn record_sweep(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, lanes_trained: usize) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,
             unreached: 0,
-            last_seen_step: step,
+            last_seen_step: lanes_trained,
             visits: 0,
         });
         e.mean_loss = mean_loss;
@@ -157,9 +161,15 @@ impl LaneScores {
     }
 
     /// Sampling base for a lane: its raw [`Self::score`] plus two sampler-time bonuses —
-    /// a **per-lane staleness bonus** `recency_rate × (current_step − last_seen_step)` and
+    /// a **per-lane staleness bonus** `recency_rate × (lanes_trained − last_seen_step)` and
     /// an **unknown-iteration bonus** `unknown_weight × unreached`. `None` if the lane has
     /// never been visited (the hunter then falls back to its optimistic max).
+    ///
+    /// The staleness clock is **lanes trained corpus-wide** (`epoch × batch_size`), and the
+    /// `recency_rate` passed in is the **per-lane-trained** rate — the hunter pre-divides
+    /// its configured per-lane-corpus-epoch rate by the catalog size
+    /// (`LaneHunter::per_lane_recency_rate`), so one full corpus pass unvisited adds
+    /// exactly the configured value.
     ///
     /// - Staleness fixes the "a learned lane just drops in score and stops being drawn"
     ///   gap: a low-score lane unvisited for a long time slowly climbs back into
@@ -175,12 +185,12 @@ impl LaneScores {
     pub fn effective_score(
         &self,
         id: &LaneId,
-        current_step: usize,
+        lanes_trained: usize,
         recency_rate: f32,
         unknown_weight: f32,
     ) -> Option<f32> {
         self.stats.get(id).map(|s| {
-            let age = current_step.saturating_sub(s.last_seen_step) as f32;
+            let age = lanes_trained.saturating_sub(s.last_seen_step) as f32;
             s.score + recency_rate * age + unknown_weight * s.unreached as f32
         })
     }

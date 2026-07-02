@@ -210,12 +210,13 @@ pub fn training_config() -> TrainingConfig {
         // re-checked. At step ~24k nearly all lanes score <10, so a floor of 1.0 is a
         // meaningful but non-dominant baseline.
         .with_hunt_starvation_floor(1.0)
-        // Per-lane staleness bonus: `score += rate × steps-since-last-visit`. Revives the
-        // specific lanes that have gone long unvisited. Units are score-per-optimizer-step;
-        // 5e-5 adds ~+0.75 over ~15k stale steps (≈ one corpus pass), enough to lift a
-        // learned lane back toward the ~1.0 floor neighbourhood. Tune against how fast you
-        // want buried lanes revived; 0 disables.
-        .with_hunt_recency_rate(5e-5)
+        // Per-lane staleness bonus, in score per FULL LANE-CORPUS EPOCH unvisited (the
+        // hunter divides by the live catalog size and ages lanes on the lanes-trained
+        // clock, so this is corpus-size-independent — no more hardcoded "~15k steps ≈ one
+        // pass" guess). 0.25 ⇒ a buried lane climbs +0.75 over three corpus passes, enough
+        // to lift a learned lane back toward the ~1.0 floor neighbourhood. Tune against
+        // how fast you want buried lanes revived; 0 disables.
+        .with_hunt_recency_rate(0.25)
         .with_frontier_joint_acc_target(0.7)
         // Unknown-iteration bonus: `score += weight × (max_iters − reached)`, funding the
         // locked tail of lanes stalled at the 85% accuracy frontier (a curriculum push to
