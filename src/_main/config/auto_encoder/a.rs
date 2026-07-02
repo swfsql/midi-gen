@@ -13,7 +13,13 @@ use midi_gen::auto_encoder::{
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
         .with_cautious_weight_decay(true)
-        .with_grad_clipping(Some(GradientClippingConfig::Value(0.1)))
+        // Norm-based clipping (was `Value(0.1)`): the element-wise value clip saturates
+        // every large-gradient component to ±0.1 — a sign-SGD-like update that discards
+        // direction information exactly when the loss surface is steep (early training,
+        // new heads), a suspected drag on learning speed. The global-norm clip rescales
+        // the whole gradient instead, preserving direction; 1.0 is the conventional
+        // setting. If a NaN/spike regression appears, back off toward `Value(0.1)`.
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
 /// Data layout shared by the model and training configs (must match the AR side).
@@ -45,6 +51,23 @@ pub fn outer() -> OuterConfig {
         .with_restrike_pos_weight(6.0)
         .with_restrike_loss_weight(1.0)
         .with_finger_layout(FingerLayout::MovingHand)
+        // Transition-weighted reconstruction: most ticks are holds (sustains/rests) the
+        // SSM state carries trivially, so a uniform per-tick mean gives the rare events
+        // (onsets / releases / restrikes / stack sub-changes / instrument changes) only a
+        // few percent of the gradient. 4× re-concentrates it; folded into each head's
+        // weighted mean, so the total loss scale is preserved. Multiplicative with the
+        // pos-weights (an active transition gate slot weighs gate_pos·4) — if the gate
+        // over-fires, lower this before touching `note_gate_pos_weight`.
+        .with_transition_loss_weight(4.0)
+        // Codebook regularizer (replaces the old neg-KL, which maximized per-tick
+        // assignment entropy — per-tick-uniform diffuseness that kept `z` a weak
+        // near-centroid blend and fought the sharpness the AR needs). MI split: sharp per
+        // tick (`λ_sharp·mean H(p_t)`, watch codebook/tick_perplexity fall), diverse in
+        // aggregate (`−λ_use·H(p̄)`, watch codebook/perplexity stay high). Keep
+        // usage ≥ sharpness; raise sharpness gradually (it is the tau-squeeze successor)
+        // gated on recon accuracy holding.
+        .with_codebook_sharpness_weight(0.02)
+        .with_codebook_usage_weight(0.04)
 }
 
 /// The default VQ-VAE model config (FiLM decoder conditioning).
@@ -127,9 +150,12 @@ pub fn training_config() -> TrainingConfig {
     // measured in *optimizer steps* (one per patch, the global counter), not
     // epochs; midi-gen's steps/epoch grow as patches unlock, so this is a tunable
     // horizon after which the LR rides at `min_lr` rather than an exact run length.
+    // max_lr 1e-4 → 2e-4: conservative for d_model 384; paired with the norm-based
+    // gradient clip (see `adam_w`), which keeps spike protection while preserving
+    // gradient direction. If instability appears, drop back to 1e-4 first.
     let lr = Lr::CosineAnnealing(
         CosineAnnealingLr::new(200_000)
-            .with_max_lr(1e-4)
+            .with_max_lr(2e-4)
             .with_min_lr(1e-5)
             .with_warmup_steps(warmup),
     );
@@ -138,7 +164,6 @@ pub fn training_config() -> TrainingConfig {
         .with_batch_size(1)
         // TODO: None has wrong behavior, it should default to the max.
         .with_wide_phase_max_batch(Some(64))
-        .with_neg_kl(true)
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
         .with_checkpoint_phase_acc_target(0.995)

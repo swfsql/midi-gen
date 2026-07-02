@@ -4,8 +4,9 @@
 //! lane sweep), so both branches are exercised here: the plain path must produce a finite loss
 //! and in-range accuracy metrics, and the autodiff path must yield gradients that flow back to
 //! the encoder parameters. This is the widest wiring test — encode → soft-VQ → decode → the
-//! 4-way head split (note-on gate×key / restrike / instrument / stack) → the KL term — all
-//! keyed off the same `OuterConfig` layout the tensor was built with.
+//! 4-way head split (note-on gate×key / restrike / instrument / stack) → the codebook
+//! usage/sharpness regularizer — all keyed off the same `OuterConfig` layout the tensor was
+//! built with.
 
 use super::*;
 
@@ -25,10 +26,8 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
 
     let (out, _enc, _dec) = model.forward_regression(
         inputs,
-        None,        // no clock
-        Some(0.01),  // lambda_kl
-        false,       // neg_kl
-        1.0,         // note_loss_scale (train the notes)
+        None, // no clock
+        1.0,  // note_loss_scale (train the notes)
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),
         &outer,
@@ -37,7 +36,7 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
     // total + component losses are finite scalars.
     for (name, t) in [
         ("loss", &out.loss),
-        ("kl_loss", &out.kl_loss),
+        ("mi_loss", &out.mi_loss),
         ("notes_on_loss", &out.notes_on_loss),
         ("restrike_loss", &out.restrike_loss),
         ("instruments_loss", &out.instruments_loss),
@@ -62,8 +61,6 @@ fn autodiff_regression_loss_backpropagates_to_the_encoder() {
     let (out, _enc, _dec) = model.forward_regression(
         inputs,
         None,
-        Some(0.01),
-        false,
         1.0,
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),

@@ -984,8 +984,6 @@ impl Decoder {
 }
 
 impl SoftVqVaeModel {
-    /// lambda_kl defaults to 0.01.
-    ///
     /// # Shapes
     ///   - inputs `[batch_size, sequence_len, input_dim]`
     pub fn forward_regression(
@@ -994,13 +992,11 @@ impl SoftVqVaeModel {
         // Optional positional clock `[1, seq, 2K]`; fed to the encoder/decoder only,
         // never to `regression_loss` (the clean `inputs` remain the io_dim targets).
         clock: Option<Tensor<3>>,
-        lambda_kl: Option<f32>,
-        neg_kl: bool,
         // Scale applied to the note-on/note-off NLL terms in the *total* loss.
         // `1.0` trains the notes (main training); `0.0` drops them while keeping
-        // the instrument + KL terms (the synthetic instrument set/change phases,
-        // whose ticks carry no notes). The note accuracies/losses are still
-        // reported regardless (diagnostic).
+        // the instrument + codebook-regularizer terms (the synthetic instrument
+        // set/change phases, whose ticks carry no notes). The note accuracies/losses
+        // are still reported regardless (diagnostic).
         note_loss_scale: f32,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
@@ -1010,8 +1006,6 @@ impl SoftVqVaeModel {
         self.forward_regression_prefix(
             inputs,
             clock,
-            lambda_kl,
-            neg_kl,
             note_loss_scale,
             n,
             encoder_caches,
@@ -1035,8 +1029,6 @@ impl SoftVqVaeModel {
         &self,
         inputs: Tensor<3>,
         clock: Option<Tensor<3>>,
-        lambda_kl: Option<f32>,
-        neg_kl: bool,
         note_loss_scale: f32,
         n_valid: usize,
         encoder_caches: Mamba3Caches,
@@ -1058,8 +1050,6 @@ impl SoftVqVaeModel {
             inputs,
             reconstructed,
             probabilities,
-            lambda_kl,
-            neg_kl,
             note_loss_scale,
             config,
         );
@@ -1082,7 +1072,6 @@ impl SoftVqVaeModel {
         &self,
         inputs: Tensor<3>,
         clock: Option<Tensor<3>>,
-        neg_kl: bool,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         config: &OuterConfig,
@@ -1095,7 +1084,7 @@ impl SoftVqVaeModel {
             let inp_b = inputs.clone().narrow(0, b, 1);
             let rec_b = out.reconstructed.clone().narrow(0, b, 1);
             let prob_b = out.probabilities.clone().narrow(0, b, 1);
-            let r = self.regression_loss(inp_b, rec_b, prob_b, None, neg_kl, 1.0, config);
+            let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, config);
             losses.push(r.loss.into_scalar::<f32>().to_f32());
         }
         (losses, out.encoder_caches, out.decoder_caches)
@@ -1109,12 +1098,9 @@ impl SoftVqVaeModel {
         inputs: Tensor<3>,
         reconstructed: Tensor<3>,
         probabilities: Tensor<3>,
-        lambda_kl: Option<f32>,
-        neg_kl: bool,
         note_loss_scale: f32,
         config: &OuterConfig,
     ) -> RegressionOutputVae {
-        let lambda_kl = lambda_kl.unwrap_or(0.01);
         let [batch_size, sequence_len, input_dim] = inputs.dims();
         let [codebook_size, latent_dim] = self.codebook.codebook.dims();
         assert_eq!(config.io_dim(), input_dim);
@@ -1147,6 +1133,38 @@ impl SoftVqVaeModel {
         // Logits for the LOSS (grad-carrying in training).
         let [notes_on, restrike_logits, instruments, stack_logits] =
             config.split(reconstructed.clone());
+
+        // Per-tick **transition weight** `[b, seq]` for the reconstruction heads: a tick
+        // whose io content differs from the previous tick in the window (onset / release /
+        // restrike / stack sub-change / instrument change) weighs
+        // `transition_loss_weight`, a hold tick weighs 1.0 — most ticks are holds the SSM
+        // state carries trivially, so this re-concentrates the gradient on the rare events
+        // (see `OuterConfig::transition_loss_weight`). A loss-only CONSTANT on the logits'
+        // device, like the targets (grad-free; the diff reads the detached inputs). The
+        // first tick of the window counts as a transition (no previous tick to compare —
+        // also where the detached SSM state is coldest); a length-1 window is therefore a
+        // constant weight = a no-op under the heads' normalized weighted means. `None` at
+        // weight 1.0 keeps the unweighted path byte-identical.
+        let tick_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
+            let t = inputs.clone().detach(); // [b, seq, io]
+            let changed = if sequence_len > 1 {
+                let cur = t.clone().narrow(1, 1, sequence_len - 1);
+                let prev = t.narrow(1, 0, sequence_len - 1);
+                let diff = (cur - prev)
+                    .abs()
+                    .sum_dim(2)
+                    .reshape([batch_size, sequence_len - 1])
+                    .greater_elem(0.5)
+                    .float();
+                let first = Tensor::<2>::ones([batch_size, 1], &diff.device());
+                Tensor::cat(vec![first, diff], 1)
+            } else {
+                Tensor::<2>::ones([batch_size, 1], &t.device())
+            };
+            let w = changed * (config.transition_loss_weight - 1.) + 1.; // [b, seq]
+            san(&w);
+            w.reshape([batch_size, sequence_len, 1])
+        });
 
         // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
         let [notes_on_m, restrike_m, instruments_m, stack_m] =
@@ -1269,6 +1287,9 @@ impl SoftVqVaeModel {
             config.note_on_fingers,
             config.note_gate_pos_weight,
             config.note_key_loss_weight,
+            tick_weight
+                .clone()
+                .map(|w| w.reshape([batch_size, sequence_len])),
         );
 
         // Restrike head: one sigmoid bit per note-on finger ("the note in this finger
@@ -1278,6 +1299,8 @@ impl SoftVqVaeModel {
         // finger; `restrike_pos_weight` fights the all-zero collapse, and the masked
         // positive recall (below) is the honest guard. See `loss::restrike`.
         // Active mask for the restrike LOSS (autodiff device, from the loss targets).
+        // The per-tick transition weight folds into the mask (the loss is a weighted
+        // mean over `mask`, so the normalization keeps the scale).
         let restrike_active_mask = {
             let f = config.note_on_fingers;
             let bins = config.note_on_bins;
@@ -1285,7 +1308,13 @@ impl SoftVqVaeModel {
                 .reshape([batch_size, sequence_len, f, bins])
                 .narrow(3, 0, 1)
                 .reshape([batch_size, sequence_len, f]); // 1.0 where finger is rest
-            rest.neg() + 1. // 1.0 on active fingers, 0.0 on rest
+            let active = rest.neg() + 1.; // 1.0 on active fingers, 0.0 on rest
+            match &tick_weight {
+                Some(w) => {
+                    active * w.clone().expand([batch_size, sequence_len, f])
+                }
+                None => active,
+            }
         };
         let restrike_loss = loss::restrike::bce_loss_masked_pos_weighted(
             restrike_logits,
@@ -1316,13 +1345,17 @@ impl SoftVqVaeModel {
         // Stack-bit head: one sigmoid bit per tick (1 = frozen continuation of a stack).
         // Positives are rare (only ticks 2..c of each c≥2 step), so a pos-weighted BCE
         // fights the all-zero collapse — reuse the restrike helpers with an all-ones mask
-        // (the bit is meaningful on every tick, unlike restrike's active-only mask).
+        // (the bit is meaningful on every tick, unlike restrike's active-only mask). The
+        // per-tick transition weight replaces the plain ones when enabled.
         let [bsz, slen, stack_w] = stack_logits.dims();
-        let stack_ones = Tensor::<3>::ones([bsz, slen, stack_w], &stack_logits.device());
+        let stack_mask = match &tick_weight {
+            Some(w) => w.clone().expand([bsz, slen, stack_w]),
+            None => Tensor::<3>::ones([bsz, slen, stack_w], &stack_logits.device()),
+        };
         let stack_loss = loss::restrike::bce_loss_masked_pos_weighted(
             stack_logits,
             targets_stack,
-            stack_ones,
+            stack_mask,
             config.stack_pos_weight,
         );
         // Stack recall/specificity METRIC (all inner): the stripped stack head + target,
@@ -1343,57 +1376,83 @@ impl SoftVqVaeModel {
         let probs2d = probabilities
             .clone()
             .reshape([batch_size * sequence_len, codebook_size]);
-        let codebook_perplexity = {
-            // Diagnostic ⇒ inner backend; `probs2d` itself stays autodiff for the KL loss below.
+        let (codebook_perplexity, codebook_tick_perplexity) = {
+            // Diagnostics ⇒ inner backend; `probs2d` itself stays autodiff for the
+            // codebook-regularizer loss below.
             let probs2d_m = crate::utils::strip_if(probs2d.clone(), is_ad);
-            let p_bar = probs2d_m.mean_dim(0); // [1, codebook_size]
-            let dtype = p_bar.dtype();
+            let dtype = probs2d_m.dtype();
+            // usage perplexity: exp(H(p̄)) of the batch-averaged assignment — how many
+            // codes the window uses in aggregate.
+            let p_bar = probs2d_m.clone().mean_dim(0); // [1, codebook_size]
             let ent = -(p_bar.clone() * (p_bar + div_eps(dtype)).log()).sum_dim(1); // [1, 1]
-            ent.reshape([1]).exp()
+            let usage_ppl = ent.reshape([1]).exp();
+            // per-tick assignment perplexity: exp(mean_t H(p_t)) — how many codes a single
+            // tick's soft assignment effectively spreads over (the direct AR-difficulty /
+            // sharpness readout; what `codebook_sharpness_weight` pushes down).
+            let tick_ent =
+                -(probs2d_m.clone() * (probs2d_m + div_eps(dtype)).log()).sum_dim(1); // [rows, 1]
+            let tick_ppl = tick_ent.mean().exp();
+            (usage_ppl, tick_ppl)
         };
         san(&codebook_perplexity);
+        san(&codebook_tick_perplexity);
 
         // losses
-        // kl term
-        let mut kl_loss = {
+        // Codebook regularizer — the mutual-information split of the old ±KL-to-uniform
+        // term: `λ_sharp · mean_t H(p_t) − λ_use · H(p̄)`. Minimizing the first sharpens
+        // each tick's assignment (commitment toward code directions — the AR-friendliness
+        // axis, and what gives `z = probs·codebook` magnitude/contrast as a conditioning
+        // signal); minimizing the second maximizes the AGGREGATE usage entropy (codes stay
+        // alive and spread — the anti-collapse half). The old `neg_kl` direction maximized
+        // per-tick entropy instead, which achieved "uniform usage" only by making every
+        // tick's assignment uniform (diffuseness, fighting the sharpness the AR needs).
+        // See `OuterConfig::codebook_sharpness_weight` / `codebook_usage_weight`.
+        let mi_loss = {
             let dtype = probs2d.dtype();
             let log_probs = (probs2d.clone() + div_eps(dtype)).log();
-            let entropies = -(probs2d.clone() * log_probs).sum_dim(1);
-            let mean_entropy = entropies.mean();
-            // cross-entropy (uniform prior)
-            let log_k = (codebook_size as f32).ln();
-            mean_entropy - log_k
+            let entropies = -(probs2d.clone() * log_probs).sum_dim(1); // [rows, 1]
+            let mean_entropy = entropies.mean(); // [1]
+            let p_bar = probs2d.clone().mean_dim(0); // [1, codebook_size]
+            let usage_entropy = -(p_bar.clone() * (p_bar + div_eps(dtype)).log()).sum(); // [1]
+            mean_entropy * config.codebook_sharpness_weight
+                - usage_entropy * config.codebook_usage_weight
         };
-        san(&kl_loss);
-        if neg_kl {
-            // increase stability by making this positive,
-            // avoiding kl term dominance on high accuracy reconstruction,
-            // encouraging uniform usage.
-            kl_loss = kl_loss.neg();
-        }
-        kl_loss = kl_loss * lambda_kl;
+        san(&mi_loss);
         // note-on NLL (`notes_on_bce_loss`) and the restrike BCE (`restrike_loss`) were
         // already computed above, alongside their accuracies / recall.
 
         // nll loss
         // TODO: possibly divide instr_loss by log(instr_classes) to somewhat normalize the loss
         // let instr_target_null = targets_instruments.clone().narrow(2, 0, 1).mean();
-        let instrument_loss = loss::categorical::nll_loss(instruments, targets_instruments);
+        // The per-tick transition weight rides the masked variant (mask = the weight
+        // broadcast over classes ⇒ a weighted mean over ticks; identical to `nll_loss`
+        // at weight 1.0).
+        let instrument_loss = match &tick_weight {
+            Some(w) => {
+                let bins = targets_instruments.dims()[2];
+                loss::categorical::nll_loss_masked(
+                    instruments,
+                    targets_instruments,
+                    w.clone().expand([batch_size, sequence_len, bins]),
+                )
+            }
+            None => loss::categorical::nll_loss(instruments, targets_instruments),
+        };
 
         // total loss: note-on NLL (scaled by `note_loss_scale`) + restrike BCE (scaled
-        // by `restrike_loss_weight`) + instrument NLL + KL.
+        // by `restrike_loss_weight`) + instrument NLL + the codebook regularizer.
         let loss: Tensor<1> = notes_on_bce_loss.clone() * note_loss_scale
             + restrike_loss.clone() * config.restrike_loss_weight
             + instrument_loss.clone()
             + stack_loss.clone() * config.stack_loss_weight
-            + kl_loss.clone();
+            + mi_loss.clone();
         san(&loss);
 
         // `loss` stays autodiff (it feeds `.backward()`); every other field is gradient-free
         // and already on the inner backend — the metrics are computed from the `_m` copies, and
         // the logged loss terms are stripped once here via the captured topology bool.
         RegressionOutputVae {
-            kl_loss: crate::utils::strip_if(kl_loss, is_ad),
+            mi_loss: crate::utils::strip_if(mi_loss, is_ad),
             notes_on_loss: crate::utils::strip_if(notes_on_bce_loss, is_ad),
             restrike_loss: crate::utils::strip_if(restrike_loss, is_ad),
             instruments_loss: crate::utils::strip_if(instrument_loss, is_ad),
@@ -1423,6 +1482,7 @@ impl SoftVqVaeModel {
             stack_specificity,
             stack_specificity_count,
             codebook_perplexity,
+            codebook_tick_perplexity,
         }
     }
 
@@ -1458,8 +1518,6 @@ impl SoftVqVaeModel {
         &self,
         inputs: Tensor<2>,
         clock: Option<Tensor<2>>,
-        lambda_kl: Option<f32>,
-        neg_kl: bool,
         note_loss_scale: f32,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
@@ -1472,8 +1530,6 @@ impl SoftVqVaeModel {
             inputs.unsqueeze_dim::<3>(1),
             reconstructed.unsqueeze_dim::<3>(1),
             probabilities.unsqueeze_dim::<3>(1),
-            lambda_kl,
-            neg_kl,
             note_loss_scale,
             config,
         );
@@ -1507,8 +1563,6 @@ impl SoftVqVaeModel {
         &self,
         inputs: Tensor<2>,
         clock: Option<Tensor<2>>,
-        lambda_kl: Option<f32>,
-        neg_kl: bool,
         note_loss_scale: f32,
         config: &OuterConfig,
     ) -> RegressionOutputVae {
@@ -1518,8 +1572,6 @@ impl SoftVqVaeModel {
             inputs.unsqueeze_dim::<3>(1),
             reconstructed.unsqueeze_dim::<3>(1),
             probabilities.unsqueeze_dim::<3>(1),
-            lambda_kl,
-            neg_kl,
             note_loss_scale,
             config,
         )
@@ -1531,7 +1583,10 @@ impl SoftVqVaeModel {
 pub struct RegressionOutputVae {
     /// The loss.
     pub loss: Tensor<1>,
-    pub kl_loss: Tensor<1>,
+    /// Codebook regularizer: `λ_sharp · mean_t H(p_t) − λ_use · H(p̄)` — the
+    /// mutual-information split (per-tick sharpness, aggregate usage diversity). See
+    /// [`OuterConfig::codebook_sharpness_weight`] / [`OuterConfig::codebook_usage_weight`].
+    pub mi_loss: Tensor<1>,
     pub notes_on_loss: Tensor<1>,
     /// Masked, positive-weighted BCE of the per-finger restrike head. See [`loss::restrike`].
     pub restrike_loss: Tensor<1>,
@@ -1608,8 +1663,14 @@ pub struct RegressionOutputVae {
     /// Stack-bit **specificity**: mean predicted (1 − σ) over non-stack ticks.
     pub stack_specificity: Tensor<1>,
     pub stack_specificity_count: Tensor<1>,
-    /// Perplexity of the batch-averaged codebook assignment (usage diagnostic).
+    /// Perplexity of the batch-averaged codebook assignment (usage diagnostic):
+    /// `exp(H(p̄))` — how many codes the window uses in aggregate.
     pub codebook_perplexity: Tensor<1>,
+    /// Per-tick assignment perplexity `exp(mean_t H(p_t))` — how many codes a single
+    /// tick's soft assignment effectively spreads over. The direct sharpness /
+    /// AR-difficulty readout (what [`OuterConfig::codebook_sharpness_weight`] pushes
+    /// down); healthy is `usage ≫ tick` (sharp per tick, diverse in aggregate).
+    pub codebook_tick_perplexity: Tensor<1>,
     // /// The targets.
     // pub targets: Tensor<3>,
 }

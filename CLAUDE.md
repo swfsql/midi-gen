@@ -218,8 +218,13 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   bit per finger (re-articulation while note-on stays high). **stack** = one sigmoid bit per
   tick (the look-ahead stack bit, below). Loss = gate BCE + masked key NLL + restrike +
   stack masked pos-weighted BCE (`loss::restrike`, reused; each guarded against all-zero
-  collapse by a `*_pos_weight` + a logged recall) + instrument NLL + a KL term toward a
-  uniform codebook prior (`forward_regression`). The AE trains **one lane at a time on its
+  collapse by a `*_pos_weight` + a logged recall) + instrument NLL + a codebook
+  **usage/sharpness regularizer** (`λ_sharp·mean_t H(p_t) − λ_use·H(p̄)` — sharp per tick,
+  diverse in aggregate; `OuterConfig::codebook_{sharpness,usage}_weight`, replacing the old
+  ±KL-to-uniform term) (`forward_regression`). Every reconstruction head's weighted mean
+  also folds in a per-tick **transition weight** (`OuterConfig::transition_loss_weight`:
+  ticks whose io content changed vs the previous tick weigh more than holds; `1.0` = off).
+  The AE trains **one lane at a time on its
   stacked tick stream**; the frontier/quality metric is the per-tick JOINT (all fingers'
   gate+key AND instrument) correctness, split into note-bearing/silent, and further into
   **settled-tick** (per-musical-step, the apples-to-apples number).

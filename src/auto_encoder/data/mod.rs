@@ -137,6 +137,46 @@ pub struct OuterConfig {
     /// Scale of the stack-bit BCE term in the total AE loss, relative to the other heads.
     #[config(default = 1.0)]
     pub stack_loss_weight: f32,
+
+    /// **Transition-weighted reconstruction**: per-tick loss weight on **transition**
+    /// ticks — ticks whose io content differs from the previous tick in the window
+    /// (onset / release / restrike / stack sub-change / instrument change) — with hold
+    /// ticks (sustains / rests) staying at `1.0`. Most ticks are holds whose
+    /// reconstruction the SSM state carries trivially, so a uniform per-tick mean gives
+    /// the rare events that actually move the model only a few percent of the gradient.
+    /// The weight folds into every reconstruction head's *weighted mean* (gate, key,
+    /// restrike, instrument, stack), so the total loss scale barely changes — only the
+    /// per-tick shares shift (same mechanism as the `*_pos_weight`s, on the time axis).
+    /// The first tick of each patch window counts as a transition (no previous tick to
+    /// compare; it is also where the detached SSM state is coldest). `1.0` disables
+    /// (byte-identical unweighted path). The codebook regularizer is not tick-weighted.
+    #[config(default = 1.0)]
+    pub transition_loss_weight: f32,
+
+    /// **Codebook sharpness** weight: scale of the mean per-tick assignment-entropy
+    /// term `λ_sharp · mean_t H(p_t)` in the total loss. Minimizing it pushes each
+    /// tick's soft assignment to commit to few codes (low per-tick perplexity — the
+    /// AR-friendliness axis) and, unlike a forced tau, also hands the **encoder**
+    /// gradient to move `ẑ` toward code directions (a commitment-loss effect) and the
+    /// learned `tau` gradient to sharpen. Replaces the old global ±KL-to-uniform term:
+    /// its `neg_kl` direction *maximized* per-tick entropy (per-tick-uniform
+    /// assignments — diffuseness, not usage diversity), which kept `z = probs·codebook`
+    /// a near-centroid blend: small magnitude, low contrast — a weak conditioning
+    /// signal for the decoder. Pair with [`Self::codebook_usage_weight`] (the
+    /// anti-collapse half of the mutual-information split). `0.0` disables.
+    #[config(default = 0.01)]
+    pub codebook_sharpness_weight: f32,
+
+    /// **Codebook usage** weight: scale of the negative batch-usage entropy term
+    /// `−λ_use · H(p̄)` (`p̄` = the window-mean assignment) in the total loss.
+    /// Minimizing it *maximizes* the aggregate usage entropy — codes stay alive and
+    /// spread over the window — without touching per-tick sharpness. Together with
+    /// [`Self::codebook_sharpness_weight`] this is the mutual-information decomposition
+    /// of the old single KL knob: sharp per tick, diverse across ticks. Keep this ≥ the
+    /// sharpness weight so the collapse-to-one-code direction is never net-favored.
+    /// `0.0` disables.
+    #[config(default = 0.02)]
+    pub codebook_usage_weight: f32,
 }
 
 impl OuterConfig {

@@ -221,8 +221,53 @@ mod numeric {
         // gate-sigmoid-BCE + key-softmax-NLL, NOT a single 129-way softmax NLL.)
         let logits = Tensor::<3>::zeros([1, 1, 3], &Device::default());
         let targets = Tensor::<3>::from_floats([[[0., 1., 0.]]], &Device::default()); // active, key0
-        let loss = gate_key::loss(logits, targets, 1, 1.0, 1.0);
+        let loss = gate_key::loss(logits, targets, 1, 1.0, 1.0, None);
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
+    }
+
+    #[test]
+    fn gate_key_loss_tick_weight_is_a_weighted_mean_over_ticks() {
+        // 2 ticks, 1 finger, all logits 0. Tick0 active (gate BCE ln2, key NLL ln2),
+        // tick1 rest (gate BCE −log(1−σ(0)) = ln2, no key contribution). Tick weights
+        // [3, 1]: gate = (3·ln2 + 1·ln2)/(3+1) = ln2 (per-element BCEs are equal, so the
+        // weighting is invisible on the gate); key = weighted mean over the active mask
+        // = (3·ln2)/3 = ln2 ⇒ total = 2·ln2. A CONSTANT weight must also be a no-op:
+        // both are hand-derivable checks that the normalization keeps the scale.
+        let logits = Tensor::<3>::zeros([1, 2, 3], &Device::default());
+        let targets =
+            Tensor::<3>::from_floats([[[0., 1., 0.], [1., 0., 0.]]], &Device::default());
+        let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
+        let loss = gate_key::loss(logits.clone(), targets.clone(), 1, 1.0, 1.0, Some(w));
+        assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
+        // constant weight ⇒ identical to the unweighted path.
+        let w2 = Tensor::<2>::from_floats([[2., 2.]], &Device::default());
+        let weighted = scalar(gate_key::loss(
+            logits.clone(),
+            targets.clone(),
+            1,
+            1.0,
+            1.0,
+            Some(w2),
+        ));
+        let unweighted = scalar(gate_key::loss(logits, targets, 1, 1.0, 1.0, None));
+        assert!((weighted - unweighted).abs() < TOL);
+    }
+
+    #[test]
+    fn gate_key_loss_tick_weight_shifts_the_gate_share() {
+        // 2 ticks, 1 finger, both REST. Tick0's gate logit is 2 (wrongly "on": BCE =
+        // 2 − log σ(2) = 2 + softplus(−2)), tick1's is 0 (BCE = ln2). Weighting tick0 3×
+        // must pull the weighted mean toward tick0's larger BCE:
+        //   (3·b0 + 1·b1)/4  with  b0 = 2 + ln(1+e⁻²), b1 = ln2.
+        let logits = Tensor::<3>::from_floats([[[2., 0., 0.], [0., 0., 0.]]], &Device::default());
+        let targets =
+            Tensor::<3>::from_floats([[[1., 0., 0.], [1., 0., 0.]]], &Device::default());
+        let b0 = 2.0 + (1.0f32 + (-2.0f32).exp()).ln();
+        let b1 = LN2;
+        let expected = (3.0 * b0 + b1) / 4.0;
+        let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
+        let loss = gate_key::loss(logits, targets, 1, 1.0, 1.0, Some(w));
+        assert!((scalar(loss) - expected).abs() < TOL);
     }
 
     #[test]

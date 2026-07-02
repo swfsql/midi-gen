@@ -26,8 +26,6 @@ fn tiny_ae_memorizes_a_fixed_input_over_a_few_adamw_steps() {
         let (out, _enc, _dec) = model.forward_regression(
             inputs.clone(),
             None,
-            Some(0.01),
-            false,
             1.0,
             encoder_caches(&cfg, 1, &device),
             decoder_caches(&cfg, 1, &device),

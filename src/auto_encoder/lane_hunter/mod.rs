@@ -449,7 +449,6 @@ fn score_lane_batch(
     model_config: &SoftVqVaeConfig,
     io: &OuterConfig,
     device: &Device,
-    neg_kl: bool,
     step: usize,
     batch: &[(LaneId, Vec<NotesPatch>)],
     scores: &Mutex<LaneScores>,
@@ -496,7 +495,7 @@ fn score_lane_batch(
                 .collect();
             Tensor::cat(per, 0)
         });
-        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, neg_kl, enc, dec, io);
+        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, enc, dec, io);
         enc = enc2;
         dec = dec2;
         for j in 0..b {
@@ -605,7 +604,6 @@ pub fn sweep_lanes(
     device: &Device,
     glob_pattern: &str,
     max_consecutive_patches: usize,
-    neg_kl: bool,
     batch_size: usize,
     limit: Option<usize>,
     seed: u64,
@@ -632,7 +630,7 @@ pub fn sweep_lanes(
         while pending.len() >= batch_size || (all && !pending.is_empty()) {
             let take = batch_size.min(pending.len());
             let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();
-            score_lane_batch(model, model_config, io, device, neg_kl, step, &batch, scores);
+            score_lane_batch(model, model_config, io, device, step, &batch, scores);
         }
     };
 

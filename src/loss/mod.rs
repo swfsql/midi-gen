@@ -327,9 +327,16 @@ pub mod gate_key {
     /// At `gate_pos_weight == key_loss_weight == 1.0` the sum equals the (unit-weight)
     /// 129-way per-finger NLL term-for-term.
     ///
+    /// `tick_weight` (optional) is a per-**tick** loss weight `[batch, sequence]`
+    /// (e.g. the transition weight, see `OuterConfig::transition_loss_weight`),
+    /// broadcast over each tick's fingers and folded into both weighted means (gate
+    /// weight and key active-mask), so the normalization keeps the loss scale and only
+    /// the per-tick shares shift. `None` is the plain unweighted path.
+    ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, fingers * classes]`
     ///   - targets `[batch_size, sequence, fingers * classes]`
+    ///   - tick_weight `[batch_size, sequence]`
     ///   - output `[1]`
     pub fn loss(
         logits: Tensor<3>,
@@ -337,27 +344,48 @@ pub mod gate_key {
         fingers: usize,
         gate_pos_weight: f32,
         key_loss_weight: f32,
+        tick_weight: Option<Tensor<2>>,
     ) -> Tensor<1> {
         let logits = fingers::split_fingers(logits, fingers); // [b, rows, classes]
         let targets = fingers::split_fingers(targets, fingers);
+        let [b, rows, _classes] = logits.dims();
         let (gate_logit, key_logits) = gate_keys(logits);
         let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
         let active = rest.neg() + 1.; // 1.0 on active fingers
         let (_, key_target) = gate_keys(targets); // [b, rows, 128], zero on rest rows
 
+        // per-tick weight broadcast over the tick's fingers → [b, rows, 1] (finger-major
+        // rows are `sequence * fingers`, so expand per tick then flatten).
+        let tick_weight_rows = tick_weight.map(|w| {
+            let [wb, seq] = w.dims();
+            assert_eq!(b, wb);
+            assert_eq!(rows, seq * fingers);
+            w.reshape([b, seq, 1])
+                .expand([b, seq, fingers])
+                .reshape([b, rows, 1])
+        });
+
         // gate BCE (positive = active). `(1−z)·logit − log σ(logit)` (see `restrike`).
         let bce = (active.clone().neg() + 1.) * gate_logit.clone()
             - burn::tensor::activation::log_sigmoid(gate_logit);
-        let gate_weight = active.clone() * (gate_pos_weight - 1.) + 1.; // active→pw, rest→1
+        let mut gate_weight = active.clone() * (gate_pos_weight - 1.) + 1.; // active→pw, rest→1
+        if let Some(w) = &tick_weight_rows {
+            gate_weight = gate_weight * w.clone();
+        }
         let dtype = gate_weight.dtype();
         let gate_loss = (bce * gate_weight.clone()).sum() / (gate_weight.sum() + div_eps(dtype));
 
         // masked key NLL over active fingers (key_target is zero on rest rows, so only the
-        // normalization by the active count differs from a sum).
+        // normalization by the active count differs from a sum). The tick weight folds
+        // into the active mask (numerator AND normalizer — a weighted mean).
         let key_log_probs = burn::tensor::activation::log_softmax(key_logits, 2);
         let key_nll_row = -(key_target * key_log_probs).sum_dim(2); // [b, rows, 1]
-        let active_count = active.clone().sum();
-        let key_loss = (key_nll_row * active).sum() / (active_count + div_eps(dtype));
+        let active_w = match &tick_weight_rows {
+            Some(w) => active * w.clone(),
+            None => active,
+        };
+        let active_count = active_w.clone().sum();
+        let key_loss = (key_nll_row * active_w).sum() / (active_count + div_eps(dtype));
 
         let total = gate_loss + key_loss * key_loss_weight;
         assert_eq!([1], total.dims());

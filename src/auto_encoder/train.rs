@@ -96,18 +96,6 @@ pub struct TrainingConfig {
     #[config(default = "Lr::Constant(ConstantLr::new())")]
     pub lr: Lr,
 
-    /// Sign of the codebook KL term in the total loss (applies to every phase that
-    /// includes KL — main, set, wide-silence, change).
-    ///
-    /// `false` (default, current behaviour) adds `(mean_assignment_entropy − ln K)·λ`
-    /// to the loss; *minimizing* that drives the assignment entropy DOWN → peaky
-    /// usage → codebook collapse (few live codes). `true` negates it to
-    /// `(ln K − entropy)·λ`, pushing usage toward UNIFORM — anti-collapse, keeping
-    /// more codes live for note content. Flip to `true` if the codebook perplexity
-    /// collapses and starves the notes (see the per-tick active-finger accuracy).
-    #[config(default = false)]
-    pub neg_kl: bool,
-
     /// Codebook-temperature **annealing**. When `true`, the codebook's inverse
     /// temperature `tau_inv` is *scheduled* (geometrically from [`Self::tau_inv_start`]
     /// to [`Self::tau_inv_end`] over [`Self::tau_anneal_steps`] global steps, then held),
@@ -976,7 +964,6 @@ fn run_lane_sweep(
         valid_device,
         crate::MIDI_FILES_PATTERN,
         config.max_consecutive_patches,
-        config.neg_kl,
         config.lane_sweep_batch_size,
         config.lane_sweep_limit,
         config.lane_sweep_seed,
@@ -1211,8 +1198,6 @@ fn wide_phase_step(
         let (out2, enc2, dec2) = model.step_regression(
             instr_slice.clone(),
             ctx.clock_step0_train.clone(),
-            None,
-            config.neg_kl,
             note_loss_scale,
             enc,
             dec,
@@ -1222,8 +1207,6 @@ fn wide_phase_step(
             model.step_infinite_regression(
                 instr_slice.clone(),
                 ctx.clock_zeros_train.clone(),
-                None,
-                config.neg_kl,
                 note_loss_scale,
                 &config.outer_io,
             )
@@ -1231,8 +1214,6 @@ fn wide_phase_step(
             let (out3, _enc, _dec) = model.step_regression(
                 instr_slice.clone(),
                 ctx.clock_step0_train.clone(),
-                None,
-                config.neg_kl,
                 note_loss_scale,
                 enc2,
                 dec2,
@@ -1365,8 +1346,6 @@ fn probe_wide_acc(
     let (out2, enc2, dec2) = model_v.step_regression(
         instr_input_v.clone(),
         ctx.clock_step0_valid.clone(),
-        None,
-        config.neg_kl,
         note_loss_scale,
         enc,
         dec,
@@ -1376,8 +1355,6 @@ fn probe_wide_acc(
         model_v.step_infinite_regression(
             instr_input_v.clone(),
             ctx.clock_zeros_valid.clone(),
-            None,
-            config.neg_kl,
             note_loss_scale,
             &config.outer_io,
         )
@@ -1385,8 +1362,6 @@ fn probe_wide_acc(
         let (out3, _enc, _dec) = model_v.step_regression(
             instr_input_v.clone(),
             ctx.clock_step0_valid.clone(),
-            None,
-            config.neg_kl,
             note_loss_scale,
             enc2,
             dec2,
@@ -1634,8 +1609,6 @@ fn run_deep_silence_phase(
     let (output, ..) = model.forward_regression_prefix(
         input,
         clock,
-        None,
-        config.neg_kl,
         1.0, // note_loss_scale: train the silent notes (like wide-silence)
         1,   // n_valid (batch = 1)
         enc,
@@ -1677,8 +1650,6 @@ fn probe_deep_silence_acc(model: &SoftVqVaeModel, null_row_v: &Tensor<2>, ctx: &
     let (output, ..) = model_v.forward_regression_prefix(
         input,
         clock,
-        None,
-        config.neg_kl,
         1.0,
         1,
         enc,
@@ -2590,11 +2561,7 @@ pub async fn train(
                 let (output, encoder_caches_, decoder_caches_) = model.forward_regression_prefix(
                     channels_ipatch,
                     clock_3,
-                    // Some(0.00003),
-                    // Some(0.003),
-                    None,
-                    config.neg_kl, // neg_kl
-                    1.,            // note_loss_scale: main training trains the notes
+                    1., // note_loss_scale: main training trains the notes
                     n_valid,
                     encoder_caches,
                     decoder_caches,
@@ -2617,7 +2584,7 @@ pub async fn train(
                 crate::utils::debug_assert_inner(&output.instruments_acc);
                 let [
                     d_loss,
-                    d_kl_loss,
+                    d_mi_loss,
                     d_notes_on_loss,
                     d_restrike_loss,
                     d_instr_loss,
@@ -2646,10 +2613,11 @@ pub async fn train(
                     d_stack_specificity,
                     d_stack_specificity_count,
                     d_codebook_perplexity,
+                    d_codebook_tick_perplexity,
                     d_tau_logit,
-                ]: [burn::tensor::TensorData; 31] = burn::tensor::Transaction::default()
+                ]: [burn::tensor::TensorData; 32] = burn::tensor::Transaction::default()
                     .register(output.loss.clone().inner())
-                    .register(output.kl_loss)
+                    .register(output.mi_loss)
                     .register(output.notes_on_loss)
                     .register(output.restrike_loss)
                     .register(output.instruments_loss)
@@ -2678,6 +2646,7 @@ pub async fn train(
                     .register(output.stack_specificity)
                     .register(output.stack_specificity_count)
                     .register(output.codebook_perplexity)
+                    .register(output.codebook_tick_perplexity)
                     .register(model.codebook.tau_logit.val().inner())
                     .execute()
                     .try_into()
@@ -2689,7 +2658,7 @@ pub async fn train(
                 let f32_loss = scalar(d_loss);
                 lane_loss_sum += f32_loss;
                 lane_iters += 1;
-                let f32_kl_loss = scalar(d_kl_loss);
+                let f32_mi_loss = scalar(d_mi_loss);
                 let f32_notes_on_loss = scalar(d_notes_on_loss);
                 let f32_restrike_loss = scalar(d_restrike_loss);
                 let f32_instr_loss = scalar(d_instr_loss);
@@ -2754,6 +2723,9 @@ pub async fn train(
                 let f32_stack_specificity = scalar(d_stack_specificity);
                 let f32_stack_specificity_count = scalar(d_stack_specificity_count);
                 let f32_codebook_perplexity = scalar(d_codebook_perplexity);
+                // per-tick assignment perplexity: the sharpness / AR-difficulty readout
+                // (healthy = usage ppl ≫ tick ppl; `codebook_sharpness_weight` pushes it down).
+                let f32_codebook_tick_perplexity = scalar(d_codebook_tick_perplexity);
                 // sigmoid(tau_logit)^-1 == the inverse temperature actually used.
                 let f32_tau_inv = {
                     let tau_logit = scalar(d_tau_logit);
@@ -2799,7 +2771,7 @@ pub async fn train(
                     let mut log_loss_write: HashMap<String, f32> = HashMap::new();
                     let mut log_acc_write: HashMap<String, f32> = HashMap::new();
                     log_loss_write.insert("loss".into(), f32_loss);
-                    log_loss_write.insert("loss_kl".into(), f32_kl_loss);
+                    log_loss_write.insert("loss_mi".into(), f32_mi_loss);
                     log_loss_write.insert("loss_notes_on".into(), f32_notes_on_loss);
                     log_loss_write.insert("loss_restrike".into(), f32_restrike_loss);
                     log_loss_write.insert("loss_instr".into(), f32_instr_loss);
@@ -2880,6 +2852,8 @@ pub async fn train(
 
                     let mut log_codebook_write: HashMap<String, f32> = HashMap::new();
                     log_codebook_write.insert("perplexity".into(), f32_codebook_perplexity);
+                    log_codebook_write
+                        .insert("tick_perplexity".into(), f32_codebook_tick_perplexity);
                     log_codebook_write.insert("tau_inv".into(), f32_tau_inv);
                     log_codebook_write.insert("lr".into(), lr as f32);
 
@@ -3033,9 +3007,7 @@ pub async fn train(
                 let (output, _enc, _dec) = model.step_regression(
                     change_input,
                     clock_step0_train.clone(),
-                    None,
-                    config.neg_kl,
-                    0., // note_loss_scale: change-phase ticks carry no notes (keep instr + kl)
+                    0., // note_loss_scale: change-phase ticks carry no notes (keep instr + reg)
                     encoder_caches,
                     decoder_caches,
                     &config.outer_io,
