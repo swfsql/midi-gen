@@ -2902,18 +2902,18 @@ pub async fn train(
                 // active note-on acc (`on*`) and its silence complement (`sil*`), or
                 // "--" when that half is empty (count==0) for this batch.
                 let on_active_str = if f32_active_on_count > 0. {
-                    format!("{:.1}%", f32_acc_note_on_active * 100.)
+                    format!("{:0>5.1}%", f32_acc_note_on_active * 100.)
                 } else {
                     "-----".to_string()
                 };
                 // gate recall (active-finger detection), grouped with the `on` (key) metric.
                 let gate_recall_str = if f32_gate_recall_count > 0. {
-                    format!("{:.1}%", f32_acc_note_on_gate_recall * 100.)
+                    format!("{:0>5.1}%", f32_acc_note_on_gate_recall * 100.)
                 } else {
                     "-----".to_string()
                 };
                 let on_silence_str = if f32_rest_on_count > 0. {
-                    format!("{:.1}%", f32_acc_note_on_rest * 100.)
+                    format!("{:0>5.1}%", f32_acc_note_on_rest * 100.)
                 } else {
                     "-----".to_string()
                 };
@@ -2921,17 +2921,17 @@ pub async fn train(
                 // population — print "--" instead, same as on*/sil* above. A
                 // pure-silence patch shows `act --`; `joint*` (the min) stays real.
                 let joint_act_str = if f32_acc_note_on_joint_active_count > 0. {
-                    format!("{:.1}%", f32_acc_note_on_joint_active * 100.)
+                    format!("{:0>5.1}%", f32_acc_note_on_joint_active * 100.)
                 } else {
                     "-----".to_string()
                 };
                 let joint_sil_str = if f32_acc_note_on_joint_silent_count > 0. {
-                    format!("{:.1}%", f32_acc_note_on_joint_silent * 100.)
+                    format!("{:0>5.1}%", f32_acc_note_on_joint_silent * 100.)
                 } else {
                     "-----".to_string()
                 };
                 log::info!(
-                    "e {epoch}/{}; it {:0>6}/{patches_maxlen}; loss {:0>7.4}; instr {:0>5.1}; on {on_active_str:0>5.1}:{joint_act_str:0>5.1} gate {gate_recall_str:0>5.1}; sil {on_silence_str:0>5.1}:{joint_sil_str:0>5.1}",
+                    "e {epoch}/{}; it {:0>6}/{patches_maxlen}; loss {:0>7.4}; instr {:0>5.1}; on {on_active_str}:{joint_act_str} gate {gate_recall_str}; sil {on_silence_str}:{joint_sil_str}",
                     config.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
