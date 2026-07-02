@@ -519,14 +519,16 @@ fn score_lane_batch(
     }
 }
 
-/// **Parse-only** full-corpus catalog scan. Parses every song in the glob and registers
-/// every note-bearing `(song, channel)` lane (its patch length + filename) into `catalog`,
+/// **Parse-only** full-corpus catalog scan. Parses each glob song not already in `catalog`
+/// and registers every note-bearing `(song, channel)` lane (its patch length + filename),
 /// so the complete lane universe is known **before training starts** — the frontier metric
 /// and the hunter then see the whole corpus from step 0 instead of waiting on the hunter's
 /// lazy discovery or a (possibly `limit`ed) sweep.
 ///
-/// Deliberately does **no** forward pass / scoring (that's the slow part — it stays in the
-/// sweep and in training): this is cheap enough to run at every startup / RAM-leak restart.
+/// Songs already present in `catalog` (a prior run / the RAM-leak restart loaded it off disk)
+/// are **skipped** — their ~200ms parse is redundant. Deliberately does **no** forward pass /
+/// scoring (that's the slow part — it stays in the sweep and in training), so on a cold start
+/// this is cheap enough to run at every startup and on a restart it is nearly free.
 /// `catalog` is merged into (never cleared). Returns the lanes catalogued this scan.
 pub fn build_catalog(
     note_cfg: &NoteSequenceConfig,
@@ -535,12 +537,20 @@ pub fn build_catalog(
     catalog: &mut LaneCatalog,
 ) -> crate::Result<usize> {
     let mut lane_count = 0usize;
+    let mut skipped_songs = 0usize;
     for entry in glob::glob(glob_pattern)? {
         let path = entry?;
         let filename = path.file_name().unwrap().to_string_lossy().to_string();
+        let song_id = LaneId::song_hash(&filename);
+        // Songs already present in the loaded catalog (a prior run / RAM-leak restart) need
+        // no re-parse — skip the ~200ms parse. `song_id` is derived from the filename alone,
+        // so this check costs nothing.
+        if catalog.contains_song(song_id) {
+            skipped_songs += 1;
+            continue;
+        }
         let bytes = std::fs::read(&path)?;
         let smf = Smf::parse(&bytes)?.make_static();
-        let song_id = LaneId::song_hash(&filename);
         let channels = smf_to_channels_notes(smf, note_cfg, io, false);
         let mini = MiniEpoch::from_single_song_stacked(&channels, io);
         for ch in 0..16 {
@@ -560,7 +570,7 @@ pub fn build_catalog(
         }
     }
     log::info!(
-        "catalog scan (parse-only): {lane_count} lanes across the corpus ({} catalogued total)",
+        "catalog scan (parse-only): {lane_count} lanes newly parsed, {skipped_songs} songs skipped (already catalogued); {} catalogued total",
         catalog.len()
     );
     Ok(lane_count)

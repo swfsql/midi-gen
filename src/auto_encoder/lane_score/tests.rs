@@ -137,6 +137,10 @@ fn lane_catalog_tracks_and_measures_frontier() {
     cat.insert(b, 4, "s.mid");
     assert!(cat.contains(&a));
     assert_eq!(2, cat.len());
+    // contains_song (the catalog-scan skip key) is true for a catalogued song's id and
+    // false otherwise — so build_catalog re-parses only genuinely-unknown songs.
+    assert!(cat.contains_song(1));
+    assert!(!cat.contains_song(2));
 
     // cap 8 ⇒ max_iters(A)=min(10,8)=8, max_iters(B)=min(4,8)=4.
     let mut scores = LaneScores::default();

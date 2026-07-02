@@ -371,6 +371,14 @@ impl LaneCatalog {
         self.entries.contains_key(id)
     }
 
+    /// Whether any lane of this song is already catalogued (its song id has a recorded
+    /// filename). Lets the startup catalog scan skip re-parsing a song a prior run (or the
+    /// RAM-leak restart) already persisted — the filename echo is written for every lane the
+    /// current code catalogues, so it is present after any save by this build.
+    pub fn contains_song(&self, song: u64) -> bool {
+        self.names.contains_key(&song)
+    }
+
     /// Distinct lanes catalogued so far.
     pub fn len(&self) -> usize {
         self.entries.len()
