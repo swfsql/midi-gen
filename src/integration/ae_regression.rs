@@ -76,3 +76,36 @@ fn autodiff_regression_loss_backpropagates_to_the_encoder() {
     assert!(all_finite(&g));
     assert_eq!(model.encoder.in_proj.weight.val().dims(), g.dims());
 }
+
+#[test]
+fn factorized_key_heads_train_the_shared_alphabet_on_both_sides() {
+    // Full loss path with `key_factor_dim` on: the reconstruction must come back at the
+    // full io width (the 4-way `regression_loss` split asserts the layout), and the loss
+    // gradient must reach BOTH shared key alphabets — the encoder-side embedding and the
+    // decoder-side readout (the sample-efficiency mechanism the factorization exists for).
+    let device = Device::default().autodiff();
+    let outer = outer_tiny(); // fingers=2, note_on_bins=129 ⇒ keys=128
+    let cfg = tiny_ae_config_factored(&outer, 4, 2);
+    let model = cfg.init(&device);
+    let inputs = parsed_lane_input(&outer, &device);
+
+    let (out, _enc, _dec) = model.forward_regression(
+        inputs,
+        None,
+        1.0,
+        encoder_caches(&cfg, 1, &device),
+        decoder_caches(&cfg, 1, &device),
+        &outer,
+    );
+    assert!(all_finite(&out.loss));
+
+    let grads = out.loss.backward();
+    let e = model.encoder.key_embed.as_ref().unwrap().weight.val();
+    let ge = e.grad(&grads).expect("encoder shared key embedding should receive a gradient");
+    assert!(all_finite(&ge));
+    assert_eq!([128, 2], ge.dims()); // `[keys, d_k]`
+    let d = model.decoder.key_unembed.as_ref().unwrap().weight.val();
+    let gd = d.grad(&grads).expect("decoder shared key readout should receive a gradient");
+    assert!(all_finite(&gd));
+    assert_eq!([2, 128], gd.dims()); // `[d_k, keys]`
+}

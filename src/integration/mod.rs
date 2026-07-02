@@ -69,6 +69,29 @@ pub(super) fn tiny_ae_config(
     )
 }
 
+/// Like [`tiny_ae_config`], with the **factorized key heads** enabled
+/// (`CommonConfig::key_factor_dim = d_k`). The factorization asserts that the layout
+/// fields exactly tile `input_dim`, so this derives them all from the real `OuterConfig`
+/// instead of taking a bare width.
+pub(super) fn tiny_ae_config_factored(
+    outer: &OuterConfig,
+    codebook_size: usize,
+    d_k: usize,
+) -> SoftVqVaeConfig {
+    let common = CommonConfig::new(outer.io_dim(), outer.latent_dim)
+        .with_note_on_fingers(outer.note_on_fingers)
+        .with_instrument_bins(outer.instrument_bins)
+        .with_stack_bins(outer.stack_width())
+        .with_key_factor_dim(Some(d_k));
+    let mb = tiny_mamba3(2);
+    SoftVqVaeConfig::new(
+        common.clone(),
+        EncoderConfig::new(common.clone(), 1, mb.clone()),
+        CodebookConfig::new(common.clone(), codebook_size),
+        DecoderConfig::new(common, 1, mb),
+    )
+}
+
 /// Fresh single-SSD caches for the tiny encoder, at `batch` on `device`.
 pub(super) fn encoder_caches(cfg: &SoftVqVaeConfig, batch: usize, device: &Device) -> Mamba3Caches {
     Mamba3SingleSsdCachesConfig::new_from_block_config(

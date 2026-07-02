@@ -210,6 +210,11 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   `Codebook` does **soft** vector quantization (softmax over squared distances to codebook
   entries, learnable temperature `tau_logit`) → `z` (the AR's input/target is this blended
   `z` = `probs·codebook`); `Decoder` (`Linear` → `Layers<Mamba3>` → out-proj) reconstructs.
+  With `CommonConfig::key_factor_dim = Some(d_k)` the per-finger 128-key blocks route
+  through a **shared key alphabet** on both rims (encoder-side embed `Linear(keys→d_k)`,
+  decoder-side readout `logits[f,k] = q_f·E'_k + b_k`), so pitch structure is learned once
+  from all fingers' data instead of per (finger, key) cell; io contract/loss/sampling
+  untouched, `None` = dense (not record-compatible across the switch).
   Output splits (`OuterConfig::split`, **4-way**) into **note-on / restrike / instrument /
   stack** heads. The note-on head is **polyphony "fingers"** read as a **gate×key split**:
   each finger's 129 logits are a sigmoid `gate` ("is this finger on?") × a 128-key softmax

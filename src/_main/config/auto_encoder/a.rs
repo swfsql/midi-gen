@@ -94,6 +94,14 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_clock(
             midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
         )
+        // Factorized key heads ("C"): one shared key alphabet across all 8 fingers on
+        // both the encoder input embed and the decoder key readout, so pitch structure
+        // is learned once from all fingers' data instead of 8× independently — the
+        // dense projections leave (finger, key) cells at the MovingHand band edges
+        // starved, which is exactly the frontier's cold-onset cost. io contract, loss
+        // and sampling untouched. `None` restores the dense projections (the HAR-18
+        // baseline). NOT record-compatible with dense checkpoints — fresh runs only.
+        .with_key_factor_dim(Some(64))
         ;
     let common = common;
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())

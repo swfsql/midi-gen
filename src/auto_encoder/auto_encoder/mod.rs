@@ -47,6 +47,76 @@ pub struct CommonConfig {
     /// tail in the io layout. Unused otherwise.
     #[config(default = 1)]
     pub stack_bins: usize,
+
+    /// **Factorized key heads — a shared key alphabet across fingers.** When `Some(d_k)`,
+    /// the per-finger 128-key blocks stop being independent dense columns of the encoder
+    /// `in_proj` / rows of the decoder `out_proj` (which learn "key k" once *per finger*,
+    /// each from ~1/fingers of the data — the starved (finger, key) cells at every
+    /// MovingHand band edge are exactly the frontier's cold onsets) and instead route
+    /// through **one key embedding shared by all fingers**:
+    ///
+    /// - encoder input: each finger's 128 key channels are compressed to `d_k` via a
+    ///   shared bias-free `Linear(keys → d_k)` (`E`), so "finger f holds key k" injects
+    ///   the same pitch vector regardless of `f`, and the Phase-B uniform
+    ///   "position unknown" becomes `mean(E)` — one well-defined point. The per-finger
+    ///   `rest` bin stays dense (no starvation: every finger's gate gets gradient every
+    ///   tick), as do the restrike/instrument/stack tails.
+    /// - decoder output: `out_proj` emits per finger `[rest | query (d_k)]` and the key
+    ///   logits are read out as `logits[f, k] = q_f · E'_k + b_k` via a shared
+    ///   `Linear(d_k → keys)` — every strike of key `k` by *any* finger trains the same
+    ///   `E'_k`, so pitch structure is learned at ~fingers× the sample rate and a
+    ///   never-seen (finger, key) combination gets a calibrated logit from a well-trained
+    ///   `E'_k` dotted with a well-trained per-finger query.
+    ///
+    /// Encoder-side and decoder-side alphabets are separate (untied) parameters. The io
+    /// contract, losses, sampling and cleaning are untouched — the factorization lives
+    /// entirely inside the encoder/decoder projections (the memoryless rim; no SSM/state
+    /// change). `None` disables (byte-identical dense projections).
+    #[config(default = "None")]
+    pub key_factor_dim: Option<usize>,
+}
+
+impl CommonConfig {
+    /// Per-finger note-on class count (`1 rest + keys`, canonically 129), recovered from
+    /// the io layout — `note_on_bins` is not stored here (same recovery the decoder's
+    /// silence gate uses).
+    pub fn note_on_bins(&self) -> usize {
+        (self.input_dim - self.note_on_fingers - self.instrument_bins - self.stack_bins)
+            / self.note_on_fingers.max(1)
+    }
+
+    /// The io width as seen by the encoder `in_proj` / emitted by the decoder `out_proj`:
+    /// per finger `1 (rest) + d_k` instead of `1 + keys` when the key heads are
+    /// factorized (see [`Self::key_factor_dim`]); the restrike/instrument/stack tails are
+    /// unchanged. Identity (`input_dim`) when factorization is off.
+    pub fn factored_io_dim(&self) -> usize {
+        match self.key_factor_dim {
+            Some(d_k) => {
+                let keys = self.note_on_bins() - 1;
+                assert!(
+                    d_k >= 1 && d_k < keys,
+                    "key_factor_dim must compress the key alphabet (1 ≤ d_k < keys = {keys})",
+                );
+                self.input_dim - self.note_on_fingers * (keys - d_k)
+            }
+            None => self.input_dim,
+        }
+    }
+
+    /// Layout-consistency guard for the key factorization: the finger/instrument/stack
+    /// counts carried here must exactly tile [`Self::input_dim`] (the same invariant the
+    /// decoder's silence gate asserts).
+    fn assert_key_factor_layout(&self) {
+        let bins = self.note_on_bins();
+        assert_eq!(
+            self.note_on_fingers * bins
+                + self.note_on_fingers
+                + self.instrument_bins
+                + self.stack_bins,
+            self.input_dim,
+            "key factorization: note_on_fingers/instrument_bins/stack_bins on CommonConfig must match the io layout",
+        );
+    }
 }
 
 #[derive(Config, Debug)]
@@ -198,6 +268,15 @@ pub struct Encoder {
     /// present when [`EncoderConfig::bypass`] is set, used in place of the
     /// `in_proj`/Mamba/`latent` stack.
     pub in_to_latent: Option<Linear>,
+    /// Optional **shared key embedding** `E: Linear(keys → d_k)` (bias-free, one matrix
+    /// shared by all fingers): each finger's key channels are compressed through it
+    /// before `in_proj` (or `in_to_latent`), so every key's pitch vector is learned once
+    /// from all fingers' data. Present when [`CommonConfig::key_factor_dim`] is set.
+    pub key_embed: Option<Linear>,
+    /// Io layout the key embedding maps over (finger count / per-finger class count).
+    /// Only meaningful when [`Self::key_embed`] is present.
+    pub key_fingers: usize,
+    pub key_note_on_bins: usize,
     /// Fully bypass the temporal encoder, reading `ẑ` from `in_to_latent(x)` alone.
     /// See [`EncoderConfig::bypass`].
     pub bypass: bool,
@@ -235,8 +314,15 @@ pub struct Decoder {
     /// [`DecoderConfig::silence_gate`] is set (and not [`DecoderConfig::bypass`]). See
     /// [`DecoderConfig::silence_gate`] and [`Decoder::silence_gate_full3`].
     pub gate_proj: Option<Linear>,
-    /// Output-layout sizes the gate broadcasts over (note-on fingers, keys-per-finger,
-    /// instrument tail). Only meaningful when [`Self::gate_proj`] is present.
+    /// Optional **shared key readout** `Linear(d_k → keys)` (with per-key bias, one
+    /// matrix shared by all fingers): `out_proj` emits per finger `[rest | query (d_k)]`
+    /// and the key logits are expanded as `logits[f, k] = q_f · E'_k + b_k`, so every
+    /// key's readout row is trained by all fingers' strikes. Present when
+    /// [`CommonConfig::key_factor_dim`] is set. Untied from the encoder's `key_embed`.
+    pub key_unembed: Option<Linear>,
+    /// Output-layout sizes the silence gate broadcasts over and the key readout expands
+    /// into (note-on fingers, classes-per-finger, instrument/stack tails). Consulted by
+    /// [`Self::gate_proj`] and [`Self::key_unembed`].
     pub gate_fingers: usize,
     pub gate_note_on_bins: usize,
     pub gate_instrument_bins: usize,
@@ -267,11 +353,24 @@ impl EncoderConfig {
         //     .with_bias(true)
         //     .init(device);
         let d_model = self.mamba_block.d_model;
+        // Optional shared key embedding (see `CommonConfig::key_factor_dim`): one
+        // bias-free `Linear(keys → d_k)` applied to every finger's key block before the
+        // in-projection. The per-finger rest bin and the tails stay dense.
+        let key_embed = self.common.key_factor_dim.map(|d_k| {
+            self.common.assert_key_factor_layout();
+            LinearConfig::new(self.common.note_on_bins() - 1, d_k)
+                .with_bias(false)
+                .init(device)
+        });
         // The clock (when enabled) is concatenated onto the encoder input, so the
-        // in-projection reads `input_dim + clock.dim()` features.
-        let in_proj = LinearConfig::new(self.common.input_dim + self.common.clock.dim(), d_model)
-            .with_bias(true)
-            .init(device);
+        // in-projection reads `factored_io_dim + clock.dim()` features (factored ==
+        // input_dim when the key factorization is off).
+        let in_proj = LinearConfig::new(
+            self.common.factored_io_dim() + self.common.clock.dim(),
+            d_model,
+        )
+        .with_bias(true)
+        .init(device);
         let residuals = if self.multi_gate_residual {
             ResidualsConfig::MultiGate {
                 n_stream: 2,
@@ -293,7 +392,7 @@ impl EncoderConfig {
             .then(|| RmsNormConfig::new(self.common.latent_dim).init(device));
         let in_to_latent = self.bypass.then(|| {
             LinearConfig::new(
-                self.common.input_dim + self.common.clock.dim(),
+                self.common.factored_io_dim() + self.common.clock.dim(),
                 self.common.latent_dim,
             )
             .with_bias(true)
@@ -305,6 +404,13 @@ impl EncoderConfig {
             latent,
             latent_norm,
             in_to_latent,
+            key_embed,
+            key_fingers: self.common.note_on_fingers,
+            key_note_on_bins: if self.common.key_factor_dim.is_some() {
+                self.common.note_on_bins()
+            } else {
+                0
+            },
             bypass: self.bypass,
         }
     }
@@ -351,7 +457,16 @@ impl DecoderConfig {
         let layers = LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
             .with_residuals(residuals)
             .init(device);
-        let out_proj = LinearConfig::new(d_model, self.common.input_dim)
+        // Optional shared key readout (see `CommonConfig::key_factor_dim`): `out_proj`
+        // then emits the factored width (per finger `[rest | query (d_k)]`) and the key
+        // logits are expanded through one shared `Linear(d_k → keys)` (per-key bias).
+        let key_unembed = self.common.key_factor_dim.map(|d_k| {
+            self.common.assert_key_factor_layout();
+            LinearConfig::new(d_k, self.common.note_on_bins() - 1)
+                .with_bias(true)
+                .init(device)
+        });
+        let out_proj = LinearConfig::new(d_model, self.common.factored_io_dim())
             .with_bias(true)
             .init(device);
         // `bypass` reconstructs from `z_to_out(z)` alone, so it needs the skip too.
@@ -404,6 +519,7 @@ impl DecoderConfig {
             layers,
             out_proj,
             z_to_out,
+            key_unembed,
             gate_proj,
             gate_fingers,
             gate_note_on_bins,
@@ -465,6 +581,38 @@ impl SoftVqVaeModel {
 }
 
 impl Encoder {
+    /// Compress each finger's key block through the shared key embedding `E` (identity
+    /// when factorization is off — see [`CommonConfig::key_factor_dim`]). Input is the
+    /// full io tick (optionally clock-tailed): `[.., fingers·(1+keys) | tails]` →
+    /// `[.., fingers·(1+d_k) | tails]`. The per-finger rest bin and everything after the
+    /// note-on segment (restrike | instrument | stack | clock) pass through untouched.
+    fn embed_keys3(&self, x: Tensor<3>) -> Tensor<3> {
+        let Some(embed) = &self.key_embed else {
+            return x;
+        };
+        let [b, seq, width] = x.dims();
+        let f = self.key_fingers;
+        let bins = self.key_note_on_bins;
+        let keys = bins - 1;
+        let [_keys, d_k] = embed.weight.dims();
+        let note_on = x.clone().narrow(2, 0, f * bins).reshape([b, seq, f, bins]);
+        let tail = x.narrow(2, f * bins, width - f * bins);
+        let rest = note_on.clone().narrow(3, 0, 1); // per-finger rest bin, kept dense
+        // shared alphabet: the same E embeds every finger's key content (one-hot onset,
+        // Phase-B held key, or the uniform "unknown" → mean(E)).
+        let emb = embed.forward(note_on.narrow(3, 1, keys)); // [b, seq, f, d_k]
+        let head = Tensor::cat(vec![rest, emb], 3).reshape([b, seq, f * (1 + d_k)]);
+        Tensor::cat(vec![head, tail], 2)
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::embed_keys3`].
+    fn embed_keys2(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.key_embed.is_none() {
+            return x;
+        }
+        self.embed_keys3(x.unsqueeze_dim(1)).squeeze_dim(1)
+    }
+
     /// Returns:
     /// - ẑ: per-tick latent representation.
     ///
@@ -476,10 +624,13 @@ impl Encoder {
         x: Tensor<3>,
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
+        san(&x);
+        // Shared-key factorization (no-op when off) — before every input consumer,
+        // including the bypass `in_to_latent`.
+        let x = self.embed_keys3(x);
         let [batch_size, sequence_len, _input_dim] = x.dims();
         let [_input_dim, d_model] = self.in_proj.weight.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
-        san(&x);
 
         // Full encoder bypass: map each input tick directly to its latent via the
         // per-position linear, skipping the in_proj/Mamba stack entirely. Caches
@@ -531,9 +682,11 @@ impl Encoder {
     ///   - Input `[batch_size, input_dim]`.
     ///   - Output ẑ `[batch_size, latent_dim]`.
     pub fn step(&self, x: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+        san(&x);
+        // Shared-key factorization (no-op when off).
+        let x = self.embed_keys2(x);
         let [batch_size, _input_dim] = x.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
-        san(&x);
 
         // Full encoder bypass (see `EncoderConfig::bypass`): caches pass through.
         if self.bypass {
@@ -576,9 +729,11 @@ impl Encoder {
     ///   - Input `[batch_size, input_dim]`.
     ///   - Output ẑ `[batch_size, latent_dim]`.
     pub fn step_infinite(&self, x: Tensor<2>) -> Tensor<2> {
+        san(&x);
+        // Shared-key factorization (no-op when off).
+        let x = self.embed_keys2(x);
         let [batch_size, _input_dim] = x.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
-        san(&x);
 
         // Bypass: pointwise projection, state-independent → identical to `step`.
         if self.bypass {
@@ -770,6 +925,50 @@ impl Codebook {
 }
 
 impl Decoder {
+    /// Full io width of the reconstruction: `out_proj`'s width, plus the key expansion
+    /// (`d_k → keys` per finger) when the key readout is factorized.
+    fn io_dim(&self) -> usize {
+        let [_d_model, out_dim] = self.out_proj.weight.dims();
+        match &self.key_unembed {
+            Some(unembed) => {
+                let [d_k, keys] = unembed.weight.dims();
+                out_dim + self.gate_fingers * (keys - d_k)
+            }
+            None => out_dim,
+        }
+    }
+
+    /// Expand the factored `out_proj` output back to full io logits through the shared
+    /// key readout (identity when factorization is off): per finger
+    /// `[rest | query (d_k)]` → `[rest | keys]` with `logits[f, k] = q_f · E'_k + b_k`;
+    /// the restrike/instrument/stack tail passes through untouched. Runs **before** the
+    /// silence gate / `z_to_out` skip, which operate on the full io width.
+    fn expand_keys3(&self, y: Tensor<3>) -> Tensor<3> {
+        let Some(unembed) = &self.key_unembed else {
+            return y;
+        };
+        let [b, seq, width] = y.dims();
+        let f = self.gate_fingers;
+        let [d_k, _keys] = unembed.weight.dims();
+        let head_w = f * (1 + d_k);
+        let head = y.clone().narrow(2, 0, head_w).reshape([b, seq, f, 1 + d_k]);
+        let tail = y.narrow(2, head_w, width - head_w);
+        let rest = head.clone().narrow(3, 0, 1); // per-finger rest logit, kept dense
+        // shared alphabet: the same readout expands every finger's key query.
+        let keys = unembed.forward(head.narrow(3, 1, d_k)); // [b, seq, f, keys]
+        let note_on =
+            Tensor::cat(vec![rest, keys], 3).reshape([b, seq, f * self.gate_note_on_bins]);
+        Tensor::cat(vec![note_on, tail], 2)
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::expand_keys3`].
+    fn expand_keys2(&self, y: Tensor<2>) -> Tensor<2> {
+        if self.key_unembed.is_none() {
+            return y;
+        }
+        self.expand_keys3(y.unsqueeze_dim(1)).squeeze_dim(1)
+    }
+
     /// Build the full-width per-finger **silence gate** `[b, seq, input_dim]` from the
     /// (clock-carrying) decoder input `z`: a clock-free per-finger sigmoid (the clock is
     /// narrowed off, like the `z_skip`) broadcast over each finger's key bins + its
@@ -827,7 +1026,7 @@ impl Decoder {
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, sequence_len, _latent_dim] = z.dims();
-        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        let input_dim = self.io_dim();
         san(&z);
 
         // Full decoder bypass: reconstruct each tick directly from its latent via
@@ -866,7 +1065,9 @@ impl Decoder {
 
         // de-embedding: `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z)` (gate first,
         // then add the always-on content skip — see `DecoderConfig::silence_gate`).
-        let mut recon = self.out_proj.forward(x);
+        // The shared-key expansion (no-op when off) restores the full io width before
+        // the gate/skip, which operate on the expanded layout.
+        let mut recon = self.expand_keys3(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }
@@ -888,7 +1089,7 @@ impl Decoder {
     ///   - Output recon `[batch_size, input_dim]`.
     pub fn step(&self, z: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, _latent_dim] = z.dims();
-        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        let input_dim = self.io_dim();
         san(&z);
 
         // Full decoder bypass (see `DecoderConfig::bypass`): caches pass through.
@@ -917,7 +1118,8 @@ impl Decoder {
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
         san(&x);
 
-        let mut recon = self.out_proj.forward(x);
+        // Shared-key expansion (no-op when off) before the full-width gate/skip.
+        let mut recon = self.expand_keys2(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }
@@ -939,7 +1141,7 @@ impl Decoder {
     ///   - Output recon `[batch_size, input_dim]`.
     pub fn step_infinite(&self, z: Tensor<2>) -> Tensor<2> {
         let [batch_size, _latent_dim] = z.dims();
-        let [_d_model, input_dim] = self.out_proj.weight.dims();
+        let input_dim = self.io_dim();
         san(&z);
 
         if self.bypass {
@@ -969,7 +1171,8 @@ impl Decoder {
         let x = self.layers.step_infinite(x);
         san(&x);
 
-        let mut recon = self.out_proj.forward(x);
+        // Shared-key expansion (no-op when off) before the full-width gate/skip.
+        let mut recon = self.expand_keys2(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }

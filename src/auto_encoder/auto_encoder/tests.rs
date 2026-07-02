@@ -158,3 +158,73 @@ fn decoder_silence_gate_panics_on_an_off_by_one_io_layout() {
     let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2)).with_silence_gate(true);
     let _ = decoder.init(&Device::default());
 }
+
+// ---- Factorized key heads (shared key alphabet, `CommonConfig::key_factor_dim`) ----
+//
+// Toy layout throughout: fingers=2, note_on_bins=3 (rest + 2 keys), instr=3, stack=1
+// ⇒ input_dim = 2·3 + 2 + 3 + 1 = 12; d_k=1 ⇒ factored io = 12 − 2·(2−1) = 10.
+
+#[test]
+fn key_factorization_narrows_the_projections_and_keeps_the_io_contract() {
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    let enc = EncoderConfig::new(common.clone(), 1, tiny_mamba3(2)).init(&device);
+    // in_proj reads the factored width (no clock here); E is `[keys, d_k]`.
+    assert_eq!([10, 2], enc.in_proj.weight.dims());
+    assert_eq!([2, 1], enc.key_embed.as_ref().unwrap().weight.dims());
+    let dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    // out_proj emits the factored width; the readout is `[d_k, keys]`; the expanded
+    // reconstruction width is the full io contract.
+    assert_eq!([2, 10], dec.out_proj.weight.dims());
+    assert_eq!([1, 2], dec.key_unembed.as_ref().unwrap().weight.dims());
+    assert_eq!(12, dec.io_dim());
+}
+
+#[test]
+fn encoder_shared_key_embedding_is_a_hand_checkable_per_finger_map() {
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    let mut enc = EncoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    // E = [[2], [3]]: key0 ↦ 2, key1 ↦ 3 — ONE alphabet shared by both fingers.
+    let mut lin = enc.key_embed.take().unwrap();
+    lin.weight = Param::from_tensor(Tensor::<2>::from_floats([[2.], [3.]], &device));
+    enc.key_embed = Some(lin);
+    // One io tick: f0 = [rest 1 | key one-hot on key1], f1 = [rest 0 | uniform ½ ½]
+    // (the Phase-B "position unknown"), tail (restrike 2 | instr 3 | stack 1) = 9..4.
+    let x = Tensor::<3>::from_floats(
+        [[[1., 0., 1., 0., 0.5, 0.5, 9., 8., 7., 6., 5., 4.]]],
+        &device,
+    );
+    let y = enc.embed_keys3(x);
+    assert_eq!([1, 1, 10], y.dims());
+    let v: Vec<f32> = y.into_data().iter::<f32>().collect();
+    // f0 → [1 | 0·2 + 1·3 = 3]; f1 → [0 | ½·2 + ½·3 = 2.5] (uniform = mean of E);
+    // the rest bins and the whole tail pass through untouched.
+    let expected = [1., 3., 0., 2.5, 9., 8., 7., 6., 5., 4.];
+    for (i, (a, b)) in v.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 1e-6, "slot {i}: got {a}, want {b} ({v:?})");
+    }
+}
+
+#[test]
+fn decoder_shared_key_readout_expands_queries_through_one_alphabet() {
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    let mut dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    // E' = [[4, 5]] (query q ↦ key logits [4q, 5q]) + per-key bias [1, −1] — shared by
+    // both fingers, so logits[f, k] = q_f·E'_k + b_k.
+    let mut lin = dec.key_unembed.take().unwrap();
+    lin.weight = Param::from_tensor(Tensor::<2>::from_floats([[4., 5.]], &device));
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats([1., -1.], &device)));
+    dec.key_unembed = Some(lin);
+    // One factored tick: f0 = [rest 7 | q 2], f1 = [rest 0 | q 1], tail = 9..4.
+    let y = Tensor::<3>::from_floats([[[7., 2., 0., 1., 9., 8., 7., 6., 5., 4.]]], &device);
+    let out = dec.expand_keys3(y);
+    assert_eq!([1, 1, 12], out.dims());
+    let v: Vec<f32> = out.into_data().iter::<f32>().collect();
+    // f0 → [7 | 2·4+1, 2·5−1] = [7, 9, 9]; f1 → [0 | 1·4+1, 1·5−1] = [0, 5, 4]; tail through.
+    let expected = [7., 9., 9., 0., 5., 4., 9., 8., 7., 6., 5., 4.];
+    for (i, (a, b)) in v.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 1e-6, "slot {i}: got {a}, want {b} ({v:?})");
+    }
+}
