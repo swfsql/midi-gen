@@ -250,6 +250,13 @@ pub fn reconstruct_song(
         s += win;
     }
 
+    // Diagnostic closing note (same as the generation rollout): dangling note-offs +
+    // a common middle C on every channel, so each channel's instrument is audible at
+    // a glance next to the reconstruction it just played.
+    for b in 0..batch_size {
+        smfs.emit_closing_diagnostic(b, note_sequence_config.quantization);
+    }
+
     for (s, smf) in smfs.smfs.iter().enumerate() {
         smf.save(out_dir.join(format!("reconstruction-{s}.mid")))
             .unwrap();

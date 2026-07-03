@@ -69,3 +69,48 @@ fn get_and_reset_delta_drains_the_accumulator() {
     // after a drain the accumulator is back to zero.
     assert_eq!(u28::new(0), st.get_and_reset_delta(0));
 }
+
+#[test]
+fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels() {
+    let config = NoteSequenceConfig::new();
+    let q = config.quantization; // 192 default
+    let mut st = SmfState::new(1, &config);
+    // a note left sounding by the rollout…
+    st.active_notes.insert((0, u4::new(3), u7::new(72)));
+    let before = st.smfs[0].tracks[0].len();
+
+    st.emit_closing_diagnostic(0, q);
+
+    // 1 dangling off + 16 common-note ons + 16 offs, and the dangling set is drained.
+    let events = st.smfs[0].tracks[0][before..].to_vec();
+    assert_eq!(1 + 16 + 16, events.len());
+    assert!(st.active_notes.is_empty());
+
+    // dangling note-off: one step after the last event.
+    assert_eq!(u28::new(q as u32), events[0].delta);
+    assert!(matches!(
+        events[0].kind,
+        TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, .. } }
+            if channel == u4::new(3) && key == u7::new(72)
+    ));
+    // common note: channel i's on at index 1+i — first one a step later, rest simultaneous.
+    for i in 0..16u8 {
+        let e = &events[1 + i as usize];
+        assert_eq!(u28::new(if i == 0 { q as u32 } else { 0 }), e.delta);
+        assert!(matches!(
+            e.kind,
+            TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { key, .. } }
+                if channel == u4::new(i) && key == u7::new(60)
+        ));
+    }
+    // released together four steps later.
+    for i in 0..16u8 {
+        let e = &events[17 + i as usize];
+        assert_eq!(u28::new(if i == 0 { 4 * q as u32 } else { 0 }), e.delta);
+        assert!(matches!(
+            e.kind,
+            TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, .. } }
+                if channel == u4::new(i) && key == u7::new(60)
+        ));
+    }
+}

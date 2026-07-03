@@ -188,6 +188,62 @@ impl<'a> SmfState<'a> {
         u28::new(tmp as u32)
     }
 
+    /// Close a rollout with a **diagnostic common note**: first end any still-sounding
+    /// notes (one step after the last event), then, after one further step of silence,
+    /// every channel plays the SAME key (middle C) for four musical steps with its
+    /// established instrument. Purely a sampling aid — one shared pitch makes each
+    /// channel's instrument audible at a glance (an unset channel sounds as the default
+    /// piano; channel 9 sounds as whatever GM percussion maps to key 60).
+    pub fn emit_closing_diagnostic(&mut self, ibatch: usize, quantization: usize) {
+        const DIAG_KEY: u8 = 60; // middle C
+        let vel = u7::new(64);
+        // settle pending musical time, then close dangling note-ons (sorted for a
+        // deterministic event order).
+        self.inc_delta(ibatch, quantization as f64);
+        let mut dangling: Vec<(u4, u7)> = self
+            .active_notes
+            .iter()
+            .filter(|(b, _, _)| *b == ibatch)
+            .map(|&(_, channel, key)| (channel, key))
+            .collect();
+        dangling.sort_unstable_by_key(|(channel, key)| (channel.as_int(), key.as_int()));
+        for (channel, key) in dangling {
+            self.active_notes.remove(&(ibatch, channel, key));
+            let event = TrackEvent {
+                delta: self.get_and_reset_delta(ibatch),
+                kind: TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::NoteOff { key, vel },
+                },
+            };
+            self.smfs[ibatch].tracks[0].push(event);
+        }
+        // one step of silence, then the common note on all 16 channels…
+        self.inc_delta(ibatch, quantization as f64);
+        for ichannel in 0..16u8 {
+            let event = TrackEvent {
+                delta: self.get_and_reset_delta(ibatch),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(ichannel),
+                    message: MidiMessage::NoteOn { key: u7::new(DIAG_KEY), vel },
+                },
+            };
+            self.smfs[ibatch].tracks[0].push(event);
+        }
+        // …held for four steps, then released.
+        self.inc_delta(ibatch, (4 * quantization) as f64);
+        for ichannel in 0..16u8 {
+            let event = TrackEvent {
+                delta: self.get_and_reset_delta(ibatch),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(ichannel),
+                    message: MidiMessage::NoteOff { key: u7::new(DIAG_KEY), vel },
+                },
+            };
+            self.smfs[ibatch].tracks[0].push(event);
+        }
+    }
+
     //     assert_eq!([config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()], decoded.dims());
     /// # Shapes
     ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
@@ -840,6 +896,15 @@ pub fn generate_songs(
         let mut last_clean_z: Tensor<2> = Tensor::zeros([16, latent], device); // frozen repeat
         let mut settled = vec![false; 16];
         let mut ae_pos = 0usize; // musical-step clock
+        // Stack-runaway guard: by data construction a lane's step serializes at most one
+        // instrument change + one change per finger, so a step never spans more than
+        // `1 + note_on_fingers` ticks. A free-run that keeps sampling stack bit 1 would
+        // otherwise never settle — nothing renders and the clock stays frozen for the
+        // rest of the rollout. At the cap the stack column is forced to "settled" for
+        // ALL lanes, ending the step together (lanes that settled earlier are already
+        // frozen by the per-lane freeze).
+        let max_stack_ticks = 1 + config.outer_io.note_on_fingers;
+        let mut pos_in_step = 0usize;
 
         // t=0 is the initial input tick (no AR step); t≥1 feeds clean_z_{t-1} to the AR.
         // Seed ticks (t < seed_len) are teacher-forced (real io, greedy); then the AR
@@ -852,6 +917,9 @@ pub fn generate_songs(
                 for s in settled.iter_mut() {
                     *s = false;
                 }
+                pos_in_step = 0;
+            } else {
+                pos_in_step += 1;
             }
             if smfs.seen_first[0] && new_step {
                 ae_pos += 1;
@@ -892,6 +960,16 @@ pub fn generate_songs(
                     );
                     dirty_info
                 }
+            };
+
+            // stack-runaway guard (free-run only — the teacher-forced seed respects the
+            // cap by construction): the cap-th tick of a step must settle, so overwrite
+            // the decoded stack column (a logit here) with a hard "no more coming".
+            let io = if t >= seed_len && pos_in_step + 1 >= max_stack_ticks {
+                let forced = io.clone().narrow(2, io_dim - 1, 1).zeros_like() - 30.0;
+                Tensor::cat(vec![io.narrow(2, 0, io_dim - 1), forced], 2)
+            } else {
+                io
             };
 
             // ---- 3. clean + emit (frozen lanes skipped) ----
@@ -947,6 +1025,12 @@ pub fn generate_songs(
             last_clean_z =
                 last_clean_z.clone() * mask2.clone() + clean_z_new.clone() * (mask2.neg() + 1.);
             clean_z = clean_z_new;
+        }
+
+        // Diagnostic closing note: dangling note-offs + a single common pitch on every
+        // channel, so each channel's instrument is audible at a glance.
+        for b in 0..config.batch_size {
+            smfs.emit_closing_diagnostic(b, config.note_sequence_config.quantization);
         }
 
         for (s, smf) in smfs.smfs.into_iter().enumerate() {
