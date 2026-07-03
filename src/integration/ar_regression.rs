@@ -101,20 +101,27 @@ fn tied_code_readout_is_the_frozen_codebook_and_the_shared_rims_train() {
     // The tie overwrites the shared readout with codebookᵀ and freezes it: after a full
     // teacher-forced backward, gradients must reach the shared input embed, the query
     // projection, and the per-code bias — and must NOT reach the tied alphabet.
-    let device = Device::default().autodiff();
+    // Replicates the exact train topology: model on the CHECKPOINTING autodiff device,
+    // codebook arriving from the PLAIN inference device — burn-dispatch panics on ops
+    // mixing checkpointing strategies (a `from_inner` lift keeps the source's strategy
+    // and trips "Autodiff strategy mismatch: Balanced vs None"), so the tie must
+    // re-create the tensor on the model's own device.
+    let device = Device::default().autodiff().gradient_checkpointing();
     let cfg = tiny_ar_config_factored(LPC, CODEBOOK, 3);
     let codebook = Tensor::<2>::from_floats(
         [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, -1.0]], // [K = 4, lpc = 2]
-        &device,
+        &Device::default(),
     );
     let model = cfg.init(&device).tie_code_unembed(codebook.clone());
     let io = cfg.inner_io.clone();
 
-    // the readout weight IS the transposed codebook.
+    // the readout weight IS the transposed codebook (compared host-side — the weight
+    // lives on the checkpointing autodiff device, the reference on the plain one).
     let w = model.code_unembed.as_ref().unwrap().weight.val();
     assert_eq!([LPC, CODEBOOK], w.dims());
-    let diff = (w - codebook.transpose()).abs().max().into_scalar::<f32>();
-    assert!(diff < 1e-6);
+    let wd: Vec<f32> = w.into_data().iter::<f32>().collect();
+    let expected: Vec<f32> = codebook.transpose().into_data().iter::<f32>().collect();
+    assert!(wd.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-6));
 
     let inputs = Tensor::<3>::zeros([1, SEQ, 16 * LPC], &device).add_scalar(0.1);
     let target_probs =

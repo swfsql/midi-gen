@@ -379,6 +379,12 @@ How to produce gradient-free work correctly:
   on its input, so a pre-applied `set_require_grad(false)` is silently undone (and a
   trainable fresh-`ParamId` param minted per step makes AdamW accumulate optimizer-state
   entries). SSM cache detach between segments lives in `utils::cache`.
+- **The checkpointing strategy is part of tensor identity**: binary ops panic when operands
+  mix autodiff checkpointing strategies (*"Autodiff strategy mismatch: Balanced vs None"*),
+  and `Tensor::from_inner` **preserves the source's strategy** — so a from_inner-lifted
+  tensor can never meet a `.gradient_checkpointing()` model. Constants destined for the
+  train device must be **created on it** (`from_data`/`from_floats` with `&train_device`;
+  host round-trip is fine for startup-time constants like the tau-anneal / AR codebook tie).
 
 **Live burn bug to be aware of** (issue filed upstream; pinned in
 `loss/tests.rs::autodiff_implicit_recast`): an **Int/Bool → Float cast** (`argmax(..).float()`,

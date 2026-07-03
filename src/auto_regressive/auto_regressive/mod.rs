@@ -256,10 +256,14 @@ impl AutoRegressive {
     /// Tie the shared code readout to the AE codebook (see
     /// [`AutoRegressiveConfig::tie_code_unembed`]): overwrite `code_unembed`'s weight
     /// with `codebookᵀ` as a **frozen** param (the per-code bias stays trainable).
-    /// `codebook` must already be on the model's device (train lifts the plain-device
-    /// AE tensor with `Tensor::from_inner`). Idempotent — the codebook is fixed for the
-    /// run, so train re-applies this after every checkpoint load, guaranteeing the
-    /// freeze survives record round-trips.
+    /// `codebook` may live on ANY device (train passes the plain inference-device AE
+    /// tensor): it is re-created on the readout weight's own device via a host
+    /// round-trip, because burn-dispatch panics on ops mixing autodiff *checkpointing
+    /// strategies* — the train device is `.gradient_checkpointing()` (`Balanced`) and a
+    /// `Tensor::from_inner` lift keeps the source's strategy (`None`), so a device-side
+    /// move cannot work. One-time `[K, d_c]` copy at startup — negligible. Idempotent —
+    /// the codebook is fixed for the run, so train re-applies this after every
+    /// checkpoint load, guaranteeing the freeze survives record round-trips.
     ///
     /// # Shapes
     ///   - codebook `[codebook_size, latents_per_channel]` (the AE `Codebook::codebook`)
@@ -270,9 +274,11 @@ impl AutoRegressive {
             .expect("tie_code_unembed requires the factored readout (code_factor_dim)");
         let [d_c, k] = unembed.weight.dims();
         assert_eq!([k, d_c], codebook.dims());
+        let device = unembed.weight.device();
+        let codebook = Tensor::<2>::from_data(codebook.into_data(), &device);
         // NOTE: `Param::from_tensor` unconditionally re-enables grad tracking
         // (`value.require_grad()`), so the freeze must be applied on the Param itself.
-        unembed.weight = burn::module::Param::from_tensor(codebook.transpose().detach()).no_grad();
+        unembed.weight = burn::module::Param::from_tensor(codebook.transpose()).no_grad();
         self
     }
 }

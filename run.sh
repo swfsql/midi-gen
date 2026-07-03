@@ -3,8 +3,9 @@
 PROJECT=/shared/claude/midi-gen
 
 ARTIFACTS=$(realpath -m "$1")
+STAGE="$2"
 if [ -z "$ARTIFACTS" ]; then
-  echo "usage: $0 <artifacts-dir>"; exit 1
+  echo "usage: $0 <artifacts-dir> <ae|ar>"; exit 1
 fi
 BIN="$ARTIFACTS/midi-gen"
 
@@ -46,7 +47,7 @@ cd "$ARTIFACTS" || { echo "artifacts dir not found: $ARTIFACTS"; exit 1; }
 
 while true; do
   "$BIN" \
-    --stage ae --training --artifacts-path "$ARTIFACTS" \
+    --stage "$STAGE" --training --artifacts-path "$ARTIFACTS" \
     || { echo "non-zero exit, stopping"; break; }
   [ -f "$ARTIFACTS/ae-COMPLETE" ] && { echo "complete"; break; }
   echo "graceful 2h finalize — relaunching"

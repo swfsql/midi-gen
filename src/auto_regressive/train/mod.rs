@@ -400,9 +400,10 @@ pub async fn train(
         // Tie the shared code readout to the AE codebook (frozen weight, trainable
         // bias). Re-applied after EVERY load — the codebook is fixed for the run, so
         // this is idempotent and guarantees the freeze survives checkpoint round-trips.
-        // `from_inner` lifts the plain inference-device tensor onto the autodiff device.
+        // The plain inference-device tensor is passed as-is; the tie re-creates it on
+        // the model's (checkpointing autodiff) device itself.
         if model_config.tie_code_unembed {
-            model = model.tie_code_unembed(Tensor::from_inner(codebook_model.codebook.val()));
+            model = model.tie_code_unembed(codebook_model.codebook.val());
         }
         log::info!("Number of parameters: {}", model.num_params());
         let mut optim = app_args.load_or_save_optim(&config.optimizer);
