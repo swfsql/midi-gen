@@ -51,6 +51,17 @@ pub fn model_config() -> AutoRegressiveConfig {
         12, // layers
         block_config(),
     )
+    // Lane-shared code alphabet (the AR analogue of the AE's `key_factor_dim`): the
+    // readout scores 16 per-channel queries against ONE shared alphabet, tied to the
+    // AE codebook itself (frozen weight, trainable per-code bias). `code_factor_dim`
+    // is re-sourced from the AE latent width at runtime in `ar_launch`; the value here
+    // only keeps the standalone config valid (tie requires d_c == latents_per_channel).
+    .with_code_factor_dim(Some(outer.latent_dim))
+    .with_tie_code_unembed(true)
+    // Input-rim analogue: one shared bias-free embed reads every channel slot's `z`
+    // (all slots are convex combos of the SAME codebook). Free knob — matching the AE
+    // latent width (HAR-19: 32) is pure sharing with no bottleneck.
+    .with_latent_factor_dim(Some(32))
     // The AR has its own independent positional-clock knob (off by default): fed to the
     // AR input, separate from the AE clock. `{AE on, AR off}` / `{AE off, AR on}` are both
     // valid; the AR always passes the tick index to the AE regardless. Uncomment to opt in:

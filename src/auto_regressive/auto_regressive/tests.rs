@@ -79,3 +79,20 @@ fn codebook_ce_per_channel_is_near_zero_for_a_confident_correct_prediction() {
     let per_ch = codebook_ce_per_channel(logits, target, &io);
     assert!(per_ch.into_data().iter::<f32>().all(|c| c < 1e-3));
 }
+
+#[test]
+fn factored_rim_widths_default_to_dense() {
+    let inner = InnerConfig::new()
+        .with_latents_per_channel(3)
+        .with_codebook_size(5);
+    let cfg = AutoRegressiveConfig::new(inner, 1, Mamba3Config::new(2));
+    // dense: the rims read/emit the full io widths.
+    assert_eq!(cfg.inner_io.io_dim(), cfg.in_width());
+    assert_eq!(cfg.inner_io.early_output_dim(), cfg.early_width());
+    // factored: 16 slots of the factor widths.
+    let cfg = cfg
+        .with_latent_factor_dim(Some(2))
+        .with_code_factor_dim(Some(4));
+    assert_eq!(16 * 2, cfg.in_width());
+    assert_eq!(16 * 4, cfg.early_width());
+}

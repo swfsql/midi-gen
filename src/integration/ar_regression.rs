@@ -42,3 +42,98 @@ fn teacher_forced_ar_loss_backpropagates_and_reports_per_channel_ce() {
     assert!(all_finite(&g));
     assert_eq!(model.in_proj.weight.val().dims(), g.dims());
 }
+
+#[test]
+fn shared_alphabet_rims_are_hand_derivable() {
+    // Both factored rims with pinned weights, checked against the documented formulas:
+    // input `slot ↦ slot·E` (shared embed), output `logits[ch, c] = q_ch·E'_c + b_c`
+    // (shared readout). Plain device — the rims are memoryless per-slot maps.
+    use burn::module::Param;
+    let device = Device::default();
+    let cfg = tiny_ar_config_factored(2, 4, 1); // lpc = 2, K = 4, d_z = 1
+    let mut model = cfg.init(&device);
+
+    // Input rim: E = [[2], [3]] ⇒ slot [z0, z1] ↦ 2·z0 + 3·z1. Channel ch feeds [1, ch].
+    model.latent_embed.as_mut().unwrap().weight =
+        Param::from_tensor(Tensor::<2>::from_floats([[2.0], [3.0]], &device));
+    let mut x = vec![0.0f32; 16 * 2];
+    for ch in 0..16 {
+        x[2 * ch] = 1.0;
+        x[2 * ch + 1] = ch as f32;
+    }
+    let x = Tensor::<1>::from_floats(x.as_slice(), &device).reshape([1, 1, 32]);
+    let emb = model.embed_latents3(x);
+    assert_eq!([1, 1, 16], emb.dims());
+    for (ch, v) in emb.into_data().iter::<f32>().enumerate() {
+        assert!((v - (2.0 + 3.0 * ch as f32)).abs() < 1e-5);
+    }
+
+    // Output rim: E' columns are the 4 codes, W = [[1,0,0,2],[0,1,0,0]], b = [.1,.2,.3,.4];
+    // channel ch's query q = [ch, 1] ⇒ logits = [ch+0.1, 1.2, 0.3, 2·ch+0.4].
+    let unembed = model.code_unembed.as_mut().unwrap();
+    unembed.weight = Param::from_tensor(Tensor::<2>::from_floats(
+        [[1.0, 0.0, 0.0, 2.0], [0.0, 1.0, 0.0, 0.0]],
+        &device,
+    ));
+    unembed.bias = Some(Param::from_tensor(Tensor::<1>::from_floats(
+        [0.1, 0.2, 0.3, 0.4],
+        &device,
+    )));
+    let mut q = vec![0.0f32; 16 * 2];
+    for ch in 0..16 {
+        q[2 * ch] = ch as f32;
+        q[2 * ch + 1] = 1.0;
+    }
+    let q = Tensor::<1>::from_floats(q.as_slice(), &device).reshape([1, 1, 32]);
+    let logits = model.expand_codes3(q);
+    assert_eq!([1, 1, 16 * 4], logits.dims());
+    let logits: Vec<f32> = logits.into_data().iter::<f32>().collect();
+    for ch in 0..16 {
+        let expected = [ch as f32 + 0.1, 1.2, 0.3, 2.0 * ch as f32 + 0.4];
+        for c in 0..4 {
+            assert!((logits[4 * ch + c] - expected[c]).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn tied_code_readout_is_the_frozen_codebook_and_the_shared_rims_train() {
+    // The tie overwrites the shared readout with codebookᵀ and freezes it: after a full
+    // teacher-forced backward, gradients must reach the shared input embed, the query
+    // projection, and the per-code bias — and must NOT reach the tied alphabet.
+    let device = Device::default().autodiff();
+    let cfg = tiny_ar_config_factored(LPC, CODEBOOK, 3);
+    let codebook = Tensor::<2>::from_floats(
+        [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, -1.0]], // [K = 4, lpc = 2]
+        &device,
+    );
+    let model = cfg.init(&device).tie_code_unembed(codebook.clone());
+    let io = cfg.inner_io.clone();
+
+    // the readout weight IS the transposed codebook.
+    let w = model.code_unembed.as_ref().unwrap().weight.val();
+    assert_eq!([LPC, CODEBOOK], w.dims());
+    let diff = (w - codebook.transpose()).abs().max().into_scalar::<f32>();
+    assert!(diff < 1e-6);
+
+    let inputs = Tensor::<3>::zeros([1, SEQ, 16 * LPC], &device).add_scalar(0.1);
+    let target_probs =
+        Tensor::<3>::zeros([1, SEQ, 16 * CODEBOOK], &device).add_scalar(1.0 / CODEBOOK as f32);
+    let (out, _ce, _caches) =
+        model.forward_regression(inputs, None, target_probs, None, ar_caches(&cfg, 1, &device), io);
+    assert!(all_finite(&out.loss));
+
+    let grads = out.loss.backward();
+    let ge = model.latent_embed.as_ref().unwrap().weight.val().grad(&grads);
+    let ge = ge.expect("shared latent embed should receive a gradient");
+    assert!(all_finite(&ge));
+    assert_eq!([LPC, 3], ge.dims());
+    let gq = model.early_out_proj.weight.val().grad(&grads);
+    assert!(gq.expect("query projection should receive a gradient").dims() == [2, 16 * LPC]);
+    let unembed = model.code_unembed.as_ref().unwrap();
+    let gb = unembed.bias.as_ref().unwrap().val().grad(&grads);
+    let gb = gb.expect("per-code bias should receive a gradient");
+    assert_eq!([CODEBOOK], gb.dims());
+    // frozen: the tied alphabet gets NO gradient.
+    assert!(unembed.weight.val().grad(&grads).is_none());
+}

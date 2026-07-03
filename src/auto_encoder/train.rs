@@ -2543,10 +2543,14 @@ pub async fn train(
                 // scheduled (geometric) inverse temperature, sharpening the per-tick
                 // code assignment so the codebook becomes a more discrete vocabulary for
                 // the AR prior. `tau_logit` is set as a frozen constant (the schedule, not
-                // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`. The
-                // `set_require_grad(false)` here is a legitimate FROZEN PARAMETER (on the
-                // train device, by design) — not the gradient-free-metric strip handled by
-                // `crate::utils::strip_if` elsewhere.
+                // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`. This is a
+                // legitimate FROZEN PARAMETER (on the train device, by design) — not the
+                // gradient-free-metric strip handled by `crate::utils::strip_if` elsewhere.
+                // The freeze must be `.no_grad()` on the Param: `Param::from_tensor`
+                // re-enables grad tracking on its input tensor (a pre-applied
+                // `set_require_grad(false)` is silently undone), and a trainable
+                // fresh-`ParamId` param minted every step makes AdamW accumulate a new
+                // optimizer-state entry per iteration.
                 if config.tau_anneal {
                     let t = (total_batch_iterations as f32 / config.tau_anneal_steps.max(1) as f32)
                         .clamp(0.0, 1.0);
@@ -2554,8 +2558,9 @@ pub async fn train(
                         config.tau_inv_start * (config.tau_inv_end / config.tau_inv_start).powf(t);
                     let tau_logit = -((tau_inv - 1.0).max(1e-6)).ln();
                     model.codebook.tau_logit = burn::module::Param::from_tensor(
-                        Tensor::from_floats([tau_logit], &train_device).set_require_grad(false),
-                    );
+                        Tensor::from_floats([tau_logit], &train_device),
+                    )
+                    .no_grad();
                 }
 
                 // Valid (non-padding) lanes at this patch step: those still within their own

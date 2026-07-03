@@ -397,6 +397,13 @@ pub async fn train(
 
         // load (or init and save) the AR model and its optimizer.
         let mut model: AutoRegressive = app_args.load_or_save_model(&model_config, &train_device);
+        // Tie the shared code readout to the AE codebook (frozen weight, trainable
+        // bias). Re-applied after EVERY load — the codebook is fixed for the run, so
+        // this is idempotent and guarantees the freeze survives checkpoint round-trips.
+        // `from_inner` lifts the plain inference-device tensor onto the autodiff device.
+        if model_config.tie_code_unembed {
+            model = model.tie_code_unembed(Tensor::from_inner(codebook_model.codebook.val()));
+        }
         log::info!("Number of parameters: {}", model.num_params());
         let mut optim = app_args.load_or_save_optim(&config.optimizer);
 

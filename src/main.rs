@@ -123,6 +123,12 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
             .clone()
             .with_latents_per_channel(outer.latent_dim)
             .with_codebook_size(ae_model_config.codebook.codebook_size);
+        // The tied code readout scores per-channel queries against the AE codebook
+        // vectors, so the query width IS the AE latent width — sourced here like the
+        // rest of the layout instead of hand-syncing the config.
+        if model_config.tie_code_unembed {
+            model_config.code_factor_dim = Some(outer.latent_dim);
+        }
         assert_eq!(
             16 * outer.latent_dim,
             model_config.inner_io.io_dim(),

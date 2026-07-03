@@ -238,7 +238,16 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   codebook ("Regime B")**. Input = the previous tick's continuous `z` per channel; output =
   per channel a categorical over the AE's `codebook_size` codes; target = the AE's soft
   assignment `probs`; loss = per-channel soft-target CE (`codebook_ce_loss`), optionally
-  re-weighted per channel-tick by active/transition knobs. It operates on all 16 channels
+  re-weighted per channel-tick by active/transition knobs. Both io rims can share a
+  **lane-invariant alphabet** across the 16 channel slots (the AR analogue of
+  `key_factor_dim`; all channels speak the literally-same AE codebook): input-side an
+  optional shared `Linear(latents_per_channel→d_z)` per slot (`latent_factor_dim`);
+  output-side an optional factored readout `logits[ch,c] = q_ch·E'_c + b_c`
+  (`code_factor_dim`), whose alphabet `E'` can be **tied to the frozen AE codebook**
+  (`tie_code_unembed`; `d_c` then = AE `latent_dim`, sourced in `ar_launch`; the soft
+  target is itself a dot-product-vs-codebook softmax, so the tied readout matches the
+  target's parametrization). `None`/`false` = dense; not record-compatible across the
+  switch. It operates on all 16 channels
   **globally aligned** (`build_aligned_ar_song`, **batch_size = 1**): each lane's stacked
   stream is encoded in-distribution, then the 16 ragged lanes are placed on a shared grid
   where a musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its `cᵢ` change-ticks
@@ -365,8 +374,11 @@ How to produce gradient-free work correctly:
   `loss` copy and any param `.val()` read).
 - **The only legitimate non-cache grad-strips** are the loss *target* constant
   (`inputs.clone().detach()`, kept on the logits' device so the loss op doesn't cross backends)
-  and *frozen parameters* (`Param::from_tensor(... .set_require_grad(false))`, e.g. the
-  tau-anneal). SSM cache detach between segments lives in `utils::cache`.
+  and *frozen parameters* — which must be `Param::from_tensor(t).no_grad()` (e.g. the
+  tau-anneal, the AR's tied code readout): `Param::from_tensor` **re-enables grad tracking**
+  on its input, so a pre-applied `set_require_grad(false)` is silently undone (and a
+  trainable fresh-`ParamId` param minted per step makes AdamW accumulate optimizer-state
+  entries). SSM cache detach between segments lives in `utils::cache`.
 
 **Live burn bug to be aware of** (issue filed upstream; pinned in
 `loss/tests.rs::autodiff_implicit_recast`): an **Int/Bool → Float cast** (`argmax(..).float()`,

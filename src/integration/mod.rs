@@ -123,6 +123,19 @@ pub(super) fn tiny_ar_config(latents_per_channel: usize, codebook_size: usize) -
     AutoRegressiveConfig::new(inner, 1, tiny_mamba3(2))
 }
 
+/// [`tiny_ar_config`] with both shared-alphabet rims on: input embed `d_z`, tied code
+/// readout (`code_factor_dim = latents_per_channel`, the tie's requirement).
+pub(super) fn tiny_ar_config_factored(
+    latents_per_channel: usize,
+    codebook_size: usize,
+    d_z: usize,
+) -> AutoRegressiveConfig {
+    tiny_ar_config(latents_per_channel, codebook_size)
+        .with_latent_factor_dim(Some(d_z))
+        .with_code_factor_dim(Some(latents_per_channel))
+        .with_tie_code_unembed(true)
+}
+
 /// Fresh single-SSD caches for the tiny AR, at `batch` on `device`.
 pub(super) fn ar_caches(cfg: &AutoRegressiveConfig, batch: usize, device: &Device) -> Mamba3Caches {
     Mamba3SingleSsdCachesConfig::new_from_block_config(

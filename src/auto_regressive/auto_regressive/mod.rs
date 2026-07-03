@@ -24,14 +24,66 @@ pub struct AutoRegressiveConfig {
     /// passes the tick index to the AE encoder; whether the AE uses it is the AE's knob).
     #[config(default = "ClockConfig::new()")]
     pub clock: ClockConfig,
+
+    /// Output-rim factorization — the **lane-shared code alphabet** (the AR analogue of
+    /// the AE's `key_factor_dim`): with `Some(d_c)`, `early_out_proj` emits 16 per-channel
+    /// *queries* of width `d_c` and a single shared readout scores every channel against
+    /// ONE code alphabet, `logits[ch, c] = q_ch · E'_c + b_c` — every occurrence of code
+    /// `c` in ANY lane trains the same `E'_c` (all 16 channels predict over the literally
+    /// same AE codebook, so the alphabet is channel-invariant by construction). `None` =
+    /// dense (the pre-factorization layout). NOT record-compatible across the switch.
+    #[config(default = "None")]
+    pub code_factor_dim: Option<usize>,
+
+    /// Input-rim analogue: with `Some(d_z)`, one shared bias-free
+    /// `Linear(latents_per_channel → d_z)` embeds every channel slot's `z` before
+    /// `in_proj` (each slot is a convex combo of the SAME codebook, so the input
+    /// alphabet is identical across channels; `d_z = latents_per_channel` is pure
+    /// sharing, no bottleneck). `None` = dense.
+    #[config(default = "None")]
+    pub latent_factor_dim: Option<usize>,
+
+    /// Tie the shared code readout to the AE codebook itself: training overwrites
+    /// `code_unembed`'s weight with `codebookᵀ` and **freezes** it (per-code bias stays
+    /// trainable), so the AR predicts a per-channel *direction in z-space* scored against
+    /// the true code geometry — the same parametrization family as its soft target
+    /// (for the unit-norm codebook, `softmax(−‖z−e_c‖²/τ) = softmax((2/τ)·z·e_c + const)`).
+    /// Requires `code_factor_dim == Some(latents_per_channel)` (the codebook vector
+    /// width); `ar_launch` sources it that way automatically.
+    #[config(default = false)]
+    pub tie_code_unembed: bool,
+}
+
+impl AutoRegressiveConfig {
+    /// Width `in_proj` reads (before the clock columns): `16·d_z` when the input rim is
+    /// factorized, else the dense [`InnerConfig::io_dim`].
+    pub fn in_width(&self) -> usize {
+        16 * self
+            .latent_factor_dim
+            .unwrap_or(self.inner_io.latents_per_channel)
+    }
+
+    /// Width `early_out_proj` emits: `16·d_c` (per-channel queries) when the output rim
+    /// is factorized, else the dense [`InnerConfig::early_output_dim`].
+    pub fn early_width(&self) -> usize {
+        16 * self.code_factor_dim.unwrap_or(self.inner_io.codebook_size)
+    }
 }
 
 #[derive(Module, Debug)]
 pub struct AutoRegressive {
+    /// Optional shared latent embedding, one `Linear(latents_per_channel → d_z)` applied
+    /// per channel slot. Present when [`AutoRegressiveConfig::latent_factor_dim`] is set.
+    pub latent_embed: Option<Linear>,
     pub in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub norm_f: burn::nn::RmsNorm,
     pub early_out_proj: Linear,
+    /// Optional shared code readout `E'` (+ per-code bias): `logits[ch, c] = q_ch·E'_c
+    /// + b_c`, learned once from all channels' data. Present when
+    /// [`AutoRegressiveConfig::code_factor_dim`] is set; its weight is overwritten with
+    /// the frozen AE codebook when [`AutoRegressiveConfig::tie_code_unembed`] is on.
+    pub code_unembed: Option<Linear>,
 }
 
 /// Per-(batch, tick, channel) soft cross-entropy of the per-channel code categorical
@@ -107,19 +159,121 @@ impl AutoRegressiveConfig {
         let layers =
             LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone()).init(device);
         let d_model = self.mamba_block.d_model;
+        let lpc = self.inner_io.latents_per_channel;
+        let k = self.inner_io.codebook_size;
+
+        // Optional shared input alphabet (see `latent_factor_dim`): one embedding reads
+        // every channel slot's `z`.
+        let latent_embed = self.latent_factor_dim.map(|d_z| {
+            assert!(d_z >= 1, "latent_factor_dim must be ≥ 1");
+            LinearConfig::new(lpc, d_z).with_bias(false).init(device)
+        });
+        // Optional shared code readout (see `code_factor_dim`): `early_out_proj` emits
+        // per-channel queries; one alphabet scores all channels.
+        let code_unembed = self.code_factor_dim.map(|d_c| {
+            assert!(
+                (1..k).contains(&d_c),
+                "code_factor_dim must compress the code alphabet (1 ≤ d_c < codebook_size = {k})"
+            );
+            LinearConfig::new(d_c, k).with_bias(true).init(device)
+        });
+        if self.tie_code_unembed {
+            assert_eq!(
+                Some(lpc),
+                self.code_factor_dim,
+                "tie_code_unembed scores queries against the AE codebook vectors, so \
+                 code_factor_dim must equal latents_per_channel (the codebook width)"
+            );
+        }
 
         AutoRegressive {
+            latent_embed,
             // The clock (when enabled) is concatenated onto the AR input, so the
-            // in-projection reads `io_dim + clock.dim()` features.
-            in_proj: LinearConfig::new(self.inner_io.io_dim() + self.clock.dim(), d_model)
+            // in-projection reads `in_width + clock.dim()` features (in_width ==
+            // io_dim when the input rim is dense).
+            in_proj: LinearConfig::new(self.in_width() + self.clock.dim(), d_model)
                 .with_bias(true)
                 .init(device),
             layers,
             norm_f: burn::nn::RmsNormConfig::new(d_model).init(device),
-            early_out_proj: LinearConfig::new(d_model, self.inner_io.early_output_dim())
+            early_out_proj: LinearConfig::new(d_model, self.early_width())
                 .with_bias(true)
                 .init(device),
+            code_unembed,
         }
+    }
+}
+
+impl AutoRegressive {
+    /// Embed each channel slot's latent `z` through the shared alphabet (identity when
+    /// the input rim is dense — see [`AutoRegressiveConfig::latent_factor_dim`]):
+    /// `[.., 16·latents_per_channel]` → `[.., 16·d_z]`. Runs before the clock concat.
+    pub(crate) fn embed_latents3(&self, x: Tensor<3>) -> Tensor<3> {
+        let Some(embed) = &self.latent_embed else {
+            return x;
+        };
+        let [b, s, width] = x.dims();
+        let [lpc, d_z] = embed.weight.dims();
+        assert_eq!(width, 16 * lpc);
+        // shared alphabet: the same embedding reads every channel slot's z.
+        embed
+            .forward(x.reshape([b, s, 16, lpc]))
+            .reshape([b, s, 16 * d_z])
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::embed_latents3`].
+    pub(crate) fn embed_latents2(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.latent_embed.is_none() {
+            return x;
+        }
+        self.embed_latents3(x.unsqueeze_dim(1)).squeeze_dim(1)
+    }
+
+    /// Expand the per-channel queries into full per-channel code logits through the
+    /// shared readout (identity when the output rim is dense): `[.., 16·d_c]` →
+    /// `[.., 16·codebook_size]` with `logits[ch, c] = q_ch · E'_c + b_c`.
+    pub(crate) fn expand_codes3(&self, y: Tensor<3>) -> Tensor<3> {
+        let Some(unembed) = &self.code_unembed else {
+            return y;
+        };
+        let [b, s, width] = y.dims();
+        let [d_c, k] = unembed.weight.dims();
+        assert_eq!(width, 16 * d_c);
+        // shared alphabet: the same readout scores every channel's query.
+        unembed
+            .forward(y.reshape([b, s, 16, d_c]))
+            .reshape([b, s, 16 * k])
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::expand_codes3`].
+    pub(crate) fn expand_codes2(&self, y: Tensor<2>) -> Tensor<2> {
+        if self.code_unembed.is_none() {
+            return y;
+        }
+        self.expand_codes3(y.unsqueeze_dim(1)).squeeze_dim(1)
+    }
+
+    /// Tie the shared code readout to the AE codebook (see
+    /// [`AutoRegressiveConfig::tie_code_unembed`]): overwrite `code_unembed`'s weight
+    /// with `codebookᵀ` as a **frozen** param (the per-code bias stays trainable).
+    /// `codebook` must already be on the model's device (train lifts the plain-device
+    /// AE tensor with `Tensor::from_inner`). Idempotent — the codebook is fixed for the
+    /// run, so train re-applies this after every checkpoint load, guaranteeing the
+    /// freeze survives record round-trips.
+    ///
+    /// # Shapes
+    ///   - codebook `[codebook_size, latents_per_channel]` (the AE `Codebook::codebook`)
+    pub fn tie_code_unembed(mut self, codebook: Tensor<2>) -> Self {
+        let unembed = self
+            .code_unembed
+            .as_mut()
+            .expect("tie_code_unembed requires the factored readout (code_factor_dim)");
+        let [d_c, k] = unembed.weight.dims();
+        assert_eq!([k, d_c], codebook.dims());
+        // NOTE: `Param::from_tensor` unconditionally re-enables grad tracking
+        // (`value.require_grad()`), so the freeze must be applied on the Param itself.
+        unembed.weight = burn::module::Param::from_tensor(codebook.transpose().detach()).no_grad();
+        self
     }
 }
 
@@ -134,14 +288,16 @@ impl AutoRegressive {
         clock: Option<Tensor<3>>,
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
-        let x = self.in_proj.forward(cat_clock3(x, &clock));
+        // Shared-alphabet rims (no-ops when dense): embed the channel slots before the
+        // clock concat; expand the per-channel queries back to full code logits.
+        let x = self.in_proj.forward(cat_clock3(self.embed_latents3(x), &clock));
 
         let (x, caches) =
             self.layers
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         let x = self.norm_f.forward(x);
 
-        let early_output = self.early_out_proj.forward(x);
+        let early_output = self.expand_codes3(self.early_out_proj.forward(x));
         (early_output, caches)
     }
 
@@ -156,7 +312,7 @@ impl AutoRegressive {
         index: &mut usize,
         indexes: &mut Vec<usize>,
     ) -> (Tensor<2>, Mamba3Caches) {
-        let x = cat_clock2(x, &clock).unsqueeze();
+        let x = cat_clock2(self.embed_latents2(x), &clock).unsqueeze();
 
         let x = self.in_proj.forward(x);
 
@@ -165,7 +321,7 @@ impl AutoRegressive {
             .step(x, Some(caches), Some(index), Some(indexes));
         let x = self.norm_f.forward(x);
 
-        let early_output = self.early_out_proj.forward(x);
+        let early_output = self.expand_codes2(self.early_out_proj.forward(x));
         (early_output, caches)
     }
 }
