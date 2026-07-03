@@ -9,7 +9,7 @@
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequenceConfig};
 use crate::auto_encoder::{SoftVqVaeConfig, SoftVqVaeModel};
-use crate::auto_regressive::generation::SmfState;
+use crate::auto_regressive::generation::{MARKER_KEY_START, SmfState};
 use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
@@ -216,6 +216,11 @@ pub fn reconstruct_song(
     // `clean_decoded_latents` renders each as one musical step (one clock advance) —
     // intermediate stack ticks contribute no events and no duration (frozen clock).
     let mut smfs = SmfState::new(batch_size, note_sequence_config);
+    // Song-start phase marker (C3, same scheme as the generation rollout) — marks the
+    // true beginning so leading silence in the reconstruction is identifiable.
+    for b in 0..batch_size {
+        smfs.emit_marker_note(b, note_sequence_config.quantization, MARKER_KEY_START, 2);
+    }
     let mut s = 0usize;
     while s < n_steps {
         let win = (n_steps - s).min(patch_dim);

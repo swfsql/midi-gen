@@ -114,3 +114,36 @@ fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels()
         ));
     }
 }
+
+#[test]
+fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alone() {
+    let config = NoteSequenceConfig::new();
+    let q = config.quantization;
+    let mut st = SmfState::new(1, &config);
+    // channel 5 is mid-note on the marker key: the marker must not note-off it.
+    st.active_notes.insert((0, u4::new(5), u7::new(MARKER_KEY_SWITCH)));
+    let before = st.smfs[0].tracks[0].len();
+
+    st.emit_marker_note(0, q, MARKER_KEY_SWITCH, 2);
+
+    // 15 ons + 15 offs (channel 5 skipped in both), tracking untouched.
+    let events = st.smfs[0].tracks[0][before..].to_vec();
+    assert_eq!(15 + 15, events.len());
+    assert!(st.active_notes.contains(&(0, u4::new(5), u7::new(MARKER_KEY_SWITCH))));
+    for e in &events {
+        let TrackEventKind::Midi { channel, message } = e.kind else {
+            panic!("marker events must be channel messages");
+        };
+        assert_ne!(u4::new(5), channel);
+        assert!(matches!(
+            message,
+            MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. }
+                if key == u7::new(MARKER_KEY_SWITCH)
+        ));
+    }
+    // deltas: one step to the first on, `hold_steps` = 2 steps to the first off.
+    assert_eq!(u28::new(q as u32), events[0].delta);
+    assert_eq!(u28::new(0), events[1].delta);
+    assert_eq!(u28::new(2 * q as u32), events[15].delta);
+    assert_eq!(u28::new(0), events[16].delta);
+}

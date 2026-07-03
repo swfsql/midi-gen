@@ -82,6 +82,14 @@ pub type Batch = usize;
 pub type Channel = u4;
 pub type Key = u7;
 
+/// Diagnostic **phase-marker keys** (`SmfState::emit_marker_note`): distinct octaves of
+/// C so the phases stay identifiable even if markers ever blend together — song start
+/// C3, teacher→free-run switch C5, end-of-song C4 (middle C). Start/switch hold 2
+/// musical steps, the end marker 4 (an extra discriminator).
+pub const MARKER_KEY_START: u8 = 48; // C3
+pub const MARKER_KEY_SWITCH: u8 = 72; // C5
+pub const MARKER_KEY_END: u8 = 60; // C4 (middle C)
+
 pub struct SmfState<'a> {
     /// Shape: [[`GenerationConfig::batch_size`]].
     pub smfs: Vec<midly::Smf<'a>>,
@@ -188,15 +196,57 @@ impl<'a> SmfState<'a> {
         u28::new(tmp as u32)
     }
 
-    /// Close a rollout with a **diagnostic common note**: first end any still-sounding
-    /// notes (one step after the last event), then, after one further step of silence,
-    /// every channel plays the SAME key (middle C) for four musical steps with its
-    /// established instrument. Purely a sampling aid — one shared pitch makes each
-    /// channel's instrument audible at a glance (an unset channel sounds as the default
-    /// piano; channel 9 sounds as whatever GM percussion maps to key 60).
-    pub fn emit_closing_diagnostic(&mut self, ibatch: usize, quantization: usize) {
-        const DIAG_KEY: u8 = 60; // middle C
+    /// Emit a **diagnostic phase marker** (MIDI-only, bypasses all decode state): one
+    /// step after the last event, `key` sounds on every channel for `hold_steps`
+    /// musical steps, with whatever instrument each channel has established (unset =
+    /// default piano; channel 9 = the GM percussion that key maps to). Channels whose
+    /// `key` is currently sounding are skipped — the marker must never note-off a
+    /// model-held note or perturb `active_notes` tracking mid-rollout. See
+    /// [`MARKER_KEY_START`]/[`MARKER_KEY_SWITCH`]/[`MARKER_KEY_END`].
+    pub fn emit_marker_note(
+        &mut self,
+        ibatch: usize,
+        quantization: usize,
+        key: u8,
+        hold_steps: usize,
+    ) {
         let vel = u7::new(64);
+        let key = u7::new(key);
+        let channels: Vec<u4> = (0..16u8)
+            .map(u4::new)
+            .filter(|&ch| !self.active_notes.contains(&(ibatch, ch, key)))
+            .collect();
+        // one step after the last event, the marker on all (free) channels…
+        self.inc_delta(ibatch, quantization as f64);
+        for &channel in &channels {
+            let event = TrackEvent {
+                delta: self.get_and_reset_delta(ibatch),
+                kind: TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::NoteOn { key, vel },
+                },
+            };
+            self.smfs[ibatch].tracks[0].push(event);
+        }
+        // …held, then released together.
+        self.inc_delta(ibatch, (hold_steps * quantization) as f64);
+        for &channel in &channels {
+            let event = TrackEvent {
+                delta: self.get_and_reset_delta(ibatch),
+                kind: TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::NoteOff { key, vel },
+                },
+            };
+            self.smfs[ibatch].tracks[0].push(event);
+        }
+    }
+
+    /// Close a rollout: end any still-sounding notes (one step after the last event),
+    /// then play the **end-of-song marker** ([`MARKER_KEY_END`], middle C, 4 steps) on
+    /// every channel — one shared pitch makes each channel's instrument audible at a
+    /// glance.
+    pub fn emit_closing_diagnostic(&mut self, ibatch: usize, quantization: usize) {
         // settle pending musical time, then close dangling note-ons (sorted for a
         // deterministic event order).
         self.inc_delta(ibatch, quantization as f64);
@@ -213,35 +263,15 @@ impl<'a> SmfState<'a> {
                 delta: self.get_and_reset_delta(ibatch),
                 kind: TrackEventKind::Midi {
                     channel,
-                    message: MidiMessage::NoteOff { key, vel },
+                    message: MidiMessage::NoteOff {
+                        key,
+                        vel: u7::new(64),
+                    },
                 },
             };
             self.smfs[ibatch].tracks[0].push(event);
         }
-        // one step of silence, then the common note on all 16 channels…
-        self.inc_delta(ibatch, quantization as f64);
-        for ichannel in 0..16u8 {
-            let event = TrackEvent {
-                delta: self.get_and_reset_delta(ibatch),
-                kind: TrackEventKind::Midi {
-                    channel: u4::new(ichannel),
-                    message: MidiMessage::NoteOn { key: u7::new(DIAG_KEY), vel },
-                },
-            };
-            self.smfs[ibatch].tracks[0].push(event);
-        }
-        // …held for four steps, then released.
-        self.inc_delta(ibatch, (4 * quantization) as f64);
-        for ichannel in 0..16u8 {
-            let event = TrackEvent {
-                delta: self.get_and_reset_delta(ibatch),
-                kind: TrackEventKind::Midi {
-                    channel: u4::new(ichannel),
-                    message: MidiMessage::NoteOff { key: u7::new(DIAG_KEY), vel },
-                },
-            };
-            self.smfs[ibatch].tracks[0].push(event);
-        }
+        self.emit_marker_note(ibatch, quantization, MARKER_KEY_END, 4);
     }
 
     //     assert_eq!([config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()], decoded.dims());
@@ -885,6 +915,18 @@ pub fn generate_songs(
 
         // prepare smfs (once per song batch)
         let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
+        // Diagnostic phase markers (MIDI-only): song START here (C3); the teacher→
+        // free-run SWITCH inside the loop (C5); END-of-song via
+        // `emit_closing_diagnostic` before saving (C4). Distinct octaves of C so the
+        // phases stay identifiable even if they blend.
+        for b in 0..config.batch_size {
+            smfs.emit_marker_note(
+                b,
+                config.note_sequence_config.quantization,
+                MARKER_KEY_START,
+                2,
+            );
+        }
 
         // ===== V2 z-space rollout (batch_size == 1) =====
         // Per-tick 6-step flow: (1) AR(clean_z)→dirty_z; (2) peek-decode dirty_z (state
@@ -922,6 +964,19 @@ pub fn generate_songs(
         // free-runs for `max_steps` ticks. Empty seed → t=0 is a null tick, pure free-run.
         let total = seed_len + config.max_steps * config.outer_io.patch_dim;
         for t in 0..total {
+            // Teacher→free-run SWITCH marker: emitted between the last teacher-forced
+            // tick's events and the first free-run tick's (pure MIDI — no decode or
+            // clock state is touched; channels currently sounding C5 are skipped).
+            if t == seed_len && t > 0 {
+                for b in 0..config.batch_size {
+                    smfs.emit_marker_note(
+                        b,
+                        config.note_sequence_config.quantization,
+                        MARKER_KEY_SWITCH,
+                        2,
+                    );
+                }
+            }
             // ---- clock + freeze for tick t (from the previous tick's `prev_more`) ----
             let new_step = !smfs.prev_more[0];
             if new_step {
