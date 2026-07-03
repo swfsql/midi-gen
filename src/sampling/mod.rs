@@ -173,13 +173,24 @@ pub mod fingers {
     /// caller reads the note-on, restrike (and instrument) heads in a single device sync
     /// and hands the raw rows here.
     ///
-    /// Per finger: it sounds iff the gate is on — greedy `σ(gate) ≥ 0.5` ⇔ `gate ≥ 0`,
-    /// sampled `Bernoulli(σ(gate))` — and then picks a key (greedy = argmax of the 128 key
-    /// logits, sampled = softmax-weighted draw). The emitted class is `key + 1`, so index 0
-    /// stays the unused rest slot and the `channels * classes` layout is unchanged. The
-    /// restrike bit (raw sigmoid logit) applies to the key that finger picked; rest fingers
-    /// emit nothing. Two fingers landing on the same key collapse to one note, OR-ing their
-    /// restrike bits.
+    /// Per finger: it sounds iff the gate is on, where the **gate read depends on the
+    /// input domain** (`real_io`):
+    /// - `real_io = false` — decoder LOGITS: column 0 is the on-gate logit (BCE target =
+    ///   active); greedy `σ(gate) > 0.5` ⇔ `gate > 0` (STRICT — `0.0` decodes OFF),
+    ///   sampled `Bernoulli(σ(gate))`.
+    /// - `real_io = true` — REAL 0/1 io (teacher-forced seed / null tick / ground-truth
+    ///   dumps): column 0 is the io convention's **REST sentinel** (`1` = resting) — the
+    ///   INVERSE of the logit gate — so the finger sounds iff `col0 < 0.5`. Reading real
+    ///   io through the logit branch fired every resting finger (its all-zero
+    ///   unknown-key block argmax'd to key 0 — the "continuous C0" artifact) and dropped
+    ///   every active one. Real io is always decoded greedily.
+    ///
+    /// The key pick is greedy = argmax of the 128 key values (exact on one-hots), sampled
+    /// = softmax-weighted draw. The emitted class is `key + 1`, so index 0 stays the
+    /// unused rest slot and the `channels * classes` layout is unchanged. The restrike
+    /// bit applies to the key that finger picked; the strict `> 0` threshold is exact on
+    /// both domains (real-io `0` = no restrike). Rest fingers emit nothing. Two fingers
+    /// landing on the same key collapse to one note, OR-ing their restrike bits.
     ///
     /// # Shapes
     ///   - `on_logits_flat` `[channels*fingers, classes]` raw, gate at column 0
@@ -191,18 +202,22 @@ pub mod fingers {
         channels: usize,
         fingers: usize,
         classes: usize,
+        real_io: bool,
         greedy: bool,
         rng: &mut R,
     ) -> (Vec<bool>, Vec<bool>) {
+        debug_assert!(!real_io || greedy, "real 0/1 io is always decoded greedily");
         let keys = classes - 1;
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
         for row in 0..channels * fingers {
             let base = row * classes;
-            // gate: is this finger on?
+            // gate: is this finger on? (domain-dependent read — see the doc above)
             let gate_logit = on_logits_flat[base];
-            let gate_on = if greedy {
-                gate_logit >= 0.0 // σ(gate) ≥ 0.5
+            let gate_on = if real_io {
+                gate_logit < 0.5 // col0 is the io REST sentinel: 0 = active, 1 = rest
+            } else if greedy {
+                gate_logit > 0.0 // σ(gate) > 0.5, STRICT: exactly-0 decodes as rest
             } else {
                 rng.random_bool(sigmoid_f32(gate_logit).to_f64().clamp(0., 1.))
             };
@@ -231,7 +246,7 @@ pub mod fingers {
             // restrike bit for the key this finger picked.
             let rp = restrike_logits_flat[row];
             let strike = if greedy {
-                rp >= 0.0 // σ(restrike) ≥ 0.5
+                rp > 0.0 // σ(restrike) > 0.5, STRICT: real-io 0 must decode as no-restrike
             } else {
                 rng.random_bool(sigmoid_f32(rp).to_f64().clamp(0., 1.))
             };

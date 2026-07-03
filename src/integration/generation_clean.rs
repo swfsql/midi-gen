@@ -58,6 +58,7 @@ fn clean(state: &mut SmfState, decoded: Tensor<3>, seq: usize, outer: &OuterConf
         decoded,
         true,  // apply_activations (input is logits)
         true,  // greedy (deterministic, faithfulness decode)
+        false, // logits, not real io (the on-gate read applies)
         true,  // allow_first_iter_notes
         false, // recon path (pre-collapsed settled ticks)
         &[],   // no frozen lanes

@@ -253,6 +253,12 @@ impl<'a> SmfState<'a> {
         decoded_latents: Tensor<3>,
         apply_activations: bool,
         greedy: bool,
+        // The input is **real 0/1 io** (teacher-forced seed / null tick / ground-truth
+        // dumps) rather than decoder logits: the note-on gate column is then the io
+        // REST sentinel (1 = resting) — the INVERSE of the decoder's on-gate logit —
+        // and is decoded as such (see `collapse_on_and_restrike_host`). Real io is
+        // always decoded greedily.
+        real_io: bool,
         allow_first_iter_notes: bool,
         // **V2 generation mode.** `false` (AE reconstruction): the caller feeds pre-
         // collapsed settled ticks and timing advances one quantization per tick (the V1
@@ -368,10 +374,14 @@ impl<'a> SmfState<'a> {
                 let on_flat = d_on.to_vec::<f32>().unwrap();
                 let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
                 let instr_flat = d_instr.to_vec::<f32>().unwrap();
-                // per-channel stack bit (`>= 0.5`) and the GLOBAL stack bit (OR over lanes:
-                // the tick freezes the clock iff any lane is mid-stack). Generation only.
+                // per-channel stack bit and the GLOBAL stack bit (OR over lanes: the tick
+                // freezes the clock iff any lane is mid-stack). Generation only. STRICT
+                // `> 0.5`: the teacher-forced seed feeds real 0/1 io, where a settled
+                // tick's stack value is exactly 0 → σ(0) = 0.5 and must decode as
+                // "settled" (a `≥` froze the clock for the whole seed — no time advance,
+                // all notes piling onto one step).
                 let channels_stack_bit: Vec<bool> =
-                    d_stack.to_vec::<f32>().unwrap().iter().map(|&v| v >= 0.5).collect();
+                    d_stack.to_vec::<f32>().unwrap().iter().map(|&v| v > 0.5).collect();
                 let global_stack = channels_stack_bit.iter().any(|&b| b);
                 let (channels_notes_on, channels_restrike) =
                     crate::sampling::fingers::collapse_on_and_restrike_host(
@@ -380,6 +390,7 @@ impl<'a> SmfState<'a> {
                         16,
                         outer_io.note_on_fingers,
                         outer_io.note_on_bins,
+                        real_io,
                         greedy,
                         rng,
                     );
@@ -973,11 +984,16 @@ pub fn generate_songs(
             };
 
             // ---- 3. clean + emit (frozen lanes skipped) ----
-            let greedy = t < seed_len; // seed reproduced exactly; free-run sampled
+            // teacher-forced seed ticks (and the t=0 null tick of a seedless run) are
+            // REAL 0/1 io, reproduced exactly (greedy); free-run ticks are decoder
+            // logits, sampled.
+            let real_io = t < seed_len.max(1);
+            let greedy = real_io;
             let clean_info = smfs.clean_decoded_latents(
                 io,
                 true,
                 greedy,
+                real_io,
                 true,
                 true, // generation
                 &frozen,

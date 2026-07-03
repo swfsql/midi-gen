@@ -232,12 +232,15 @@ pub fn reconstruct_song(
         let apply_activations = true;
         // reconstruction is a faithfulness test → decode greedily (argmax), not sampled.
         let greedy = true;
+        // decoder LOGITS, not real io (the on-gate read applies).
+        let real_io = false;
         // keep the opening note-ons (the iteration>0 guard is generation-only).
         let allow_first_iter_notes = true;
         let _clean = smfs.clean_decoded_latents(
             channels_ipatch,
             apply_activations,
             greedy,
+            real_io,
             allow_first_iter_notes,
             false, // recon feeds pre-collapsed settled ticks (V1 per-tick timing path)
             &[],   // no frozen lanes (recon path)

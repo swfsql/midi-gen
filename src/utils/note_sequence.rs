@@ -107,11 +107,14 @@ pub async fn note_sequence(
                 // faithful decode of the ground-truth one-hots → greedy (argmax),
                 // and keep the first patch's notes (this is real data, not a seed).
                 let greedy = true;
+                // REAL 0/1 io: the note-on gate column is the io REST sentinel.
+                let real_io = true;
                 let allow_first_iter_notes = true;
                 let _clean_latent = smfs.clean_decoded_latents(
                     channels_ipatch,
                     apply_activations,
                     greedy,
+                    real_io,
                     allow_first_iter_notes,
                     false, // ground-truth musical-step dump (V1 per-tick timing path)
                     &[],   // no frozen lanes
