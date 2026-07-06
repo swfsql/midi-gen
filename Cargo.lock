@@ -3489,6 +3489,7 @@ dependencies = [
  "async-channel",
  "burn",
  "burn-mamba",
+ "burn-pack",
  "burn-store",
  "cudarc 0.17.8",
  "derive-new",

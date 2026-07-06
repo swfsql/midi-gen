@@ -126,3 +126,136 @@ fn prune_checkpoints_limit_zero_is_a_noop() {
     args_in(&d.0).prune_checkpoints(0);
     assert_eq!(Some((0, 10)), args_in(&d.0).latest_checkpoint());
 }
+
+// ---- ParamId persistence + optimizer-record GC ------------------------------------
+//
+// Optimizer state is keyed by `ParamId`, but `init()` mints fresh random ids on every
+// process launch and burn's `load_record` keeps them (discarding the record's persisted
+// ids). Unfixed, each restart-loop relaunch therefore orphaned the whole loaded AdamW
+// state (silent moment reset) and every checkpoint re-saved the dead entries alongside
+// the new cohort — the optim record grew by ~2× model size per relaunch (seen live:
+// ALL-021 at 1.13 GB = 8 dead cohorts). These tests pin the fix: `load_model` restores
+// the persisted ids, and `load_optim` prunes entries orphaned before the fix.
+
+/// One-param model + config, the minimal unit the generic load/save helpers accept.
+#[derive(Module, Debug)]
+struct TinyModel {
+    w: Param<Tensor<1>>,
+}
+
+#[derive(Config, Debug)]
+struct TinyConfig {}
+
+impl ModelConfigExt for TinyConfig {
+    type Model = TinyModel;
+    fn init(&self, device: &Device) -> TinyModel {
+        TinyModel {
+            w: Param::from_data([1.0, 2.0], device),
+        }
+    }
+}
+
+/// One AdamW step on `loss = sum(w)` (gradient of ones), creating/advancing the
+/// optimizer state for `w`.
+fn step_once(model: TinyModel, optim: &mut ModuleOptimizer) -> TinyModel {
+    let loss = model.w.val().sum();
+    let grads = loss.backward();
+    let grads = burn::optim::GradientsParams::from_grads(grads, &model);
+    optim.step(1e-2, model, grads)
+}
+
+/// Read the optim record file back and return `(tensor param_ids, momentum time)` —
+/// the on-disk facts the growth bug corrupted.
+fn optim_file_facts(dir: &std::path::Path) -> (Vec<Option<u64>>, u64) {
+    let path = dir.join(format!("ae-{OPTIM_NAME}.{RECORD_EXT}"));
+    let reader = burn_pack::Reader::from_file(&path).unwrap();
+    let time = reader
+        .scalars()
+        .iter()
+        .find(|(key, _)| key.ends_with(".momentum.time"))
+        .map(|(_, s)| u64::try_from(*s).unwrap())
+        .expect("AdamW state must persist its `time` counter");
+    let ids = reader
+        .into_tensors()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.param_id)
+        .collect();
+    (ids, time)
+}
+
+#[test]
+fn load_model_restores_persisted_param_ids() {
+    let d = TmpDir::new("param_ids");
+    let args = args_in(&d.0);
+    let device = Device::default();
+
+    let model = TinyConfig {}.init(&device);
+    let saved_id = model.w.id;
+    args.save_model(&model);
+
+    // A fresh `init()` mints a new random id; loading must restore the persisted one
+    // (the optimizer state is keyed by it).
+    let loaded: TinyModel = args.load_model(&TinyConfig {}, &device).unwrap();
+    assert_eq!(saved_id, loaded.w.id);
+    // The value loaded alongside it.
+    let w: Vec<f32> = loaded.w.val().into_data().iter::<f32>().collect();
+    assert_eq!(vec![1.0, 2.0], w);
+}
+
+#[test]
+fn optim_state_survives_relaunch_without_growing() {
+    let d = TmpDir::new("optim_relaunch");
+    let args = args_in(&d.0);
+    let device = Device::default().autodiff();
+    let optim_config = AdamWConfig::new();
+
+    // Process 1: init, one step (creates the AdamW state), checkpoint.
+    let model = args.load_or_save_model(&TinyConfig {}, &device);
+    let live_id = model.w.id.val();
+    let mut optim = args.load_or_save_optim(&optim_config, &model);
+    let model = step_once(model, &mut optim);
+    args.save_model(&model);
+    args.save_optim(&optim);
+
+    // AdamW state for the single param = moment_1 + moment_2, first step ⇒ time = 1.
+    let (ids, time) = optim_file_facts(&d.0);
+    assert_eq!(vec![Some(live_id); 2], ids);
+    assert_eq!(1, time);
+
+    // Two simulated restart-loop relaunches: the state must be re-associated (time
+    // keeps counting), not orphaned (a fresh state restarts at time = 1) — and the
+    // record must not grow (unfixed, each pass appended 2 more dead tensors).
+    for relaunch in 1..=2u64 {
+        let model = args.load_or_save_model(&TinyConfig {}, &device);
+        assert_eq!(live_id, model.w.id.val(), "relaunch {relaunch}: id restored");
+        let mut optim = args.load_or_save_optim(&optim_config, &model);
+        let model = step_once(model, &mut optim);
+        args.save_model(&model);
+        args.save_optim(&optim);
+
+        let (ids, time) = optim_file_facts(&d.0);
+        assert_eq!(vec![Some(live_id); 2], ids, "relaunch {relaunch}: no growth");
+        assert_eq!(1 + relaunch, time, "relaunch {relaunch}: moments carried over");
+    }
+}
+
+#[test]
+fn load_optim_drops_orphaned_state_entries() {
+    let d = TmpDir::new("optim_orphans");
+    let args = args_in(&d.0);
+    let device = Device::default().autodiff();
+    let optim_config = AdamWConfig::new();
+
+    // State created for model A's param id...
+    let model_a = TinyConfig {}.init(&device);
+    let mut optim = optim_config.init();
+    let _ = step_once(model_a, &mut optim);
+    args.save_optim(&optim);
+
+    // ...loaded against an unrelated model B (fresh id): every entry is orphaned and
+    // pruned — the healing path for records bloated by pre-fix relaunch cohorts.
+    let model_b = TinyConfig {}.init(&device);
+    let optim = args.load_optim(&optim_config, &model_b).unwrap();
+    assert!(optim.to_record().is_empty());
+}

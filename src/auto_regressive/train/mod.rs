@@ -406,7 +406,10 @@ pub async fn train(
             model = model.tie_code_unembed(codebook_model.codebook.val());
         }
         log::info!("Number of parameters: {}", model.num_params());
-        let mut optim = app_args.load_or_save_optim(&config.optimizer);
+        // NOTE: the optimizer is loaded against the post-tie model — the tie re-mints
+        // the tied weight's ParamId, but that param is frozen (never optimizer-tracked),
+        // so pruning against the post-tie live-id set drops nothing that matters.
+        let mut optim = app_args.load_or_save_optim(&config.optimizer, &model);
 
         let mut loss_metric = LossMetric::new();
         let mut iter_speed_metric = IterationSpeedMetric::new();

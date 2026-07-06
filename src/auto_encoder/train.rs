@@ -1712,7 +1712,7 @@ pub async fn train(
         // load (or init and save) model and optimizer.
         let mut model: SoftVqVaeModel = app_args.load_or_save_model(&model_config, &train_device);
         log::info!("Number of parameters: {}", model.num_params());
-        let mut optim = app_args.load_or_save_optim(&config.optimizer);
+        let mut optim = app_args.load_or_save_optim(&config.optimizer, &model);
 
         // structured metrics (loss + iteration speed), mirroring the burn-mamba examples.
         let mut loss_metric = LossMetric::new();

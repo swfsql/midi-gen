@@ -96,6 +96,18 @@ default-features = false
 #features = ["autodiff", "dataset", "autotune", "std"]
 features = ["safetensors", "std"]
 
+# burnpack file format (same rev as burn). Used by `cli` to restore each param's
+# persisted ParamId onto loaded models and to GC orphaned optimizer-state entries —
+# burn's `load_record` keeps the fresh `init()` ids, which orphans the ParamId-keyed
+# optimizer state on every relaunch (the record then grows by one dead AdamW cohort,
+# ~2x model size, per restart).
+[dependencies.burn-pack]
+## path = "../burn/crates/burn-pack"
+git = "https://github.com/tracel-ai/burn.git"
+rev = "d028234e2ccd75c5ca57d1c71ae74456e0e15c4f"
+default-features = false
+features = ["std"]
+
 # machine learning architecture
 [dependencies.burn-mamba]
 # path = "../burn-mamba"

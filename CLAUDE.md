@@ -95,7 +95,7 @@ src/
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
-├─ cli                   # AppArgs (pico-args); checkpoint prune/load; Stage::parse
+├─ cli                   # AppArgs (pico-args); checkpoint prune/load; ParamId restore + optim-record GC on load; Stage::parse
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
 └─ sampling              # host + tensor multinomial/binary/finger-collapse decode
 ```
