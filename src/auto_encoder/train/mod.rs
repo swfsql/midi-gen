@@ -1,40 +1,19 @@
-use crate::Error;
 use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::SoftVqVaeModel;
-use crate::auto_encoder::auto_encoder::RegressionOutputVae;
 use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::lane_score::{LaneCatalog, LaneId, LaneScores};
-use crate::auto_encoder::instruments::{DRUM_PROGRAMS, InstrumentIndex, NON_DRUM_PROGRAMS};
 use crate::auto_encoder::note_sequence::ChannelsNotes;
-use crate::auto_encoder::note_sequence::NoteSequence;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::note_sequence::SingleTickNotes;
 use crate::cli::AppArgs;
-use crate::utils::cache::unset_grad_and_detach;
-use crate::utils::sanity::sanity as san;
-use burn::module::AutodiffModule;
+use burn::optim::AdamWConfig;
 use burn::prelude::*;
-use burn::{
-    data::dataloader::Progress,
-    optim::{AdamWConfig, ModuleOptimizer},
-    train::metric::{IterationSpeedMetric, LossInput, LossMetric, Metric, MetricMetadata, Numeric},
-};
-use burn_mamba::mamba3::single_ssd::cache;
-use burn_mamba::prelude::*;
 use burn_mamba::utils::{ConstantLr, Lr};
-use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tensorboard_rs::summary_writer::SummaryWriter;
 
 mod data;
 mod phases;
 mod trainer;
 pub use data::*;
-use phases::*;
 
 // TODO: allow appending multiple songs as a single training sequence
 // currently, only one song is added as a training sequence (with the tail ticks of the song being lost)
