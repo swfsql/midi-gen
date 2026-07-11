@@ -1263,3 +1263,706 @@ impl TrainerState {
         // note: tensorboard flush may be delayed
     }
 }
+
+impl<'a> Env<'a> {
+    /// The main phase: receive one hunted lane-batch from the prefetch worker and train
+    /// `max_consecutive_patches` consecutive `patch_dim`-tick windows over it (truncated
+    /// BPTT: caches carried, detached per window), gating depth on the per-tick joint
+    /// correctness frontier. Records the lane's loss score. Returns the model, the
+    /// end-of-batch SSM caches (the change-phase's starting state) and the batch's lanes.
+    fn train_lane_batch(
+        &self,
+        st: &mut TrainerState,
+        mut model: SoftVqVaeModel,
+    ) -> (
+        SoftVqVaeModel,
+        Mamba3Caches,
+        Mamba3Caches,
+        Vec<(LaneId, Vec<NotesPatch>)>,
+    ) {
+        let config = self.config;
+        let epoch = st.epoch;
+        let train_device = self.train_device.clone();
+        let device = self.data_device.clone();
+
+        // Publish the current epoch for the prefetch worker, which uses it to size the
+        // silence-skip `read_ceiling` (`4 + (epoch·batch·20)/341`, capped by
+        // `max_consecutive_patches`) and to derive the recency clock
+        // (`epoch × batch_size` = lanes trained). A couple-batch staleness in the
+        // worker's view is harmless for a sampler.
+        st.shared_epoch.store(epoch, Ordering::Relaxed);
+
+        // Assemble this batch's lanes: the background hunter worker has already picked
+        // `batch_size` lanes from across the corpus (biased toward the high-loss tail, or
+        // uniform when `hunt_score_beta == 0`) and parsed/cached the songs they need, so
+        // this just receives the ready batch — the ~200ms parse overlapped the previous
+        // GPU step. The held-out sample comes from `sample_song_path`, not here.
+        let mut batch_lanes: Vec<(LaneId, Vec<NotesPatch>)> = tokio::runtime::Handle::current()
+            .block_on(async { st.batch_rx.recv().await })
+            .expect("lane prefetch worker closed unexpectedly");
+
+        // Sort the batch's lanes by length (descending) so that, as shorter lanes
+        // finish, the still-running lanes are always a contiguous PREFIX. We then run
+        // to the LONGEST lane, padding the shorter ones up to it (constant batch width ⇒
+        // the per-lane caches stay aligned) and excluding the padding rows from the loss
+        // via the valid-prefix count (`forward_regression_prefix`) — instead of
+        // truncating every lane to the shortest, which dropped the longer lanes' tails.
+        // No-op at `batch_size == 1`.
+        batch_lanes.sort_by_key(|(_, lane)| std::cmp::Reverse(lane.len()));
+
+        // Caches live for the whole batch: created here, detached per patch
+        // (truncated BPTT over each `patch_dim`-tick window).
+        let mut encoder_caches: Mamba3Caches =
+            build_encoder_caches(self.model_config, config.batch_size, &train_device);
+        let mut decoder_caches: Mamba3Caches =
+            build_decoder_caches(self.model_config, config.batch_size, &train_device);
+
+        // Run to the LONGEST lane in the batch; shorter lanes are padded with their last
+        // patch and masked out of the loss (sorted descending above, so the valid lanes
+        // at patch `i` are the prefix `[0, n_valid)`).
+        let patches_maxlen: usize = batch_lanes.iter().map(|(_, lane)| lane.len()).max().unwrap();
+        let mut max_patch_index = 1;
+        // accumulate this lane-batch's per-iteration RECON-ONLY loss (total − the MI
+        // codebook regularizer, see the accumulation site) for the per-lane score
+        // (mean over iterations run × the lane's reachable depth). Exact only at
+        // `batch_size == 1`, where the batch loss IS the single lane's loss.
+        let mut lane_loss_sum = 0f32;
+        let mut lane_iters = 0usize;
+        // Per-lane positional-clock cursors, advanced across patches (transparent
+        // null/instrument ticks don't advance). One per batch element; unused when
+        // the AE clock is disabled.
+        let mut clock_cursors: Vec<crate::auto_encoder::clock::ClockCursor> =
+            vec![Default::default(); batch_lanes.len()];
+        for i in 0.. {
+            // `i` represents patch advancement
+            if i >= max_patch_index || i >= patches_maxlen || i >= config.max_consecutive_patches
+            {
+                break;
+            }
+
+            let channels_ipatch: Vec<_> = batch_lanes
+                .iter()
+                // pad lanes shorter than `i` with their final patch (masked out of the
+                // loss below via `n_valid`); valid lanes use their real patch `i`.
+                .map(|(_, lane)| lane[i.min(lane.len() - 1)].to_tensor(&config.outer_io, &device))
+                .collect();
+            let channels_ipatch = Tensor::stack(channels_ipatch, 0);
+            assert_eq!(
+                [
+                    config.batch_size,
+                    config.outer_io.patch_dim,
+                    config.outer_io.io_dim()
+                ],
+                channels_ipatch.dims()
+            );
+
+            // TODO: move inputs to the correct device
+            assert!(
+                !channels_ipatch.device().is_autodiff(),
+                "uses into_data, autodiff device is not allowed"
+            );
+            let channels_ipatch = Tensor::from_data(channels_ipatch.into_data(), &train_device);
+
+            // Positional clock `[batch, patch_dim, 2K]` for this patch: per-lane
+            // duration-bearing positions (advancing the carried cursors), stacked over
+            // the batch. `None` (no concat) when the AE clock is disabled.
+            let clock_3: Option<Tensor<3>> = self.clock_enabled.then(|| {
+                let per: Vec<Tensor<3>> = batch_lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(b, (_, lane))| {
+                        let positions =
+                            clock_cursors[b].positions_ticks(&lane[i.min(lane.len() - 1)].patch);
+                        crate::auto_encoder::clock::clock_signals(
+                            &self.clock_periods,
+                            &positions,
+                            &train_device,
+                        )
+                    })
+                    .collect();
+                Tensor::cat(per, 0)
+            });
+
+            // Codebook-temperature anneal: override the learned `tau` with the
+            // scheduled (geometric) inverse temperature, sharpening the per-tick
+            // code assignment so the codebook becomes a more discrete vocabulary for
+            // the AR prior. `tau_logit` is set as a frozen constant (the schedule, not
+            // the optimizer, drives it); `tau_inv = (-tau_logit).exp() + 1`. This is a
+            // legitimate FROZEN PARAMETER (on the train device, by design) — not the
+            // gradient-free-metric strip handled by `crate::utils::strip_if` elsewhere.
+            // The freeze must be `.no_grad()` on the Param: `Param::from_tensor`
+            // re-enables grad tracking on its input tensor (a pre-applied
+            // `set_require_grad(false)` is silently undone), and a trainable
+            // fresh-`ParamId` param minted every step makes AdamW accumulate a new
+            // optimizer-state entry per iteration.
+            if config.tau_anneal {
+                let t = (st.total_batch_iterations as f32 / config.tau_anneal_steps.max(1) as f32)
+                    .clamp(0.0, 1.0);
+                let tau_inv =
+                    config.tau_inv_start * (config.tau_inv_end / config.tau_inv_start).powf(t);
+                let tau_logit = -((tau_inv - 1.0).max(1e-6)).ln();
+                model.codebook.tau_logit = burn::module::Param::from_tensor(
+                    Tensor::from_floats([tau_logit], &train_device),
+                )
+                .no_grad();
+            }
+
+            // Valid (non-padding) lanes at this patch step: those still within their own
+            // length. Sorted descending above, so they are the prefix `[0, n_valid)`; the
+            // padded suffix is excluded from the loss / metrics.
+            let n_valid = batch_lanes.iter().filter(|(_, lane)| i < lane.len()).count();
+
+            let (output, encoder_caches_, decoder_caches_) = model.forward_regression_prefix(
+                channels_ipatch,
+                clock_3,
+                1., // note_loss_scale: main training trains the notes
+                n_valid,
+                encoder_caches,
+                decoder_caches,
+                &config.outer_io,
+            );
+            // Truncate BPTT at the patch boundary: each patch is itself the
+            // BPTT window (one forward over `patch_dim` ticks), so detach the
+            // carried state between patches.
+            encoder_caches = unset_grad_and_detach(encoder_caches_);
+            decoder_caches = unset_grad_and_detach(decoder_caches_);
+
+            // One device sync for all ~32 scalar readouts; `loss` keeps the autodiff
+            // graph for `backward()` below.
+            let (loss, m) =
+                read_step_metrics(output, model.codebook.tau_logit.val().inner());
+
+            // Lane score accumulates the RECON-ONLY loss (total − regularizer): the MI
+            // term is a global codebook statistic (~lane-independent, and ≤ 0 with
+            // usage ≥ sharpness), so keeping it in the score pushes learned lanes below
+            // the hunter's starvation floor (weight `(score+floor).max(1e-6)^beta` ≈ 0
+            // ⇒ never re-checked) and lets the negative regularizer mask real recon
+            // error ("total ≈ 0" ≠ learned). Recon-only is a sum of BCE/NLL terms,
+            // all ≥ 0, so "score 0 = fully reconstructs" stays exact. Must match
+            // `sweep_losses` (both feed the same `LaneScores`).
+            lane_loss_sum += m.loss - m.mi_loss;
+            lane_iters += 1;
+
+            if m.loss.is_nan() || m.loss.is_infinite() {
+                panic!(
+                    "e: {epoch}; it {}/{patches_maxlen}: NAN or infinite loss",
+                    i + 1
+                );
+            }
+            assert_eq!([1], loss.dims());
+
+            // Advance the curriculum frontier on the per-tick JOINT correctness — the
+            // fraction of ticks fully reconstructed (every finger + instrument argmax
+            // -correct) — gated on the WORSE of the note-bearing and silent populations
+            // (`min`). This replaced the product of per-finger means, which hid F-way
+            // accumulation (an 8-finger lane at 90% per-finger rest acc ≈ 45% clean
+            // ticks yet passed); but an all-ticks joint is silence-dominated and would
+            // PASS a lane that nails silence while missing every note (low `on*`). The
+            // min requires BOTH: bad silence drops `silent`, missed notes drop `active`.
+            // Honest but much stricter (0.85 ⇒ per-finger ≈ 0.98), so the frontier
+            // advances slowly — by design, so noisy lanes don't unlock new patches.
+            if m.joint() >= config.frontier_joint_acc_target {
+                max_patch_index += 1;
+            }
+
+            let mut grads = loss.backward();
+
+            use burn::optim::GradientsParams;
+            let grads_params = GradientsParams::from_module(&mut grads, &model);
+
+            // per-step learning rate from the schedule (warmup + cosine decay).
+            // `total_batch_iterations` is the global, 0-indexed optimizer step.
+            let lr = config.lr.get_lr(st.total_batch_iterations);
+
+            // tensorboard logging
+            st.log_step_metrics(&m, lr);
+
+            // structured loss / iteration-speed metrics (burn-mamba style).
+            st.metric_meta.iteration = Some(st.total_batch_iterations + 1);
+            st.metric_meta.lr = Some(lr);
+            st.metric_meta.progress.items_processed += 1;
+            st.loss_metric
+                .update(&LossInput::new(loss.clone()), &st.metric_meta);
+            st.iter_speed_metric.update(&(), &st.metric_meta);
+            // active note-on acc (`on*`) and its silence complement (`sil*`), or
+            // "--" when that half is empty (count==0) for this batch.
+            let on_active_str = if m.active_on_count > 0. {
+                format!("{:0>5.1}%", m.acc_note_on_active * 100.)
+            } else {
+                "------".to_string()
+            };
+            // gate recall (active-finger detection), grouped with the `on` (key) metric.
+            let gate_recall_str = if m.gate_recall_count > 0. {
+                format!("{:0>5.1}%", m.acc_note_on_gate_recall * 100.)
+            } else {
+                "------".to_string()
+            };
+            let on_silence_str = if m.rest_on_count > 0. {
+                format!("{:0>5.1}%", m.acc_note_on_rest * 100.)
+            } else {
+                "------".to_string()
+            };
+            // `act`/`sil` (the joint halves) are vacuously 100% on an empty
+            // population — print "--" instead, same as on*/sil* above. A
+            // pure-silence patch shows `act --`; `joint*` (the min) stays real.
+            let joint_act_str = if m.acc_note_on_joint_active_count > 0. {
+                format!("{:0>5.1}%", m.acc_note_on_joint_active * 100.)
+            } else {
+                "------".to_string()
+            };
+            let joint_sil_str = if m.acc_note_on_joint_silent_count > 0. {
+                format!("{:0>5.1}%", m.acc_note_on_joint_silent * 100.)
+            } else {
+                "------".to_string()
+            };
+            log::info!(
+                "e {epoch}/{}; it {:0>2}/{patches_maxlen:0>2}; loss {:0>7.4}; instr {:0>5.1}%; on {on_active_str}:{joint_act_str} gate {gate_recall_str}; sil {on_silence_str}:{joint_sil_str}",
+                config.num_epochs,
+                i + 1,
+                st.loss_metric.value().current(),
+                m.acc_instr * 100.,
+            );
+
+            {
+                let in_proj = model.encoder.in_proj.weight.val().inner();
+                san(&in_proj);
+            }
+
+            // Update the model using the optimizer.
+            model = st.optim.step(lr, model, grads_params);
+
+            {
+                let in_proj = model.encoder.in_proj.weight.val().inner();
+                san(&in_proj);
+            }
+
+            st.total_batch_iterations += 1;
+
+            drop(loss);
+
+            if st.cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
+                st.cleanup_timing = tokio::time::Instant::now();
+                st.log_loss_writer.flush(); // ensure the tensorboard log is sometimes flushed
+                st.log_acc_writer.flush(); // ensure the tensorboard log is sometimes flushed
+            }
+        }
+
+        // Record this lane-batch's per-lane loss score (canonical `(song, channel)`
+        // key). Attribution is exact only when `batch_size == 1` (the batch loss is
+        // the single lane's loss); for larger batches the forward returns one
+        // batch-mean, so per-lane disaggregation would be needed — skip with a
+        // one-time warning instead of mis-attributing.
+        if lane_iters > 0 {
+            if config.batch_size == 1 {
+                let max_iters = patches_maxlen.min(config.max_consecutive_patches);
+                let mean_loss = lane_loss_sum / lane_iters as f32;
+                let (lane_id, _) = &batch_lanes[0];
+                // `lane_iters` = patches actually run this visit (the 85%-gated reach) ⇒
+                // `unreached = max_iters − lane_iters`, the locked tail the unknown-iter
+                // bonus funds + the frontier shortfall. This is the only `visits`/
+                // `last_seen_step`-bumping path (the sweep uses `record_sweep`); the
+                // stamp is the lanes-trained clock (`epoch × batch_size`), the recency
+                // bonus's time base — NOT optimizer steps.
+                st.lane_scores
+                    .lock()
+                    .expect("lane scores mutex poisoned")
+                    .record(
+                        *lane_id,
+                        mean_loss,
+                        max_iters,
+                        lane_iters,
+                        epoch * config.batch_size,
+                    );
+            } else if !st.warned_lane_score_batch {
+                st.warned_lane_score_batch = true;
+                log::warn!(
+                    "per-lane loss tracking is disabled at batch_size {} (>1): the forward \
+                     returns a single batch-mean loss; per-lane disaggregation is needed",
+                    config.batch_size,
+                );
+            }
+        }
+
+        (model, encoder_caches, decoder_caches, batch_lanes)
+    }
+
+    /// ===== (c) synthetic instrument "change"-phase (end of batch) =====
+    ///
+    /// Start from the just-computed end-of-batch SSM state (each slot holds
+    /// its lane's current instrument) and take one step on a synthetic tick
+    /// whose instrument is a *different* random instrument of the same family
+    /// (drum→drum, non-drum→non-drum), no notes. Training the reconstruction
+    /// to emit the new instrument forces `z` to *override* the state-held
+    /// instrument — the counterpart to (b), which only taught setting it from
+    /// the null state. The end-of-batch caches already carry per-slot state
+    /// at batch=`batch_size`, so this is a single batched step (one random
+    /// target per slot → per-step class diversity); no cache split needed.
+    /// The caches are detached (truncated BPTT), so the change step only
+    /// trains model params, using the state as a fixed starting point.
+    /// A no-op (caches dropped) when `instrument_change_phase` is disabled.
+    fn run_change_phase(
+        &self,
+        st: &mut TrainerState,
+        mut model: SoftVqVaeModel,
+        encoder_caches: Mamba3Caches,
+        decoder_caches: Mamba3Caches,
+        batch_lanes: &[(LaneId, Vec<NotesPatch>)],
+    ) -> SoftVqVaeModel {
+        let config = self.config;
+        if !config.instrument_change_phase {
+            return model;
+        }
+        let epoch = st.epoch;
+        let device = self.data_device.clone();
+
+        // per slot: current instrument (constant per lane) → a different one
+        // of the same family, as a no-notes tick.
+        let change_rows: Vec<Tensor<1>> = batch_lanes
+            .iter()
+            .map(|(_, lane)| {
+                let current = lane
+                    .iter()
+                    .flat_map(|patch| patch.patch.iter())
+                    .find_map(|tick| tick.get_instrument());
+                let new_idx = pick_changed_instrument(current, &mut st.rng);
+                let mut tick = SingleTickNotes::new(&config.outer_io);
+                tick.set_instrument(Some(new_idx));
+                tick.to_tensor(&device, &config.outer_io)
+            })
+            .collect();
+        // single-tick (rank-2) batch for the recurrent `step` path.
+        let change_input = Tensor::stack::<2>(change_rows, 0); // [batch_size, io_dim]
+        let change_input: Tensor<2> =
+            Tensor::from_data(change_input.into_data(), &self.train_device);
+
+        let (output, _enc, _dec) = model.step_regression(
+            change_input,
+            self.clock_step0_train.clone(),
+            0., // note_loss_scale: change-phase ticks carry no notes (keep instr + reg)
+            encoder_caches,
+            decoder_caches,
+            &config.outer_io,
+        );
+        // Batch the loss + instr-acc reads into one device sync (was 2). Both inner →
+        // homogeneous Transaction (audited in debug).
+        crate::utils::debug_assert_inner(&output.instruments_acc);
+        let [d_loss, d_acc]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
+            .register(output.loss.clone().inner())
+            .register(output.instruments_acc)
+            .execute()
+            .try_into()
+            .expect("transaction returned the wrong number of tensors");
+        let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+        let f32_loss = sc(d_loss);
+        let f32_acc = sc(d_acc);
+        if f32_loss.is_nan() || f32_loss.is_infinite() {
+            panic!("instrument change-phase e{epoch}: NAN or infinite loss");
+        }
+
+        // per-phase warmup on a global counter (never reset per batch).
+        let lr = warmup_lr(
+            config.learning_rate,
+            st.change_phase_step,
+            config.change_phase_warmup_steps,
+        );
+        let mut grads = output.loss.backward();
+        let grads_params = burn::optim::GradientsParams::from_module(&mut grads, &model);
+        model = st.optim.step(lr, model, grads_params);
+        st.change_phase_step += 1;
+
+        {
+            let mut log_change_write: HashMap<String, f32> = HashMap::new();
+            log_change_write.insert("loss_instr".into(), f32_loss);
+            log_change_write.insert("acc_instr".into(), f32_acc * 100.);
+            st.log_acc_writer
+                .add_scalars("change", &log_change_write, st.total_batch_iterations);
+        }
+        log::info!(
+            "e {epoch}: instrument change-phase: loss {f32_loss:0>7.4}; instr acc {:0>6.2}%",
+            f32_acc * 100.,
+        );
+        model
+    }
+
+    /// Checkpoint cadence: every `checkpoint_secs`, plus the first epoch of this
+    /// process (`initial_epoch + 1`) and the final epoch.
+    fn checkpoint_due(&self, st: &TrainerState) -> bool {
+        st.checkpoint_timing.elapsed()
+            > std::time::Duration::from_secs(self.config.checkpoint_secs)
+            || st.epoch == st.initial_epoch + 1
+            || st.epoch == self.config.num_epochs
+    }
+
+    /// One checkpoint: pre-save synthetic-phase top-ups, persist model/optim/step (+
+    /// canonical mirror + history prune), emit the reconstruction sample (and, on the
+    /// first checkpoint, the ground-truth quantized song), optionally re-sweep the
+    /// lanes, log the per-lane ceiling/frontier, persist scores + catalog, and check
+    /// the `max_runtime_secs` cap. Returns `(model, runtime_capped)` — `true` means the
+    /// caller should finalize for the restart loop.
+    fn run_checkpoint(
+        &self,
+        st: &mut TrainerState,
+        mut model: SoftVqVaeModel,
+    ) -> (SoftVqVaeModel, bool) {
+        let config = self.config;
+        let app_args = self.app_args;
+        let ctx = self.phase_ctx();
+        let epoch = st.epoch;
+
+        // Right before persisting, run an extra wide-silence THEN set-phase at
+        // the elevated `checkpoint_phase_acc_target`. Deactivated lanes are never
+        // seen by the main phase — only by these synthetic phases — so without a
+        // fresh pre-save top-up the saved weights let them drift into a spurious
+        // instrument and notes at sampled reconstruction/generation. Wide-silence
+        // first (it resets caches to a fresh null and trains the sustained-rest
+        // fixed point), then the set-phase re-sharpens the null→instrument
+        // transition the wide-silence pass perturbed — same order as the per-epoch
+        // silence→set repair chain. Same iteration caps as the per-epoch phases;
+        // only the target is higher. Reuses this epoch's instrument rotation; the
+        // global phase steps make these quick top-ups (converge early once at
+        // target).
+        {
+            let (model_, _acc) = run_wide_silence_phase(
+                model,
+                &mut st.optim,
+                &mut st.wide_silence_phase_step,
+                &st.wide_instr_shuffle,
+                &mut st.wide_instr_cursor,
+                epoch,
+                "checkpoint",
+                config.checkpoint_phase_acc_target,
+                &self.set_phase_inputs,
+                &ctx,
+            );
+            model = model_;
+        }
+        model = run_set_phase(
+            model,
+            &mut st.optim,
+            &mut st.set_phase_step,
+            &st.wide_instr_shuffle,
+            &mut st.wide_instr_cursor,
+            epoch,
+            "checkpoint",
+            config.checkpoint_phase_acc_target,
+            &self.set_phase_inputs,
+            &ctx,
+        );
+        // (d2) deep-silence runs MANDATORILY before every checkpoint (one forward
+        // iteration), so forever-silent no-instrument lanes are pinned over a full
+        // window in the saved weights — then a final set-phase re-sharpens the
+        // null→instrument transition the deep pass may have perturbed, matching the
+        // per-epoch set→deep→set bracket.
+        if config.deep_silence_phase {
+            if let Some((null_t, _)) = &self.set_phase_inputs {
+                let (model_, _acc) = run_deep_silence_phase(
+                    model,
+                    &mut st.optim,
+                    &mut st.deep_silence_phase_step,
+                    epoch,
+                    "checkpoint",
+                    null_t,
+                    &ctx,
+                );
+                model = model_;
+            }
+            model = run_set_phase(
+                model,
+                &mut st.optim,
+                &mut st.set_phase_step,
+                &st.wide_instr_shuffle,
+                &mut st.wide_instr_cursor,
+                epoch,
+                "checkpoint (post-deep)",
+                config.checkpoint_phase_acc_target,
+                &self.set_phase_inputs,
+                &ctx,
+            );
+        }
+        // checkpoint into fresh per-step binaries (kept as history)
+        // rather than overwriting the fixed model/optim files, and
+        // persist the step that drives the LR schedule (resume).
+        let ckpt = format!("e{epoch}-it{}", st.total_batch_iterations);
+        app_args.save_model_as(&format!("model-{ckpt}"), &model);
+        app_args.save_optim_as(&format!("optim-{ckpt}"), &st.optim);
+        app_args.save_step(st.total_batch_iterations);
+        // Mirror this newest checkpoint into the canonical model/optim,
+        // then drop the oldest history beyond the configured limit (the
+        // newest, just copied, is never pruned).
+        app_args.update_canonical(&ckpt);
+        app_args.prune_checkpoints(config.checkpoint_history_limit);
+
+        // On the very first checkpoint, also emit the ground-truth
+        // quantized song so the reconstructions can be compared
+        // side-by-side against the actual (quantized) input.
+        if epoch == st.initial_epoch + 1 {
+            crate::utils::auto_encode::emit_quantized_song(
+                &self.sample_channels,
+                &config.note_sequence_config,
+                &app_args
+                    .artifacts_path
+                    .join(format!("{}quantized-song", app_args.prefix())),
+            );
+        }
+
+        let sample_dir = app_args
+            .artifacts_path
+            .join(format!("{}sample-{ckpt}", app_args.prefix()));
+        crate::utils::auto_encode::reconstruct_song(
+            &model.valid(),
+            self.model_config,
+            &self.sample_channels,
+            &config.outer_io,
+            &config.note_sequence_config,
+            &self.valid_device,
+            &sample_dir,
+            &mut st.rng,
+        );
+        log::info!("saved reconstruction sample to {sample_dir:?}");
+
+        // Optional per-checkpoint sweep (gated by `lane_sweep_at_checkpoint`):
+        // refresh the unbiased `lane_sweep_*` ceiling against the just-checkpointed
+        // weights. Reseeds from `lane_sweep_seed`, so a `lane_sweep_limit`ed sweep
+        // revisits the same subset every checkpoint. Run before the `lane_ceiling`
+        // logging below so the latter reflects the freshly-swept scores.
+        if config.lane_sweep_at_checkpoint {
+            run_lane_sweep(
+                &model.valid(),
+                self.model_config,
+                config,
+                &self.valid_device,
+                &st.lane_scores,
+                &mut st.lane_catalog,
+                &mut st.log_acc_writer,
+                st.total_batch_iterations,
+                epoch * config.batch_size,
+            );
+        }
+
+        // Per-lane loss "ceiling" curve: high percentiles of per-lane mean loss
+        // across every lane seen so far (the accuracy floor ↔ loss ceiling). An
+        // old lane's score reflects an older model, so this lags by up to ~one
+        // corpus pass — it's a trend indicator, not an instantaneous snapshot.
+        // Also logs the score (mean_loss × reachable depth) percentiles, the
+        // Phase-2 sampling key, for comparison. Snapshot under one brief lock.
+        {
+            let scores = st.lane_scores.lock().expect("lane scores mutex poisoned");
+            if !scores.is_empty() {
+                let qs = [0.50, 0.90, 0.95, 0.99, 1.0];
+                let labels = ["p50", "p90", "p95", "p99", "max"];
+                let loss_pcts = scores.mean_loss_percentiles(&qs);
+                let score_pcts = scores.score_percentiles(&qs);
+                let mut ceil_w: HashMap<String, f32> = HashMap::new();
+                for (l, v) in labels.iter().zip(loss_pcts.iter()) {
+                    ceil_w.insert((*l).to_string(), *v);
+                }
+                ceil_w.insert("lanes_seen".into(), scores.len() as f32);
+                st.log_acc_writer
+                    .add_scalars("lane_ceiling", &ceil_w, st.total_batch_iterations);
+                let mut score_w: HashMap<String, f32> = HashMap::new();
+                for (l, v) in labels.iter().zip(score_pcts.iter()) {
+                    score_w.insert((*l).to_string(), *v);
+                }
+                st.log_acc_writer
+                    .add_scalars("lane_score", &score_w, st.total_batch_iterations);
+                log::info!(
+                    "lane ceiling (mean-loss) p50/p90/p95/p99/max = {:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3}/{:0>6.3} over {} lanes",
+                    loss_pcts[0],
+                    loss_pcts[1],
+                    loss_pcts[2],
+                    loss_pcts[3],
+                    loss_pcts[4],
+                    scores.len(),
+                );
+            }
+        }
+        // Corpus-wide training-frontier snapshot (catalog just refreshed by the
+        // optional sweep; the online records advanced the trained depths).
+        log_frontier(
+            &st.lane_catalog,
+            &st.lane_scores.lock().expect("lane scores mutex poisoned"),
+            config.max_consecutive_patches,
+            &mut st.log_acc_writer,
+            st.total_batch_iterations,
+        );
+        // Persist the ceiling accumulation so the periodic restart resumes it.
+        if let Err(e) = st
+            .lane_scores
+            .lock()
+            .expect("lane scores mutex poisoned")
+            .save(&self.lane_scores_path)
+        {
+            log::warn!(
+                "failed to save lane scores to {:?}: {e}",
+                self.lane_scores_path
+            );
+        }
+        // Persist the lane catalog (the full, name-carrying `lane_catalog`, built up
+        // front + merged by the sweep) so a restart resumes the whole lane universe
+        // with its filenames. (The hunter's own copy lacks names, so don't save it.)
+        if let Err(e) = st.lane_catalog.save(&self.lane_catalog_path) {
+            log::warn!(
+                "failed to save lane catalog to {:?}: {e}",
+                self.lane_catalog_path
+            );
+        }
+
+        st.checkpoint_timing = tokio::time::Instant::now();
+
+        // Graceful finalize for the RAM-leak mitigation: now that a fresh
+        // checkpoint (model/optim/step + lane scores) is on disk, exit if this
+        // process has run past its wall-clock cap. The outer `while` loop
+        // relaunches and resumes seamlessly from the just-saved state.
+        if let Some(limit) = config.max_runtime_secs {
+            let elapsed = st.train_start.elapsed().as_secs();
+            if elapsed >= limit {
+                log::info!(
+                    "max_runtime_secs reached ({elapsed}s ≥ {limit}s) at e {epoch}/it {} — finalizing for restart",
+                    st.total_batch_iterations,
+                );
+                return (model, true);
+            }
+        }
+        (model, false)
+    }
+}
+
+/// The blocking training driver: build the [`Env`], load the model, build the
+/// [`TrainerState`] (optimizer, counters, lane machinery, prefetch worker) and run
+/// epochs until natural completion or the `max_runtime_secs` finalize. Runs inside
+/// `tokio::task::block_in_place` (the prefetch worker is spawned onto the surrounding
+/// runtime; the batch channel is bridged with `Handle::current().block_on`).
+pub(super) fn run_training(
+    config: &TrainingConfig,
+    model_config: &SoftVqVaeConfig,
+    train_device: &Device,
+    app_args: &AppArgs,
+    log_dir: &Path,
+    data_device: &Device,
+    rng: ChaCha8Rng,
+) {
+    let env = Env::new(
+        config,
+        model_config,
+        app_args,
+        train_device.clone(),
+        data_device.clone(),
+    );
+
+    // load (or init and save) model and optimizer.
+    let mut model: SoftVqVaeModel = app_args.load_or_save_model(model_config, train_device);
+    log::info!("Number of parameters: {}", model.num_params());
+
+    let mut st = env.init_state(&model, log_dir, rng);
+
+    log::info!("starting training loop");
+    loop {
+        let (model_, outcome) = env.run_epoch(&mut st, model);
+        model = model_;
+        match outcome {
+            EpochOutcome::Continue => {}
+            EpochOutcome::Completed | EpochOutcome::RuntimeCapped => break,
+        }
+    }
+    log::info!("finished training");
+}
