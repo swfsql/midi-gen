@@ -78,7 +78,10 @@ src/
 │  ├─ lane_hunter        # loss-hunting lane sampler = SOLE AE loader; new (file I/O) delegates to from_songs (in-memory)
 │  ├─ lane_score         # per-(song,channel) lane loss tracker + catalog (CSV-persisted)
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane (stack) → to_tensor
-│  └─ train.rs           # tokio AE pipeline: from_single_song_stacked; per-lane batched training
+│  └─ train/             # AE training. mod = TrainingConfig + train/infer entries (re-exports data::*);
+│     │                  #   data = MiniEpoch/NotesPatch + song readers (from_single_song_stacked);
+│     │                  #   phases = synthetic set/silence phases + PhaseGate/phase_gate_decision;
+│     └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver, model threaded by value
 ├─ auto_regressive/
 │  ├─ auto_regressive    # AutoRegressive model; codebook_ce_loss (Regime B); teacher-forced forward_regression
 │  ├─ data               # InnerConfig: per-channel z / codebook widths (×16 channels)
@@ -260,13 +263,17 @@ AR's `latents_per_channel` + `codebook_size`, both sourced from the trained AE i
 
 ### Training pipeline (custom, not Burn's `Learner`)
 
-`*/train.rs` run a hand-written **tokio async pipeline**: `midi_reader_worker` (glob →
+`*/train/` run a hand-written **tokio async pipeline**: `midi_reader_worker` (glob →
 parse → note-sequence, shuffled) feeds `async_channel`s, then manual `AdamW` steps over
 the autodiff backend, metrics to **TensorBoard**, model+optim saved via
 `NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). The **AE** trains **one lane at a
 time** (batch dim = songs, not the 16 channels) on the lane's stacked stream
 (`MiniEpoch::from_single_song_stacked`), served by the loss-hunting `lane_hunter` (sole AE
-loader). The **AR** builds its aligned per-song grid with `build_aligned_ar_song`
+loader). The AE loop is decomposed in `train/trainer.rs`: an immutable `Env` (configs,
+devices, clocks, synthetic-phase inputs, paths, sample song) + a mutable `TrainerState`
+(optim, counters, `PhaseGate`s, writers, lane machinery), the model threaded by value
+through `run_epoch` → synthetic phases → `train_lane_batch` → change-phase → checkpoint.
+The **AR** builds its aligned per-song grid with `build_aligned_ar_song`
 (batch_size = 1). Sequences stream in `patch_dim` windows carrying SSM caches forward
 (truncated BPTT).
 
@@ -298,7 +305,7 @@ gradient-free work on the autodiff device accumulates autograd nodes never backp
 - **Minimise the runtime check.** The only dual-topology fn is the AE `regression_loss`
   (autodiff training AND the plain lane sweep): capture
   `let is_ad = reconstructed.device().is_autodiff();` once, strip via
-  `crate::utils::strip_if(t, is_ad)`. Everywhere else (all `train.rs`, AR training) is
+  `crate::utils::strip_if(t, is_ad)`. Everywhere else (the AE trainer, AR training) is
   statically autodiff → call `.inner()` directly. `crate::utils::debug_assert_inner(&t)`
   audits "should be plain" in dev.
 - **`Transaction` must be homogeneous** — it dispatches on the FIRST registered tensor's

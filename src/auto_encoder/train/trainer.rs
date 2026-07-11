@@ -469,8 +469,8 @@ impl<'a> Env<'a> {
     ) -> TrainerState {
         let config = self.config;
         let log_dir_str = log_dir.to_string_lossy().to_string();
-        let mut log_acc_writer = SummaryWriter::new(&log_dir_str);
         let log_loss_writer = SummaryWriter::new(&log_dir_str);
+        let mut log_acc_writer = SummaryWriter::new(&log_dir_str);
 
         let optim = self.app_args.load_or_save_optim(&config.optimizer, model);
 
