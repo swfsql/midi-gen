@@ -79,7 +79,7 @@ src/
 │  ├─ lane_score         # per-(song,channel) lane loss tracker + catalog (CSV-persisted)
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane (stack) → to_tensor
 │  └─ train/             # AE training. mod = TrainingConfig + train/infer entries (re-exports data::*);
-│     │                  #   data = MiniEpoch/NotesPatch + song readers (from_single_song_stacked);
+│     │                  #   data = MiniEpoch/NotesPatch (last chunk hold-padded to patch_dim, valid_len-masked) + song readers (from_single_song_stacked);
 │     │                  #   phases = synthetic set/silence phases + PhaseGate/phase_gate_decision;
 │     └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver, model threaded by value
 ├─ auto_regressive/

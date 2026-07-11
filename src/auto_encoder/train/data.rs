@@ -221,8 +221,19 @@ impl MiniEpoch {
                 io_config,
             );
             let level1_lane = &mut level0_lanes.channels[i];
-            for chunk in ticks.chunks_exact(io_config.patch_dim) {
-                level1_lane.push(NotesPatch::new(chunk.to_vec()));
+            // `chunks` (not `chunks_exact`) so the trailing partial chunk — the song's
+            // ENDING (final cadence / note-offs), and the WHOLE of any lane shorter than
+            // `patch_dim` — is kept instead of silently discarded. The last chunk is
+            // hold-padded up to `patch_dim` and its real length recorded, so the tensor
+            // shape stays exact (JIT / batched-stack) and the padding is masked out of
+            // the loss. An empty lane yields no chunks (unchanged).
+            for chunk in ticks.chunks(io_config.patch_dim) {
+                let patch = if chunk.len() == io_config.patch_dim {
+                    NotesPatch::new(chunk.to_vec())
+                } else {
+                    NotesPatch::new_padded(chunk.to_vec(), io_config.patch_dim)
+                };
+                level1_lane.push(patch);
             }
         }
         level0_lanes
@@ -418,16 +429,56 @@ impl MiniEpoch {
 }
 
 /// Represents a fixed-length sequence of notes.
-#[derive(Default, Clone, derive_new::new)]
+#[derive(Default, Clone)]
 pub struct NotesPatch {
     /// Each patch contains [`OuterConfig::patch_dim`] sequential quantized ticks.
     pub patch: Vec<SingleTickNotes>,
+
+    /// Number of leading **real** ticks in `patch`. The remaining
+    /// `patch.len() - valid_len` are hold-padding (copies of the last real tick) that
+    /// only ever appear on a lane's **final** song-tail patch, produced by
+    /// [`Self::new_padded`]; the loss masks them out (see
+    /// [`SoftVqVaeModel::forward_regression_prefix`]). Equals `patch.len()` for every
+    /// full patch, so all non-tail patches (and the whole AR / synthetic paths) carry no
+    /// padding.
+    pub valid_len: usize,
 }
 
 impl NotesPatch {
+    /// A patch of entirely real ticks (`valid_len == patch.len()`). All existing call
+    /// sites use this; only the song-tail chunk uses [`Self::new_padded`].
+    pub fn new(patch: Vec<SingleTickNotes>) -> Self {
+        let valid_len = patch.len();
+        Self { patch, valid_len }
+    }
+
+    /// The **final, partial** song-tail chunk: `real` (`1..=patch_dim` real ticks)
+    /// **hold-padded** up to `patch_dim` by repeating its last real tick, recording
+    /// `valid_len = real.len()`. Hold-padding (rather than rest/null ticks) keeps the
+    /// tensor shape exactly `patch_dim` — so the JIT reuses one compiled kernel and the
+    /// batched stack (lane loop / sweep) stays aligned — while injecting **no** spurious
+    /// note-off / instrument-off transition (the padding is a held continuation of the
+    /// settled final state). The padding ticks are masked out of the loss / frontier by
+    /// `valid_len`, so their content is immaterial; the repeat just keeps the unmasked
+    /// diagnostics benign.
+    pub fn new_padded(mut real: Vec<SingleTickNotes>, patch_dim: usize) -> Self {
+        let valid_len = real.len();
+        assert!(
+            valid_len > 0 && valid_len <= patch_dim,
+            "new_padded: valid_len {valid_len} out of range 1..={patch_dim}",
+        );
+        let last = real[valid_len - 1].clone();
+        real.resize(patch_dim, last); // hold-pad with the settled final tick
+        Self {
+            patch: real,
+            valid_len,
+        }
+    }
+
     pub fn from_single_tick_notes(notes: SingleTickNotes, outer_io: &OuterConfig) -> Self {
         Self {
             patch: vec![notes.clone(); outer_io.patch_dim],
+            valid_len: outer_io.patch_dim,
         }
     }
 

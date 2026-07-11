@@ -1412,11 +1412,40 @@ impl<'a> Env<'a> {
             // padded suffix is excluded from the loss / metrics.
             let n_valid = batch_lanes.iter().filter(|(_, lane)| i < lane.len()).count();
 
+            // Per-tick validity mask for the tail padding: the final song-tail chunk is
+            // now kept (was discarded by `chunks_exact`) and hold-padded up to `patch_dim`
+            // — its padding ticks must not count toward the loss / frontier. `Some` only
+            // when some lane in the batch is on its (hold-padded) tail patch this step;
+            // otherwise `None`, keeping the forward byte-identical to the pre-tail-padding
+            // behavior. Laid out `[batch, patch_dim, 1]` on `train_device` (the loss
+            // device), matching `channels_ipatch`; narrowed to the valid prefix inside
+            // `forward_regression_prefix`.
+            let valid_mask: Option<Tensor<3>> = {
+                let pd = config.outer_io.patch_dim;
+                let vlens: Vec<usize> = batch_lanes
+                    .iter()
+                    .map(|(_, lane)| lane[i.min(lane.len() - 1)].valid_len)
+                    .collect();
+                vlens.iter().any(|&v| v < pd).then(|| {
+                    let mut data = Vec::with_capacity(config.batch_size * pd);
+                    for &v in &vlens {
+                        for t in 0..pd {
+                            data.push(if t < v { 1.0f32 } else { 0.0 });
+                        }
+                    }
+                    Tensor::from_data(
+                        burn::tensor::TensorData::new(data, [config.batch_size, pd, 1]),
+                        &train_device,
+                    )
+                })
+            };
+
             let (output, encoder_caches_, decoder_caches_) = model.forward_regression_prefix(
                 channels_ipatch,
                 clock_3,
                 1., // note_loss_scale: main training trains the notes
                 n_valid,
+                valid_mask,
                 encoder_caches,
                 decoder_caches,
                 &config.outer_io,

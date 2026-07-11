@@ -506,6 +506,23 @@ fn score_lane_batch(
         let patches_i: Vec<&NotesPatch> = batch.iter().map(|(_, p)| &p[i.min(p.len() - 1)]).collect();
         let stacked: Vec<Tensor<2>> = patches_i.iter().map(|p| p.to_tensor(io, device)).collect();
         let inputs = Tensor::stack(stacked, 0);
+        // Tail-padding validity mask `[b, patch_dim, 1]`: hold-padded song-tail ticks are
+        // excluded from each lane's recon score, matching the training accumulation (both
+        // feed the same `LaneScores`). `Some` only when some lane's patch this step is on
+        // its padded tail; `None` otherwise (identical to the pre-tail-padding sweep).
+        let valid_mask: Option<Tensor<3>> = {
+            let pd = io.patch_dim;
+            let vlens: Vec<usize> = patches_i.iter().map(|p| p.valid_len).collect();
+            vlens.iter().any(|&v| v < pd).then(|| {
+                let mut data = Vec::with_capacity(b * pd);
+                for &v in &vlens {
+                    for t in 0..pd {
+                        data.push(if t < v { 1.0f32 } else { 0.0 });
+                    }
+                }
+                Tensor::from_data(burn::tensor::TensorData::new(data, [b, pd, 1]), device)
+            })
+        };
         // Per-lane positional clock (advancing the carried cursors), when the AE clock is
         // enabled — mirrors the training inner loop.
         let clock_3: Option<Tensor<3>> = clock_cfg.enabled.then(|| {
@@ -517,7 +534,7 @@ fn score_lane_batch(
                 .collect();
             Tensor::cat(per, 0)
         });
-        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, enc, dec, io);
+        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, valid_mask, enc, dec, io);
         enc = enc2;
         dec = dec2;
         for j in 0..b {

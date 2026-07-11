@@ -1211,6 +1211,7 @@ impl SoftVqVaeModel {
             clock,
             note_loss_scale,
             n,
+            None, // no tail-padding: every row is a full patch here
             encoder_caches,
             decoder_caches,
             config,
@@ -1234,6 +1235,11 @@ impl SoftVqVaeModel {
         clock: Option<Tensor<3>>,
         note_loss_scale: f32,
         n_valid: usize,
+        // Optional per-tick validity mask `[batch, seq, 1]` (`0.0` on hold-padded
+        // song-tail ticks); `None` when no lane in the batch is on its padded tail. Row
+        // dimension matches `inputs` (the full padded batch); it is narrowed to the valid
+        // prefix alongside `inputs` below.
+        valid_mask: Option<Tensor<3>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         config: &OuterConfig,
@@ -1249,11 +1255,13 @@ impl SoftVqVaeModel {
         let inputs = inputs.narrow(0, 0, n_valid);
         let reconstructed = output.reconstructed.narrow(0, 0, n_valid);
         let probabilities = output.probabilities.narrow(0, 0, n_valid);
+        let valid_mask = valid_mask.map(|v| v.narrow(0, 0, n_valid));
         let regression = self.regression_loss(
             inputs,
             reconstructed,
             probabilities,
             note_loss_scale,
+            valid_mask,
             config,
         );
         (regression, output.encoder_caches, output.decoder_caches)
@@ -1284,6 +1292,10 @@ impl SoftVqVaeModel {
         &self,
         inputs: Tensor<3>,
         clock: Option<Tensor<3>>,
+        // Optional per-tick validity mask `[batch, seq, 1]` (`0.0` on hold-padded
+        // song-tail ticks), sliced per lane below so a lane's recon score excludes its
+        // padding — must match the training accumulation. `None` ⇒ no padding this step.
+        valid_mask: Option<Tensor<3>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         config: &OuterConfig,
@@ -1296,7 +1308,8 @@ impl SoftVqVaeModel {
             let inp_b = inputs.clone().narrow(0, b, 1);
             let rec_b = out.reconstructed.clone().narrow(0, b, 1);
             let prob_b = out.probabilities.clone().narrow(0, b, 1);
-            let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, config);
+            let mask_b = valid_mask.clone().map(|v| v.narrow(0, b, 1));
+            let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, mask_b, config);
             // recon-only: strip the (lane-independent, ≤0) codebook regularizer from the
             // score — see the doc above. Both tensors are plain here (forward-only sweep),
             // so the subtraction stays on one backend and syncs once.
@@ -1314,6 +1327,14 @@ impl SoftVqVaeModel {
         reconstructed: Tensor<3>,
         probabilities: Tensor<3>,
         note_loss_scale: f32,
+        // Optional per-tick **validity** mask `[batch, seq, 1]` (`1.0` real, `0.0` on a
+        // hold-padded song-tail tick — see [`crate::auto_encoder::train::NotesPatch::new_padded`]).
+        // Folded into `tick_weight` so padding ticks drop out of every reconstruction
+        // head + the frontier joint metric; the codebook regularizer / secondary
+        // diagnostics are left unmasked (negligible — padding is a settled hold, and only
+        // ever the final patch of a short lane). `None` ⇒ every tick valid, the existing
+        // path byte-identical.
+        valid_mask: Option<Tensor<3>>,
         config: &OuterConfig,
     ) -> RegressionOutputVae {
         let [batch_size, sequence_len, input_dim] = inputs.dims();
@@ -1360,7 +1381,7 @@ impl SoftVqVaeModel {
         // also where the detached SSM state is coldest); a length-1 window is therefore a
         // constant weight = a no-op under the heads' normalized weighted means. `None` at
         // weight 1.0 keeps the unweighted path byte-identical.
-        let tick_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
+        let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
             let t = inputs.clone().detach(); // [b, seq, io]
             let changed = if sequence_len > 1 {
                 let cur = t.clone().narrow(1, 1, sequence_len - 1);
@@ -1380,6 +1401,23 @@ impl SoftVqVaeModel {
             san(&w);
             w.reshape([batch_size, sequence_len, 1])
         });
+        // Fold the tail-padding validity mask (0 on hold-padded song-tail ticks) into the
+        // per-tick weight: padding ticks then contribute 0 to every reconstruction head
+        // (gate/key, restrike, stack, instrument — all normalized weighted means over
+        // `tick_weight`) and, below, to the frontier joint populations. `detach()` keeps
+        // it a loss-only constant on the logits' device (like the targets / transition
+        // weight). With no padding (`valid_mask` None) `tick_weight` is exactly what the
+        // transition logic produced — the existing path stays byte-identical.
+        let tick_weight: Option<Tensor<3>> = match (transition_weight, valid_mask.clone()) {
+            (Some(w), Some(v)) => Some(w * v.detach()),
+            (Some(w), None) => Some(w),
+            (None, Some(v)) => Some(v.detach()),
+            (None, None) => None,
+        };
+        // Inner `[b, seq]` copy of the validity mask for the frontier joint populations
+        // (metrics run off the autodiff device). `None` ⇒ no masking (identical).
+        let valid_m: Option<Tensor<2>> = valid_mask
+            .map(|v| crate::utils::strip_if(v, is_ad).reshape([batch_size, sequence_len]));
 
         // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
         let [notes_on_m, restrike_m, instruments_m, stack_m] =
@@ -1443,6 +1481,15 @@ impl SoftVqVaeModel {
             let active = loss::fingers::active_tick_mask(tgt_on_m.clone(), config.note_on_fingers);
             // [b, seq], 1.0 on note-bearing ticks
             let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
+            // Drop hold-padded song-tail ticks from BOTH frontier populations (the recon
+            // loss is already masked via `tick_weight`), so `min(active, silent)` stays an
+            // honest per-musical-step rate on the final tail patch instead of being
+            // inflated by the padding holds. `active_settled`/`silent_settled` inherit the
+            // mask through `active`/`silent` below. No-op when unpadded.
+            let (active, silent) = match &valid_m {
+                Some(vm) => (active * vm.clone(), silent * vm.clone()),
+                None => (active, silent),
+            };
             // SETTLED-tick mask: the last tick of each clock run (= one musical step, the
             // only tick that renders). A tick is settled iff the NEXT tick does not FREEZE
             // the clock (its stack bit is 0), or it is the last tick. This makes the
@@ -1746,6 +1793,7 @@ impl SoftVqVaeModel {
             reconstructed.unsqueeze_dim::<3>(1),
             probabilities.unsqueeze_dim::<3>(1),
             note_loss_scale,
+            None, // single tick: no tail padding
             config,
         );
         (regression, encoder_caches, decoder_caches)
@@ -1788,6 +1836,7 @@ impl SoftVqVaeModel {
             reconstructed.unsqueeze_dim::<3>(1),
             probabilities.unsqueeze_dim::<3>(1),
             note_loss_scale,
+            None, // single tick: no tail padding
             config,
         )
     }
