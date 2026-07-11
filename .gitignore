@@ -1,1 +1,7 @@
 /target
+.claude/
+.idea/
+.zed/
+bacon.toml
+info/
+rust-toolchain.toml.off
