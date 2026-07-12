@@ -317,7 +317,7 @@ fn wide_phase_step(
     // batch, grad-accum splits it.
     let n = instr_input.dims()[0];
     let micro = if config.wide_phase_grad_accum {
-        ((config.batch_size * config.outer_io.patch_dim) / 3)
+        ((config.run.batch_size * config.outer_io.patch_dim) / 3)
             .max(1)
             .min(n)
     } else {
@@ -486,7 +486,7 @@ pub(super) fn run_set_phase(
             iters_done = it + 1;
             // per-phase warmup on a global counter (never reset per batch).
             let set_lr = warmup_lr(
-                config.learning_rate,
+                config.run.learning_rate,
                 *set_phase_step,
                 config.set_phase_warmup_steps,
             );
@@ -559,7 +559,7 @@ pub(super) fn run_wide_silence_phase(
                 iters_done = it + 1;
                 // per-phase warmup on a global counter (never reset per batch).
                 let lr = warmup_lr(
-                    config.learning_rate,
+                    config.run.learning_rate,
                     *wide_silence_phase_step,
                     config.wide_silence_phase_warmup_steps,
                 );
@@ -686,7 +686,7 @@ pub(super) fn run_deep_silence_phase(
     }
     // per-phase warmup on a global counter (never reset per batch).
     let lr = warmup_lr(
-        config.learning_rate,
+        config.run.learning_rate,
         *deep_silence_phase_step,
         config.deep_silence_phase_warmup_steps,
     );

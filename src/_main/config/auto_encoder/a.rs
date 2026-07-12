@@ -9,6 +9,7 @@ use midi_gen::auto_encoder::{
     self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::{OuterConfig, FingerLayout},
     note_sequence::NoteSequenceConfig, train::TrainingConfig,
 };
+use midi_gen::train_harness::RunConfig;
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
@@ -169,28 +170,38 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_batch_size(1)
+        // Shared run-lifecycle knobs (see `RunConfig`). `checkpoint_secs` is pinned
+        // explicitly (600) — it came from the per-stage struct default before the merge,
+        // and the shared `RunConfig` default now matches the AE value. RAM-leak
+        // mitigation: `max_runtime_secs` finalizes gracefully every 2h (right after a
+        // checkpoint) so an outer `while` loop relaunches a fresh process; all state
+        // resumes from the latest checkpoint + persisted lane scores. checkpoint_secs < this.
+        .with_run(
+            RunConfig::new()
+                .with_batch_size(1)
+                // with batch==1, each song's instrument consumes one epoch
+                .with_num_epochs(N_SONGS * 10 * 8) // 33200
+                .with_lr(lr)
+                .with_randomize_seed(true)
+                .with_checkpoint_secs(600)
+                .with_max_runtime_secs(Some(7200))
+                .with_sample_song_path(Some(
+                    "/shared/data/runescape/runescape-harmony.mid".into(),
+                )),
+        )
         // TODO: None has wrong behavior, it should default to the max.
         .with_wide_phase_max_batch(Some(64))
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
         .with_checkpoint_phase_acc_target(0.995)
-        // with batch==1, each song's instrument consumes one epoch
-        .with_num_epochs(N_SONGS * 10 * 8) // 33200
         .with_max_consecutive_patches(20)
         .with_tau_anneal(false)
         // .with_tau_inv_start(2.0) // soft start
         // .with_tau_inv_end(30.0)
         .with_tau_anneal_steps(N_SONGS * 10 * 2) // geometric ramp over global steps, then held
-        .with_lr(lr)
-        .with_randomize_seed(true)
         .with_set_phase_warmup_steps(warmup)
         .with_change_phase_warmup_steps(warmup) // unused
         .with_wide_silence_phase_warmup_steps(warmup)
-        // RAM-leak mitigation: finalize gracefully every 2h (right after a checkpoint) so
-        // an outer `while` loop relaunches a fresh process; all state resumes from the
-        // latest checkpoint + persisted lane scores. checkpoint_secs (600) < this.
-        .with_max_runtime_secs(Some(7200))
         // Forward-only lane sweep: scores the corpus (or a subset) on the `valid` backend
         // and logs the unbiased `lane_sweep_*` ceiling. Forward-only ⇒ low VRAM ⇒ a bigger
         // batch than the (=1) training batch is fine; raise if slow / lower if it OOMs.
@@ -236,5 +247,4 @@ pub fn training_config() -> TrainingConfig {
         // .with_wide_silence_phase_max_iters(1)
         // .with_wide_silence_phase(false)
         .with_instrument_change_phase(false)
-        .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into()))
 }

@@ -53,11 +53,11 @@ async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
     // pin it back into the config (clearing `randomize_seed`) so `train` persists the
     // actual value used and a resume reproduces this exact run.
-    resolve_random_seed(&mut training_config.seed, &training_config.randomize_seed);
+    resolve_random_seed(&mut training_config.run.seed, &training_config.run.randomize_seed);
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
-    device.seed(training_config.seed);
+    device.seed(training_config.run.seed);
     // gradient checkpointing: recompute memory-bound activations during backward
     // instead of caching them, trading compute for lower peak VRAM (the 4.6GB cap).
     let train_device = device.clone().autodiff().gradient_checkpointing();
@@ -145,11 +145,11 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
     // pin it back into the config (clearing `randomize_seed`) so `train` persists the
     // actual value used and a resume reproduces this exact run.
-    resolve_random_seed(&mut training_config.seed, &training_config.randomize_seed);
+    resolve_random_seed(&mut training_config.run.seed, &training_config.run.randomize_seed);
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
-    device.seed(training_config.seed);
+    device.seed(training_config.run.seed);
     // gradient checkpointing: recompute memory-bound activations during backward
     // instead of caching them, trading compute for lower peak VRAM (the 4.6GB cap).
     let train_device = device.clone().autodiff().gradient_checkpointing();
@@ -172,7 +172,7 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
             app_args,
             config::generation::a::MAX_STEPS,
             config::generation::a::ITEMS,
-            training_config.seed,
+            training_config.run.seed,
         )
         .await?;
     }
@@ -205,7 +205,7 @@ async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
         &tc.outer_io,
         &tc.note_sequence_config,
         1,
-        tc.seed,
+        tc.run.seed,
     )
     .await?;
     Ok(())

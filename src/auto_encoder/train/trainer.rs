@@ -20,6 +20,7 @@ use crate::auto_encoder::auto_encoder::RegressionOutputVae;
 use crate::auto_encoder::lane_score::{LaneCatalog, LaneId, LaneScores};
 use crate::auto_encoder::note_sequence::{ChannelsNotes, SingleTickNotes};
 use crate::cli::AppArgs;
+use crate::train_harness::{self, EpochOutcome};
 use crate::utils::cache::unset_grad_and_detach;
 use crate::utils::sanity::sanity as san;
 use burn::module::AutodiffModule;
@@ -151,18 +152,6 @@ fn log_frontier(
 }
 
 /// How one epoch left the run.
-pub(super) enum EpochOutcome {
-    /// Keep looping.
-    Continue,
-    /// All `num_epochs` finished — the `COMPLETE` sentinel was written so the outer
-    /// restart loop stops instead of relaunching a finished run.
-    Completed,
-    /// `max_runtime_secs` reached right after a checkpoint — finalize (exit `Ok`) so the
-    /// outer restart loop relaunches and resumes from the just-saved state (the RAM-leak
-    /// mitigation).
-    RuntimeCapped,
-}
-
 /// Per-phase skip schedulers (persist across epochs). One per call site so the
 /// set→silence→set repair chain stays coherent: a healthy phase backs off on its
 /// own cadence, and an earlier phase running forces the later ones to re-probe.
@@ -220,11 +209,6 @@ pub(super) struct Env<'a> {
     lane_scores_path: PathBuf,
     /// Lane-catalog CSV (the lane universe; survives the restart).
     lane_catalog_path: PathBuf,
-    /// Completion sentinel for the restart loop: written only when the run finishes
-    /// ALL `num_epochs` (not on a time-limited finalize), so an outer `while` loop can
-    /// tell "relaunch me" (time finalize, exit 0, no sentinel) from "done" (sentinel
-    /// present) and stop instead of tight-restarting.
-    complete_path: PathBuf,
     /// A held-out full song (all 16 channels), reconstructed at each checkpoint. The
     /// hunter doesn't stream songs, so `sample_song_path` is REQUIRED: it's loaded
     /// once here (fixed & comparable across runs); there's no "first streamed song"
@@ -255,12 +239,9 @@ impl<'a> Env<'a> {
             app_args.prefix(),
             crate::cli::LANE_CATALOG_FILE
         ));
-        let complete_path = app_args
-            .artifacts_path
-            .join(format!("{}COMPLETE", app_args.prefix()));
 
         // The held-out reconstruction sample (see the field doc).
-        let sample_channels = if let Some(sample_path) = &config.sample_song_path {
+        let sample_channels = if let Some(sample_path) = &config.run.sample_song_path {
             let bytes = std::fs::read(sample_path)
                 .unwrap_or_else(|e| panic!("sample_song_path {sample_path:?}: {e}"));
             let smf = Smf::parse(&bytes)
@@ -374,7 +355,6 @@ impl<'a> Env<'a> {
             set_phase_inputs_valid,
             lane_scores_path,
             lane_catalog_path,
-            complete_path,
             sample_channels,
         }
     }
@@ -477,27 +457,27 @@ impl<'a> Env<'a> {
         let metric_meta = MetricMetadata {
             progress: Progress::new(0, 1, None),
             iteration: Some(0),
-            lr: Some(config.lr.get_lr(0)),
+            lr: Some(config.run.lr.get_lr(0)),
         };
 
         // Resume counters from the newest on-disk checkpoint, if the artifacts dir
         // already holds history (the canonical model/optim were loaded above from
         // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
-        let (epoch, total_batch_iterations) = match self.app_args.latest_checkpoint() {
-            Some((e, s)) => {
-                log::info!(
-                    "resuming AE from checkpoint e{e}-it{s} (continuing at epoch {})",
-                    e + 1
-                );
-                (e, s)
-            }
-            None => (0, 0),
-        };
+        let resume = train_harness::resume(self.app_args);
+        let (epoch, total_batch_iterations) = (resume.epoch, resume.total_batch_iterations);
+        if resume.epoch > 0 {
+            log::info!(
+                "resuming AE from checkpoint e{}-it{} (continuing at epoch {})",
+                resume.epoch,
+                resume.total_batch_iterations,
+                resume.epoch + 1
+            );
+        }
 
         let lane_scores = Arc::new(Mutex::new(LaneScores::load(&self.lane_scores_path)));
 
         // Clear any stale completion sentinel at startup so it reflects only this run.
-        let _ = std::fs::remove_file(&self.complete_path);
+        train_harness::clear_sentinel(self.app_args);
 
         // ===== LANE CATALOG + startup LANE SWEEP (forward-only) =====
         // The lane "universe" — every non-empty `(song, channel)`, its patch length and its
@@ -533,7 +513,7 @@ impl<'a> Env<'a> {
                 &mut lane_catalog,
                 &mut log_acc_writer,
                 total_batch_iterations,
-                epoch * config.batch_size,
+                epoch * config.run.batch_size,
             );
             // Persist the freshly-swept scores so the periodic restart resumes them.
             if let Err(e) = lane_scores
@@ -594,9 +574,9 @@ impl<'a> Env<'a> {
         let _prefetch_handle = tokio::runtime::Handle::current().spawn(lane_hunter.prefetch_worker(
             lane_scores.clone(),
             shared_epoch.clone(),
-            config.batch_size,
+            config.run.batch_size,
             config.max_consecutive_patches,
-            config.seed ^ 0x1a2e_5c3d_7b9f_4e61,
+            config.run.seed ^ 0x1a2e_5c3d_7b9f_4e61,
             batch_tx,
         ));
 
@@ -619,7 +599,7 @@ impl<'a> Env<'a> {
             Some(x) => x.min(n_instr).max(1),
         };
         let wide_micro_batch = if config.wide_phase_grad_accum {
-            ((config.batch_size * config.outer_io.patch_dim) / 3)
+            ((config.run.batch_size * config.outer_io.patch_dim) / 3)
                 .max(1)
                 .min(wide_logical_batch)
         } else {
@@ -672,10 +652,10 @@ impl<'a> Env<'a> {
     ) -> (SoftVqVaeModel, EpochOutcome) {
         let config = self.config;
         st.epoch += 1;
-        if st.epoch > config.num_epochs {
+        if st.epoch > config.run.num_epochs {
             // Natural completion (all epochs done) — drop the sentinel so the outer
             // restart loop stops instead of relaunching a finished run.
-            let _ = std::fs::write(&self.complete_path, b"done\n");
+            train_harness::write_sentinel(self.app_args);
             return (model, EpochOutcome::Completed);
         }
         log::info!("---");
@@ -1313,9 +1293,9 @@ impl<'a> Env<'a> {
         // Caches live for the whole batch: created here, detached per patch
         // (truncated BPTT over each `patch_dim`-tick window).
         let mut encoder_caches: Mamba3Caches =
-            build_encoder_caches(self.model_config, config.batch_size, &train_device);
+            build_encoder_caches(self.model_config, config.run.batch_size, &train_device);
         let mut decoder_caches: Mamba3Caches =
-            build_decoder_caches(self.model_config, config.batch_size, &train_device);
+            build_decoder_caches(self.model_config, config.run.batch_size, &train_device);
 
         // Run to the LONGEST lane in the batch; shorter lanes are padded with their last
         // patch and masked out of the loss (sorted descending above, so the valid lanes
@@ -1349,7 +1329,7 @@ impl<'a> Env<'a> {
             let channels_ipatch = Tensor::stack(channels_ipatch, 0);
             assert_eq!(
                 [
-                    config.batch_size,
+                    config.run.batch_size,
                     config.outer_io.patch_dim,
                     config.outer_io.io_dim()
                 ],
@@ -1427,14 +1407,14 @@ impl<'a> Env<'a> {
                     .map(|(_, lane)| lane[i.min(lane.len() - 1)].valid_len)
                     .collect();
                 vlens.iter().any(|&v| v < pd).then(|| {
-                    let mut data = Vec::with_capacity(config.batch_size * pd);
+                    let mut data = Vec::with_capacity(config.run.batch_size * pd);
                     for &v in &vlens {
                         for t in 0..pd {
                             data.push(if t < v { 1.0f32 } else { 0.0 });
                         }
                     }
                     Tensor::from_data(
-                        burn::tensor::TensorData::new(data, [config.batch_size, pd, 1]),
+                        burn::tensor::TensorData::new(data, [config.run.batch_size, pd, 1]),
                         &train_device,
                     )
                 })
@@ -1501,7 +1481,7 @@ impl<'a> Env<'a> {
 
             // per-step learning rate from the schedule (warmup + cosine decay).
             // `total_batch_iterations` is the global, 0-indexed optimizer step.
-            let lr = config.lr.get_lr(st.total_batch_iterations);
+            let lr = config.run.lr.get_lr(st.total_batch_iterations);
 
             // tensorboard logging
             st.log_step_metrics(&m, lr);
@@ -1546,7 +1526,7 @@ impl<'a> Env<'a> {
             };
             log::info!(
                 "e {epoch}/{}; it {:0>2}/{patches_maxlen:0>2}; loss {:0>7.4}; instr {:0>5.1}%; on {on_active_str}:{joint_act_str} gate {gate_recall_str}; sil {on_silence_str}:{joint_sil_str}",
-                config.num_epochs,
+                config.run.num_epochs,
                 i + 1,
                 st.loss_metric.value().current(),
                 m.acc_instr * 100.,
@@ -1582,7 +1562,7 @@ impl<'a> Env<'a> {
         // batch-mean, so per-lane disaggregation would be needed — skip with a
         // one-time warning instead of mis-attributing.
         if lane_iters > 0 {
-            if config.batch_size == 1 {
+            if config.run.batch_size == 1 {
                 let max_iters = patches_maxlen.min(config.max_consecutive_patches);
                 let mean_loss = lane_loss_sum / lane_iters as f32;
                 let (lane_id, _) = &batch_lanes[0];
@@ -1600,14 +1580,14 @@ impl<'a> Env<'a> {
                         mean_loss,
                         max_iters,
                         lane_iters,
-                        epoch * config.batch_size,
+                        epoch * config.run.batch_size,
                     );
             } else if !st.warned_lane_score_batch {
                 st.warned_lane_score_batch = true;
                 log::warn!(
                     "per-lane loss tracking is disabled at batch_size {} (>1): the forward \
                      returns a single batch-mean loss; per-lane disaggregation is needed",
-                    config.batch_size,
+                    config.run.batch_size,
                 );
             }
         }
@@ -1690,7 +1670,7 @@ impl<'a> Env<'a> {
 
         // per-phase warmup on a global counter (never reset per batch).
         let lr = warmup_lr(
-            config.learning_rate,
+            config.run.learning_rate,
             st.change_phase_step,
             config.change_phase_warmup_steps,
         );
@@ -1716,10 +1696,13 @@ impl<'a> Env<'a> {
     /// Checkpoint cadence: every `checkpoint_secs`, plus the first epoch of this
     /// process (`initial_epoch + 1`) and the final epoch.
     fn checkpoint_due(&self, st: &TrainerState) -> bool {
-        st.checkpoint_timing.elapsed()
-            > std::time::Duration::from_secs(self.config.checkpoint_secs)
-            || st.epoch == st.initial_epoch + 1
-            || st.epoch == self.config.num_epochs
+        train_harness::checkpoint_due(
+            st.epoch,
+            st.initial_epoch,
+            self.config.run.num_epochs,
+            self.config.run.checkpoint_secs,
+            &st.checkpoint_timing,
+        )
     }
 
     /// One checkpoint: pre-save synthetic-phase top-ups, persist model/optim/step (+
@@ -1808,18 +1791,19 @@ impl<'a> Env<'a> {
                 &ctx,
             );
         }
-        // checkpoint into fresh per-step binaries (kept as history)
-        // rather than overwriting the fixed model/optim files, and
-        // persist the step that drives the LR schedule (resume).
+        // The shared 5-call save sequence: fresh per-step history binaries (kept as
+        // history rather than overwriting the fixed files), the LR-schedule step (for
+        // resume), the canonical model/optim mirror, and history prune. `ckpt` is rebuilt
+        // here for the reconstruction sample's output directory below.
         let ckpt = format!("e{epoch}-it{}", st.total_batch_iterations);
-        app_args.save_model_as(&format!("model-{ckpt}"), &model);
-        app_args.save_optim_as(&format!("optim-{ckpt}"), &st.optim);
-        app_args.save_step(st.total_batch_iterations);
-        // Mirror this newest checkpoint into the canonical model/optim,
-        // then drop the oldest history beyond the configured limit (the
-        // newest, just copied, is never pruned).
-        app_args.update_canonical(&ckpt);
-        app_args.prune_checkpoints(config.checkpoint_history_limit);
+        train_harness::save_checkpoint(
+            app_args,
+            epoch,
+            st.total_batch_iterations,
+            &model,
+            &st.optim,
+            config.run.checkpoint_history_limit,
+        );
 
         // On the very first checkpoint, also emit the ground-truth
         // quantized song so the reconstructions can be compared
@@ -1864,7 +1848,7 @@ impl<'a> Env<'a> {
                 &mut st.lane_catalog,
                 &mut st.log_acc_writer,
                 st.total_batch_iterations,
-                epoch * config.batch_size,
+                epoch * config.run.batch_size,
             );
         }
 
@@ -1942,15 +1926,14 @@ impl<'a> Env<'a> {
         // checkpoint (model/optim/step + lane scores) is on disk, exit if this
         // process has run past its wall-clock cap. The outer `while` loop
         // relaunches and resumes seamlessly from the just-saved state.
-        if let Some(limit) = config.max_runtime_secs {
-            let elapsed = st.train_start.elapsed().as_secs();
-            if elapsed >= limit {
-                log::info!(
-                    "max_runtime_secs reached ({elapsed}s ≥ {limit}s) at e {epoch}/it {} — finalizing for restart",
-                    st.total_batch_iterations,
-                );
-                return (model, true);
-            }
+        if train_harness::runtime_capped(&st.train_start, config.run.max_runtime_secs) {
+            log::info!(
+                "max_runtime_secs reached ({}s ≥ {}s) at e {epoch}/it {} — finalizing for restart",
+                st.train_start.elapsed().as_secs(),
+                config.run.max_runtime_secs.unwrap(),
+                st.total_batch_iterations,
+            );
+            return (model, true);
         }
         (model, false)
     }

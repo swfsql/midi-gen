@@ -9,6 +9,7 @@ use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_encoder::data::OuterConfig;
 use midi_gen::auto_encoder::note_sequence::NoteSequenceConfig;
 use midi_gen::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
+use midi_gen::train_harness::RunConfig;
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
@@ -82,19 +83,28 @@ pub fn training_config() -> TrainingConfig {
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        .with_num_epochs(1_000)
+        // Shared run-lifecycle knobs (see `RunConfig`). `checkpoint_secs` is pinned
+        // explicitly to 300 (the AR's historical value) — the shared `RunConfig` default
+        // is the AE's 600, so it MUST be set here to preserve behavior through the merge.
+        // RAM-leak mitigation: `max_runtime_secs` finalizes gracefully every 2h (right
+        // after a checkpoint) so an outer `while` loop relaunches a fresh process; state
+        // resumes from the latest checkpoint. checkpoint_secs < this. Mirrors the AE config.
+        .with_run(
+            RunConfig::new()
+                .with_num_epochs(1_000)
+                .with_batch_size(1)
+                .with_lr(lr)
+                .with_randomize_seed(true)
+                .with_checkpoint_secs(300)
+                .with_max_runtime_secs(Some(7200))
+                .with_sample_song_path(Some(
+                    "/shared/data/runescape/runescape-harmony.mid".into(),
+                )),
+        )
         .with_max_consecutive_inner_patches(2)
         .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
-        .with_batch_size(1)
         .with_active_channel_loss_weight(10.)
         .with_transition_loss_weight(2.)
         .with_sample_seed_ticks(32) // initial ticks from original song
         .with_sample_max_steps(64) // how many ticks (after seed) to generate during sampling
-        .with_lr(lr)
-        .with_randomize_seed(true)
-        // RAM-leak mitigation: finalize gracefully every 2h (right after a checkpoint) so
-        // an outer `while` loop relaunches a fresh process; state resumes from the latest
-        // checkpoint. checkpoint_secs (300) < this. Mirrors the AE config.
-        .with_max_runtime_secs(Some(7200))
-        .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into()))
 }

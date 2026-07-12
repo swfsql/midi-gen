@@ -6,6 +6,7 @@ pub mod auto_regressive;
 pub mod cli;
 pub mod loss;
 pub mod sampling;
+pub mod train_harness;
 pub mod utils;
 
 #[cfg(test)]

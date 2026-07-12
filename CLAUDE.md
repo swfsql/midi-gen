@@ -100,7 +100,8 @@ src/
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
 ├─ cli                   # AppArgs (pico-args); checkpoint prune/load; ParamId restore + optim-record GC on load; Stage::parse
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
-└─ sampling              # host + tensor multinomial/binary/finger-collapse decode
+├─ sampling              # host + tensor multinomial/binary/finger-collapse decode
+└─ train_harness         # shared AE/AR run lifecycle: RunConfig (nested in both TrainingConfigs) + resume/checkpoint_due/save_checkpoint/sentinel/runtime_capped over cli's primitives
 ```
 
 ## Architecture
@@ -265,17 +266,21 @@ AR's `latents_per_channel` + `codebook_size`, both sourced from the trained AE i
 
 `*/train/` run a hand-written **tokio async pipeline**: `midi_reader_worker` (glob →
 parse → note-sequence, shuffled) feeds `async_channel`s, then manual `AdamW` steps over
-the autodiff backend, metrics to **TensorBoard**, model+optim saved via
-`NamedMpkFileRecorder` (`utils/device.rs::RecorderTy`). The **AE** trains **one lane at a
-time** (batch dim = songs, not the 16 channels) on the lane's stacked stream
-(`MiniEpoch::from_single_song_stacked`), served by the loss-hunting `lane_hunter` (sole AE
-loader). The AE loop is decomposed in `train/trainer.rs`: an immutable `Env` (configs,
-devices, clocks, synthetic-phase inputs, paths, sample song) + a mutable `TrainerState`
-(optim, counters, `PhaseGate`s, writers, lane machinery), the model threaded by value
-through `run_epoch` → synthetic phases → `train_lane_batch` → change-phase → checkpoint.
-The **AR** builds its aligned per-song grid with `build_aligned_ar_song`
-(batch_size = 1). Sequences stream in `patch_dim` windows carrying SSM caches forward
-(truncated BPTT).
+the autodiff backend, metrics to **TensorBoard**, model+optim persisted as burnpack `.bpk`
+records via the `cli` helpers. Both trainers share their **run lifecycle** through
+`train_harness`: the nested `RunConfig` (seed/epochs/LR/checkpoint cadence/runtime cap/
+sample song) both `TrainingConfig`s embed, plus `resume` / `checkpoint_due` /
+`save_checkpoint` / `clear`+`write_sentinel` / `runtime_capped` over `cli`'s primitives —
+so the `COMPLETE`-sentinel + `max_runtime_secs`-restart protocol lives in one place. The
+**AE** trains **one lane at a time** (batch dim = songs, not the 16 channels) on the lane's
+stacked stream (`MiniEpoch::from_single_song_stacked`), served by the loss-hunting
+`lane_hunter` (sole AE loader). The AE loop is decomposed in `train/trainer.rs`: an
+immutable `Env` (configs, devices, clocks, synthetic-phase inputs, paths, sample song) + a
+mutable `TrainerState` (optim, counters, `PhaseGate`s, writers, lane machinery), the model
+threaded by value through `run_epoch` → synthetic phases → `train_lane_batch` →
+change-phase → checkpoint. The **AR** (still one monolithic `train()`) builds its aligned
+per-song grid with `build_aligned_ar_song` (batch_size = 1). Sequences stream in `patch_dim`
+windows carrying SSM caches forward (truncated BPTT).
 
 ## Conventions
 

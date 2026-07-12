@@ -4,9 +4,9 @@ use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::cli::AppArgs;
+use crate::train_harness::RunConfig;
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
-use burn_mamba::utils::{ConstantLr, Lr};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
@@ -32,11 +32,10 @@ pub struct TrainingConfig {
 
     pub optimizer: AdamWConfig,
 
-    #[config(default = 1)]
-    pub batch_size: usize,
-
-    #[config(default = 2)]
-    pub num_epochs: usize,
+    /// Shared run-lifecycle knobs (seed, epochs, LR, checkpoint cadence, runtime cap,
+    /// sample song) — see [`RunConfig`]. Persisted as a nested `"run"` JSON object.
+    #[config(default = "RunConfig::new()")]
+    pub run: RunConfig,
 
     /// Maximum amount of patches.
     ///
@@ -58,28 +57,6 @@ pub struct TrainingConfig {
     /// as the model improves.
     #[config(default = 0.85)]
     pub frontier_joint_acc_target: f32,
-
-    #[config(default = 0)]
-    pub seed: u64,
-
-    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
-    /// startup instead (logged so a run can still be reproduced by pinning it back into
-    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
-    /// the config. `false` (default) keeps the deterministic `seed`.
-    #[config(default = false)]
-    pub randomize_seed: bool,
-
-    /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
-    /// for the actual per-step rate; kept for back-compat of persisted configs.
-    #[config(default = 1.0e-4)]
-    pub learning_rate: f64,
-
-    /// Learning-rate schedule driving the per-step rate passed to the optimizer
-    /// (e.g. cosine annealing with linear warmup). Defaults to a constant rate so
-    /// existing configs behave unchanged; override in the config (see
-    /// `_main/config/auto_encoder/a.rs`) for warmup + cosine decay.
-    #[config(default = "Lr::Constant(ConstantLr::new())")]
-    pub lr: Lr,
 
     /// Codebook-temperature **annealing**. When `true`, the codebook's inverse
     /// temperature `tau_inv` is *scheduled* (geometrically from [`Self::tau_inv_start`]
@@ -104,17 +81,6 @@ pub struct TrainingConfig {
     /// Global steps over which `tau_inv` geometrically ramps start→end.
     #[config(default = 5_000)]
     pub tau_anneal_steps: usize,
-
-    /// How often (seconds) to checkpoint model+optim and emit a reconstruction
-    /// sample during training.
-    #[config(default = 600)]
-    pub checkpoint_secs: u64,
-
-    /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
-    /// keep on disk; older ones are pruned after each save. The canonical
-    /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
-    #[config(default = 5)]
-    pub checkpoint_history_limit: usize,
 
     /// (b) synthetic instrument "set"-phase — target instrument accuracy (0..1).
     ///
@@ -285,25 +251,6 @@ pub struct TrainingConfig {
     #[config(default = 8)]
     pub phase_skip_max_epochs: usize,
 
-    /// Optional path to a specific `.mid` file to use as the held-out
-    /// **reconstruction sample** (decoded to MIDI at every checkpoint). When set, that
-    /// exact song is loaded once at startup and reconstructed every checkpoint, so the
-    /// sample is stable and comparable across runs. When `None` (the default), the
-    /// first song that happens to stream is captured instead (the original behaviour).
-    pub sample_song_path: Option<String>,
-
-    /// Optional **wall-clock runtime cap** for a single process, in seconds. When set,
-    /// the training loop finalizes gracefully (right after a checkpoint save) once this
-    /// many seconds have elapsed since the process started, returning `Ok` so an outer
-    /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
-    /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
-    /// memory, and all run state — model/optim, the global step / LR / tau schedule, and
-    /// the per-lane ceiling (persisted to `lane_scores.csv`) — resumes from the latest
-    /// checkpoint, so the restart is seamless. The cap is checked at the end of each
-    /// checkpoint, so it fires within one `checkpoint_secs` of the limit (keep
-    /// `checkpoint_secs` ≤ this). `None` (default) = no cap (run to `num_epochs`).
-    pub max_runtime_secs: Option<u64>,
-
     /// Hunt: probability of parsing one **new** song (discovering its lanes) before a
     /// pick. Governs how fast the lane universe is covered.
     #[config(default = 0.15)]
@@ -412,8 +359,8 @@ pub async fn train(
     // to the autodiff `train_device` for the model (Burn's cross-backend path).
     let mut device = Device::flex();
     crate::utils::device::configure_dtype(&mut device);
-    device.seed(config.seed);
-    let rng = ChaCha8Rng::seed_from_u64(config.seed);
+    device.seed(config.run.seed);
+    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
     // The AE's sole lane loader is the loss-hunting `LaneHunter` (spawned inside
     // `run_training`): it selects individual lanes across the whole corpus and parses
@@ -450,8 +397,8 @@ pub async fn infer(
 ) -> crate::Result<()> {
     let config = training_config;
     crate::utils::device::configure_dtype(&mut device);
-    device.seed(config.seed);
-    let rng = ChaCha8Rng::seed_from_u64(config.seed);
+    device.seed(config.run.seed);
+    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
     let (songs_tx, songs_rx): (
         async_channel::Sender<ChannelsNotes>,

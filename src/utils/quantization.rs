@@ -32,7 +32,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
         .save(artifact_sub_dir.join("auto-encoder-config.json"))
         .expect("Config should be saved successfully");
 
-    let rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (

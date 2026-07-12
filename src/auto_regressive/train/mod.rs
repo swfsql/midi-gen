@@ -8,6 +8,7 @@ use crate::auto_encoder::{Codebook, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::GenerationConfig;
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
+use crate::train_harness::{self, RunConfig};
 use crate::utils::cache::unset_grad_and_detach;
 use burn::module::AutodiffModule;
 use burn::optim::AdamWConfig;
@@ -18,7 +19,6 @@ use burn::{
 };
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
-use burn_mamba::utils::{ConstantLr, Lr};
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -40,11 +40,10 @@ pub struct TrainingConfig {
 
     pub optimizer: AdamWConfig,
 
-    #[config(default = 2)]
-    pub num_epochs: usize,
-
-    #[config(default = 1)]
-    pub batch_size: usize,
+    /// Shared run-lifecycle knobs (seed, epochs, LR, checkpoint cadence, runtime cap,
+    /// sample song) — see [`RunConfig`]. Persisted as a nested `"run"` JSON object.
+    #[config(default = "RunConfig::new()")]
+    pub run: RunConfig,
 
     /// How many inner (latent) timesteps are trained as a sequence (in parallel).
     ///
@@ -60,37 +59,6 @@ pub struct TrainingConfig {
     /// Each mini-batch sequentially follows from the previous one.
     #[config(default = 1)]
     pub max_consecutive_inner_patches: usize,
-
-    #[config(default = 0)]
-    pub seed: u64,
-
-    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
-    /// startup instead (logged so a run can still be reproduced by pinning it back into
-    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
-    /// the config. `false` (default) keeps the deterministic `seed`.
-    #[config(default = false)]
-    pub randomize_seed: bool,
-
-    /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
-    /// for the actual per-step rate; kept for back-compat of persisted configs.
-    #[config(default = 1.0e-4)]
-    pub learning_rate: f64,
-
-    /// Learning-rate schedule driving the per-step rate (cosine annealing with
-    /// linear warmup, etc). Defaults to a constant rate so existing configs
-    /// behave unchanged; override in `_main/config/auto_regressive/a.rs`.
-    #[config(default = "Lr::Constant(ConstantLr::new())")]
-    pub lr: Lr,
-
-    /// How often (seconds) to checkpoint model+optim and emit a generated sample.
-    #[config(default = 300)]
-    pub checkpoint_secs: u64,
-
-    /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
-    /// keep on disk; older ones are pruned after each save. The canonical
-    /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
-    #[config(default = 5)]
-    pub checkpoint_history_limit: usize,
 
     /// Rollout length (ticks, since `patch_dim == 1`) for the periodic generated
     /// `.mid` samples.
@@ -121,25 +89,6 @@ pub struct TrainingConfig {
     #[config(default = 1.0)]
     pub transition_loss_weight: f32,
 
-    /// Optional path to a specific `.mid` file to use as the **seed song** for the
-    /// periodic generated samples. When set, that exact song is loaded once at startup
-    /// and its leading ticks teacher-force every generated sample, so the sample is
-    /// stable and comparable across runs/checkpoints. When `None` (the default), the
-    /// first song that streams is captured once and reused for every sample (matching
-    /// the AE's held-out reconstruction sample), rather than the current batch's song.
-    pub sample_song_path: Option<String>,
-
-    /// Optional **wall-clock runtime cap** for a single process, in seconds. When set,
-    /// the training loop finalizes gracefully (right after a checkpoint save) once this
-    /// many seconds have elapsed since the process started, returning `Ok` so an outer
-    /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
-    /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
-    /// memory, and all run state — model/optim and the global step / LR schedule —
-    /// resumes from the latest checkpoint, so the restart is seamless. The cap is checked
-    /// at the end of each checkpoint, so it fires within one `checkpoint_secs` of the
-    /// limit (keep `checkpoint_secs` ≤ this). `None` (default) = no cap (run to
-    /// `num_epochs`). Mirrors the AE's `max_runtime_secs`.
-    pub max_runtime_secs: Option<u64>,
 }
 
 /// One song's V2-aligned AR training data (host-side; uploaded to the train device by the
@@ -347,7 +296,7 @@ pub async fn train(
     // batch's first song at generation time.
     // V2 generation seed: the RAW musical-step `ChannelsNotes` (the seed patches are the
     // aligned-grid leading ticks, built by `build_aligned_seed_patches` at sample time).
-    let sample_channels: Option<ChannelsNotes> = config.sample_song_path.as_ref().map(|p| {
+    let sample_channels: Option<ChannelsNotes> = config.run.sample_song_path.as_ref().map(|p| {
         let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("sample_song_path {p:?}: {e}"));
         let smf = Smf::parse(&bytes)
             .unwrap_or_else(|e| panic!("sample_song_path {p:?}: parse failed: {e}"))
@@ -358,8 +307,8 @@ pub async fn train(
 
     let mut inference_device = train_device.clone().inner();
     crate::utils::device::configure_dtype(&mut inference_device);
-    inference_device.seed(config.seed);
-    let rng = ChaCha8Rng::seed_from_u64(config.seed);
+    inference_device.seed(config.run.seed);
+    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
     // a channel for each song, each with 16 parallel streams
     let (songs_tx, songs_rx): (
@@ -416,43 +365,40 @@ pub async fn train(
         let mut metric_meta = MetricMetadata {
             progress: Progress::new(0, 1, None),
             iteration: Some(0),
-            lr: Some(config.lr.get_lr(0)),
+            lr: Some(config.run.lr.get_lr(0)),
         };
 
         // Resume counters from the newest on-disk checkpoint, if the artifacts dir
         // already holds history (the canonical model/optim were loaded above from
         // the canonical copy → that same newest checkpoint). A fresh dir starts at 0.
-        let (mut epoch, mut total_batch_iterations) = match app_args.latest_checkpoint() {
-            Some((e, s)) => {
-                log::info!(
-                    "resuming AR from checkpoint e{e}-it{s} (continuing at epoch {})",
-                    e + 1
-                );
-                (e, s)
-            }
-            None => (0, 0),
-        };
+        let resume = train_harness::resume(app_args);
+        let (mut epoch, mut total_batch_iterations) =
+            (resume.epoch, resume.total_batch_iterations);
+        if resume.epoch > 0 {
+            log::info!(
+                "resuming AR from checkpoint e{}-it{} (continuing at epoch {})",
+                resume.epoch,
+                resume.total_batch_iterations,
+                resume.epoch + 1
+            );
+        }
         let initial_epoch = epoch;
         let mut checkpoint_timing = tokio::time::Instant::now();
         let mut cleanup_timing = tokio::time::Instant::now();
         // Wall-clock start of THIS process, for the `max_runtime_secs` graceful-restart
         // cap (the RAM-leak mitigation). Resets per process; resume state lives on disk.
         let train_start = tokio::time::Instant::now();
-        // Completion sentinel for the restart loop: written only when the run finishes
-        // ALL `num_epochs` (not on a time-limited finalize), so an outer `while` loop can
-        // tell "relaunch me" (time finalize, exit 0, no sentinel) from "done" (sentinel
-        // present) and stop instead of tight-restarting. Clear any stale one at startup.
-        let complete_path = app_args
-            .artifacts_path
-            .join(format!("{}COMPLETE", app_args.prefix()));
-        let _ = std::fs::remove_file(&complete_path);
+        // Clear any stale completion sentinel at startup (see `train_harness`): it is
+        // written only when the run finishes ALL `num_epochs`, so an outer `while` loop can
+        // tell "relaunch me" (time finalize, no sentinel) from "done" (sentinel present).
+        train_harness::clear_sentinel(app_args);
         // V2 AR aligns each song's 16 lanes onto its own global grid (ragged t_global),
         // so batching different-length songs is not supported — process one song per epoch.
         assert_eq!(
-            1, config.batch_size,
+            1, config.run.batch_size,
             "the V2 AR global-grid alignment requires batch_size == 1"
         );
-        let mut songs: Vec<ChannelsNotes> = Vec::with_capacity(config.batch_size);
+        let mut songs: Vec<ChannelsNotes> = Vec::with_capacity(config.run.batch_size);
         log::info!("starting training loop");
         'outer: while let Ok(channels_notes) =
             tokio::runtime::Handle::current().block_on(async { songs_rx.recv().await })
@@ -466,17 +412,17 @@ pub async fn train(
 
             // Buffer `batch_size` songs before processing.
             songs.push(channels_notes);
-            if songs.len() < config.batch_size {
+            if songs.len() < config.run.batch_size {
                 if epoch == 0 {
                     log::info!("added song");
                 }
                 continue;
             }
             epoch += 1;
-            if epoch > config.num_epochs {
+            if epoch > config.run.num_epochs {
                 // Natural completion (all epochs done) — drop the sentinel so the outer
                 // restart loop stops instead of relaunching a finished run.
-                let _ = std::fs::write(&complete_path, b"done\n");
+                train_harness::write_sentinel(app_args);
                 break;
             }
 
@@ -484,7 +430,7 @@ pub async fn train(
             let mut caches: Mamba3Caches =
                 cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
                     model_config.n_layer,
-                    config.batch_size,
+                    config.run.batch_size,
                     model_config.mamba_block.clone(),
                 )
                 .init(&train_device)
@@ -705,7 +651,7 @@ pub async fn train(
 
                 // per-step learning rate from the schedule (warmup + cosine decay).
                 // `total_batch_iterations` is the global, 0-indexed optimizer step.
-                let lr = config.lr.get_lr(total_batch_iterations);
+                let lr = config.run.lr.get_lr(total_batch_iterations);
 
                 // tensorboard logging
                 {
@@ -732,7 +678,7 @@ pub async fn train(
                 iter_speed_metric.update(&(), &metric_meta);
                 log::info!(
                     "e {epoch}/{}; it {}/{max_patch_index}; loss {:0>7.4} (acc {acc_perc:0>5.1}%, active {acc_active_perc:0>5.1}%); code ppl {probs_ppl:0>5.1}/{k} (top1 {probs_top1:0>5.2}); lr {:.2e}",
-                    config.num_epochs,
+                    config.run.num_epochs,
                     i + 1,
                     loss_metric.value().current(),
                     lr,
@@ -743,20 +689,24 @@ pub async fn train(
 
                 // Periodically checkpoint model + optimizer and emit a generated
                 // `.mid` sample so quality can be watched over time.
-                if checkpoint_timing.elapsed()
-                    > std::time::Duration::from_secs(config.checkpoint_secs)
-                    || epoch == initial_epoch + 1
-                    || epoch == config.num_epochs
-                {
-                    // Save a per-step history binary, mirror it into the canonical
-                    // model/optim files (latest, for resume), then prune the oldest
-                    // beyond the limit (the newest, just copied, is never pruned).
-                    let ckpt = format!("e{epoch}-it{total_batch_iterations}");
-                    app_args.save_model_as(&format!("model-{ckpt}"), &model);
-                    app_args.save_optim_as(&format!("optim-{ckpt}"), &optim);
-                    app_args.save_step(total_batch_iterations);
-                    app_args.update_canonical(&ckpt);
-                    app_args.prune_checkpoints(config.checkpoint_history_limit);
+                if train_harness::checkpoint_due(
+                    epoch,
+                    initial_epoch,
+                    config.run.num_epochs,
+                    config.run.checkpoint_secs,
+                    &checkpoint_timing,
+                ) {
+                    // The shared 5-call save sequence: a per-step history binary, the
+                    // LR-schedule step, the canonical model/optim mirror (latest, for
+                    // resume), and history prune (the newest, just copied, is never pruned).
+                    train_harness::save_checkpoint(
+                        app_args,
+                        epoch,
+                        total_batch_iterations,
+                        &model,
+                        &optim,
+                        config.run.checkpoint_history_limit,
+                    );
 
                     let gen_config = GenerationConfig::new(
                         model_config.clone(),
@@ -769,7 +719,7 @@ pub async fn train(
                     .with_batch_size(1)
                     .with_max_steps(config.sample_max_steps)
                     .with_items(1)
-                    .with_seed(config.seed);
+                    .with_seed(config.run.seed);
                     let sample_dir = app_args.artifacts_path.join(format!(
                         "{}sample-e{epoch}-it{total_batch_iterations}",
                         app_args.prefix()
@@ -808,14 +758,13 @@ pub async fn train(
                     // checkpoint (model/optim/step) is on disk, exit if this process has
                     // run past its wall-clock cap. The outer `while` loop relaunches and
                     // resumes seamlessly from the just-saved state.
-                    if let Some(limit) = config.max_runtime_secs {
-                        let elapsed = train_start.elapsed().as_secs();
-                        if elapsed >= limit {
-                            log::info!(
-                                "max_runtime_secs reached ({elapsed}s ≥ {limit}s) at e {epoch}/it {total_batch_iterations} — finalizing for restart",
-                            );
-                            break 'outer;
-                        }
+                    if train_harness::runtime_capped(&train_start, config.run.max_runtime_secs) {
+                        log::info!(
+                            "max_runtime_secs reached ({}s ≥ {}s) at e {epoch}/it {total_batch_iterations} — finalizing for restart",
+                            train_start.elapsed().as_secs(),
+                            config.run.max_runtime_secs.unwrap(),
+                        );
+                        break 'outer;
                     }
                 }
                 total_batch_iterations += 1;
