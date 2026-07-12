@@ -85,7 +85,7 @@ src/
 ├─ auto_regressive/
 │  ├─ auto_regressive    # AutoRegressive model; codebook_ce_loss (Regime B); teacher-forced forward_regression
 │  ├─ data               # InnerConfig: per-channel z / codebook widths (×16 channels)
-│  ├─ generation         # z-space per-tick rollout w/ per-lane freeze; SmfState::clean_decoded_latents; build_aligned_seed_patches
+│  ├─ generation         # z-space per-tick rollout w/ per-lane freeze; SmfState::clean_decoded_latents(DecodeSource, CleanMode); build_aligned_seed_patches
 │  ├─ regression_output2.rs  # AR loss wrapper struct
 │  └─ train              # global-grid alignment (build_aligned_ar_song, segment_steps)
 ├─ utils/
@@ -100,7 +100,7 @@ src/
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
 ├─ cli                   # AppArgs (pico-args); checkpoint prune/load; ParamId restore + optim-record GC on load; Stage::parse
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
-├─ sampling              # host + tensor multinomial/binary/finger-collapse decode
+├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor multinomial/binary/finger-collapse decode
 └─ train_harness         # shared AE/AR run lifecycle: RunConfig (nested in both TrainingConfigs) + resume/checkpoint_due/save_checkpoint/sentinel/runtime_capped over cli's primitives
 ```
 

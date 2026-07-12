@@ -92,7 +92,7 @@ fn collapse_greedy_gates_keys_and_restrike() {
     ];
     let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
     let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, false, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, DecodeSource::Greedy, &mut rng());
     // class layout is [rest, key0→class1, key1→class2].
     assert_eq!(vec![false, true, false], on);
     assert_eq!(vec![false, true, false], restrike);
@@ -104,7 +104,7 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
     let on_logits = [1.0f32, 5.0, 5.0]; // gate on, keys [5,5]
     let restrike_logits = [-5.0f32];
     let (on, _restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, false, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, DecodeSource::Greedy, &mut rng());
     assert_eq!(vec![false, true, false], on);
 }
 
@@ -113,7 +113,7 @@ fn collapse_off_finger_emits_nothing() {
     let on_logits = [-3.0f32, 5.0, 0.0]; // single finger, gate off
     let restrike_logits = [5.0f32];
     let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, false, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, DecodeSource::Greedy, &mut rng());
     assert_eq!(vec![false, false, false], on);
     assert_eq!(vec![false, false, false], restrike);
 }
@@ -127,7 +127,7 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
     ];
     let restrike_logits = [3.0f32, -3.0];
     let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, false, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, DecodeSource::Greedy, &mut rng());
     assert_eq!(vec![false, true, false], on); // collapsed to one note
     assert_eq!(vec![false, true, false], restrike); // OR of the two bits
 }
@@ -135,7 +135,7 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
 #[test]
 fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
     // The generation SEED (and the ground-truth sanity dump) feed real 0/1 io through
-    // this decode with `real_io = true`, where column 0 is the io REST sentinel
+    // this decode as `DecodeSource::RealIo`, where column 0 is the io REST sentinel
     // (1 = resting, 0 = active) — the INVERSE of the decoder's on-gate logit. Reading
     // it as an on-gate fired every resting finger (its all-zero unknown-key block
     // argmax'd to key 0) and dropped every active one — the "continuous C0 at the
@@ -147,7 +147,7 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
     ];
     let restrike = [0.0f32, 0.0, 0.0]; // real-io zeros: no restrikes
     let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 3, 3, true, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 3, 3, DecodeSource::RealIo, &mut rng());
     assert_eq!(vec![false, false, true], on);
     assert_eq!(vec![false, false, false], restrike);
 }
@@ -158,7 +158,7 @@ fn collapse_real_io_active_finger_with_restrike_fires_it() {
     let on = [0.0f32, 1.0, 0.0]; // active, key one-hot [1,0] → class 1
     let restrike = [1.0f32];
     let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 1, 3, true, true, &mut rng());
+        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 1, 3, DecodeSource::RealIo, &mut rng());
     assert_eq!(vec![false, true, false], on);
     assert_eq!(vec![false, true, false], restrike);
 }

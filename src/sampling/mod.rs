@@ -1,6 +1,46 @@
 use burn::prelude::*;
 use rand::Rng;
 
+/// How decoded head values arrive and are collapsed to discrete events — the decode
+/// mode shared by the cleaning stage ([`SmfState::clean_decoded_latents`]) and the
+/// host-side collapse primitives here.
+///
+/// [`SmfState::clean_decoded_latents`]: crate::auto_regressive::generation::SmfState::clean_decoded_latents
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeSource {
+    /// Decoder **logits**, stochastic draw (the generation free-run): gates are
+    /// `Bernoulli(σ(logit))`, categorical heads are softmax-weighted draws.
+    Sampled,
+    /// Decoder **logits**, argmax everywhere (the reconstruction faithfulness
+    /// decode and any deterministic dump of decoder output).
+    Greedy,
+    /// **Real 0/1 io** (teacher-forced seed / null tick / ground-truth dumps)
+    /// rather than decoder logits: the note-on gate column is the io convention's
+    /// **REST sentinel** (`1` = resting) — the INVERSE of the decoder's on-gate
+    /// logit — and is decoded as such (see [`fingers::collapse_on_and_restrike_host`]).
+    /// Real io is always decoded greedily (exact on one-hots), and its heads are
+    /// already 0/1 distributions, so the instrument softmax is skipped.
+    RealIo,
+}
+
+impl DecodeSource {
+    /// Deterministic collapse (argmax / thresholds)? Only [`Self::Sampled`] draws.
+    pub fn is_greedy(self) -> bool {
+        !matches!(self, Self::Sampled)
+    }
+
+    /// Is the input real 0/1 io (REST-sentinel gate read) instead of decoder logits?
+    pub fn is_real_io(self) -> bool {
+        matches!(self, Self::RealIo)
+    }
+
+    /// Logits need probabilities for a sampled instrument draw (and the softmax is
+    /// an argmax-preserving no-op when greedy); real io is already a distribution.
+    pub fn applies_instrument_softmax(self) -> bool {
+        !self.is_real_io()
+    }
+}
+
 /// Argmax of a slice, returning the **first** index on ties. `std`'s `Iterator::max_by`
 /// returns the *last* maximum on ties, so we fold with a strict `>` to keep the earliest
 /// (the documented greedy-decode contract). NaNs never win (`v > best` is false for NaN),
@@ -174,16 +214,16 @@ pub mod fingers {
     /// and hands the raw rows here.
     ///
     /// Per finger: it sounds iff the gate is on, where the **gate read depends on the
-    /// input domain** (`real_io`):
-    /// - `real_io = false` — decoder LOGITS: column 0 is the on-gate logit (BCE target =
-    ///   active); greedy `σ(gate) > 0.5` ⇔ `gate > 0` (STRICT — `0.0` decodes OFF),
-    ///   sampled `Bernoulli(σ(gate))`.
-    /// - `real_io = true` — REAL 0/1 io (teacher-forced seed / null tick / ground-truth
-    ///   dumps): column 0 is the io convention's **REST sentinel** (`1` = resting) — the
-    ///   INVERSE of the logit gate — so the finger sounds iff `col0 < 0.5`. Reading real
-    ///   io through the logit branch fired every resting finger (its all-zero
-    ///   unknown-key block argmax'd to key 0 — the "continuous C0" artifact) and dropped
-    ///   every active one. Real io is always decoded greedily.
+    /// input domain** ([`DecodeSource`]):
+    /// - [`DecodeSource::Greedy`] — decoder LOGITS: column 0 is the on-gate logit (BCE
+    ///   target = active); `σ(gate) > 0.5` ⇔ `gate > 0` (STRICT — `0.0` decodes OFF).
+    /// - [`DecodeSource::Sampled`] — decoder LOGITS: `Bernoulli(σ(gate))`.
+    /// - [`DecodeSource::RealIo`] — REAL 0/1 io: column 0 is the io convention's
+    ///   **REST sentinel** (`1` = resting) — the INVERSE of the logit gate — so the
+    ///   finger sounds iff `col0 < 0.5`. Reading real io through the logit branch
+    ///   fired every resting finger (its all-zero unknown-key block argmax'd to key 0
+    ///   — the "continuous C0" artifact) and dropped every active one. Real io is
+    ///   always decoded greedily — a mixed "sampled real io" state is unrepresentable.
     ///
     /// The key pick is greedy = argmax of the 128 key values (exact on one-hots), sampled
     /// = softmax-weighted draw. The emitted class is `key + 1`, so index 0 stays the
@@ -202,11 +242,10 @@ pub mod fingers {
         channels: usize,
         fingers: usize,
         classes: usize,
-        real_io: bool,
-        greedy: bool,
+        source: DecodeSource,
         rng: &mut R,
     ) -> (Vec<bool>, Vec<bool>) {
-        debug_assert!(!real_io || greedy, "real 0/1 io is always decoded greedily");
+        let greedy = source.is_greedy();
         let keys = classes - 1;
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
@@ -214,12 +253,14 @@ pub mod fingers {
             let base = row * classes;
             // gate: is this finger on? (domain-dependent read — see the doc above)
             let gate_logit = on_logits_flat[base];
-            let gate_on = if real_io {
-                gate_logit < 0.5 // col0 is the io REST sentinel: 0 = active, 1 = rest
-            } else if greedy {
-                gate_logit > 0.0 // σ(gate) > 0.5, STRICT: exactly-0 decodes as rest
-            } else {
-                rng.random_bool(sigmoid_f32(gate_logit).to_f64().clamp(0., 1.))
+            let gate_on = match source {
+                // col0 is the io REST sentinel: 0 = active, 1 = rest
+                DecodeSource::RealIo => gate_logit < 0.5,
+                // σ(gate) > 0.5, STRICT: exactly-0 decodes as rest
+                DecodeSource::Greedy => gate_logit > 0.0,
+                DecodeSource::Sampled => {
+                    rng.random_bool(sigmoid_f32(gate_logit).to_f64().clamp(0., 1.))
+                }
             };
             if !gate_on {
                 continue; // rest finger emits nothing

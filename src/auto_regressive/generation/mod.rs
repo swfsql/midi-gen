@@ -6,6 +6,7 @@ use crate::auto_encoder::clock::cat_clock3;
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
+use crate::sampling::DecodeSource;
 use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
@@ -90,6 +91,41 @@ pub const MARKER_KEY_START: u8 = 48; // C3
 pub const MARKER_KEY_SWITCH: u8 = 72; // C5
 pub const MARKER_KEY_END: u8 = 60; // C4 (middle C)
 
+/// Which timing/feedback protocol [`SmfState::clean_decoded_latents`] runs.
+#[derive(Clone, Copy, Debug)]
+pub enum CleanMode<'a> {
+    /// V1 / AE reconstruction: the caller feeds pre-collapsed settled ticks, timing
+    /// advances one quantization per tick, and the transparent null-block
+    /// instrument-(re)set protocol applies (see `insert_instrument_change_ticks`).
+    Reconstruction,
+    /// **V2 AR rollout**: the generated stream still has stacks, so timing is driven
+    /// by the decoded **stack bit** (advance one quantization at each new musical
+    /// step's first tick; continuation ticks add no duration), the null-block protocol
+    /// is skipped, and the re-encoded feedback carries Phase-B held keys + the
+    /// per-channel stack bit (matching the aligned training input).
+    Generation {
+        /// Per `(batch, channel)` frozen flag (`batch_size * 16`): a frozen lane is
+        /// settled while another lane still stacks — it emits nothing here (the caller
+        /// repeats its stored `z`, and its enc/dec caches are not advanced).
+        frozen: &'a [bool],
+    },
+}
+
+impl CleanMode<'_> {
+    fn is_generation(&self) -> bool {
+        matches!(self, Self::Generation { .. })
+    }
+
+    /// Whether lane `ibatch * 16 + ichannel` is frozen. Reconstruction (and a missing
+    /// entry) is never frozen.
+    fn frozen(&self, lane: usize) -> bool {
+        match self {
+            Self::Reconstruction => false,
+            Self::Generation { frozen } => frozen.get(lane).copied().unwrap_or(false),
+        }
+    }
+}
+
 pub struct SmfState<'a> {
     /// Shape: [[`GenerationConfig::batch_size`]].
     pub smfs: Vec<midly::Smf<'a>>,
@@ -110,11 +146,13 @@ pub struct SmfState<'a> {
     /// no-instrument) tick — the marker that the current tick is the **instrument
     /// tick** of a transparent instrument-(re)set block. Carried across the per-tick
     /// `clean_decoded_latents` / `generation_step` calls. See `insert_instrument_change_ticks`.
-    /// V1 path only (the V2 `generation` path drives timing off the stack bit instead).
+    /// V1 path only (the V2 [`CleanMode::Generation`] path drives timing off the stack
+    /// bit instead).
     prev_all_null: Vec<bool>,
     /// **V2 generation** per-batch flag: whether any tick has been emitted yet, so the
     /// per-musical-step clock advance (one quantization at each new step's first tick)
-    /// skips the very first tick. See the `generation` branch of `clean_decoded_latents`.
+    /// skips the very first tick. See the [`CleanMode::Generation`] branch of
+    /// `clean_decoded_latents`.
     seen_first: Vec<bool>,
     /// **V2 generation** per-batch: whether the PREVIOUS emitted tick's (look-ahead) global
     /// stack bit said "more coming". The musical-time delta advances at a tick iff this is
@@ -144,6 +182,118 @@ fn resolve_decoded_instrument(instr_class: usize, ichannel: usize) -> Option<Ins
         (true, true) | (false, false) => Some(instr), // right kind for the channel
         (false, true) => Some(InstrumentIndex::from_drum_program(u7::new(0))), // upgrade to drums
         (true, false) => None, // drum on a non-drum channel: ignore (hold previous / stay unset)
+    }
+}
+
+/// One tick's four decoded heads, collapsed to host-side discrete events by
+/// [`decode_tick_heads`].
+struct TickHeads {
+    /// Key-aligned per-channel note-on multi-hot, `[16 * note_on_bins]` (class 0 = the
+    /// unused rest slot).
+    notes_on: Vec<bool>,
+    /// Key-aligned per-channel restrike multi-hot, same layout as `notes_on`.
+    restrike: Vec<bool>,
+    /// Per-channel decoded instrument class, `[16]` (`0` = none).
+    instr: Vec<usize>,
+    /// Per-channel decoded stack bit, `[16]`; only meaningful under
+    /// [`CleanMode::Generation`] (drives timing + the re-encoded feedback feature).
+    stack_bits: Vec<bool>,
+}
+
+/// Decode one batch element's single tick `[16, 1, io_dim]` into discrete events.
+///
+/// Samples each note-on finger to a key and its restrike bit together, collapsing both
+/// to flat per-channel multi-hots (`16 * note_on_bins`) that stay key-aligned, so the
+/// MIDI-emission logic stays key-indexed. All heads of the tick are decoded in ONE
+/// device sync: the raw note-on + restrike reads, the (conditionally softmaxed)
+/// instrument read and the sigmoided stack head are batched into a single
+/// [`burn::tensor::Transaction`], then each runs its host-side collapse/pick. The
+/// note-on (gate×key split) and restrike heads are decoded from RAW logits inside
+/// [`collapse_on_and_restrike_host`](crate::sampling::fingers::collapse_on_and_restrike_host)
+/// (gate σ-threshold/Bernoulli + key argmax/softmax-draw, restrike
+/// σ-threshold/Bernoulli), so they pass through un-activated regardless of `source`.
+/// Only the instrument head is softmaxed here (its sampled draw needs probabilities;
+/// skipped on real io — see [`DecodeSource::applies_instrument_softmax`]).
+fn decode_tick_heads(
+    single_batch_decoded_tick: Tensor<3>,
+    outer_io: &OuterConfig,
+    source: DecodeSource,
+    rng: &mut ChaCha8Rng,
+) -> TickHeads {
+    let [
+        channels_notes_on,
+        channels_restrike,
+        channels_instruments,
+        channels_stack,
+    ] = outer_io.split(single_batch_decoded_tick);
+    assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
+    assert_eq!(
+        [16, 1, outer_io.restrike_width()],
+        channels_restrike.dims()
+    );
+    assert_eq!(
+        [16, 1, outer_io.instrument_bins],
+        channels_instruments.dims()
+    );
+
+    let on_p = channels_notes_on.reshape([16 * outer_io.note_on_fingers, outer_io.note_on_bins]);
+    let restrike_p = channels_restrike.reshape([16 * outer_io.note_on_fingers]);
+    let instr_p = channels_instruments.reshape([16, outer_io.instrument_bins]);
+    let instr_p = if source.applies_instrument_softmax() {
+        burn::tensor::activation::softmax(instr_p, 1)
+    } else {
+        instr_p
+    };
+    // per-channel stack bit (sigmoid of the 1-wide head); only meaningful in the
+    // generation path (drives timing + the re-encoded feedback feature).
+    let stack_p = burn::tensor::activation::sigmoid(channels_stack.reshape([16]));
+    assert!(
+        !on_p.device().is_autodiff(),
+        "uses into_data, autodiff device is not allowed"
+    );
+    let [d_on, d_restrike, d_instr, d_stack]: [burn::tensor::TensorData; 4] =
+        burn::tensor::Transaction::default()
+            .register(on_p)
+            .register(restrike_p)
+            .register(instr_p)
+            .register(stack_p)
+            .execute()
+            .try_into()
+            .expect("transaction returned the wrong number of tensors");
+    let on_flat = d_on.to_vec::<f32>().unwrap();
+    let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
+    let instr_flat = d_instr.to_vec::<f32>().unwrap();
+    // per-channel stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1
+    // io, where a settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode
+    // as "settled" (a `≥` froze the clock for the whole seed — no time advance, all
+    // notes piling onto one step).
+    let stack_bits: Vec<bool> = d_stack
+        .to_vec::<f32>()
+        .unwrap()
+        .iter()
+        .map(|&v| v > 0.5)
+        .collect();
+    let (notes_on, restrike) = crate::sampling::fingers::collapse_on_and_restrike_host(
+        &on_flat,
+        &restrike_flat,
+        16,
+        outer_io.note_on_fingers,
+        outer_io.note_on_bins,
+        source,
+        rng,
+    );
+    let instr = crate::sampling::categorical::multinomial_pick_host(
+        &instr_flat,
+        16,
+        outer_io.instrument_bins,
+        source.is_greedy(),
+        rng,
+    );
+    TickHeads {
+        notes_on,
+        restrike,
+        instr,
+        stack_bits,
     }
 }
 
@@ -194,6 +344,16 @@ impl<'a> SmfState<'a> {
         let tmp = self.delta_acc[i];
         self.delta_acc[i] = 0;
         u28::new(tmp as u32)
+    }
+
+    /// Push one MIDI channel message onto `ibatch`'s track, carrying (and resetting)
+    /// the accumulated delta time.
+    fn push_midi(&mut self, ibatch: usize, channel: u4, message: MidiMessage) {
+        let event = TrackEvent {
+            delta: self.get_and_reset_delta(ibatch),
+            kind: TrackEventKind::Midi { channel, message },
+        };
+        self.smfs[ibatch].tracks[0].push(event);
     }
 
     /// Emit a **diagnostic phase marker** (MIDI-only, bypasses all decode state): one
@@ -274,36 +434,187 @@ impl<'a> SmfState<'a> {
         self.emit_marker_note(ibatch, quantization, MARKER_KEY_END, 4);
     }
 
-    //     assert_eq!([config.batch_size * 16, config.outer_io.patch_dim, config.outer_io.io_dim()], decoded.dims());
+    /// Clean + emit ONE channel of one decoded tick — the per-channel body of
+    /// [`Self::clean_decoded_latents`]: instrument lock / initial set, note
+    /// on/off/restrike MIDI emission, the sticky-finger re-encode assignment, and
+    /// (under [`CleanMode::Generation`]) the Phase-B held-keys + stack-bit feedback.
+    /// `notes_on`/`restrike` are the channel's key-aligned multi-hot slices
+    /// (`note_on_bins` wide), `instr` its decoded instrument class, and `note_clean`
+    /// the cleaned tick being built for the re-encode.
+    fn emit_channel_tick(
+        &mut self,
+        ibatch: usize,
+        ichannel: usize,
+        notes_on: &[bool],
+        restrike: &[bool],
+        instr: usize,
+        stack_bit: bool,
+        note_clean: &mut SingleTickNotes,
+        mode: CleanMode<'_>,
+        outer_io: &OuterConfig,
+    ) {
+        // Genuine note-ends and re-strikes are both handled in the note-on
+        // loop below (the note-on falling edge closes ended notes; the
+        // restrike bit closes+reopens a still-sounding key), so there is no
+        // separate note-off pass.
+
+        // instrument-lock / jump suppression: outside the strict block
+        // protocol an instrument is LOCKED once set — a channel that decodes a
+        // different instrument (or drops to null) keeps its held one, so notes
+        // continue and instruments never "jump" unbidden. Only an initial set
+        // (no instrument yet → some) is allowed here; real (re)sets happen at
+        // the instrument tick handled in the caller. A consequence is the "notes + no
+        // instrument" OOD self-heals: with no instrument the note-on loop below
+        // is skipped (notes dropped).
+        let instr_key = (ibatch, u4::new(ichannel as u8));
+        let held = self.active_instruments.get(&instr_key).copied().flatten();
+        // locked once set; otherwise an initial set is accepted, while a null
+        // or invalid (ignored) decode leaves it unset (notes then drop, since
+        // the note-on loop needs an instrument).
+        let instr = if held.is_some() {
+            held
+        } else {
+            resolve_decoded_instrument(instr, ichannel)
+        };
+        let previous = self.active_instruments.insert(instr_key, instr).flatten();
+        // The re-encoded feedback carries the (held) instrument on EVERY tick,
+        // matching the training representation where the instrument is set on
+        // every tick — so the AR's next input isn't ambiguous about a channel's
+        // current instrument.
+        note_clean.set_instrument(instr);
+        if previous != instr {
+            // only an initial set (None -> Some) reaches here (jumps are locked
+            // out above); emit its program change.
+            if let Some(instr) = instr {
+                let message = MidiMessage::ProgramChange {
+                    program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
+                };
+                self.push_midi(ibatch, u4::new(ichannel as u8), message);
+            }
+        } // instrument
+
+        // TODO: should some heuristic be taken for unset instruments?
+        // placeholder: only allow note-on events for channels that has some instrument
+        if instr.is_some() {
+            // loop over the note-on keys
+            for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
+                let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
+                match (self.active_notes.contains(&set_key), *note_on) {
+                    (false, false) => {} // keep non note-on
+                    (false, true) => {
+                        // new note-on
+                        note_clean.set_on(u7::new(key as u8));
+                        self.active_notes.insert(set_key);
+                        let message = MidiMessage::NoteOn {
+                            key: u7::new(key as u8),
+                            vel: u7::new(64),
+                        };
+                        self.push_midi(ibatch, u4::new(ichannel as u8), message);
+                    }
+                    (true, false) => {
+                        // new (implicit) note-off
+                        // the note-on is no longer active, so it's the same as a note-off
+                        note_clean.set_off(u7::new(key as u8));
+                        self.active_notes.remove(&set_key);
+                        let message = MidiMessage::NoteOff {
+                            key: u7::new(key as u8),
+                            vel: u7::new(64),
+                        };
+                        self.push_midi(ibatch, u4::new(ichannel as u8), message);
+                    }
+                    (true, true) => {
+                        // note still sounding. `restrike` is key-aligned
+                        // (class index = key + 1, 0 = rest sentinel): if set,
+                        // the note is re-articulated NOW → close then reopen
+                        // (a fresh strike); otherwise hold (no event).
+                        note_clean.set_on(u7::new(key as u8));
+                        if restrike[key + 1] {
+                            // mark the restrike on the re-encoded feedback so
+                            // `to_tensor` reproduces the bit for the next AR step.
+                            note_clean.set_off(u7::new(key as u8));
+                            for message in [
+                                MidiMessage::NoteOff {
+                                    key: u7::new(key as u8),
+                                    vel: u7::new(64),
+                                },
+                                MidiMessage::NoteOn {
+                                    key: u7::new(key as u8),
+                                    vel: u7::new(64),
+                                },
+                            ] {
+                                self.push_midi(ibatch, u4::new(ichannel as u8), message);
+                            }
+                        }
+                    }
+                }
+            }
+        } // note-on loop
+
+        // keep the re-encoded feedback consistent with sticky training:
+        // assign this tick's note-on finger slots from the channel's carried
+        // previous-tick assignment, so the re-encode lays fingers out
+        // the same way the model was trained (a held key keeps its finger
+        // instead of re-sorting). The slots are read by `to_tensor` (which
+        // derives the restrike bits off them + `note_off_after`); the decode
+        // above already collapsed fingers→flat keys, so MIDI emission is
+        // unaffected. No-op effect for the discarded reconstruction output;
+        // matters for the generation rollout, whose re-encode feeds the next
+        // AR step.
+        {
+            let key = (ibatch, ichannel);
+            let prev_on = self
+                .sticky_on
+                .entry(key)
+                .or_insert_with(|| vec![0usize; outer_io.note_on_fingers]);
+            note_clean.assign_sticky_fingers_streaming(prev_on, outer_io);
+        }
+
+        // V2 generation: carry Phase-B held keys + the per-channel stack bit on
+        // the re-encoded feedback, matching the aligned training input. The
+        // sticky slots above already erase movement on non-striking fingers (a
+        // sustained key keeps its finger/key); here we record each finger's
+        // last-struck key so `to_tensor` writes it on the RESTING fingers (a
+        // resting finger repeats its held key, so a lane where nothing strikes
+        // reproduces its held state ≈ repeat-z — no explicit freeze needed).
+        if mode.is_generation() {
+            let fingers = outer_io.note_on_fingers;
+            let slots = note_clean
+                .note_on_finger_slots
+                .clone()
+                .unwrap_or_else(|| vec![0usize; fingers]);
+            let held = self
+                .held_keys
+                .entry((ibatch, ichannel))
+                .or_insert_with(|| vec![0usize; fingers]);
+            for f in 0..fingers {
+                if slots[f] != 0 {
+                    held[f] = slots[f]; // struck/held real key
+                }
+            }
+            note_clean.note_on_finger_held = Some(held.clone());
+            note_clean.stack_bit = stack_bit;
+        }
+
+        // TODO: other effects (CC, etc) should continue from here
+        // ...
+    }
+
+    /// Turn a decoded chunk into the canonical, re-encodable "clean" tick stream,
+    /// emitting the corresponding MIDI events into the carried state. Per tick:
+    /// decode the four heads to discrete events ([`decode_tick_heads`], with `source`
+    /// selecting the logits/real-io domain and greedy/sampled collapse), run the
+    /// timing + null-block protocol selected by `mode` ([`CleanMode`]), then clean +
+    /// emit each channel ([`Self::emit_channel_tick`]) and re-encode the cleaned
+    /// ticks back to a tensor.
+    ///
     /// # Shapes
     ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
     ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, [`OuterConfig::patch_dim`], [`OuterConfig::io_dim`]].
     pub fn clean_decoded_latents(
         &mut self,
         decoded_latents: Tensor<3>,
-        apply_activations: bool,
-        greedy: bool,
-        // The input is **real 0/1 io** (teacher-forced seed / null tick / ground-truth
-        // dumps) rather than decoder logits: the note-on gate column is then the io
-        // REST sentinel (1 = resting) — the INVERSE of the decoder's on-gate logit —
-        // and is decoded as such (see `collapse_on_and_restrike_host`). Real io is
-        // always decoded greedily.
-        real_io: bool,
-        allow_first_iter_notes: bool,
-        // **V2 generation mode.** `false` (AE reconstruction): the caller feeds pre-
-        // collapsed settled ticks and timing advances one quantization per tick (the V1
-        // null-block path). `true` (AR rollout): the generated stream still has stacks, so
-        // timing is driven by the decoded **stack bit** (advance one quantization at each
-        // new musical step's first tick; frozen continuation ticks add no duration), the
-        // null-block protocol is skipped, and the re-encoded feedback carries Phase-B held
-        // keys + the per-channel stack bit (matching the aligned training input).
-        generation: bool,
-        // **V2 generation only.** Per `(batch, channel)` frozen flag (`batch_size*16`): a
-        // frozen lane is settled while another lane still stacks — it emits nothing here
-        // (the caller repeats its stored `z`, and its enc/dec caches are not advanced).
-        // Recon (`generation == false`) passes `&[]` (treated as all-false).
-        frozen: &[bool],
-        iteration: usize,
+        source: DecodeSource,
+        mode: CleanMode<'_>,
         batch_size: usize,
         outer_io: &OuterConfig,
         quantization: usize,
@@ -347,90 +658,15 @@ impl<'a> SmfState<'a> {
             let batch_decoded_tick = decoded_tick.chunk(batch_size, 0);
             for (ibatch, single_batch_decoded_tick) in batch_decoded_tick.into_iter().enumerate() {
                 assert_eq!([16, 1, outer_io.io_dim()], single_batch_decoded_tick.dims());
-                // let smf = &mut smfs.smfs[ibatch];
-                let [
-                    channels_notes_on,
-                    channels_restrike,
-                    channels_instruments,
-                    channels_stack,
-                ] = outer_io.split(single_batch_decoded_tick);
-                assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
-                assert_eq!(
-                    [16, 1, outer_io.restrike_width()],
-                    channels_restrike.dims()
-                );
-                assert_eq!(
-                    [16, 1, outer_io.instrument_bins],
-                    channels_instruments.dims()
-                );
-
-                // sample each note-on finger to a key and its restrike bit together,
-                // collapsing both to flat per-channel multi-hots (`16 * note_on_bins`)
-                // that stay key-aligned, so the MIDI-emission logic below is unchanged.
-                // Decode all three heads of this tick in ONE device sync: batch the raw
-                // note-on + restrike reads and the softmaxed instrument read into a single
-                // `Transaction`, then run the host-side gate×key collapse / instrument pick
-                // (one device->host sync per tick instead of three).
-                // The note-on (gate×key split) and restrike heads are decoded from RAW
-                // logits inside `collapse_on_and_restrike_host` (gate σ-threshold/Bernoulli
-                // + key argmax/softmax-draw, restrike σ-threshold/Bernoulli), so pass them
-                // through un-activated regardless of `apply_activations`. Only the
-                // instrument head is softmaxed here (its sampled draw needs probabilities).
-                let on_p =
-                    channels_notes_on.reshape([16 * outer_io.note_on_fingers, outer_io.note_on_bins]);
-                let restrike_p = channels_restrike.reshape([16 * outer_io.note_on_fingers]);
-                let instr_p = channels_instruments.reshape([16, outer_io.instrument_bins]);
-                let instr_p = if apply_activations {
-                    burn::tensor::activation::softmax(instr_p, 1)
-                } else {
-                    instr_p
-                };
-                // per-channel stack bit (sigmoid of the 1-wide head); only meaningful in
-                // the `generation` path (drives timing + the re-encoded feedback feature).
-                let stack_p = burn::tensor::activation::sigmoid(channels_stack.reshape([16]));
-                assert!(
-                    !on_p.device().is_autodiff(),
-                    "uses into_data, autodiff device is not allowed"
-                );
-                let [d_on, d_restrike, d_instr, d_stack]: [burn::tensor::TensorData; 4] =
-                    burn::tensor::Transaction::default()
-                        .register(on_p)
-                        .register(restrike_p)
-                        .register(instr_p)
-                        .register(stack_p)
-                        .execute()
-                        .try_into()
-                        .expect("transaction returned the wrong number of tensors");
-                let on_flat = d_on.to_vec::<f32>().unwrap();
-                let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
-                let instr_flat = d_instr.to_vec::<f32>().unwrap();
-                // per-channel stack bit and the GLOBAL stack bit (OR over lanes: the tick
-                // freezes the clock iff any lane is mid-stack). Generation only. STRICT
-                // `> 0.5`: the teacher-forced seed feeds real 0/1 io, where a settled
-                // tick's stack value is exactly 0 → σ(0) = 0.5 and must decode as
-                // "settled" (a `≥` froze the clock for the whole seed — no time advance,
-                // all notes piling onto one step).
-                let channels_stack_bit: Vec<bool> =
-                    d_stack.to_vec::<f32>().unwrap().iter().map(|&v| v > 0.5).collect();
-                let global_stack = channels_stack_bit.iter().any(|&b| b);
-                let (channels_notes_on, channels_restrike) =
-                    crate::sampling::fingers::collapse_on_and_restrike_host(
-                        &on_flat,
-                        &restrike_flat,
-                        16,
-                        outer_io.note_on_fingers,
-                        outer_io.note_on_bins,
-                        real_io,
-                        greedy,
-                        rng,
-                    );
-                let channels_instr = crate::sampling::categorical::multinomial_pick_host(
-                    &instr_flat,
-                    16,
-                    outer_io.instrument_bins,
-                    greedy,
-                    rng,
-                );
+                // decode all four heads of this tick to host-side discrete events in
+                // ONE device sync; the locals keep the historical `channels_*` names
+                // the protocol/emission logic below is written against.
+                let TickHeads {
+                    notes_on: channels_notes_on,
+                    restrike: channels_restrike,
+                    instr: channels_instr,
+                    stack_bits: channels_stack_bit,
+                } = decode_tick_heads(single_batch_decoded_tick, outer_io, source, rng);
 
                 // Per-channel "null" = no note-on and no instrument: the building block
                 // of the transparent instrument-(re)set protocol and of the robustness
@@ -449,20 +685,16 @@ impl<'a> SmfState<'a> {
                 // emitted tick did NOT say "more coming" (`prev_more == false`) — except the
                 // very first tick. Continuation ticks (previous said more) add no duration,
                 // so a stack's per-sub-tick note-ons all land at one musical instant → a
-                // correctly-timed simultaneous chord. `_ = global_stack;` (kept for the
-                // recon/legacy null path; the generation timing uses `prev_more`).
-                let _ = global_stack;
-                if generation {
+                // correctly-timed simultaneous chord.
+                if mode.is_generation() {
                     if self.seen_first[ibatch] && !self.prev_more[ibatch] {
                         self.inc_delta(ibatch, quantization as f64);
                     }
                     self.seen_first[ibatch] = true;
                     // this tick's global "more coming" = any NON-frozen lane still stacking;
                     // stored for the next tick's advance decision (set after the channel loop).
-                    let more = (0..16).any(|c| {
-                        !frozen.get(ibatch * 16 + c).copied().unwrap_or(false)
-                            && channels_stack_bit[c]
-                    });
+                    let more =
+                        (0..16).any(|c| !mode.frozen(ibatch * 16 + c) && channels_stack_bit[c]);
                     self.prev_more[ibatch] = more;
                 }
 
@@ -487,21 +719,13 @@ impl<'a> SmfState<'a> {
                         let previous = self.active_instruments.insert(instr_key, instr).flatten();
                         if previous != instr {
                             if let Some(instr) = instr {
-                                let event = MidiMessage::ProgramChange {
+                                let message = MidiMessage::ProgramChange {
                                     program: instr
                                         .non_drum_program()
                                         .or(instr.drum_program())
                                         .unwrap(),
                                 };
-                                let event = TrackEventKind::Midi {
-                                    channel: u4::new(ichannel as u8),
-                                    message: event,
-                                };
-                                let event = TrackEvent {
-                                    delta: self.get_and_reset_delta(ibatch),
-                                    kind: event,
-                                };
-                                self.smfs[ibatch].tracks[0].push(event);
+                                self.push_midi(ibatch, u4::new(ichannel as u8), message);
                             }
                         }
                     }
@@ -516,10 +740,10 @@ impl<'a> SmfState<'a> {
                 // block's null tick — force all to null (transparent, no events/duration)
                 // and flag the next tick as the instrument tick. A stray (minority) null
                 // is a glitch, handled per-channel below by the instrument-lock.
-                // Skipped entirely in the V2 generation path (no null-block protocol);
-                // `!generation` short-circuits so `prev_all_null` never sets, which also
-                // makes the `prev_all_null` block above a no-op in generation.
-                let block_null = !generation && {
+                // Skipped entirely under `CleanMode::Generation` (no null-block
+                // protocol); the short-circuit means `prev_all_null` never sets, which
+                // also makes the `prev_all_null` block above a no-op in generation.
+                let block_null = !mode.is_generation() && {
                     let mut instrumented = 0usize;
                     let mut dropped = 0usize;
                     for c in 0..16 {
@@ -557,205 +781,31 @@ impl<'a> SmfState<'a> {
                     // V2 generation: a frozen lane is settled (nothing new) while another
                     // lane stacks — it emits nothing and the caller repeats its stored `z`,
                     // so skip its emission + re-encode entirely.
-                    if frozen.get(ibatch * 16 + ichannel).copied().unwrap_or(false) {
+                    if mode.frozen(ibatch * 16 + ichannel) {
                         continue;
                     }
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch].channels[ichannel][0].patch[itick];
-
-                    // Genuine note-ends and re-strikes are both handled in the note-on
-                    // loop below (the note-on falling edge closes ended notes; the
-                    // restrike bit closes+reopens a still-sounding key), so there is no
-                    // separate note-off pass.
-
-                    // instrument-lock / jump suppression: outside the strict block
-                    // protocol an instrument is LOCKED once set — a channel that decodes a
-                    // different instrument (or drops to null) keeps its held one, so notes
-                    // continue and instruments never "jump" unbidden. Only an initial set
-                    // (no instrument yet → some) is allowed here; real (re)sets happen at
-                    // the instrument tick handled above. A consequence is the "notes + no
-                    // instrument" OOD self-heals: with no instrument the note-on loop below
-                    // is skipped (notes dropped).
-                    let instr_key = (ibatch, u4::new(ichannel as u8));
-                    let held = self.active_instruments.get(&instr_key).copied().flatten();
-                    // locked once set; otherwise an initial set is accepted, while a null
-                    // or invalid (ignored) decode leaves it unset (notes then drop, since
-                    // the note-on loop needs an instrument).
-                    let instr = if held.is_some() {
-                        held
-                    } else {
-                        resolve_decoded_instrument(instr, ichannel)
-                    };
-                    let previous = self.active_instruments.insert(instr_key, instr).flatten();
-                    // The re-encoded feedback carries the (held) instrument on EVERY tick,
-                    // matching the training representation where the instrument is set on
-                    // every tick — so the AR's next input isn't ambiguous about a channel's
-                    // current instrument.
-                    note_clean.set_instrument(instr);
-                    if previous != instr {
-                        // only an initial set (None -> Some) reaches here (jumps are locked
-                        // out above); emit its program change.
-                        if let Some(instr) = instr {
-                            let event = MidiMessage::ProgramChange {
-                                program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
-                            };
-                            let event = TrackEventKind::Midi {
-                                channel: u4::new(ichannel as u8),
-                                message: event,
-                            };
-                            let event = TrackEvent {
-                                delta: self.get_and_reset_delta(ibatch),
-                                kind: event,
-                            };
-                            self.smfs[ibatch].tracks[0].push(event);
-                        }
-                    } // instrument
-
-                    // TODO: should some heuristic be taken for unset instruments?
-                    // placeholder: only allow note-on events for channels that has some instrument
-                    //
-                    // In GENERATION, `iteration` is the rollout step, so `iteration == 0`
-                    // is the seeded null tick and its note-ons are dropped
-                    // (`allow_first_iter_notes = false`). In RECONSTRUCTION, `iteration`
-                    // is the patch index, so this same guard would silence the WHOLE
-                    // first patch — which holds the song's real opening (after the 2
-                    // lead-in ticks). Reconstruction passes `allow_first_iter_notes =
-                    // true` to keep those notes.
-                    if instr.is_some() && (allow_first_iter_notes || iteration > 0) {
-                        // loop over the note-on keys
-                        for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
-                            let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
-                            match (self.active_notes.contains(&set_key), *note_on) {
-                                (false, false) => {} // keep non note-on
-                                (false, true) => {
-                                    // new note-on
-                                    note_clean.set_on(u7::new(key as u8));
-                                    self.active_notes.insert(set_key);
-                                    let event = MidiMessage::NoteOn {
-                                        key: u7::new(key as u8),
-                                        vel: u7::new(64),
-                                    };
-                                    let event = TrackEventKind::Midi {
-                                        channel: u4::new(ichannel as u8),
-                                        message: event,
-                                    };
-                                    let event = TrackEvent {
-                                        delta: self.get_and_reset_delta(ibatch),
-                                        kind: event,
-                                    };
-                                    self.smfs[ibatch].tracks[0].push(event);
-                                }
-                                (true, false) => {
-                                    // new (implicit) note-off
-                                    // the note-on is no longer active, so it's the same as a note-off
-                                    note_clean.set_off(u7::new(key as u8));
-                                    self.active_notes.remove(&set_key);
-                                    let event = MidiMessage::NoteOff {
-                                        key: u7::new(key as u8),
-                                        vel: u7::new(64),
-                                    };
-                                    let event = TrackEventKind::Midi {
-                                        channel: u4::new(ichannel as u8),
-                                        message: event,
-                                    };
-                                    let event = TrackEvent {
-                                        delta: self.get_and_reset_delta(ibatch),
-                                        kind: event,
-                                    };
-                                    self.smfs[ibatch].tracks[0].push(event);
-                                }
-                                (true, true) => {
-                                    // note still sounding. `restrike` is key-aligned
-                                    // (class index = key + 1, 0 = rest sentinel): if set,
-                                    // the note is re-articulated NOW → close then reopen
-                                    // (a fresh strike); otherwise hold (no event).
-                                    note_clean.set_on(u7::new(key as u8));
-                                    if restrike[key + 1] {
-                                        // mark the restrike on the re-encoded feedback so
-                                        // `to_tensor` reproduces the bit for the next AR step.
-                                        note_clean.set_off(u7::new(key as u8));
-                                        for message in [
-                                            MidiMessage::NoteOff {
-                                                key: u7::new(key as u8),
-                                                vel: u7::new(64),
-                                            },
-                                            MidiMessage::NoteOn {
-                                                key: u7::new(key as u8),
-                                                vel: u7::new(64),
-                                            },
-                                        ] {
-                                            let event = TrackEventKind::Midi {
-                                                channel: u4::new(ichannel as u8),
-                                                message,
-                                            };
-                                            let event = TrackEvent {
-                                                delta: self.get_and_reset_delta(ibatch),
-                                                kind: event,
-                                            };
-                                            self.smfs[ibatch].tracks[0].push(event);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } // note-on loop
-
-                    // keep the re-encoded feedback consistent with sticky training:
-                    // assign this tick's note-on finger slots from the channel's carried
-                    // previous-tick assignment, so the re-encode (below) lays fingers out
-                    // the same way the model was trained (a held key keeps its finger
-                    // instead of re-sorting). The slots are read by `to_tensor` (which
-                    // derives the restrike bits off them + `note_off_after`); the decode
-                    // above already collapsed fingers→flat keys, so MIDI emission is
-                    // unaffected. No-op effect for the discarded reconstruction output;
-                    // matters for the generation rollout, whose re-encode feeds the next
-                    // AR step.
-                    {
-                        let key = (ibatch, ichannel);
-                        let prev_on = self
-                            .sticky_on
-                            .entry(key)
-                            .or_insert_with(|| vec![0usize; outer_io.note_on_fingers]);
-                        note_clean.assign_sticky_fingers_streaming(prev_on, outer_io);
-                    }
-
-                    // V2 generation: carry Phase-B held keys + the per-channel stack bit on
-                    // the re-encoded feedback, matching the aligned training input. The
-                    // sticky slots above already erase movement on non-striking fingers (a
-                    // sustained key keeps its finger/key); here we record each finger's
-                    // last-struck key so `to_tensor` writes it on the RESTING fingers (a
-                    // resting finger repeats its held key, so a lane where nothing strikes
-                    // reproduces its held state ≈ repeat-z — no explicit freeze needed).
-                    if generation {
-                        let fingers = outer_io.note_on_fingers;
-                        let slots = note_clean
-                            .note_on_finger_slots
-                            .clone()
-                            .unwrap_or_else(|| vec![0usize; fingers]);
-                        let held = self
-                            .held_keys
-                            .entry((ibatch, ichannel))
-                            .or_insert_with(|| vec![0usize; fingers]);
-                        for f in 0..fingers {
-                            if slots[f] != 0 {
-                                held[f] = slots[f]; // struck/held real key
-                            }
-                        }
-                        note_clean.note_on_finger_held = Some(held.clone());
-                        note_clean.stack_bit = channels_stack_bit[ichannel];
-                    }
-
-                    // TODO: other effects (CC, etc) should continue from here
-                    // ...
+                    self.emit_channel_tick(
+                        ibatch,
+                        ichannel,
+                        notes_on,
+                        restrike,
+                        instr,
+                        channels_stack_bit[ichannel],
+                        note_clean,
+                        mode,
+                        outer_io,
+                    );
                 } // channel loop
             } // batch loop
 
             // V1 (recon / non-generation) timing: advance the tick clock AFTER emitting
             // this tick's events (matching `ChannelsNotes::to_smf`) — an event carries the
             // delta accumulated from *previous* ticks, so the first tick lands at time 0.
-            // The V2 `generation` path already advanced the clock BEFORE emitting (per the
-            // stack bit), so it is excluded here.
-            if !generation {
+            // The V2 `CleanMode::Generation` path already advanced the clock BEFORE
+            // emitting (per the stack bit), so it is excluded here.
+            if !mode.is_generation() {
                 for ibatch in 0..batch_size {
                     // transparent block ticks (null / instrument) add no duration.
                     if !transparent[ibatch] {
@@ -1042,17 +1092,15 @@ pub fn generate_songs(
             // teacher-forced seed ticks (and the t=0 null tick of a seedless run) are
             // REAL 0/1 io, reproduced exactly (greedy); free-run ticks are decoder
             // logits, sampled.
-            let real_io = t < seed_len.max(1);
-            let greedy = real_io;
+            let source = if t < seed_len.max(1) {
+                DecodeSource::RealIo
+            } else {
+                DecodeSource::Sampled
+            };
             let clean_info = smfs.clean_decoded_latents(
                 io,
-                true,
-                greedy,
-                real_io,
-                true,
-                true, // generation
-                &frozen,
-                t,
+                source,
+                CleanMode::Generation { frozen: &frozen },
                 config.batch_size,
                 &config.outer_io,
                 config.note_sequence_config.quantization,

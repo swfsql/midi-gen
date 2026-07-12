@@ -11,14 +11,15 @@
 
 use super::*;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence};
-use crate::auto_regressive::generation::SmfState;
+use crate::auto_regressive::generation::{CleanMode, SmfState};
+use crate::sampling::DecodeSource;
 use midly::TrackEventKind;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-/// Decode a 16-channel patch (channel 0 = a real parsed lane, the rest silent) through a tiny
-/// AE, returning the reconstruction `[16, seq, io_dim]` that the cleaning stage consumes.
-fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
+/// Build a REAL 0/1 io stream `[16, seq, io_dim]` (channel 0 = a real parsed lane, the
+/// rest silent) — the domain the teacher-forced generation seed feeds.
+fn real_io_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
     let ticks0 = expand_lane(&cn.channels[0].notes, outer);
     let seq = ticks0.len();
@@ -38,7 +39,13 @@ fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
             Tensor::stack::<2>(rows, 0) // [seq, io]
         })
         .collect();
-    let x = Tensor::stack::<3>(lanes, 0); // [16, seq, io]
+    (Tensor::stack::<3>(lanes, 0), seq) // [16, seq, io]
+}
+
+/// Decode a 16-channel patch (channel 0 = a real parsed lane, the rest silent) through a tiny
+/// AE, returning the reconstruction `[16, seq, io_dim]` that the cleaning stage consumes.
+fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
+    let (x, seq) = real_io_16ch(outer, device);
 
     let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
     let model = cfg.init(device);
@@ -56,14 +63,9 @@ fn clean(state: &mut SmfState, decoded: Tensor<3>, seq: usize, outer: &OuterConf
     let _ = seq;
     state.clean_decoded_latents(
         decoded,
-        true,  // apply_activations (input is logits)
-        true,  // greedy (deterministic, faithfulness decode)
-        false, // logits, not real io (the on-gate read applies)
-        true,  // allow_first_iter_notes
-        false, // recon path (pre-collapsed settled ticks)
-        &[],   // no frozen lanes
-        0,     // iteration
-        1,     // batch_size
+        DecodeSource::Greedy, // logits, deterministic faithfulness decode
+        CleanMode::Reconstruction,
+        1, // batch_size
         outer,
         NoteSequenceConfig::new().quantization,
         rng,
@@ -105,4 +107,40 @@ fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
     let va: Vec<f32> = a.into_data().iter::<f32>().collect();
     let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
     assert_eq!(va, vb, "greedy cleaning must be deterministic");
+}
+
+#[test]
+fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
+    // The AR rollout's teacher-forced seed path: REAL 0/1 io ticks cleaned under
+    // `CleanMode::Generation` (stack-bit timing + Phase-B held-key/stack-bit feedback,
+    // no lane frozen) — the mode combination the recon tests above don't touch.
+    let device = Device::default();
+    let outer = outer_tiny();
+    let (real, seq) = real_io_16ch(&outer, &device);
+    let frozen = vec![false; 16];
+
+    let clean = |rng_seed: u64, input: Tensor<3>| {
+        let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+        let mut rng = ChaCha8Rng::seed_from_u64(rng_seed);
+        state.clean_decoded_latents(
+            input,
+            DecodeSource::RealIo,
+            CleanMode::Generation { frozen: &frozen },
+            1, // batch_size
+            &outer,
+            NoteSequenceConfig::new().quantization,
+            &mut rng,
+        )
+    };
+
+    let a = clean(1, real.clone());
+    assert_eq!([16, seq, outer.io_dim()], a.dims());
+    assert!(all_finite(&a));
+
+    // real io is decoded greedily by construction — it must never consult the RNG, so
+    // DIFFERENT seeds still clean to the byte-identical tensor.
+    let b = clean(2, real);
+    let va: Vec<f32> = a.into_data().iter::<f32>().collect();
+    let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
+    assert_eq!(va, vb, "real-io cleaning must be seed-independent");
 }
