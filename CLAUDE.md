@@ -71,7 +71,9 @@ src/
 ├─ main.rs               # dispatcher — uncomment one run_*
 ├─ _main/config/         # binary-only experiment configs: {auto_encoder,auto_regressive,generation}/a.rs
 ├─ auto_encoder/
-│  ├─ auto_encoder       # SoftVqVaeModel = Encoder → Codebook (soft-VQ) → Decoder; forward_regression + regression_loss
+│  ├─ auto_encoder       # SoftVqVaeModel = Encoder → Codebook (soft-VQ) → Decoder; mod = forward_regression;
+│  │                     #   regression = per-head loss/metric units (each ↦ (autodiff term, head struct); strip
+│  │                     #   discipline local per unit) composed by regression_loss into nested RegressionOutputVae
 │  ├─ clock              # synthetic positional clock (default-off, AE+AR independent); ClockCursor stack-bit timing
 │  ├─ data               # OuterConfig: io layout (4-way split), head weights, FingerLayout
 │  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum)

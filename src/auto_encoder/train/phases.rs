@@ -288,20 +288,20 @@ fn wide_phase_step(
         // Batch the 6 accuracy reads into one device sync. These synthetic phases are
         // silence/instrument-only (no active notes ever), so the gate×key split's standalone
         // note-on soft acc is gone: both the (formerly "on") and "rest" columns track gate
-        // **specificity** (`notes_on_rest_acc`) — silence reconstruction quality, all these
+        // **specificity** (`NoteOnHead::rest_acc`) — silence reconstruction quality, all these
         // probes care about; col 2 stays instrument acc.
         // A Transaction must be homogeneous (the Dispatch transaction dispatches on the first
         // tensor and unwraps the rest as that kind); these are all gradient-free metric fields
         // and must be off the autodiff backend — audited in debug.
-        crate::utils::debug_assert_inner(&out2.notes_on_rest_acc);
+        crate::utils::debug_assert_inner(&out2.note_on.rest_acc);
         let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
             6] = burn::tensor::Transaction::default()
-            .register(out2.notes_on_rest_acc.clone())
-            .register(out2.notes_on_rest_acc.clone())
-            .register(out2.instruments_acc.clone())
-            .register(out3.notes_on_rest_acc.clone())
-            .register(out3.notes_on_rest_acc.clone())
-            .register(out3.instruments_acc.clone())
+            .register(out2.note_on.rest_acc.clone())
+            .register(out2.note_on.rest_acc.clone())
+            .register(out2.instrument.acc.clone())
+            .register(out3.note_on.rest_acc.clone())
+            .register(out3.note_on.rest_acc.clone())
+            .register(out3.instrument.acc.clone())
             .execute()
             .try_into()
             .expect("transaction returned the wrong number of tensors");
@@ -433,16 +433,16 @@ pub(super) fn probe_wide_acc(
         out3
     };
     // Batch the 6 accuracy reads into one device sync. Silence/instrument-only phases →
-    // both note columns track gate specificity (`notes_on_rest_acc`); see `wide_phase_step`.
-    crate::utils::debug_assert_inner(&out2.notes_on_rest_acc); // homogeneous-inner Transaction
+    // both note columns track gate specificity (`NoteOnHead::rest_acc`); see `wide_phase_step`.
+    crate::utils::debug_assert_inner(&out2.note_on.rest_acc); // homogeneous-inner Transaction
     let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData; 6] =
         burn::tensor::Transaction::default()
-            .register(out2.notes_on_rest_acc.clone())
-            .register(out2.notes_on_rest_acc)
-            .register(out2.instruments_acc)
-            .register(out3.notes_on_rest_acc.clone())
-            .register(out3.notes_on_rest_acc)
-            .register(out3.instruments_acc)
+            .register(out2.note_on.rest_acc.clone())
+            .register(out2.note_on.rest_acc)
+            .register(out2.instrument.acc)
+            .register(out3.note_on.rest_acc.clone())
+            .register(out3.note_on.rest_acc)
+            .register(out3.instrument.acc)
             .execute()
             .try_into()
             .expect("transaction returned the wrong number of tensors");
@@ -631,15 +631,15 @@ fn deep_silence_input_and_clock(
 }
 
 /// Combined silence-health accuracy for the deep-silence forward output: the mean of the
-/// silence gate specificity (`notes_on_rest_acc` — correctly rest) and the instrument
-/// accuracy (`instruments_acc` — correctly no-instrument), the two things a forever-
+/// silence gate specificity (`NoteOnHead::rest_acc` — correctly rest) and the instrument
+/// accuracy (`InstrumentHead::acc` — correctly no-instrument), the two things a forever-
 /// silent no-instrument lane must get right. Both metrics are already on the inner
 /// backend (`regression_loss` strips them); registers them in one homogeneous sync.
 fn deep_silence_acc(output: &RegressionOutputVae) -> f32 {
-    crate::utils::debug_assert_inner(&output.notes_on_rest_acc); // homogeneous-inner Transaction
+    crate::utils::debug_assert_inner(&output.note_on.rest_acc); // homogeneous-inner Transaction
     let [d_rest, d_instr]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
-        .register(output.notes_on_rest_acc.clone())
-        .register(output.instruments_acc.clone())
+        .register(output.note_on.rest_acc.clone())
+        .register(output.instrument.acc.clone())
         .execute()
         .try_into()
         .expect("transaction returned the wrong number of tensors");

@@ -228,3 +228,121 @@ fn decoder_shared_key_readout_expands_queries_through_one_alphabet() {
         assert!((a - b).abs() < 1e-6, "slot {i}: got {a}, want {b} ({v:?})");
     }
 }
+
+// ---- Per-head regression units (`regression.rs`) ----
+//
+// The head fns are verbatim recompositions of already-pinned `loss::` primitives; these
+// pins cover the two units with no direct test of their own: the cross-head frontier
+// joint metric (population split × settled mask × validity mask) and the codebook
+// regularizer/perplexity unit.
+
+/// Hand-derived [`regression::joint_metrics`] pin. Layout: 1 finger × 3 classes
+/// (gate + 2 keys), 2 instrument bins, 4 ticks:
+///   t0 active+all-correct · t1 silent+instrument-WRONG · t2 active+key-WRONG
+///   · t3 silent+all-correct;  target stack bits `[0,0,1,0]` ⇒ settled = `[1,0,1,1]`
+/// (a tick is settled iff the NEXT tick's stack bit is 0, last tick always settled).
+#[test]
+fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
+    let device = Device::default();
+    // per-finger blocks: [gate_logit, key0_logit, key1_logit]; gate on ⇔ logit ≥ 0.
+    let notes_on_m = Tensor::<3>::from_floats(
+        [[[5., 3., 1.], [-5., 3., 1.], [5., 3., 1.], [-5., 3., 1.]]],
+        &device,
+    );
+    // 129-style one-hot targets (class 0 = rest): t0 key0, t1 rest, t2 key1, t3 rest.
+    let tgt_on_m = Tensor::<3>::from_floats(
+        [[[0., 1., 0.], [1., 0., 0.], [0., 0., 1.], [1., 0., 0.]]],
+        &device,
+    );
+    // instrument argmax is always class 0; only t1's target disagrees.
+    let instruments_m = Tensor::<3>::from_floats(
+        [[[2., 1.], [2., 1.], [2., 1.], [2., 1.]]],
+        &device,
+    );
+    let tgt_in_m = Tensor::<3>::from_floats(
+        [[[1., 0.], [0., 1.], [1., 0.], [1., 0.]]],
+        &device,
+    );
+    let tgt_stack_m = Tensor::<3>::from_floats([[[0.], [0.], [1.], [0.]]], &device);
+    // ⇒ fingers_ok [1,1,0,1] · instr_ok [1,0,1,1] · full_ok [1,0,0,1]
+    //   active [1,0,1,0] · silent [0,1,0,1] · settled [1,0,1,1]
+    let j = regression::joint_metrics(
+        notes_on_m.clone(),
+        tgt_on_m.clone(),
+        instruments_m.clone(),
+        tgt_in_m.clone(),
+        tgt_stack_m.clone(),
+        None,
+        1,
+    );
+    let sc = |t: Tensor<1>| t.into_scalar::<f32>();
+    // actives t0 (ok) + t2 (wrong) ⇒ ½ of 2; silents t1 (wrong) + t3 (ok) ⇒ ½ of 2.
+    assert_eq!(0.5, sc(j.active_acc));
+    assert_eq!(2.0, sc(j.active_count));
+    assert_eq!(0.5, sc(j.silent_acc));
+    assert_eq!(2.0, sc(j.silent_count));
+    // settled actives = t0, t2 (unchanged); settled silents = t3 only (t1 unsettled).
+    assert_eq!(0.5, sc(j.active_settled_acc));
+    assert_eq!(2.0, sc(j.active_settled_count));
+    assert_eq!(1.0, sc(j.silent_settled_acc));
+    assert_eq!(1.0, sc(j.silent_settled_count));
+
+    // Masking out t3 (a hold-padded tail tick): actives unchanged; silents lose their
+    // correct tick (acc 0 of 1); settled silents become EMPTY ⇒ the vacuous 1.0 + count 0.
+    let valid_m = Tensor::<2>::from_floats([[1., 1., 1., 0.]], &device);
+    let j = regression::joint_metrics(
+        notes_on_m,
+        tgt_on_m,
+        instruments_m,
+        tgt_in_m,
+        tgt_stack_m,
+        Some(valid_m),
+        1,
+    );
+    assert_eq!(0.5, sc(j.active_acc));
+    assert_eq!(2.0, sc(j.active_count));
+    assert_eq!(0.0, sc(j.silent_acc));
+    assert_eq!(1.0, sc(j.silent_count));
+    assert_eq!(1.0, sc(j.silent_settled_acc), "empty population is vacuously 1.0");
+    assert_eq!(0.0, sc(j.silent_settled_count), "…and the count says to skip it");
+}
+
+/// Hand-derived [`regression::codebook_head`] pin, from the documented formulas:
+/// `perplexity = exp(H(p̄))`, `tick_perplexity = exp(mean_t H(p_t))`,
+/// `mi_loss = λ_sharp·mean_t H(p_t) − λ_use·H(p̄)`.
+#[test]
+fn codebook_head_perplexities_and_mi_loss_match_the_hand_derived_entropies() {
+    let device = Device::default();
+    let config = OuterConfig::new()
+        .with_codebook_sharpness_weight(0.7)
+        .with_codebook_usage_weight(0.3);
+    let close = |t: Tensor<1>, want: f32, name: &str| {
+        let got = t.into_scalar::<f32>();
+        assert!((got - want).abs() < 1e-3, "{name}: got {got}, want {want}");
+    };
+
+    // Uniform over K=4 on every tick: H(p_t) = H(p̄) = ln 4 ⇒ both perplexities = 4,
+    // mi = (0.7 − 0.3)·ln 4.
+    let uniform = Tensor::<3>::from_floats(
+        [[[0.25, 0.25, 0.25, 0.25], [0.25, 0.25, 0.25, 0.25]]],
+        &device,
+    );
+    let (term, head) = regression::codebook_head(uniform, false, &config);
+    let ln4 = 4.0f32.ln();
+    close(head.perplexity, 4.0, "uniform usage ppl");
+    close(head.tick_perplexity, 4.0, "uniform tick ppl");
+    close(head.mi_loss, 0.4 * ln4, "uniform mi_loss");
+    // plain backend ⇒ the autodiff-side term and the logged copy are the same value.
+    close(term, 0.4 * ln4, "uniform mi term");
+
+    // One-hot rotating over 2 of the 4 codes: H(p_t) = 0 ⇒ tick ppl 1 (sharp), while
+    // p̄ = [½, ½, 0, 0] ⇒ usage ppl 2; mi = 0.7·0 − 0.3·ln 2 (negative: usage-dominated).
+    let one_hot = Tensor::<3>::from_floats(
+        [[[1., 0., 0., 0.], [0., 1., 0., 0.]]],
+        &device,
+    );
+    let (_, head) = regression::codebook_head(one_hot, false, &config);
+    close(head.perplexity, 2.0, "one-hot usage ppl");
+    close(head.tick_perplexity, 1.0, "one-hot tick ppl");
+    close(head.mi_loss, -0.3 * 2.0f32.ln(), "one-hot mi_loss");
+}

@@ -151,18 +151,18 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
             "{name}: {x} vs {y} — padding content leaked past the mask"
         );
     };
-    close(out_a.notes_on_loss, out_b.notes_on_loss, "notes_on_loss");
-    close(out_a.restrike_loss, out_b.restrike_loss, "restrike_loss");
-    close(out_a.instruments_loss, out_b.instruments_loss, "instruments_loss");
-    close(out_a.stack_loss, out_b.stack_loss, "stack_loss");
+    close(out_a.note_on.loss, out_b.note_on.loss, "notes_on_loss");
+    close(out_a.restrike.loss, out_b.restrike.loss, "restrike_loss");
+    close(out_a.instrument.loss, out_b.instrument.loss, "instruments_loss");
+    close(out_a.stack.loss, out_b.stack.loss, "stack_loss");
     close(
-        out_a.notes_on_joint_active_acc,
-        out_b.notes_on_joint_active_acc,
+        out_a.joint.active_acc,
+        out_b.joint.active_acc,
         "joint_active_acc",
     );
     close(
-        out_a.notes_on_joint_silent_acc,
-        out_b.notes_on_joint_silent_acc,
+        out_a.joint.silent_acc,
+        out_b.joint.silent_acc,
         "joint_silent_acc",
     );
 }

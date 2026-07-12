@@ -36,17 +36,17 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
     // total + component losses are finite scalars.
     for (name, t) in [
         ("loss", &out.loss),
-        ("mi_loss", &out.mi_loss),
-        ("notes_on_loss", &out.notes_on_loss),
-        ("restrike_loss", &out.restrike_loss),
-        ("instruments_loss", &out.instruments_loss),
-        ("stack_loss", &out.stack_loss),
+        ("mi_loss", &out.codebook.mi_loss),
+        ("notes_on_loss", &out.note_on.loss),
+        ("restrike_loss", &out.restrike.loss),
+        ("instruments_loss", &out.instrument.loss),
+        ("stack_loss", &out.stack.loss),
     ] {
         assert_eq!([1], t.dims());
         assert!(all_finite(t), "{name} must be finite");
     }
     // instrument accuracy is a probability.
-    let acc = out.instruments_acc.into_scalar::<f32>();
+    let acc = out.instrument.acc.into_scalar::<f32>();
     assert!((0.0..=1.0).contains(&acc), "instrument acc out of range: {acc}");
 }
 

@@ -1034,7 +1034,7 @@ fn read_step_metrics(
     output: RegressionOutputVae,
     tau_logit: Tensor<1>,
 ) -> (Tensor<1>, StepMetrics) {
-    crate::utils::debug_assert_inner(&output.instruments_acc);
+    crate::utils::debug_assert_inner(&output.instrument.acc);
     let [
         d_loss,
         d_mi_loss,
@@ -1070,36 +1070,36 @@ fn read_step_metrics(
         d_tau_logit,
     ]: [burn::tensor::TensorData; 32] = burn::tensor::Transaction::default()
         .register(output.loss.clone().inner())
-        .register(output.mi_loss)
-        .register(output.notes_on_loss)
-        .register(output.restrike_loss)
-        .register(output.instruments_loss)
-        .register(output.instruments_acc)
-        .register(output.notes_on_active_acc)
-        .register(output.notes_on_active_count)
-        .register(output.notes_on_rest_acc)
-        .register(output.notes_on_rest_count)
-        .register(output.notes_on_gate_recall)
-        .register(output.notes_on_gate_recall_count)
-        .register(output.notes_on_joint_active_acc)
-        .register(output.notes_on_joint_active_count)
-        .register(output.notes_on_joint_silent_acc)
-        .register(output.notes_on_joint_silent_count)
-        .register(output.notes_on_joint_active_settled_acc)
-        .register(output.notes_on_joint_active_settled_count)
-        .register(output.notes_on_joint_silent_settled_acc)
-        .register(output.notes_on_joint_silent_settled_count)
-        .register(output.restrike_recall)
-        .register(output.restrike_recall_count)
-        .register(output.restrike_specificity)
-        .register(output.restrike_specificity_count)
-        .register(output.stack_loss)
-        .register(output.stack_recall)
-        .register(output.stack_recall_count)
-        .register(output.stack_specificity)
-        .register(output.stack_specificity_count)
-        .register(output.codebook_perplexity)
-        .register(output.codebook_tick_perplexity)
+        .register(output.codebook.mi_loss)
+        .register(output.note_on.loss)
+        .register(output.restrike.loss)
+        .register(output.instrument.loss)
+        .register(output.instrument.acc)
+        .register(output.note_on.active_acc)
+        .register(output.note_on.active_count)
+        .register(output.note_on.rest_acc)
+        .register(output.note_on.rest_count)
+        .register(output.note_on.gate_recall)
+        .register(output.note_on.gate_recall_count)
+        .register(output.joint.active_acc)
+        .register(output.joint.active_count)
+        .register(output.joint.silent_acc)
+        .register(output.joint.silent_count)
+        .register(output.joint.active_settled_acc)
+        .register(output.joint.active_settled_count)
+        .register(output.joint.silent_settled_acc)
+        .register(output.joint.silent_settled_count)
+        .register(output.restrike.recall)
+        .register(output.restrike.recall_count)
+        .register(output.restrike.specificity)
+        .register(output.restrike.specificity_count)
+        .register(output.stack.loss)
+        .register(output.stack.recall)
+        .register(output.stack.recall_count)
+        .register(output.stack.specificity)
+        .register(output.stack.specificity_count)
+        .register(output.codebook.perplexity)
+        .register(output.codebook.tick_perplexity)
         .register(tau_logit)
         .execute()
         .try_into()
@@ -1654,10 +1654,10 @@ impl<'a> Env<'a> {
         );
         // Batch the loss + instr-acc reads into one device sync (was 2). Both inner →
         // homogeneous Transaction (audited in debug).
-        crate::utils::debug_assert_inner(&output.instruments_acc);
+        crate::utils::debug_assert_inner(&output.instrument.acc);
         let [d_loss, d_acc]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
             .register(output.loss.clone().inner())
-            .register(output.instruments_acc)
+            .register(output.instrument.acc)
             .execute()
             .try_into()
             .expect("transaction returned the wrong number of tensors");
