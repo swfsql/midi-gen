@@ -1,8 +1,9 @@
-//! Song-tail padding (review item 1): `MiniEpoch::from_single_song_stacked` now KEEPS the
-//! trailing partial chunk — the song's ending, and the whole of any lane shorter than
-//! `patch_dim` — instead of dropping it with `chunks_exact`. The tail chunk is hold-padded
-//! up to `patch_dim` (exact tensor shape for the JIT / batched stack) with its real length
-//! recorded in `NotesPatch::valid_len`, and the loss masks the padding ticks out.
+//! Song-tail padding (review item 1 + its follow-up): `MiniEpoch::from_single_song_stacked`
+//! (the AE training path) and `MiniEpoch::from_single_song` (the V1-style sanity-dump path)
+//! now KEEP the trailing partial chunk — the song's ending, and the whole of any lane
+//! shorter than `patch_dim` — instead of dropping it with `chunks_exact`. The tail chunk is
+//! hold-padded up to `patch_dim` (exact tensor shape for the JIT / batched stack) with its
+//! real length recorded in `NotesPatch::valid_len`, and the AE loss masks the padding out.
 //!
 //! Two invariants are pinned here: (1) the tail survives with the right `valid_len` and a
 //! hold padding, and (2) the per-tick validity mask makes the padding content *irrelevant*
@@ -41,6 +42,48 @@ fn stacked_song_keeps_and_hold_pads_the_short_tail_lane() {
         let d = (last_real.clone() - padt).abs().sum().into_scalar::<f32>();
         assert_eq!(d, 0.0, "padding tick {t} must be a hold of the last real tick");
     }
+}
+
+/// The legacy (sanity-dump) path keeps + hold-pads its tail too — including the 2-tick
+/// null/instrument lead-in it prepends — and the padded tail patch still satisfies the
+/// consumer's exact-shape contract (`single_patch_to_tensor` asserts `[16, patch_dim, io]`).
+#[test]
+fn legacy_from_single_song_keeps_and_hold_pads_the_tail() {
+    let device = Device::default();
+    let outer0 = outer_tiny();
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer0);
+    let n = cn.channels[0].notes.len();
+    assert!(n >= 1);
+    let full = 2 + n; // null + instrument lead-in ticks prepended by from_single_song
+
+    // Whole lane shorter than patch_dim ⇒ a single, hold-padded patch (was ZERO before).
+    let patch_dim = full + 3;
+    let outer = outer0.clone().with_patch_dim(patch_dim);
+    let me = MiniEpoch::from_single_song(&cn, &outer);
+    let lane = &me.channels[0];
+    assert_eq!(lane.len(), 1, "short lane must survive as one patch (was 0 before)");
+    assert_eq!(lane[0].patch.len(), patch_dim, "shape must be exactly patch_dim");
+    assert_eq!(lane[0].valid_len, full, "valid_len = lead-in + real song length");
+    // every padding tick is a hold (exact clone) of the last real tick.
+    let last_real = lane[0].patch[full - 1].to_tensor(&device, &outer);
+    for t in full..patch_dim {
+        let padt = lane[0].patch[t].to_tensor(&device, &outer);
+        let d = (last_real.clone() - padt).abs().sum().into_scalar::<f32>();
+        assert_eq!(d, 0.0, "padding tick {t} must be a hold of the last real tick");
+    }
+    // the sanity-dump consumer's exact-shape contract holds on the padded tail patch.
+    let t3 = me.single_patch_to_tensor(0, &outer, &device);
+    assert_eq!([16, patch_dim, outer.io_dim()], t3.dims());
+
+    // Song longer than patch_dim with a partial remainder ⇒ full patches + a padded tail.
+    let patch_dim = full - 1;
+    let outer = outer0.with_patch_dim(patch_dim);
+    let me = MiniEpoch::from_single_song(&cn, &outer);
+    let lane = &me.channels[0];
+    assert_eq!(lane.len(), 2, "one full patch + the kept 1-tick tail");
+    assert_eq!(lane[0].valid_len, patch_dim, "full patch is unpadded");
+    assert_eq!(lane[1].patch.len(), patch_dim);
+    assert_eq!(lane[1].valid_len, 1, "the tail's single real tick");
 }
 
 /// The validity mask makes the hold-padding invisible to the loss: two inputs that share

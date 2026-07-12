@@ -87,7 +87,9 @@ src/
 │  ├─ data               # InnerConfig: per-channel z / codebook widths (×16 channels)
 │  ├─ generation         # z-space per-tick rollout w/ per-lane freeze; SmfState::clean_decoded_latents(DecodeSource, CleanMode); build_aligned_seed_patches
 │  ├─ regression_output2.rs  # AR loss wrapper struct
-│  └─ train              # global-grid alignment (build_aligned_ar_song, segment_steps)
+│  └─ train/             # AR training. mod = TrainingConfig + thin async train entry (re-exports data::*);
+│     │                  #   data = global-grid alignment (build_aligned_ar_song, segment_steps);
+│     └─                 #   trainer = Env/TrainerState epoch driver (mirrors the AE trainer) + tail-window hold-pad/mask helpers
 ├─ utils/
 │  ├─ auto_encode.rs     # AE reconstruction render (reconstruct_song): stacked → settled-tick collapse
 │  ├─ cache              # SSM cache detach + clone/blend_caches (per-lane freeze) + broadcast_batch
@@ -278,9 +280,16 @@ stacked stream (`MiniEpoch::from_single_song_stacked`), served by the loss-hunti
 immutable `Env` (configs, devices, clocks, synthetic-phase inputs, paths, sample song) + a
 mutable `TrainerState` (optim, counters, `PhaseGate`s, writers, lane machinery), the model
 threaded by value through `run_epoch` → synthetic phases → `train_lane_batch` →
-change-phase → checkpoint. The **AR** (still one monolithic `train()`) builds its aligned
-per-song grid with `build_aligned_ar_song` (batch_size = 1). Sequences stream in `patch_dim`
-windows carrying SSM caches forward (truncated BPTT).
+change-phase → checkpoint. The **AR** mirrors that decomposition (`train/trainer.rs`: `Env` /
+`TrainerState`, one song per epoch, model + per-epoch caches threaded by value through
+`run_epoch` → `train_window` → `run_checkpoint`), building its aligned per-song grid with
+`build_aligned_ar_song` (`train/data.rs`, batch_size = 1). Sequences stream in
+`inner_patch_dim` windows carrying SSM caches forward (truncated BPTT); the **final partial
+window is kept** — hold-padded to the exact window shape (freeze-style settled repeats, one
+JIT kernel) with the padded target ticks zero-weighted out of the CE (`weighted_mean`
+excludes them from numerator and denominator), so song endings train. Song tails are likewise
+kept on the AE side (`from_single_song_stacked`) and the sanity dump (`from_single_song`),
+hold-padded with `NotesPatch::valid_len` masking.
 
 ## Conventions
 

@@ -161,6 +161,12 @@ impl MiniEpoch {
         }
     }
 
+    /// Splits each lane into `patch_dim`-tick patches (with the V1 null/instrument
+    /// lead-in prepended). The trailing partial chunk is **kept**, hold-padded to
+    /// exactly `patch_dim` ([`NotesPatch::new_padded`], `valid_len` = real length) — so
+    /// a consumer rendering the patches (the sanity dump) emits the full song plus a
+    /// benign held tail of settled repeats, instead of silently truncating the ending
+    /// (a whole lane shorter than `patch_dim` previously yielded ZERO patches).
     pub fn from_single_song(song: &ChannelsNotes, io_config: &OuterConfig) -> Self {
         let lanes = song;
 
@@ -189,12 +195,16 @@ impl MiniEpoch {
             ticks.push(instrument_tick);
             ticks.extend(lanes.channels[i].notes.iter().cloned());
 
-            // TODO: don't discard the trailing partial chunk (pad with zeroes).
-            // note: lasting data beyond the last full chunk is discarded; this is
-            // somewhat avoidable once songs are sequentialized.
+            // `chunks` (not `chunks_exact`) so the trailing partial chunk (the song
+            // ENDING) is kept, hold-padded to the exact `patch_dim` (see the fn doc).
             let level1_lane = &mut level0_lanes.channels[i];
-            for chunk in ticks.chunks_exact(io_config.patch_dim) {
-                level1_lane.push(NotesPatch::new(chunk.to_vec()));
+            for chunk in ticks.chunks(io_config.patch_dim) {
+                let patch = if chunk.len() == io_config.patch_dim {
+                    NotesPatch::new(chunk.to_vec())
+                } else {
+                    NotesPatch::new_padded(chunk.to_vec(), io_config.patch_dim)
+                };
+                level1_lane.push(patch);
             }
         }
 
@@ -209,8 +219,9 @@ impl MiniEpoch {
     /// song-start instrument establishment into the lane's first tick, so no separate
     /// null/instrument lead-in is prepended. Lanes are independent / **ragged** (different
     /// expanded lengths) — fine for the per-lane AE, which reads one channel at a time.
-    /// (The AR's 16-lane joint path keeps [`Self::from_single_song`] until its global
-    /// alignment lands.)
+    /// (The AR's 16-lane joint path does its own global alignment —
+    /// `build_aligned_ar_song`; [`Self::from_single_song`] remains only for the V1-style
+    /// sanity dump.)
     pub fn from_single_song_stacked(song: &ChannelsNotes, io_config: &OuterConfig) -> Self {
         let mut level0_lanes: MiniEpoch =
             MiniEpoch::new(core::array::from_fn(|_i| Vec::new()), song.song_id);

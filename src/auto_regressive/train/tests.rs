@@ -1,13 +1,22 @@
-//! Tests for the AR global-alignment helpers.
+//! Tests for the AR global-alignment helpers and the trainer's tail-window padding.
 //!
 //! [`segment_steps`] cuts a lane's expanded stream into musical steps — each a run of
 //! look-ahead "more coming" ticks (`stack_bit = true`) terminated by one settled tick
 //! (`stack_bit = false`). Its `(start, len)` output drives the ragged-lane alignment onto
 //! the shared grid, so an off-by-one would misplace every downstream lane freeze.
+//!
+//! The `trainer::pad_*`/`tail_valid_weight` helpers keep the final PARTIAL inner-patch
+//! window (the song's ending) trainable at the exact `inner_patch_dim` shape: hold-pad
+//! the grid tensors, zero-pad active/transition, and zero-weight the padded targets so
+//! `weighted_mean` excludes them from numerator AND denominator.
 
 use super::segment_steps;
+use super::trainer::{pad_hold_tail, pad_zeros_tail, tail_valid_weight};
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
+use crate::auto_regressive::codebook_ce_loss;
+use crate::auto_regressive::data::InnerConfig;
+use burn::prelude::*;
 
 /// Expanded ticks carrying just the look-ahead stack bits (`true` = more coming).
 fn ticks(bits: &[bool]) -> Vec<SingleTickNotes> {
@@ -45,4 +54,82 @@ fn unterminated_trailing_stack_is_taken_as_one_step() {
     // defensive: a stream ending mid-stack (no settled tick) still yields a single step
     // spanning the remaining ticks rather than looping or panicking.
     assert_eq!(vec![(0, 2)], segment_steps(&ticks(&[true, true])));
+}
+
+fn t3(data: Vec<f32>, dims: [usize; 3]) -> Tensor<3> {
+    Tensor::<3>::from_data(burn::tensor::TensorData::new(data, dims), &Device::default())
+}
+
+#[test]
+fn pad_hold_tail_repeats_the_final_tick() {
+    let x = t3(vec![1., 2., 3., 4., 5., 6.], [1, 2, 3]);
+    let y = pad_hold_tail(x, 2);
+    assert_eq!([1, 4, 3], y.dims());
+    let v: Vec<f32> = y.into_data().iter::<f32>().collect();
+    assert_eq!(vec![1., 2., 3., 4., 5., 6., 4., 5., 6., 4., 5., 6.], v);
+}
+
+#[test]
+fn pad_zeros_tail_appends_zero_ticks() {
+    let x = t3(vec![1., 2., 3., 4.], [1, 2, 2]);
+    let y = pad_zeros_tail(x, 1);
+    assert_eq!([1, 3, 2], y.dims());
+    let v: Vec<f32> = y.into_data().iter::<f32>().collect();
+    assert_eq!(vec![1., 2., 3., 4., 0., 0.], v);
+}
+
+#[test]
+fn tail_valid_weight_is_a_target_tick_prefix() {
+    let w = tail_valid_weight(4, 3, &Device::default());
+    assert_eq!([1, 4, 16], w.dims());
+    let v: Vec<f32> = w.into_data().iter::<f32>().collect();
+    assert!(v[0..3 * 16].iter().all(|&x| x == 1.0), "real targets weigh 1.0");
+    assert!(v[3 * 16..].iter().all(|&x| x == 0.0), "padded targets weigh 0.0");
+}
+
+/// A-vs-B: the hold-padded window with the validity weight yields the SAME codebook CE
+/// as the plain unpadded real prefix — even with the padding content replaced by junk
+/// (the weight, not the padding values, is what protects the loss). This is the
+/// correctness claim the final-partial-window training rests on.
+#[test]
+fn padded_masked_ce_equals_the_unpadded_prefix_ce() {
+    let device = Device::default();
+    let (real, pad, k) = (3usize, 2usize, 2usize);
+    let io = InnerConfig::new().with_codebook_size(k);
+    let f = 16 * k;
+    // deterministic pseudo-content: arbitrary logits, valid per-channel target simplexes.
+    let logits_real: Vec<f32> = (0..real * f).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
+    let targets_real: Vec<f32> = (0..real * 16)
+        .flat_map(|i| {
+            let p = 0.25 + 0.25 * ((i % 3) as f32); // in [0.25, 0.75]
+            [p, 1.0 - p]
+        })
+        .collect();
+    let loss_a = codebook_ce_loss(
+        t3(logits_real.clone(), [1, real, f]),
+        t3(targets_real.clone(), [1, real, f]),
+        None,
+        &io,
+    )
+    .into_scalar::<f32>();
+
+    // B: junk-padded to `real + pad` ticks, plus the validity weight.
+    let junk: Vec<f32> = (0..pad * f).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let junk_t: Vec<f32> = (0..pad * 16).flat_map(|_| [0.9f32, 0.1]).collect();
+    let mut logits_b = logits_real;
+    logits_b.extend(junk);
+    let mut targets_b = targets_real;
+    targets_b.extend(junk_t);
+    let loss_b = codebook_ce_loss(
+        t3(logits_b, [1, real + pad, f]),
+        t3(targets_b, [1, real + pad, f]),
+        Some(tail_valid_weight(real + pad, real, &device)),
+        &io,
+    )
+    .into_scalar::<f32>();
+
+    assert!(
+        (loss_a - loss_b).abs() < 1e-5,
+        "{loss_a} vs {loss_b}: padding leaked past the validity weight"
+    );
 }
