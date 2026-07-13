@@ -14,12 +14,7 @@ use midi_gen::train_harness::RunConfig;
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
         .with_cautious_weight_decay(true)
-        // Norm-based clipping (was `Value(0.1)`): the element-wise value clip saturates
-        // every large-gradient component to ±0.1 — a sign-SGD-like update that discards
-        // direction information exactly when the loss surface is steep (early training,
-        // new heads), a suspected drag on learning speed. The global-norm clip rescales
-        // the whole gradient instead, preserving direction; 1.0 is the conventional
-        // setting. If a NaN/spike regression appears, back off toward `Value(0.1)`.
+        .weight_decay(0.1)
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
@@ -222,7 +217,7 @@ pub fn training_config() -> TrainingConfig {
         // `hunt_score_beta` (greediness; **0 = uniform** random access over lanes — the
         // neutral baseline), `hunt_explore_eps` (discovery), `hunt_song_cache`.
         .with_hunt_explore_eps(0.15)
-        .with_hunt_score_beta(2.0)
+        .with_hunt_score_beta(0.8)
         .with_hunt_song_cache(32)
         // Anti-starvation floor (`weight = (score + floor)^beta`): keeps fully-learned
         // (score≈0) lanes from decaying to weight≈0 so they're still occasionally
@@ -232,10 +227,8 @@ pub fn training_config() -> TrainingConfig {
         // Per-lane staleness bonus, in score per FULL LANE-CORPUS EPOCH unvisited (the
         // hunter divides by the live catalog size and ages lanes on the lanes-trained
         // clock, so this is corpus-size-independent — no more hardcoded "~15k steps ≈ one
-        // pass" guess). 0.25 ⇒ a buried lane climbs +0.75 over three corpus passes, enough
-        // to lift a learned lane back toward the ~1.0 floor neighbourhood. Tune against
-        // how fast you want buried lanes revived; 0 disables.
-        .with_hunt_recency_rate(0.25)
+        // pass" guess). Tune against how fast you want buried lanes revived; 0 disables.
+        .with_hunt_recency_rate(0.50)
         .with_frontier_joint_acc_target(0.7)
         // Unknown-iteration bonus: `score += weight × (max_iters − reached)`, funding the
         // locked tail of lanes stalled at the 85% accuracy frontier (a curriculum push to

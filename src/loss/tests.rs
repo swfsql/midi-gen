@@ -35,7 +35,7 @@ mod numeric {
         // acc = 1 − (bce − 0)/(neg_entropy − 0); a random-guess bce == neg_entropy → 0.
         assert!((binary_cross_entropy::acc(LN2, LN2) - 0.0).abs() < TOL);
         assert!((binary_cross_entropy::acc(0.0, LN2) - 1.0).abs() < TOL);
-        assert_eq!(LN2, binary_cross_entropy::rangom_guess_bce(LN2));
+        assert_eq!(LN2, binary_cross_entropy::random_guess_bce(LN2));
     }
 
     #[test]

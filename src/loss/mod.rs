@@ -53,7 +53,7 @@ pub mod binary_cross_entropy {
     }
 
     /// The baseline entropy (or expected nll) from a random guess given an analyzed model.
-    pub fn rangom_guess_bce(neg_entropy: f32) -> f32 {
+    pub fn random_guess_bce(neg_entropy: f32) -> f32 {
         neg_entropy
     }
 
@@ -72,7 +72,7 @@ pub mod binary_cross_entropy {
     /// * 0% means it is equivalent to a good random guess over an IID data.
     pub fn acc(bce: f32, neg_entropy: f32) -> f32 {
         let best = best_bce();
-        let guess = rangom_guess_bce(neg_entropy);
+        let guess = random_guess_bce(neg_entropy);
         1. - (bce - best) / (guess - best)
     }
 
@@ -164,7 +164,7 @@ pub mod categorical {
     }
 
     /// The baseline entropy (or expected nll) from a random guess given an analyzed model.
-    pub fn rangom_guess_nll(neg_entropy: f32) -> f32 {
+    pub fn random_guess_nll(neg_entropy: f32) -> f32 {
         neg_entropy
     }
 
@@ -184,7 +184,7 @@ pub mod categorical {
     /// * 0% means it is equivalent to a good random guess over an IID data.
     pub fn acc(nll: f32, neg_entropy: f32) -> f32 {
         let best = best_nll();
-        let guess = rangom_guess_nll(neg_entropy);
+        let guess = random_guess_nll(neg_entropy);
         1. - (nll - best) / (guess - best)
     }
 
