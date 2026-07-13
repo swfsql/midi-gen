@@ -162,6 +162,11 @@ pub struct RegressionOutputVae {
     pub instrument: InstrumentHead,
     /// Codebook regularizer + perplexity diagnostics.
     pub codebook: CodebookHead,
+    /// Diagnostic decoder rim-gate means `[2]` = `[mean g_tmp, mean g_copy]` (see
+    /// [`super::Output::path_gate_means`]). Set by the forward wrappers (not by
+    /// `regression_loss`, which never sees the decoder internals); `None` when
+    /// `prev_tick` is off or the output came from a `step_*` path.
+    pub path_gate_means: Option<Tensor<1>>,
 }
 
 /// Gate×key note-on head.
@@ -685,6 +690,7 @@ impl SoftVqVaeModel {
             stack,
             instrument,
             codebook,
+            path_gate_means: None,
         }
     }
 }

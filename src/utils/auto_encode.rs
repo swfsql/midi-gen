@@ -155,9 +155,8 @@ pub fn reconstruct_song(
                 );
             encoder_caches = encoder_caches_;
             let (_probs, z): (_, Tensor<3>) = model.codebook.forward(z_hat);
-            let (reconstructed, decoder_caches_): (Tensor<3>, Mamba3Caches) = model
-                .decoder
-                .forward_with_caches(
+            let (reconstructed, decoder_caches_, _gate_means): (Tensor<3>, Mamba3Caches, _) =
+                model.decoder.forward_with_caches(
                     crate::auto_encoder::clock::cat_clock3(z, &clock_3),
                     prev,
                     decoder_caches,

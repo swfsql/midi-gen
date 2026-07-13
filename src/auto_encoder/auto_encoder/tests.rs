@@ -325,9 +325,16 @@ fn path_gates_broadcast_per_finger_then_instrument_then_stack_per_half() {
     )));
     dec.path_gate_proj = Some(lin);
     let x = Tensor::<3>::from_floats([[[0.5, -0.5]]], &device); // arbitrary temporal features
-    let (g_tmp, g_copy) = dec.path_gates_full3(&x);
+    let (g_tmp, g_copy, gate_means) = dec.path_gates_full3(&x);
     assert_eq!([1, 1, 12], g_tmp.dims());
     assert_eq!([1, 1, 12], g_copy.dims());
+    // diagnostic means over the PRE-broadcast slot scalars: each half is two σ(10) and
+    // two σ(−10) ⇒ mean ≈ 0.5 (per slot, not inflated by the per-key broadcast).
+    let means: Vec<f32> = gate_means.into_data().iter::<f32>().collect();
+    assert_eq!(2, means.len());
+    for (i, m) in means.iter().enumerate() {
+        assert!((m - 0.5).abs() < 1e-4, "gate mean half {i}: got {m}, want 0.5");
+    }
     // io layout: [f0 bins ×3 | f1 bins ×3 | restrike f0, f1 | instr ×3 | stack].
     let want_tmp = [1., 1., 1., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
     let vt: Vec<f32> = g_tmp.into_data().iter::<f32>().collect();

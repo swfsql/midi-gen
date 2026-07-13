@@ -719,6 +719,12 @@ pub struct Output {
     ///
     /// Shape: `[batch_size, sequence, latent_dim]`.
     pub z: Tensor<3>,
+    /// Diagnostic decoder rim-gate means `[2]` = `[mean g_tmp, mean g_copy]`
+    /// (pre-broadcast slot scalars, inner backend — see `Decoder::path_gates_full3`).
+    /// `None` when `prev_tick` is off. Tracks copy-path engagement (the combiner is
+    /// zero-init, so `g_copy` drifting from its ≈0.982 init-open value = the model
+    /// actively arbitrating the paths).
+    pub path_gate_means: Option<Tensor<1>>,
     pub encoder_caches: Mamba3Caches,
     pub decoder_caches: Mamba3Caches,
 }
@@ -754,7 +760,7 @@ impl SoftVqVaeModel {
         let (probabilities, z) = self.codebook.forward(z_hat);
 
         // decode (per tick): the clock rejoins on the decoder's `z` input, bypassing the VQ.
-        let (reconstructed, decoder_caches) =
+        let (reconstructed, decoder_caches, path_gate_means) =
             self.decoder
                 .forward_with_caches(cat_clock3(z.clone(), &clock), prev, decoder_caches);
 
@@ -762,6 +768,7 @@ impl SoftVqVaeModel {
             reconstructed,
             probabilities,
             z,
+            path_gate_means,
             encoder_caches,
             decoder_caches,
         }
@@ -1255,33 +1262,53 @@ impl Decoder {
     /// temporal content, the second the prev-tick copy. The state emits the
     /// temporal-vs-copy *decision*; the contents come from `out_proj` / the memoryless
     /// combiner. See [`Self::path_gate_proj`].
-    fn path_gates_full3(&self, x: &Tensor<3>) -> (Tensor<3>, Tensor<3>) {
+    ///
+    /// Also returns the diagnostic **per-half gate means** `[2]` = `[mean g_tmp,
+    /// mean g_copy]` over the PRE-broadcast slot scalars (each finger counts once, not
+    /// per key bin), unmasked (padded rows/ticks included — diagnostic only). Metric →
+    /// stripped to the inner backend; like `regression_loss`, this fn is dual-topology
+    /// (autodiff training, plain sweep/generation), so the strip is a runtime
+    /// [`strip_if`](crate::utils::strip_if).
+    fn path_gates_full3(&self, x: &Tensor<3>) -> (Tensor<3>, Tensor<3>, Tensor<1>) {
         let proj = self
             .path_gate_proj
             .as_ref()
             .expect("prev_tick decoder requires path_gate_proj");
         let f = self.gate_fingers;
         let g = burn::tensor::activation::sigmoid(proj.forward(x.clone())); // [b, seq, 2(f+2)]
+        let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
+        let gate_means = Tensor::cat(
+            vec![
+                g_m.clone().narrow(2, 0, f + 2).mean(),
+                g_m.narrow(2, f + 2, f + 2).mean(),
+            ],
+            0,
+        );
         let g_tmp = self.gate_slice_full3(g.clone().narrow(2, 0, f + 2));
         let g_copy = self.gate_slice_full3(g.narrow(2, f + 2, f + 2));
-        (g_tmp, g_copy)
+        (g_tmp, g_copy, gate_means)
     }
 
     /// The two gated rim paths (see [`CommonConfig::prev_tick`]): the full-width
     /// temporal gate `g_tmp(x)` (to be applied to `expand(out_proj(x))` by the caller)
-    /// and the already-gated copy `g_copy(x) ⊙ expand_nobias(prev_combiner(p_f))`. Both
+    /// and the already-gated copy `g_copy(x) ⊙ expand_nobias(prev_combiner(p_f))`, plus
+    /// the `[2]` diagnostic gate means (see [`Self::path_gates_full3`]). Both paths
     /// join INSIDE the silence gate (before the `z_to_out` skip). `p_f` = the embedded
     /// prev tick (factored view); `x` = the last Mamba layer's output. `None` when
     /// `prev_tick` is off.
-    fn rim_paths3(&self, p_f: Option<Tensor<3>>, x: &Tensor<3>) -> Option<(Tensor<3>, Tensor<3>)> {
+    fn rim_paths3(
+        &self,
+        p_f: Option<Tensor<3>>,
+        x: &Tensor<3>,
+    ) -> Option<(Tensor<3>, Tensor<3>, Tensor<1>)> {
         let p_f = p_f?;
         let combiner = self
             .prev_combiner
             .as_ref()
             .expect("prev_tick decoder requires prev_combiner");
         let content = self.expand_keys3_nobias(combiner.forward(p_f));
-        let (g_tmp, g_copy) = self.path_gates_full3(x);
-        Some((g_tmp, content * g_copy))
+        let (g_tmp, g_copy, gate_means) = self.path_gates_full3(x);
+        Some((g_tmp, content * g_copy, gate_means))
     }
 
     /// Build the full-width per-finger **silence gate** `[b, seq, input_dim]` from the
@@ -1335,6 +1362,10 @@ impl Decoder {
     /// into the model width, refine with the Mamba stack (state carried across
     /// patches via `caches`), and project to the output logits. No positional
     /// queries / FiLM — each `z` maps to exactly one reconstructed tick.
+    ///
+    /// The third return is the `[2]` diagnostic rim-gate means (inner backend, see
+    /// [`Self::path_gates_full3`]); `None` when `prev_tick` is off (or on the bypass
+    /// path).
     pub fn forward_with_caches(
         &self,
         z: Tensor<3>,
@@ -1343,7 +1374,7 @@ impl Decoder {
         // through the gated rim copy path. See [`CommonConfig::prev_tick`].
         prev: Option<Tensor<3>>,
         caches: Mamba3Caches,
-    ) -> (Tensor<3>, Mamba3Caches) {
+    ) -> (Tensor<3>, Mamba3Caches, Option<Tensor<1>>) {
         let [batch_size, sequence_len, _latent_dim] = z.dims();
         let input_dim = self.io_dim();
         san(&z);
@@ -1360,7 +1391,7 @@ impl Decoder {
             let recon = proj.forward(z);
             assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
             san(&recon);
-            return (recon, caches);
+            return (recon, caches, None);
         }
 
         // optional per-position skip straight from `z` to the output logits,
@@ -1404,8 +1435,10 @@ impl Decoder {
         // shared-key expansion (no-op when off) restores the full io width before the
         // gates/skip, which operate on the expanded layout.
         let mut recon = self.expand_keys3(self.out_proj.forward(x));
-        if let Some((g_tmp, copy)) = rim {
+        let mut gate_means = None;
+        if let Some((g_tmp, copy, means)) = rim {
             recon = recon * g_tmp + copy;
+            gate_means = Some(means);
         }
         if let Some(g) = gate {
             recon = recon * g;
@@ -1416,7 +1449,7 @@ impl Decoder {
         assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
         san(&recon);
 
-        (recon, caches)
+        (recon, caches, gate_means)
     }
 
     /// Single-tick recurrent variant of [`Self::forward_with_caches`] using the
@@ -1471,10 +1504,11 @@ impl Decoder {
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
         san(&x);
 
-        // gated rim paths from the prev tick (no-op when `prev_tick` off).
+        // gated rim paths from the prev tick (no-op when `prev_tick` off; the
+        // diagnostic gate means are training-only — discarded).
         let rim = self
             .rim_paths3(p_f, &x.clone().unsqueeze_dim(1))
-            .map(|(g_tmp, c)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
+            .map(|(g_tmp, c, _)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
 
         // Shared-key expansion (no-op when off), per-path gates INSIDE the silence
         // gate, skip last — see the rank-3 `forward_with_caches` comment.
@@ -1543,10 +1577,11 @@ impl Decoder {
         let x = self.layers.step_infinite(x);
         san(&x);
 
-        // gated rim paths from the (held) prev tick (no-op when `prev_tick` off).
+        // gated rim paths from the (held) prev tick (no-op when `prev_tick` off; the
+        // diagnostic gate means are training-only — discarded).
         let rim = self
             .rim_paths3(p_f, &x.clone().unsqueeze_dim(1))
-            .map(|(g_tmp, c)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
+            .map(|(g_tmp, c, _)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
 
         // Shared-key expansion (no-op when off), per-path gates INSIDE the silence
         // gate, skip last — see the rank-3 `forward_with_caches` comment.
@@ -1650,7 +1685,7 @@ impl SoftVqVaeModel {
         let reconstructed = output.reconstructed.narrow(0, 0, n_valid);
         let probabilities = output.probabilities.narrow(0, 0, n_valid);
         let valid_mask = valid_mask.map(|v| v.narrow(0, 0, n_valid));
-        let regression = self.regression_loss(
+        let mut regression = self.regression_loss(
             inputs,
             reconstructed,
             probabilities,
@@ -1658,6 +1693,8 @@ impl SoftVqVaeModel {
             valid_mask,
             config,
         );
+        // Diagnostic rim-gate means (whole padded batch — see `Output::path_gate_means`).
+        regression.path_gate_means = output.path_gate_means;
         (regression, output.encoder_caches, output.decoder_caches)
     }
 

@@ -1078,7 +1078,7 @@ pub fn generate_songs(
                     // clone of the decoder cache (its advanced state is discarded).
                     let probs = burn::tensor::activation::softmax(early.reshape([16, 1, k]), 2);
                     let dirty_z = codebook_model.dequantize(probs); // [16, 1, latent]
-                    let (dirty_info, _discard) = decoder_model.forward_with_caches(
+                    let (dirty_info, _discard, _gate_means) = decoder_model.forward_with_caches(
                         cat_clock3(dirty_z, &ae_clock),
                         prev_tick_on.then(|| last_clean_info.clone()),
                         crate::utils::cache::clone_caches(&decoder_caches),
@@ -1133,7 +1133,7 @@ pub fn generate_songs(
 
             // ---- 5. real-decode clean-z (decoder advances; revert frozen) ----
             let dec_saved = crate::utils::cache::clone_caches(&decoder_caches);
-            let (_d, dec_new) = decoder_model.forward_with_caches(
+            let (_d, dec_new, _gate_means) = decoder_model.forward_with_caches(
                 cat_clock3(clean_z_new.clone().reshape([16, 1, latent]), &ae_clock),
                 prev_tick_on.then(|| last_clean_info.clone()),
                 decoder_caches,

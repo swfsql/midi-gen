@@ -1016,6 +1016,10 @@ struct StepMetrics {
     codebook_tick_perplexity: f32,
     /// sigmoid(tau_logit)^-1 == the inverse temperature actually used.
     tau_inv: f32,
+    /// decoder rim-gate means `(mean g_tmp, mean g_copy)` — the copy-path engagement
+    /// readout (both start ≈0.982 init-open; see `Output::path_gate_means`). `None`
+    /// when `prev_tick` is off ⇒ skip logging.
+    path_gate_means: Option<(f32, f32)>,
 }
 
 impl StepMetrics {
@@ -1041,6 +1045,13 @@ fn read_step_metrics(
     tau_logit: Tensor<1>,
 ) -> (Tensor<1>, StepMetrics) {
     crate::utils::debug_assert_inner(&output.instrument.acc);
+    // rim-gate means: the Transaction destructure is a fixed-size array, so a missing
+    // reading (prev_tick off) registers a zeros placeholder and is dropped after.
+    let has_path_gates = output.path_gate_means.is_some();
+    let path_gates_reg = output
+        .path_gate_means
+        .clone()
+        .unwrap_or_else(|| Tensor::zeros([2], &output.instrument.acc.device()));
     let [
         d_loss,
         d_mi_loss,
@@ -1074,7 +1085,8 @@ fn read_step_metrics(
         d_codebook_perplexity,
         d_codebook_tick_perplexity,
         d_tau_logit,
-    ]: [burn::tensor::TensorData; 32] = burn::tensor::Transaction::default()
+        d_path_gates,
+    ]: [burn::tensor::TensorData; 33] = burn::tensor::Transaction::default()
         .register(output.loss.clone().inner())
         .register(output.codebook.mi_loss)
         .register(output.note_on.loss)
@@ -1107,6 +1119,7 @@ fn read_step_metrics(
         .register(output.codebook.perplexity)
         .register(output.codebook.tick_perplexity)
         .register(tau_logit)
+        .register(path_gates_reg)
         .execute()
         .try_into()
         .expect("transaction returned the wrong number of tensors");
@@ -1150,6 +1163,11 @@ fn read_step_metrics(
             let tau_logit = scalar(d_tau_logit);
             (-tau_logit).exp() + 1.
         },
+        path_gate_means: has_path_gates.then(|| {
+            // the one size-2 reading: `[mean g_tmp, mean g_copy]`.
+            let mut it = d_path_gates.iter::<f32>();
+            (it.next().unwrap(), it.next().unwrap())
+        }),
     };
     (output.loss, metrics)
 }
@@ -1246,6 +1264,14 @@ impl TrainerState {
         self.log_acc_writer.add_scalars("acc", &log_acc_write, step);
         self.log_acc_writer
             .add_scalars("codebook", &log_codebook_write, step);
+        // decoder rim-gate means (prev_tick only): copy-path engagement — both halves
+        // start at the ≈0.982 init-open bias; divergence = learned path arbitration.
+        if let Some((g_tmp, g_copy)) = m.path_gate_means {
+            let mut log_gates_write: HashMap<String, f32> = HashMap::new();
+            log_gates_write.insert("gate_tmp_mean".into(), g_tmp);
+            log_gates_write.insert("gate_copy_mean".into(), g_copy);
+            self.log_acc_writer.add_scalars("gates", &log_gates_write, step);
+        }
         // note: tensorboard flush may be delayed
     }
 }
