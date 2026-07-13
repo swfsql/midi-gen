@@ -236,13 +236,22 @@ fn wide_phase_step(
      -> (Tensor<1>, [f32; 3], [f32; 3]) {
         let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
 
-        // fresh null step (batch=1, under grad) → broadcast to this slice.
+        // fresh null step (batch=1, under grad) → broadcast to this slice. The null
+        // tick is the stream's first tick, so its teacher-forced prev is zeros.
         let enc = build_encoder_caches(ctx.model_config, 1, ctx.train_device);
         let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
-        let (.., enc, dec) =
-            model.step(null_input.clone(), ctx.clock_step0_train.clone(), enc, dec);
+        let (.., enc, dec) = model.step(
+            null_input.clone(),
+            Some(null_input.zeros_like()),
+            ctx.clock_step0_train.clone(),
+            enc,
+            dec,
+        );
         let enc = crate::utils::cache::broadcast_batch(enc, m);
         let dec = crate::utils::cache::broadcast_batch(dec, m);
+        // Prev for tick 2 = the (broadcast) null tick just fed.
+        let io_w = null_input.dims()[1];
+        let prev_null = null_input.clone().expand([m, io_w]);
 
         // tick 2: instrument-SELECT — a single `step` out of the broadcast null state
         // (carries the caches). tick 3: the HOLD, in one of two flavours selected by
@@ -260,6 +269,7 @@ fn wide_phase_step(
         //     the time-deep `deep-silence` phase redundant.
         let (out2, enc2, dec2) = model.step_regression(
             instr_slice.clone(),
+            Some(prev_null),
             ctx.clock_step0_train.clone(),
             note_loss_scale,
             enc,
@@ -274,8 +284,10 @@ fn wide_phase_step(
                 &config.outer_io,
             )
         } else {
+            // Prev for the finite hold = the instrument tick itself (tick 2 = tick 3).
             let (out3, _enc, _dec) = model.step_regression(
                 instr_slice.clone(),
+                Some(instr_slice.clone()),
                 ctx.clock_step0_train.clone(),
                 note_loss_scale,
                 enc2,
@@ -401,13 +413,22 @@ pub(super) fn probe_wide_acc(
 
     let enc = build_encoder_caches(ctx.model_config, 1, ctx.valid_device);
     let dec = build_decoder_caches(ctx.model_config, 1, ctx.valid_device);
-    let (.., enc, dec) =
-        model_v.step(null_input_v.clone(), ctx.clock_step0_valid.clone(), enc, dec);
+    // Prev threading mirrors `wide_phase_step` exactly: zeros → null tick → held tick.
+    let (.., enc, dec) = model_v.step(
+        null_input_v.clone(),
+        Some(null_input_v.zeros_like()),
+        ctx.clock_step0_valid.clone(),
+        enc,
+        dec,
+    );
     let enc = crate::utils::cache::broadcast_batch(enc, m);
     let dec = crate::utils::cache::broadcast_batch(dec, m);
+    let io_w = null_input_v.dims()[1];
+    let prev_null = null_input_v.clone().expand([m, io_w]);
 
     let (out2, enc2, dec2) = model_v.step_regression(
         instr_input_v.clone(),
+        Some(prev_null),
         ctx.clock_step0_valid.clone(),
         note_loss_scale,
         enc,
@@ -424,6 +445,7 @@ pub(super) fn probe_wide_acc(
     } else {
         let (out3, _enc, _dec) = model_v.step_regression(
             instr_input_v.clone(),
+            Some(instr_input_v.clone()),
             ctx.clock_step0_valid.clone(),
             note_loss_scale,
             enc2,
@@ -671,6 +693,7 @@ pub(super) fn run_deep_silence_phase(
     let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
     let (output, ..) = model.forward_regression_prefix(
         input,
+        None, // prev boundary: synthetic stream start ⇒ zeros
         clock,
         1.0, // note_loss_scale: train the silent notes (like wide-silence)
         1,   // n_valid (batch = 1)
@@ -713,6 +736,7 @@ pub(super) fn probe_deep_silence_acc(model: &SoftVqVaeModel, null_row_v: &Tensor
     let dec = build_decoder_caches(ctx.model_config, 1, ctx.valid_device);
     let (output, ..) = model_v.forward_regression_prefix(
         input,
+        None, // prev boundary: synthetic stream start ⇒ zeros
         clock,
         1.0,
         1,

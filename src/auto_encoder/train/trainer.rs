@@ -669,10 +669,16 @@ impl<'a> Env<'a> {
 
         model = self.run_synthetic_phases(st, model);
 
-        let (model, encoder_caches, decoder_caches, batch_lanes) =
+        let (model, encoder_caches, decoder_caches, batch_lanes, prev_boundary) =
             self.train_lane_batch(st, model);
-        let mut model =
-            self.run_change_phase(st, model, encoder_caches, decoder_caches, &batch_lanes);
+        let mut model = self.run_change_phase(
+            st,
+            model,
+            encoder_caches,
+            decoder_caches,
+            &batch_lanes,
+            prev_boundary,
+        );
 
         // Periodically checkpoint model + optimizer and emit a
         // reconstruction sample (.mid) so quality can be watched.
@@ -1259,6 +1265,9 @@ impl<'a> Env<'a> {
         Mamba3Caches,
         Mamba3Caches,
         Vec<(LaneId, Vec<NotesPatch>)>,
+        // The batch's final prev-tick boundary (last fed tick per lane), so the
+        // change-phase continues the teacher-forced prev stream the caches ended on.
+        Option<Tensor<2>>,
     ) {
         let config = self.config;
         let epoch = st.epoch;
@@ -1313,6 +1322,10 @@ impl<'a> Env<'a> {
         // the AE clock is disabled.
         let mut clock_cursors: Vec<crate::auto_encoder::clock::ClockCursor> =
             vec![Default::default(); batch_lanes.len()];
+        // Prev-tick boundary: the previous patch's last tick per lane, carried across
+        // patches alongside the caches (`None` = lane start ⇒ zeros inside the shift).
+        // See `CommonConfig::prev_tick` / `shift_prev3`.
+        let mut prev_boundary: Option<Tensor<2>> = None;
         for i in 0.. {
             // `i` represents patch advancement
             if i >= max_patch_index || i >= patches_maxlen || i >= config.max_consecutive_patches
@@ -1420,8 +1433,15 @@ impl<'a> Env<'a> {
                 })
             };
 
+            // Next patch's prev boundary = this patch's last tick (captured before the
+            // tensor moves into the forward).
+            let next_prev_boundary = channels_ipatch
+                .clone()
+                .narrow(1, config.outer_io.patch_dim - 1, 1)
+                .squeeze_dim(1);
             let (output, encoder_caches_, decoder_caches_) = model.forward_regression_prefix(
                 channels_ipatch,
+                prev_boundary.take(),
                 clock_3,
                 1., // note_loss_scale: main training trains the notes
                 n_valid,
@@ -1430,6 +1450,7 @@ impl<'a> Env<'a> {
                 decoder_caches,
                 &config.outer_io,
             );
+            prev_boundary = Some(next_prev_boundary);
             // Truncate BPTT at the patch boundary: each patch is itself the
             // BPTT window (one forward over `patch_dim` ticks), so detach the
             // carried state between patches.
@@ -1592,7 +1613,13 @@ impl<'a> Env<'a> {
             }
         }
 
-        (model, encoder_caches, decoder_caches, batch_lanes)
+        (
+            model,
+            encoder_caches,
+            decoder_caches,
+            batch_lanes,
+            prev_boundary,
+        )
     }
 
     /// ===== (c) synthetic instrument "change"-phase (end of batch) =====
@@ -1616,6 +1643,9 @@ impl<'a> Env<'a> {
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         batch_lanes: &[(LaneId, Vec<NotesPatch>)],
+        // The lane batch's final fed tick per lane (see `train_lane_batch`): the change
+        // tick's teacher-forced prev, continuing the stream the caches ended on.
+        prev_boundary: Option<Tensor<2>>,
     ) -> SoftVqVaeModel {
         let config = self.config;
         if !config.instrument_change_phase {
@@ -1644,8 +1674,12 @@ impl<'a> Env<'a> {
         let change_input: Tensor<2> =
             Tensor::from_data(change_input.into_data(), &self.train_device);
 
+        // Teacher-forced prev for the change tick = the lane's last fed tick (zeros
+        // fallback covers the degenerate empty-batch case; ignored when `prev_tick` off).
+        let prev = prev_boundary.or_else(|| Some(change_input.zeros_like()));
         let (output, _enc, _dec) = model.step_regression(
             change_input,
+            prev,
             self.clock_step0_train.clone(),
             0., // note_loss_scale: change-phase ticks carry no notes (keep instr + reg)
             encoder_caches,

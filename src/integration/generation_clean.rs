@@ -47,10 +47,11 @@ fn real_io_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
 fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
     let (x, seq) = real_io_16ch(outer, device);
 
-    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let cfg = tiny_ae_config_outer(outer, 4);
     let model = cfg.init(device);
     let out = model.forward_with_caches(
-        x,
+        x.clone(),
+        Some(shift_prev3(x, None)), // teacher-forced prev (zeros at song start)
         None,
         encoder_caches(&cfg, 16, device),
         decoder_caches(&cfg, 16, device),

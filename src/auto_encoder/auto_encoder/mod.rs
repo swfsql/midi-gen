@@ -73,6 +73,35 @@ pub struct CommonConfig {
     /// change). `None` disables (byte-identical dense projections).
     #[config(default = "None")]
     pub key_factor_dim: Option<usize>,
+
+    /// **Prev-tick conditioning — the rim-level realization of "G".** Without it, both
+    /// rims learn `tick_{t-1}` only through carried SSM state, forcing state capacity
+    /// into verbatim-buffer duty (the decoder re-emits held notes from state every tick;
+    /// the encoder remembers what it just encoded to compute the delta command `z_t`).
+    /// When `true`:
+    ///
+    /// - **input concat (both rims)**: the previous io tick, embedded to the *factored*
+    ///   view ([`Self::factored_io_dim`]; encoder reuses its `key_embed`, decoder gets
+    ///   its own untied `prev_key_embed`), is appended to the per-tick input after the
+    ///   clock — so contextual offsets ("same as before, one finger moved") are
+    ///   computable from visible inputs instead of from state.
+    /// - **gated rim copy (decoder only)**: a memoryless zero-init combiner
+    ///   (`prev_combiner`, factored → factored, expanded through the shared
+    ///   `key_unembed` *without* its per-key bias) maps the embedded prev tick straight
+    ///   to output logits, multiplied by a gate emitted from the last Mamba layer's
+    ///   output (`copy_gate_proj`: per finger + instrument + stack, init-open). So
+    ///   identity-for-holds costs no state — the state carries only the copy
+    ///   *decision*.
+    ///
+    /// Division of labor: rim copy owns holds, input concat owns deltas, state owns
+    /// addressing. Teacher-forced prev at training = the input shifted by one tick
+    /// ([`shift_prev3`]; all-zeros before the first tick — the Phase-B "before first
+    /// strike" convention); at generation = the previous **cleaned** decoded tick, so
+    /// the two distributions match by construction. At the `step_infinite` fixed points
+    /// prev = the held tick itself. NOT record-compatible with `false` checkpoints (new
+    /// params + wider in-projections) — fresh runs only.
+    #[config(default = true)]
+    pub prev_tick: bool,
 }
 
 impl CommonConfig {
@@ -117,6 +146,63 @@ impl CommonConfig {
         );
     }
 }
+
+/// Compress each finger's key block through a shared key embedding `E` (identity when
+/// `embed` is `None` — the dense layout): `[.., fingers·(1+keys) | tails]` →
+/// `[.., fingers·(1+d_k) | tails]`. The per-finger rest bin and everything after the
+/// note-on segment (restrike | instrument | stack | clock, if present) pass through
+/// untouched. Shared by the encoder's input embed and the decoder's prev-tick embed.
+fn embed_keys3(embed: Option<&Linear>, fingers: usize, bins: usize, x: Tensor<3>) -> Tensor<3> {
+    let Some(embed) = embed else {
+        return x;
+    };
+    let [b, seq, width] = x.dims();
+    let keys = bins - 1;
+    let [_keys, d_k] = embed.weight.dims();
+    let note_on = x
+        .clone()
+        .narrow(2, 0, fingers * bins)
+        .reshape([b, seq, fingers, bins]);
+    let tail = x.narrow(2, fingers * bins, width - fingers * bins);
+    let rest = note_on.clone().narrow(3, 0, 1); // per-finger rest bin, kept dense
+    // shared alphabet: the same E embeds every finger's key content (one-hot onset,
+    // Phase-B held key, or the uniform "unknown" → mean(E)).
+    let emb = embed.forward(note_on.narrow(3, 1, keys)); // [b, seq, f, d_k]
+    let head = Tensor::cat(vec![rest, emb], 3).reshape([b, seq, fingers * (1 + d_k)]);
+    Tensor::cat(vec![head, tail], 2)
+}
+
+/// Rank-2 (single-tick) variant of [`embed_keys3`].
+fn embed_keys2(embed: Option<&Linear>, fingers: usize, bins: usize, x: Tensor<2>) -> Tensor<2> {
+    if embed.is_none() {
+        return x;
+    }
+    embed_keys3(embed, fingers, bins, x.unsqueeze_dim(1)).squeeze_dim(1)
+}
+
+/// Teacher-forced previous-tick stream: `prev[.., t, ..] = x[.., t-1, ..]`, with row 0 =
+/// `boundary` (the previous window's last tick, carried across windows alongside the SSM
+/// caches) or all-zeros when `None` (song start — the Phase-B "before first strike"
+/// convention, distinguishable from any real tick whose rest bins are 1). See
+/// [`CommonConfig::prev_tick`].
+pub fn shift_prev3(x: Tensor<3>, boundary: Option<Tensor<2>>) -> Tensor<3> {
+    let [b, seq, io] = x.dims();
+    let first = match boundary {
+        Some(t) => {
+            assert_eq!([b, io], t.dims());
+            t.unsqueeze_dim::<3>(1)
+        }
+        None => Tensor::zeros([b, 1, io], &x.device()),
+    };
+    if seq == 1 {
+        return first;
+    }
+    Tensor::cat(vec![first, x.narrow(1, 0, seq - 1)], 1)
+}
+
+/// Init-open gate bias: `sigmoid(4) ≈ 0.982`, so a freshly-initialized gate is ~open and
+/// training learns to *close* it. Used by the decoder's silence gate and copy gate.
+const GATE_OPEN_BIAS: f32 = 4.0;
 
 #[derive(Config, Debug)]
 pub struct SoftVqVaeConfig {
@@ -276,6 +362,10 @@ pub struct Encoder {
     /// Only meaningful when [`Self::key_embed`] is present.
     pub key_fingers: usize,
     pub key_note_on_bins: usize,
+    /// Prev-tick conditioning (see [`CommonConfig::prev_tick`]): the previous io tick,
+    /// embedded through the same shared [`Self::key_embed`], is appended to the input
+    /// after the clock. No extra params — only the in-projection is wider.
+    pub prev_tick: bool,
     /// Fully bypass the temporal encoder, reading `ẑ` from `in_to_latent(x)` alone.
     /// See [`EncoderConfig::bypass`].
     pub bypass: bool,
@@ -326,8 +416,30 @@ pub struct Decoder {
     pub gate_note_on_bins: usize,
     pub gate_instrument_bins: usize,
     pub gate_stack_bins: usize,
+    /// Prev-tick conditioning (see [`CommonConfig::prev_tick`]): when `true`, the
+    /// previous io tick — embedded once through [`Self::prev_key_embed`] — is (a)
+    /// appended to the decoder input after the clock and (b) fed through the gated rim
+    /// copy path ([`Self::prev_combiner`] × [`Self::copy_gate_proj`]).
+    pub prev_tick: bool,
+    /// Shared key embedding for the prev tick (`keys → d_k`, bias-free; the decoder-side
+    /// analogue of the encoder's `key_embed`, untied). Present when both
+    /// [`CommonConfig::prev_tick`] and [`CommonConfig::key_factor_dim`] are set; `None`
+    /// under `prev_tick` + dense means the prev embeds as identity (raw io).
+    pub prev_key_embed: Option<Linear>,
+    /// Memoryless prev-tick copy combiner (`factored_io_dim → factored_io_dim`,
+    /// **zero-init**: the copy path starts as an exact no-op and grows as needed). Its
+    /// output is expanded through the shared [`Self::key_unembed`] *without* the per-key
+    /// bias (the temporal path adds `b_k` once) and added to the reconstruction,
+    /// multiplied by the copy gate. Present iff [`Self::prev_tick`].
+    pub prev_combiner: Option<Linear>,
+    /// Copy gate (`d_model → note_on_fingers + 2`, init-open): emitted from the LAST
+    /// Mamba layer's output — the state carries the copy *decision*, not the content.
+    /// Per-finger scalars broadcast over each finger's key bins + its restrike bit, then
+    /// one scalar over the instrument tail and one over the stack bit. Present iff
+    /// [`Self::prev_tick`].
+    pub copy_gate_proj: Option<Linear>,
     /// Fully bypass the temporal decoder, reading `recon` from `z_to_out(z)` alone.
-    /// See [`DecoderConfig::bypass`].
+    /// See [`DecoderConfig::bypass`]. Ignores the prev tick entirely (diagnostic path).
     pub bypass: bool,
 }
 
@@ -361,11 +473,20 @@ impl EncoderConfig {
                 .with_bias(false)
                 .init(device)
         });
+        // Prev-tick conditioning (see `CommonConfig::prev_tick`): the previous io tick,
+        // embedded through the same shared key alphabet, is appended after the clock —
+        // another `factored_io_dim` input columns.
+        let prev_dim = if self.common.prev_tick {
+            self.common.assert_key_factor_layout();
+            self.common.factored_io_dim()
+        } else {
+            0
+        };
         // The clock (when enabled) is concatenated onto the encoder input, so the
-        // in-projection reads `factored_io_dim + clock.dim()` features (factored ==
-        // input_dim when the key factorization is off).
+        // in-projection reads `factored_io_dim + clock.dim() [+ factored_io_dim]`
+        // features (factored == input_dim when the key factorization is off).
         let in_proj = LinearConfig::new(
-            self.common.factored_io_dim() + self.common.clock.dim(),
+            self.common.factored_io_dim() + self.common.clock.dim() + prev_dim,
             d_model,
         )
         .with_bias(true)
@@ -391,7 +512,7 @@ impl EncoderConfig {
             .then(|| RmsNormConfig::new(self.common.latent_dim).init(device));
         let in_to_latent = self.bypass.then(|| {
             LinearConfig::new(
-                self.common.factored_io_dim() + self.common.clock.dim(),
+                self.common.factored_io_dim() + self.common.clock.dim() + prev_dim,
                 self.common.latent_dim,
             )
             .with_bias(true)
@@ -410,6 +531,7 @@ impl EncoderConfig {
             } else {
                 0
             },
+            prev_tick: self.common.prev_tick,
             bypass: self.bypass,
         }
     }
@@ -439,11 +561,23 @@ impl DecoderConfig {
     /// Returns the initialized model.
     pub fn init(&self, device: &Device) -> Decoder {
         let d_model = self.mamba_block.d_model;
+        // Prev-tick conditioning (see `CommonConfig::prev_tick`): the previous io tick,
+        // embedded to the factored view, is appended after the clock.
+        let prev_dim = if self.common.prev_tick {
+            self.common.assert_key_factor_layout();
+            self.common.factored_io_dim()
+        } else {
+            0
+        };
         // The clock (when enabled) is concatenated onto the decoder's `z` input
-        // (bypassing the codebook), so the in-projection reads `latent_dim + clock.dim()`.
-        let z_in_proj = LinearConfig::new(self.common.latent_dim + self.common.clock.dim(), d_model)
-            .with_bias(true)
-            .init(device);
+        // (bypassing the codebook), so the in-projection reads
+        // `latent_dim + clock.dim() [+ factored_io_dim]`.
+        let z_in_proj = LinearConfig::new(
+            self.common.latent_dim + self.common.clock.dim() + prev_dim,
+            d_model,
+        )
+        .with_bias(true)
+        .init(device);
         let residuals = if self.multi_gate_residual {
             ResidualsConfig::MultiGate {
                 n_stream: 4,
@@ -505,11 +639,36 @@ impl DecoderConfig {
                 self.common.input_dim,
                 "silence gate: note_on_fingers/instrument_bins/stack_bins on CommonConfig must match the io layout",
             );
-            const GATE_OPEN_BIAS: f32 = 4.0; // sigmoid(4) ≈ 0.982
             let mut lin = LinearConfig::new(self.common.latent_dim, gate_fingers)
                 .with_bias(true)
                 .init(device);
             let bias = Tensor::<1>::ones([gate_fingers], device).mul_scalar(GATE_OPEN_BIAS);
+            lin.bias = Some(Param::from_tensor(bias));
+            lin
+        });
+        // Prev-tick rim copy (see `CommonConfig::prev_tick` / the `Decoder` field docs):
+        // its own shared key embed (untied from the encoder's), a zero-init factored →
+        // factored combiner (exact no-op at init), and an init-open copy gate read from
+        // the last Mamba layer's output.
+        let prev_key_embed = (self.common.prev_tick)
+            .then(|| {
+                self.common.key_factor_dim.map(|d_k| {
+                    LinearConfig::new(self.common.note_on_bins() - 1, d_k)
+                        .with_bias(false)
+                        .init(device)
+                })
+            })
+            .flatten();
+        let prev_combiner = self.common.prev_tick.then(|| {
+            LinearConfig::new(self.common.factored_io_dim(), self.common.factored_io_dim())
+                .with_initializer(Initializer::Zeros)
+                .init(device)
+        });
+        let copy_gate_proj = self.common.prev_tick.then(|| {
+            let mut lin = LinearConfig::new(d_model, gate_fingers + 2)
+                .with_bias(true)
+                .init(device);
+            let bias = Tensor::<1>::ones([gate_fingers + 2], device).mul_scalar(GATE_OPEN_BIAS);
             lin.bias = Some(Param::from_tensor(bias));
             lin
         });
@@ -524,6 +683,10 @@ impl DecoderConfig {
             gate_note_on_bins,
             gate_instrument_bins,
             gate_stack_bins,
+            prev_tick: self.common.prev_tick,
+            prev_key_embed,
+            prev_combiner,
+            copy_gate_proj,
             bypass: self.bypass,
         }
     }
@@ -547,9 +710,20 @@ pub struct Output {
 }
 
 impl SoftVqVaeModel {
+    /// Whether the model was built with prev-tick conditioning (see
+    /// [`CommonConfig::prev_tick`]): its forwards then require the previous io tick.
+    pub fn prev_tick(&self) -> bool {
+        self.encoder.prev_tick
+    }
+
     pub fn forward_with_caches(
         &self,
         x: Tensor<3>,
+        // The BARE previous io tick stream `[b, seq, io]` (teacher-forced: `x` shifted
+        // by one, see [`shift_prev3`]; at generation: the previous CLEANED decoded
+        // tick), required iff [`Self::prev_tick`]. Threaded to both the encoder and the
+        // decoder. See [`CommonConfig::prev_tick`].
+        prev: Option<Tensor<3>>,
         // Optional positional clock `[1, seq, 2K]` (see [`crate::auto_encoder::clock`]).
         // Concatenated onto the encoder input AND the decoder's `z` input, but NOT into
         // the codebook — so it conditions both halves while bypassing the bottleneck.
@@ -559,7 +733,8 @@ impl SoftVqVaeModel {
     ) -> Output {
         // per-tick latent: one `z` per input timestep (no temporal compression).
         let (z_hat, encoder_caches) =
-            self.encoder.forward_with_caches(cat_clock3(x, &clock), encoder_caches);
+            self.encoder
+                .forward_with_caches(cat_clock3(x, &clock), prev.clone(), encoder_caches);
 
         // codebook (per tick) — the clock is NOT part of `z_hat`, so it never enters here.
         let (probabilities, z) = self.codebook.forward(z_hat);
@@ -567,7 +742,7 @@ impl SoftVqVaeModel {
         // decode (per tick): the clock rejoins on the decoder's `z` input, bypassing the VQ.
         let (reconstructed, decoder_caches) =
             self.decoder
-                .forward_with_caches(cat_clock3(z.clone(), &clock), decoder_caches);
+                .forward_with_caches(cat_clock3(z.clone(), &clock), prev, decoder_caches);
 
         Output {
             reconstructed,
@@ -582,51 +757,71 @@ impl SoftVqVaeModel {
 impl Encoder {
     /// Compress each finger's key block through the shared key embedding `E` (identity
     /// when factorization is off — see [`CommonConfig::key_factor_dim`]). Input is the
-    /// full io tick (optionally clock-tailed): `[.., fingers·(1+keys) | tails]` →
-    /// `[.., fingers·(1+d_k) | tails]`. The per-finger rest bin and everything after the
-    /// note-on segment (restrike | instrument | stack | clock) pass through untouched.
+    /// full io tick (optionally clock-tailed); see [`embed_keys3`].
     fn embed_keys3(&self, x: Tensor<3>) -> Tensor<3> {
-        let Some(embed) = &self.key_embed else {
-            return x;
-        };
-        let [b, seq, width] = x.dims();
-        let f = self.key_fingers;
-        let bins = self.key_note_on_bins;
-        let keys = bins - 1;
-        let [_keys, d_k] = embed.weight.dims();
-        let note_on = x.clone().narrow(2, 0, f * bins).reshape([b, seq, f, bins]);
-        let tail = x.narrow(2, f * bins, width - f * bins);
-        let rest = note_on.clone().narrow(3, 0, 1); // per-finger rest bin, kept dense
-        // shared alphabet: the same E embeds every finger's key content (one-hot onset,
-        // Phase-B held key, or the uniform "unknown" → mean(E)).
-        let emb = embed.forward(note_on.narrow(3, 1, keys)); // [b, seq, f, d_k]
-        let head = Tensor::cat(vec![rest, emb], 3).reshape([b, seq, f * (1 + d_k)]);
-        Tensor::cat(vec![head, tail], 2)
+        embed_keys3(self.key_embed.as_ref(), self.key_fingers, self.key_note_on_bins, x)
     }
 
     /// Rank-2 (single-tick) variant of [`Self::embed_keys3`].
     fn embed_keys2(&self, x: Tensor<2>) -> Tensor<2> {
-        if self.key_embed.is_none() {
+        embed_keys2(self.key_embed.as_ref(), self.key_fingers, self.key_note_on_bins, x)
+    }
+
+    /// Append the embedded previous io tick to the (already embedded, clock-tailed)
+    /// input (see [`CommonConfig::prev_tick`]): `[.., factored | clock]` →
+    /// `[.., factored | clock | factored(prev)]`. `prev` is the BARE previous io tick
+    /// (no clock); it goes through the same shared `key_embed`. Identity when
+    /// `prev_tick` is off (`prev` is then ignored).
+    fn cat_prev3(&self, x: Tensor<3>, prev: Option<Tensor<3>>) -> Tensor<3> {
+        if !self.prev_tick {
             return x;
         }
-        self.embed_keys3(x.unsqueeze_dim(1)).squeeze_dim(1)
+        let prev = prev.expect("prev_tick encoder requires the previous io tick");
+        san(&prev);
+        let p = embed_keys3(
+            self.key_embed.as_ref(),
+            self.key_fingers,
+            self.key_note_on_bins,
+            prev,
+        );
+        Tensor::cat(vec![x, p], 2)
+    }
+
+    /// Rank-2 (single-tick) variant of [`Self::cat_prev3`].
+    fn cat_prev2(&self, x: Tensor<2>, prev: Option<Tensor<2>>) -> Tensor<2> {
+        if !self.prev_tick {
+            return x;
+        }
+        let prev = prev.expect("prev_tick encoder requires the previous io tick");
+        san(&prev);
+        let p = embed_keys2(
+            self.key_embed.as_ref(),
+            self.key_fingers,
+            self.key_note_on_bins,
+            prev,
+        );
+        Tensor::cat(vec![x, p], 1)
     }
 
     /// Returns:
     /// - ẑ: per-tick latent representation.
     ///
     /// # Shapes
-    ///   - Input `[batch_size, sequence_len, input_dim]`.
+    ///   - Input `[batch_size, sequence_len, input_dim]` (clock-tailed when enabled).
+    ///   - Input prev `[batch_size, sequence_len, input_dim]` — the BARE previous io
+    ///     tick stream (no clock), required iff [`Self::prev_tick`].
     ///   - Output ẑ `[batch_size, sequence_len, latent_dim]`.
     pub fn forward_with_caches(
         &self,
         x: Tensor<3>,
+        prev: Option<Tensor<3>>,
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
         san(&x);
         // Shared-key factorization (no-op when off) — before every input consumer,
-        // including the bypass `in_to_latent`.
-        let x = self.embed_keys3(x);
+        // including the bypass `in_to_latent`. Prev-tick concat (no-op when off) after
+        // the clock tail.
+        let x = self.cat_prev3(self.embed_keys3(x), prev);
         let [batch_size, sequence_len, _input_dim] = x.dims();
         let [_input_dim, d_model] = self.in_proj.weight.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
@@ -678,12 +873,18 @@ impl Encoder {
     /// unused here, so both index args are `None`.
     ///
     /// # Shapes
-    ///   - Input `[batch_size, input_dim]`.
+    ///   - Input `[batch_size, input_dim]`; prev `[batch_size, input_dim]` (bare,
+    ///     required iff [`Self::prev_tick`]).
     ///   - Output ẑ `[batch_size, latent_dim]`.
-    pub fn step(&self, x: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+    pub fn step(
+        &self,
+        x: Tensor<2>,
+        prev: Option<Tensor<2>>,
+        caches: Mamba3Caches,
+    ) -> (Tensor<2>, Mamba3Caches) {
         san(&x);
-        // Shared-key factorization (no-op when off).
-        let x = self.embed_keys2(x);
+        // Shared-key factorization + prev-tick concat (each a no-op when off).
+        let x = self.cat_prev2(self.embed_keys2(x), prev);
         let [batch_size, _input_dim] = x.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
 
@@ -725,12 +926,15 @@ impl Encoder {
     /// Used by the synthetic phases' final "infinite-hold" tick.
     ///
     /// # Shapes
-    ///   - Input `[batch_size, input_dim]`.
+    ///   - Input `[batch_size, input_dim]`; prev `[batch_size, input_dim]` (bare,
+    ///     required iff [`Self::prev_tick`] — at the fixed point of holding a tick
+    ///     forever, prev = the held tick itself; the caller passes it since `x` here
+    ///     is already clock-tailed).
     ///   - Output ẑ `[batch_size, latent_dim]`.
-    pub fn step_infinite(&self, x: Tensor<2>) -> Tensor<2> {
+    pub fn step_infinite(&self, x: Tensor<2>, prev: Option<Tensor<2>>) -> Tensor<2> {
         san(&x);
-        // Shared-key factorization (no-op when off).
-        let x = self.embed_keys2(x);
+        // Shared-key factorization + prev-tick concat (each a no-op when off).
+        let x = self.cat_prev2(self.embed_keys2(x), prev);
         let [batch_size, _input_dim] = x.dims();
         let [_d_model, latent_dim] = self.latent.weight.dims();
 
@@ -968,6 +1172,91 @@ impl Decoder {
         self.expand_keys3(y.unsqueeze_dim(1)).squeeze_dim(1)
     }
 
+    /// Like [`Self::expand_keys3`], but through the shared readout's weight only — the
+    /// per-key bias `b_k` is EXCLUDED (the temporal path's expansion already adds it
+    /// once; the copy path is additive on top). Identity when factorization is off.
+    fn expand_keys3_nobias(&self, y: Tensor<3>) -> Tensor<3> {
+        let Some(unembed) = &self.key_unembed else {
+            return y;
+        };
+        let [b, seq, width] = y.dims();
+        let f = self.gate_fingers;
+        let [d_k, keys] = unembed.weight.dims();
+        let head_w = f * (1 + d_k);
+        let head = y.clone().narrow(2, 0, head_w).reshape([b, seq, f, 1 + d_k]);
+        let tail = y.narrow(2, head_w, width - head_w);
+        let rest = head.clone().narrow(3, 0, 1); // per-finger rest logit, kept dense
+        // shared alphabet, weight-only: `logits[f, k] = q_f · E'_k` (no `b_k`).
+        let q = head.narrow(3, 1, d_k).reshape([b * seq * f, d_k]);
+        let k = q.matmul(unembed.weight.val()).reshape([b, seq, f, keys]);
+        let note_on =
+            Tensor::cat(vec![rest, k], 3).reshape([b, seq, f * self.gate_note_on_bins]);
+        Tensor::cat(vec![note_on, tail], 2)
+    }
+
+    /// Embed the BARE previous io tick to the factored view through the decoder's own
+    /// shared key alphabet (identity under dense layout). `None` when `prev_tick` is off
+    /// (`prev` is then ignored); panics if `prev_tick` is on but no prev was supplied.
+    /// Embedded ONCE per forward — two consumers (input concat + copy path).
+    fn embed_prev3(&self, prev: Option<Tensor<3>>) -> Option<Tensor<3>> {
+        if !self.prev_tick {
+            return None;
+        }
+        let prev = prev.expect("prev_tick decoder requires the previous io tick");
+        san(&prev);
+        Some(embed_keys3(
+            self.prev_key_embed.as_ref(),
+            self.gate_fingers,
+            self.gate_note_on_bins,
+            prev,
+        ))
+    }
+
+    /// Build the full-width **copy gate** `[b, seq, input_dim]` from the last Mamba
+    /// layer's output `x` (`d_model`): per-finger scalars broadcast over each finger's
+    /// key bins + its restrike bit, one scalar over the instrument tail, one over the
+    /// stack bit. The state emits the copy *decision*; the content comes from the
+    /// memoryless combiner. See [`Self::copy_gate_proj`].
+    fn copy_gate_full3(&self, x: &Tensor<3>) -> Tensor<3> {
+        let proj = self
+            .copy_gate_proj
+            .as_ref()
+            .expect("prev_tick decoder requires copy_gate_proj");
+        let [b, seq, _] = x.dims();
+        let f = self.gate_fingers;
+        let bins = self.gate_note_on_bins;
+        let g = burn::tensor::activation::sigmoid(proj.forward(x.clone())); // [b, seq, f+2]
+        let gf = g.clone().narrow(2, 0, f); // per-finger
+        let note_on = gf
+            .clone()
+            .reshape([b, seq, f, 1])
+            .expand([b, seq, f, bins])
+            .reshape([b, seq, f * bins]);
+        let instr = g
+            .clone()
+            .narrow(2, f, 1)
+            .expand([b, seq, self.gate_instrument_bins]);
+        let stack = g
+            .narrow(2, f + 1, 1)
+            .expand([b, seq, self.gate_stack_bins]);
+        // io layout: [note_on (f*bins) | restrike (f) | instrument | stack].
+        Tensor::cat(vec![note_on, gf, instr, stack], 2)
+    }
+
+    /// Gated rim copy path (see [`CommonConfig::prev_tick`]): `g_copy(x) ⊙
+    /// expand_nobias(prev_combiner(p_f))`, added to the reconstruction after the silence
+    /// gate and the `z_to_out` skip. `p_f` = the embedded prev tick (factored view); `x`
+    /// = the last Mamba layer's output. `None` when `prev_tick` is off.
+    fn copy_path3(&self, p_f: Option<Tensor<3>>, x: &Tensor<3>) -> Option<Tensor<3>> {
+        let p_f = p_f?;
+        let combiner = self
+            .prev_combiner
+            .as_ref()
+            .expect("prev_tick decoder requires prev_combiner");
+        let content = self.expand_keys3_nobias(combiner.forward(p_f));
+        Some(content * self.copy_gate_full3(x))
+    }
+
     /// Build the full-width per-finger **silence gate** `[b, seq, input_dim]` from the
     /// (clock-carrying) decoder input `z`: a clock-free per-finger sigmoid (the clock is
     /// narrowed off, like the `z_skip`) broadcast over each finger's key bins + its
@@ -1022,6 +1311,10 @@ impl Decoder {
     pub fn forward_with_caches(
         &self,
         z: Tensor<3>,
+        // The BARE previous io tick stream `[b, seq, io]` (no clock), required iff
+        // [`Self::prev_tick`]: appended (embedded) to the input after the clock AND fed
+        // through the gated rim copy path. See [`CommonConfig::prev_tick`].
+        prev: Option<Tensor<3>>,
         caches: Mamba3Caches,
     ) -> (Tensor<3>, Mamba3Caches) {
         let [batch_size, sequence_len, _latent_dim] = z.dims();
@@ -1030,7 +1323,8 @@ impl Decoder {
 
         // Full decoder bypass: reconstruct each tick directly from its latent via
         // the per-position linear, skipping the Mamba stack entirely. Caches pass
-        // through untouched (no state is read or written). See `DecoderConfig::bypass`.
+        // through untouched (no state is read or written); the prev tick is ignored
+        // (diagnostic path). See `DecoderConfig::bypass`.
         if self.bypass {
             let proj = self
                 .z_to_out
@@ -1053,6 +1347,13 @@ impl Decoder {
         // optional per-finger silence gate on the temporal path (see `silence_gate`).
         let gate = self.silence_gate_full3(z.clone());
 
+        // Prev-tick: embed once (factored view), two consumers — input concat + copy.
+        let p_f = self.embed_prev3(prev);
+        let z = match &p_f {
+            Some(p) => Tensor::cat(vec![z, p.clone()], 2),
+            None => z,
+        };
+
         let x = self.z_in_proj.forward(z); // [batch, seq, d_model]
         san(&x);
 
@@ -1062,16 +1363,24 @@ impl Decoder {
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         san(&x);
 
-        // de-embedding: `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z)` (gate first,
-        // then add the always-on content skip — see `DecoderConfig::silence_gate`).
-        // The shared-key expansion (no-op when off) restores the full io width before
-        // the gate/skip, which operate on the expanded layout.
+        // gated rim copy from the prev tick (no-op when `prev_tick` off): the gate
+        // reads the last Mamba layer's output `x`, the content is memoryless.
+        let copy = self.copy_path3(p_f, &x);
+
+        // de-embedding: `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z) + copy` (gate
+        // first, then the always-on content skip, then the gated prev-tick copy — see
+        // `DecoderConfig::silence_gate` / `CommonConfig::prev_tick`). The shared-key
+        // expansion (no-op when off) restores the full io width before the gate/skip,
+        // which operate on the expanded layout.
         let mut recon = self.expand_keys3(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
+        }
+        if let Some(copy) = copy {
+            recon = recon + copy;
         }
         assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
         san(&recon);
@@ -1084,14 +1393,21 @@ impl Decoder {
     /// are `None`.
     ///
     /// # Shapes
-    ///   - Input z `[batch_size, latent_dim]`.
+    ///   - Input z `[batch_size, latent_dim]`; prev `[batch_size, input_dim]` (bare,
+    ///     required iff [`Self::prev_tick`]).
     ///   - Output recon `[batch_size, input_dim]`.
-    pub fn step(&self, z: Tensor<2>, caches: Mamba3Caches) -> (Tensor<2>, Mamba3Caches) {
+    pub fn step(
+        &self,
+        z: Tensor<2>,
+        prev: Option<Tensor<2>>,
+        caches: Mamba3Caches,
+    ) -> (Tensor<2>, Mamba3Caches) {
         let [batch_size, _latent_dim] = z.dims();
         let input_dim = self.io_dim();
         san(&z);
 
-        // Full decoder bypass (see `DecoderConfig::bypass`): caches pass through.
+        // Full decoder bypass (see `DecoderConfig::bypass`): caches pass through;
+        // the prev tick is ignored (diagnostic path).
         if self.bypass {
             let proj = self
                 .z_to_out
@@ -1111,19 +1427,34 @@ impl Decoder {
         });
         let gate = self.silence_gate_full2(z.clone());
 
+        // Prev-tick: embed once (factored view), two consumers — input concat + copy.
+        let p_f = self.embed_prev3(prev.map(|p| p.unsqueeze_dim(1)));
+        let z = match &p_f {
+            Some(p) => Tensor::cat(vec![z, p.clone().squeeze_dim(1)], 1),
+            None => z,
+        };
+
         let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
 
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
         san(&x);
 
-        // Shared-key expansion (no-op when off) before the full-width gate/skip.
+        // gated rim copy from the prev tick (no-op when `prev_tick` off).
+        let copy = self
+            .copy_path3(p_f, &x.clone().unsqueeze_dim(1))
+            .map(|c| c.squeeze_dim(1));
+
+        // Shared-key expansion (no-op when off) before the full-width gate/skip/copy.
         let mut recon = self.expand_keys2(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
+        }
+        if let Some(copy) = copy {
+            recon = recon + copy;
         }
         assert_eq!([batch_size, input_dim], recon.dims());
         san(&recon);
@@ -1136,9 +1467,11 @@ impl Decoder {
     /// [`Layers::step_infinite`]). Takes and returns **no cache**.
     ///
     /// # Shapes
-    ///   - Input z `[batch_size, latent_dim]`.
+    ///   - Input z `[batch_size, latent_dim]`; prev `[batch_size, input_dim]` (bare,
+    ///     required iff [`Self::prev_tick`] — at a hold-forever fixed point prev = the
+    ///     held io tick, i.e. the reconstruction target).
     ///   - Output recon `[batch_size, input_dim]`.
-    pub fn step_infinite(&self, z: Tensor<2>) -> Tensor<2> {
+    pub fn step_infinite(&self, z: Tensor<2>, prev: Option<Tensor<2>>) -> Tensor<2> {
         let [batch_size, _latent_dim] = z.dims();
         let input_dim = self.io_dim();
         san(&z);
@@ -1164,19 +1497,35 @@ impl Decoder {
         // Silence gate from bare `z` (the appended clock here is all-zeros anyway).
         let gate = self.silence_gate_full2(z.clone());
 
+        // Prev-tick: at the fixed point of holding a tick forever, prev = the held tick
+        // itself (the model level passes it).
+        let p_f = self.embed_prev3(prev.map(|p| p.unsqueeze_dim(1)));
+        let z = match &p_f {
+            Some(p) => Tensor::cat(vec![z, p.clone().squeeze_dim(1)], 1),
+            None => z,
+        };
+
         let x = self.z_in_proj.forward(z); // [batch, d_model]
         san(&x);
 
         let x = self.layers.step_infinite(x);
         san(&x);
 
-        // Shared-key expansion (no-op when off) before the full-width gate/skip.
+        // gated rim copy from the (held) prev tick (no-op when `prev_tick` off).
+        let copy = self
+            .copy_path3(p_f, &x.clone().unsqueeze_dim(1))
+            .map(|c| c.squeeze_dim(1));
+
+        // Shared-key expansion (no-op when off) before the full-width gate/skip/copy.
         let mut recon = self.expand_keys2(self.out_proj.forward(x));
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
+        }
+        if let Some(copy) = copy {
+            recon = recon + copy;
         }
         assert_eq!([batch_size, input_dim], recon.dims());
         san(&recon);
@@ -1191,6 +1540,11 @@ impl SoftVqVaeModel {
     pub fn forward_regression(
         &self,
         inputs: Tensor<3>,
+        // Boundary tick `[batch, io]` for the teacher-forced prev stream (the previous
+        // window's last tick, carried alongside the caches; `None` = song start ⇒
+        // zeros). Ignored when the model has no prev-tick conditioning. See
+        // [`shift_prev3`] / [`CommonConfig::prev_tick`].
+        prev_boundary: Option<Tensor<2>>,
         // Optional positional clock `[1, seq, 2K]`; fed to the encoder/decoder only,
         // never to `regression_loss` (the clean `inputs` remain the io_dim targets).
         clock: Option<Tensor<3>>,
@@ -1207,6 +1561,7 @@ impl SoftVqVaeModel {
         let n = inputs.dims()[0];
         self.forward_regression_prefix(
             inputs,
+            prev_boundary,
             clock,
             note_loss_scale,
             n,
@@ -1231,6 +1586,8 @@ impl SoftVqVaeModel {
     pub fn forward_regression_prefix(
         &self,
         inputs: Tensor<3>,
+        // Boundary tick for the teacher-forced prev stream (see [`Self::forward_regression`]).
+        prev_boundary: Option<Tensor<2>>,
         clock: Option<Tensor<3>>,
         note_loss_scale: f32,
         n_valid: usize,
@@ -1246,8 +1603,13 @@ impl SoftVqVaeModel {
         san(&inputs);
         let batch = inputs.dims()[0];
         let n_valid = n_valid.clamp(1, batch);
+        // Teacher-forced prev stream: the inputs shifted by one tick, the boundary
+        // filling row 0 (zeros at song start).
+        let prev = self
+            .prev_tick()
+            .then(|| shift_prev3(inputs.clone(), prev_boundary));
         let output =
-            self.forward_with_caches(inputs.clone(), clock, encoder_caches, decoder_caches);
+            self.forward_with_caches(inputs.clone(), prev, clock, encoder_caches, decoder_caches);
         san(&output.z);
         // Keep only the valid (non-padding) prefix for the loss/metrics. The caches above
         // already advanced over the full padded batch, so they remain aligned per lane.
@@ -1290,6 +1652,9 @@ impl SoftVqVaeModel {
     pub fn sweep_losses(
         &self,
         inputs: Tensor<3>,
+        // Boundary tick for the teacher-forced prev stream (see [`Self::forward_regression`]);
+        // must be carried across windows exactly like training (both feed `LaneScores`).
+        prev_boundary: Option<Tensor<2>>,
         clock: Option<Tensor<3>>,
         // Optional per-tick validity mask `[batch, seq, 1]` (`0.0` on hold-padded
         // song-tail ticks), sliced per lane below so a lane's recon score excludes its
@@ -1300,7 +1665,11 @@ impl SoftVqVaeModel {
         config: &OuterConfig,
     ) -> (Vec<f32>, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
-        let out = self.forward_with_caches(inputs.clone(), clock, encoder_caches, decoder_caches);
+        let prev = self
+            .prev_tick()
+            .then(|| shift_prev3(inputs.clone(), prev_boundary));
+        let out =
+            self.forward_with_caches(inputs.clone(), prev, clock, encoder_caches, decoder_caches);
         let batch = inputs.dims()[0];
         let mut losses = Vec::with_capacity(batch);
         for b in 0..batch {
@@ -1324,15 +1693,21 @@ impl SoftVqVaeModel {
     pub fn step(
         &self,
         x: Tensor<2>,
+        // The BARE previous io tick `[batch, io]`, required iff [`Self::prev_tick`]
+        // (see [`Self::forward_with_caches`]). Threaded to encoder AND decoder.
+        prev: Option<Tensor<2>>,
         // Optional positional clock `[1, 2K]` for this single tick (see [`Self::forward_with_caches`]).
         clock: Option<Tensor<2>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Mamba3Caches, Mamba3Caches) {
-        let (z_hat, encoder_caches) = self.encoder.step(cat_clock2(x, &clock), encoder_caches);
+        let (z_hat, encoder_caches) =
+            self.encoder
+                .step(cat_clock2(x, &clock), prev.clone(), encoder_caches);
         let (probabilities, z) = self.codebook.step(z_hat);
         let (reconstructed, decoder_caches) =
-            self.decoder.step(cat_clock2(z.clone(), &clock), decoder_caches);
+            self.decoder
+                .step(cat_clock2(z.clone(), &clock), prev, decoder_caches);
         (
             reconstructed,
             probabilities,
@@ -1348,6 +1723,8 @@ impl SoftVqVaeModel {
     pub fn step_regression(
         &self,
         inputs: Tensor<2>,
+        // The BARE previous io tick (teacher-forced), required iff [`Self::prev_tick`].
+        prev: Option<Tensor<2>>,
         clock: Option<Tensor<2>>,
         note_loss_scale: f32,
         encoder_caches: Mamba3Caches,
@@ -1356,7 +1733,7 @@ impl SoftVqVaeModel {
     ) -> (RegressionOutputVae, Mamba3Caches, Mamba3Caches) {
         san(&inputs);
         let (reconstructed, probabilities, _z, encoder_caches, decoder_caches) =
-            self.step(inputs.clone(), clock, encoder_caches, decoder_caches);
+            self.step(inputs.clone(), prev, clock, encoder_caches, decoder_caches);
         let regression = self.regression_loss(
             inputs.unsqueeze_dim::<3>(1),
             reconstructed.unsqueeze_dim::<3>(1),
@@ -1380,9 +1757,16 @@ impl SoftVqVaeModel {
         x: Tensor<2>,
         clock: Option<Tensor<2>>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
-        let z_hat = self.encoder.step_infinite(cat_clock2(x, &clock));
+        // Prev-tick at the hold-forever fixed point: prev converges to the held tick
+        // itself, so both halves get `x` (the decoder's reconstruction target).
+        let prev = self.prev_tick().then(|| x.clone());
+        let z_hat = self
+            .encoder
+            .step_infinite(cat_clock2(x, &clock), prev.clone());
         let (probabilities, z) = self.codebook.step(z_hat);
-        let reconstructed = self.decoder.step_infinite(cat_clock2(z.clone(), &clock));
+        let reconstructed = self
+            .decoder
+            .step_infinite(cat_clock2(z.clone(), &clock), prev);
         (reconstructed, probabilities, z)
     }
 

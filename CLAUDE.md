@@ -119,11 +119,24 @@ real ideas. (The one **exception is the `Codebook`**: soft-VQ is a genuinely mem
 per-tick map `ẑ_t ↦ (z_t, probs_t)`.)
 
 ```text
-Encoder:  (notes_t , state_{t-1})  ↦  (ẑ_t , state_t)
-Codebook: ẑ_t                      ↦  (z_t , probs_t)          # stateless
-Decoder:  (z_t     , state_{t-1})  ↦  (output_t , state_t)
-AR:       (z_{t-1} , state_{t-1})  ↦  (code_dist_t , state_t)
+Encoder:  (notes_t , prev_t , state_{t-1})  ↦  (ẑ_t , state_t)
+Codebook: ẑ_t                               ↦  (z_t , probs_t)          # stateless
+Decoder:  (z_t     , prev_t , state_{t-1})  ↦  (output_t , state_t)
+AR:       (z_{t-1} , state_{t-1})           ↦  (code_dist_t , state_t)
 ```
+
+`prev_t` = **prev-tick conditioning** (`CommonConfig::prev_tick`, default ON; not
+record-compatible with `false`): the previous io tick — teacher-forced `notes_{t-1}` in
+training (`shift_prev3`: zeros at song start, boundary carried across windows alongside
+the caches; the sweep/recon/AR-encode loops carry it identically), the previous
+**cleaned** decoded tick at generation. Both rims consume it as an input concat (embedded
+through the shared key alphabet, appended after the clock); the decoder additionally has
+a **gated rim copy**: a memoryless zero-init `prev_combiner` (factored→factored, expanded
+through `key_unembed` *bias-free*) times a `copy_gate_proj` gate read from the last Mamba
+layer's output (per finger + instrument + stack scalars, init-open). Division of labor:
+**rim copy owns holds, input concat owns deltas, state owns addressing** — identity-for-
+holds and delta computation stop costing state capacity (the rim realization of design
+item "G"). At the `step_infinite` fixed points prev = the held tick itself.
 
 - **The carried state is *also* an input** — much larger and richer than the per-tick
   input; a head's per-tick input is the *small* part of what it conditions on.
@@ -213,8 +226,10 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   dequantize (`z = probs·codebook`, on-hull) → **peek-decode** (state discarded) →
   **clean** (erase non-strike finger movement, force instrument one-hot; emit MIDI via
   `SmfState::clean_decoded_latents`) → **re-encode** the cleaned tick → next `clean_z` →
-  **real-decode** `clean_z` (decoder state advances here). A **frozen** lane (settled
-  while another still stacks) re-feeds its stored `clean_z`, its enc/dec cache slices
+  **real-decode** `clean_z` (decoder state advances here). All three AE calls per tick
+  take `prev` = the previous tick's cleaned io (`last_clean_info`, zeros at t=0). A
+  **frozen** lane (settled while another still stacks) re-feeds its stored `clean_z` and
+  keeps its `last_clean_info` slice pinned, its enc/dec cache slices
   reverted via `utils::cache::clone_caches`/`blend_caches`. Clock frozen across a stack;
   only settled ticks render. A teacher-forced **seed** (`build_aligned_seed_patches`,
   `sample_seed_ticks`) feeds the song's leading aligned ticks before free-running,

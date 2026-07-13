@@ -14,7 +14,7 @@ use burn::optim::{AdamWConfig, GradientsParams};
 fn tiny_ae_memorizes_a_fixed_input_over_a_few_adamw_steps() {
     let device = Device::default().autodiff();
     let outer = outer_tiny();
-    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let cfg = tiny_ae_config_outer(&outer, 4);
     let mut model = cfg.init(&device);
     let mut optim = AdamWConfig::new().init();
 
@@ -25,6 +25,7 @@ fn tiny_ae_memorizes_a_fixed_input_over_a_few_adamw_steps() {
     for _ in 0..20 {
         let (out, _enc, _dec) = model.forward_regression(
             inputs.clone(),
+            None, // prev boundary: song start
             None,
             1.0,
             encoder_caches(&cfg, 1, &device),

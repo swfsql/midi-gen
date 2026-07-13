@@ -153,9 +153,20 @@ fn decoder_without_silence_gate_has_no_gate_projection() {
 #[should_panic(expected = "silence gate")]
 fn decoder_silence_gate_panics_on_an_off_by_one_io_layout() {
     // input_dim one too large (16→17): (17−2−3−1)/2 = 5 truncates, and 2·5+2+3+1 = 16 ≠ 17,
-    // so the gate-layout assertion fires — the 1162-vs-1163 mismatch guard.
-    let common = common_for(2, 3, 1, 17);
+    // so the gate-layout assertion fires — the 1162-vs-1163 mismatch guard. `prev_tick`
+    // off so its own (earlier) layout assert doesn't preempt the one under test.
+    let common = common_for(2, 3, 1, 17).with_prev_tick(false);
     let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2)).with_silence_gate(true);
+    let _ = decoder.init(&Device::default());
+}
+
+#[test]
+#[should_panic(expected = "key factorization")]
+fn prev_tick_panics_on_an_off_by_one_io_layout() {
+    // The prev-tick embed maps over the same layout the silence gate broadcasts over, so
+    // it asserts the identical tiling at init (here: the earliest guard to fire).
+    let common = common_for(2, 3, 1, 17);
+    let decoder = DecoderConfig::new(common, 1, tiny_mamba3(2));
     let _ = decoder.init(&Device::default());
 }
 
@@ -167,7 +178,11 @@ fn decoder_silence_gate_panics_on_an_off_by_one_io_layout() {
 #[test]
 fn key_factorization_narrows_the_projections_and_keeps_the_io_contract() {
     let device = Device::default();
-    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    // `prev_tick` off: this test pins the bare factorized widths (the prev-tick concat
+    // widths get their own pin below).
+    let common = common_for(2, 3, 1, 12)
+        .with_key_factor_dim(Some(1))
+        .with_prev_tick(false);
     let enc = EncoderConfig::new(common.clone(), 1, tiny_mamba3(2)).init(&device);
     // in_proj reads the factored width (no clock here); E is `[keys, d_k]`.
     assert_eq!([10, 2], enc.in_proj.weight.dims());
@@ -226,6 +241,164 @@ fn decoder_shared_key_readout_expands_queries_through_one_alphabet() {
     let expected = [7., 9., 9., 0., 5., 4., 9., 8., 7., 6., 5., 4.];
     for (i, (a, b)) in v.iter().zip(expected).enumerate() {
         assert!((a - b).abs() < 1e-6, "slot {i}: got {a}, want {b} ({v:?})");
+    }
+}
+
+// ---- Prev-tick conditioning (`CommonConfig::prev_tick`) ----
+//
+// Same toy layout as the factorization tests: fingers=2, note_on_bins=3, instr=3,
+// stack=1 ⇒ input_dim = 12; d_k=1 ⇒ factored io = 10.
+
+#[test]
+fn shift_prev3_shifts_by_one_with_a_zero_or_boundary_row() {
+    let device = Device::default();
+    let x = Tensor::<3>::from_floats([[[1., 2.], [3., 4.], [5., 6.]]], &device);
+    // No boundary (song start): row 0 = zeros, rows 1.. = x shifted by one.
+    let p = shift_prev3(x.clone(), None);
+    assert_eq!([1, 3, 2], p.dims());
+    let v: Vec<f32> = p.into_data().iter::<f32>().collect();
+    assert_eq!(vec![0., 0., 1., 2., 3., 4.], v);
+    // With a boundary (carried from the previous window): row 0 = the boundary.
+    let b = Tensor::<2>::from_floats([[9., 8.]], &device);
+    let p = shift_prev3(x, Some(b));
+    let v: Vec<f32> = p.into_data().iter::<f32>().collect();
+    assert_eq!(vec![9., 8., 1., 2., 3., 4.], v);
+}
+
+#[test]
+fn shift_prev3_window_boundary_carry_equals_the_unchunked_shift() {
+    // Two consecutive windows with the boundary carried = one long window's shift —
+    // the invariant every teacher-forced caller (trainer, sweep, recon, AR encode)
+    // relies on.
+    let device = Device::default();
+    let x = Tensor::<3>::from_floats([[[1.], [2.], [3.], [4.]]], &device);
+    let full: Vec<f32> = shift_prev3(x.clone(), None).into_data().iter::<f32>().collect();
+    let w1 = x.clone().narrow(1, 0, 2);
+    let w2 = x.narrow(1, 2, 2);
+    let boundary = w1.clone().narrow(1, 1, 1).squeeze_dim(1); // w1's last tick
+    let p1: Vec<f32> = shift_prev3(w1, None).into_data().iter::<f32>().collect();
+    let p2: Vec<f32> = shift_prev3(w2, Some(boundary)).into_data().iter::<f32>().collect();
+    assert_eq!(full, [p1, p2].concat());
+}
+
+#[test]
+fn prev_tick_widens_both_in_projections_by_the_factored_io_width() {
+    let device = Device::default();
+    // factored io = 10 (d_k=1) ⇒ encoder in_proj reads 10 + 10, decoder z_in_proj reads
+    // latent(2) + 10. New decoder params: prev embed `[keys, d_k]`, zero-init combiner
+    // `[10, 10]`, copy gate `[d_model, fingers+2]`.
+    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    let enc = EncoderConfig::new(common.clone(), 1, tiny_mamba3(2)).init(&device);
+    assert!(enc.prev_tick);
+    assert_eq!([20, 2], enc.in_proj.weight.dims());
+    let dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    assert!(dec.prev_tick);
+    assert_eq!([12, 2], dec.z_in_proj.weight.dims());
+    assert_eq!([2, 1], dec.prev_key_embed.as_ref().unwrap().weight.dims());
+    let combiner = dec.prev_combiner.as_ref().unwrap();
+    assert_eq!([10, 10], combiner.weight.dims());
+    // zero-init: the copy path starts as an exact no-op.
+    assert_eq!(0.0, combiner.weight.val().abs().sum().into_scalar::<f32>());
+    assert_eq!(
+        0.0,
+        combiner.bias.as_ref().unwrap().val().abs().sum().into_scalar::<f32>()
+    );
+    assert_eq!([2, 4], dec.copy_gate_proj.as_ref().unwrap().weight.dims());
+    // io contract unchanged: the copy path lives inside the decoder.
+    assert_eq!(12, dec.io_dim());
+}
+
+#[test]
+fn copy_gate_broadcasts_per_finger_then_instrument_then_stack() {
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12); // dense: bins=3
+    let mut dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    // Gate logits fully determined by the bias (weight = 0): per-finger [+10, −10]
+    // (g≈1, g≈0), instrument −10 (g≈0), stack +10 (g≈1) — distinct per slot group so the
+    // broadcast layout is visible in the output.
+    let mut lin = dec.copy_gate_proj.take().unwrap();
+    lin.weight = Param::from_tensor(Tensor::<2>::zeros([2, 4], &device));
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats(
+        [10., -10., -10., 10.],
+        &device,
+    )));
+    dec.copy_gate_proj = Some(lin);
+    let x = Tensor::<3>::from_floats([[[0.5, -0.5]]], &device); // arbitrary temporal features
+    let g = dec.copy_gate_full3(&x);
+    assert_eq!([1, 1, 12], g.dims());
+    let v: Vec<f32> = g.into_data().iter::<f32>().collect();
+    // io layout: [f0 bins ×3 | f1 bins ×3 | restrike f0, f1 | instr ×3 | stack].
+    let want = [1., 1., 1., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    for (i, (a, b)) in v.iter().zip(want).enumerate() {
+        assert!((a - b).abs() < 1e-4, "slot {i}: got {a}, want {b} ({v:?})");
+    }
+}
+
+#[test]
+fn expand_keys_nobias_is_the_shared_readout_without_the_per_key_bias() {
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12).with_key_factor_dim(Some(1));
+    let mut dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    // Same hand alphabet as the biased-expansion pin: E' = [[4, 5]], b = [1, −1].
+    let mut lin = dec.key_unembed.take().unwrap();
+    lin.weight = Param::from_tensor(Tensor::<2>::from_floats([[4., 5.]], &device));
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats([1., -1.], &device)));
+    dec.key_unembed = Some(lin);
+    let y = Tensor::<3>::from_floats([[[7., 2., 0., 1., 9., 8., 7., 6., 5., 4.]]], &device);
+    let out = dec.expand_keys3_nobias(y);
+    assert_eq!([1, 1, 12], out.dims());
+    let v: Vec<f32> = out.into_data().iter::<f32>().collect();
+    // f0 → [7 | 2·4, 2·5] (no +b); f1 → [0 | 1·4, 1·5]; tail through untouched.
+    let expected = [7., 8., 10., 0., 4., 5., 9., 8., 7., 6., 5., 4.];
+    for (i, (a, b)) in v.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 1e-6, "slot {i}: got {a}, want {b} ({v:?})");
+    }
+}
+
+#[test]
+fn copy_path_reproduces_the_prev_tick_when_the_combiner_is_identity() {
+    // Identity-for-holds, isolated: dense layout (expansion = identity), `out_proj`
+    // zeroed (the temporal path contributes nothing), combiner = identity, gate weight
+    // zeroed (g = sigmoid(bias) = sigmoid(4) exactly) ⇒
+    // recon = sigmoid(4) · prev, elementwise — the memoryless copy carries the tick.
+    let device = Device::default();
+    let common = common_for(2, 3, 1, 12); // dense
+    let mut dec = DecoderConfig::new(common, 1, tiny_mamba3(2)).init(&device);
+    let mut out_proj = dec.out_proj;
+    out_proj.weight = Param::from_tensor(Tensor::<2>::zeros([2, 12], &device));
+    out_proj.bias = Some(Param::from_tensor(Tensor::<1>::zeros([12], &device)));
+    dec.out_proj = out_proj;
+    let mut combiner = dec.prev_combiner.take().unwrap();
+    let eye: Vec<f32> = (0..12 * 12)
+        .map(|i| if i / 12 == i % 12 { 1.0 } else { 0.0 })
+        .collect();
+    combiner.weight = Param::from_tensor(Tensor::<2>::from_data(
+        burn::tensor::TensorData::new(eye, [12, 12]),
+        &device,
+    ));
+    dec.prev_combiner = Some(combiner);
+    let mut gate = dec.copy_gate_proj.take().unwrap();
+    gate.weight = Param::from_tensor(Tensor::<2>::zeros([2, 4], &device));
+    dec.copy_gate_proj = Some(gate); // bias stays at the init-open +4
+    let prev = Tensor::<2>::from_floats(
+        [[0., 1., 0., 1., 0., 0., 1., 0., 0., 0., 1., 0.]],
+        &device,
+    );
+    let z = Tensor::<2>::zeros([1, 2], &device);
+    let caches =
+        burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+            1,
+            1,
+            tiny_mamba3(2),
+        )
+        .init(&device)
+        .into();
+    let (recon, _caches) = dec.step(z, Some(prev.clone()), caches);
+    let g = 1.0 / (1.0 + (-4.0f32).exp()); // sigmoid(4) ≈ 0.98201
+    let want: Vec<f32> = prev.into_data().iter::<f32>().map(|p: f32| g * p).collect();
+    let got: Vec<f32> = recon.into_data().iter::<f32>().collect();
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        assert!((a - b).abs() < 1e-5, "slot {i}: got {a}, want {b} ({got:?})");
     }
 }
 

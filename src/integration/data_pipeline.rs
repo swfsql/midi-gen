@@ -38,10 +38,11 @@ fn parse_expand_tensorize_feeds_a_tiny_ae_end_to_end() {
     assert!(all_finite(&x));
 
     // feed the real parsed lane through a tiny VQ-VAE.
-    let cfg = tiny_ae_config(outer.io_dim(), 2, 4);
+    let cfg = tiny_ae_config_outer(&outer, 4);
     let model = cfg.init(&device);
     let out = model.forward_with_caches(
-        x,
+        x.clone(),
+        Some(shift_prev3(x, None)), // teacher-forced prev (zeros at song start)
         None,
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),

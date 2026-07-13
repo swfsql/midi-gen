@@ -14,7 +14,7 @@ use super::*;
 /// asserts require it): `latent_dim = 2`, `codebook_size = 4`.
 fn model_and_outer(device: &Device) -> (crate::auto_encoder::SoftVqVaeModel, OuterConfig, SoftVqVaeConfig) {
     let outer = outer_tiny();
-    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let cfg = tiny_ae_config_outer(&outer, 4);
     (cfg.init(device), outer, cfg)
 }
 
@@ -26,6 +26,7 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
 
     let (out, _enc, _dec) = model.forward_regression(
         inputs,
+        None, // prev boundary: song start
         None, // no clock
         1.0,  // note_loss_scale (train the notes)
         encoder_caches(&cfg, 1, &device),
@@ -54,13 +55,14 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
 fn autodiff_regression_loss_backpropagates_to_the_encoder() {
     let device = Device::default().autodiff(); // training topology
     let outer = outer_tiny();
-    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let cfg = tiny_ae_config_outer(&outer, 4);
     let model = cfg.init(&device);
     let inputs = parsed_lane_input(&outer, &device);
 
     let (out, _enc, _dec) = model.forward_regression(
         inputs,
-        None,
+        None, // prev boundary: song start
+        None, // no clock
         1.0,
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),
@@ -91,7 +93,8 @@ fn factorized_key_heads_train_the_shared_alphabet_on_both_sides() {
 
     let (out, _enc, _dec) = model.forward_regression(
         inputs,
-        None,
+        None, // prev boundary: song start
+        None, // no clock
         1.0,
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),

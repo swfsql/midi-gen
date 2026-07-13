@@ -18,7 +18,7 @@ use crate::auto_encoder::note_sequence::{
     NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
 };
 use crate::auto_encoder::{
-    CodebookConfig, CommonConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig,
+    CodebookConfig, CommonConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, shift_prev3,
 };
 use crate::auto_regressive::AutoRegressiveConfig;
 use crate::auto_regressive::data::InnerConfig;
@@ -61,6 +61,25 @@ pub(super) fn tiny_ae_config(
         .with_note_on_fingers(2)
         .with_instrument_bins(3)
         .with_stack_bins(1);
+    let mb = tiny_mamba3(2);
+    SoftVqVaeConfig::new(
+        common.clone(),
+        EncoderConfig::new(common.clone(), 1, mb.clone()),
+        CodebookConfig::new(common.clone(), codebook_size),
+        DecoderConfig::new(common, 1, mb),
+    )
+}
+
+/// Like [`tiny_ae_config`], but with the io layout derived from a real [`OuterConfig`]
+/// (dense key heads). The prev-tick conditioning (default-on) asserts at init that the
+/// finger/instrument/stack counts exactly tile `input_dim`, so any test feeding a real
+/// `outer.io_dim()` width must carry the real layout too (the bare [`tiny_ae_config`]
+/// toy layout only tiles its own toy widths).
+pub(super) fn tiny_ae_config_outer(outer: &OuterConfig, codebook_size: usize) -> SoftVqVaeConfig {
+    let common = CommonConfig::new(outer.io_dim(), outer.latent_dim)
+        .with_note_on_fingers(outer.note_on_fingers)
+        .with_instrument_bins(outer.instrument_bins)
+        .with_stack_bins(outer.stack_width());
     let mb = tiny_mamba3(2);
     SoftVqVaeConfig::new(
         common.clone(),

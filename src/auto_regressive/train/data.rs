@@ -74,6 +74,9 @@ fn encode_lane_z_probs(
     let mut clock_cursor = crate::auto_encoder::clock::ClockCursor::default();
     let clock_enabled = ae_config.common.clock.enabled;
     let periods = &ae_config.common.clock.periods;
+    // Prev-tick boundary carried across the encode windows (in-distribution: teacher-
+    // forced shift, matching AE training; `None` = lane start ⇒ zeros in the shift).
+    let mut prev_boundary: Option<Tensor<2>> = None;
     // decode in bounded windows (truncated BPTT; caches carry) to cap VRAM.
     const CHUNK: usize = 256;
     for chunk in ticks.chunks(CHUNK) {
@@ -83,8 +86,20 @@ fn encode_lane_z_probs(
             let positions = clock_cursor.positions_ticks(chunk);
             crate::auto_encoder::clock::clock_signals(periods, &positions, device)
         });
-        let (z_hat, enc_): (Tensor<3>, Mamba3Caches) = encoder
-            .forward_with_caches(crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3), enc_caches);
+        let prev = encoder.prev_tick.then(|| {
+            crate::auto_encoder::shift_prev3(ipatch.clone(), prev_boundary.take())
+        });
+        prev_boundary = Some(
+            ipatch
+                .clone()
+                .narrow(1, chunk.len() - 1, 1)
+                .squeeze_dim(1),
+        );
+        let (z_hat, enc_): (Tensor<3>, Mamba3Caches) = encoder.forward_with_caches(
+            crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3),
+            prev,
+            enc_caches,
+        );
         enc_caches = enc_;
         let (probs, z): (Tensor<3>, Tensor<3>) = codebook.forward(z_hat);
         z_host.extend(z.into_data().iter::<f32>());

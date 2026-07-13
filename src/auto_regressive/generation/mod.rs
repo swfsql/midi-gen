@@ -997,6 +997,14 @@ pub fn generate_songs(
 
         let mut clean_z: Tensor<2> = Tensor::zeros([16, latent], device); // AR input (per lane)
         let mut last_clean_z: Tensor<2> = Tensor::zeros([16, latent], device); // frozen repeat
+        // Prev-tick conditioning (see `CommonConfig::prev_tick`): the previous CLEANED
+        // io tick per lane, fed as `prev` to every AE call this tick (peek-decode,
+        // re-encode, real-decode) — matching training's teacher-forced shift by
+        // construction (the cleaned tick is real 0/1 io). Init zeros = the "before
+        // first tick" convention; freeze-blended like `last_clean_z` so a frozen lane's
+        // prev stays pinned at its settled tick.
+        let prev_tick_on = config.auto_encoder_model.common.prev_tick;
+        let mut last_clean_info: Tensor<3> = Tensor::zeros([16, 1, io_dim], device);
         let mut settled = vec![false; 16];
         let mut ae_pos = 0usize; // musical-step clock
         // Stack-runaway guard: by data construction a lane's step serializes at most one
@@ -1072,6 +1080,7 @@ pub fn generate_songs(
                     let dirty_z = codebook_model.dequantize(probs); // [16, 1, latent]
                     let (dirty_info, _discard) = decoder_model.forward_with_caches(
                         cat_clock3(dirty_z, &ae_clock),
+                        prev_tick_on.then(|| last_clean_info.clone()),
                         crate::utils::cache::clone_caches(&decoder_caches),
                     );
                     dirty_info
@@ -1109,8 +1118,11 @@ pub fn generate_songs(
 
             // ---- 4. encode clean-info → clean-z (encoder advances; revert frozen) ----
             let enc_saved = crate::utils::cache::clone_caches(&encoder_caches);
-            let (z_hat, enc_new) = encoder_model
-                .forward_with_caches(cat_clock3(clean_info.clone(), &ae_clock), encoder_caches);
+            let (z_hat, enc_new) = encoder_model.forward_with_caches(
+                cat_clock3(clean_info.clone(), &ae_clock),
+                prev_tick_on.then(|| last_clean_info.clone()),
+                encoder_caches,
+            );
             let (_p, clean_z3) = codebook_model.forward(z_hat); // [16, 1, latent]
             encoder_caches =
                 crate::utils::cache::blend_caches(enc_new, enc_saved, keep_old.clone());
@@ -1123,6 +1135,7 @@ pub fn generate_songs(
             let dec_saved = crate::utils::cache::clone_caches(&decoder_caches);
             let (_d, dec_new) = decoder_model.forward_with_caches(
                 cat_clock3(clean_z_new.clone().reshape([16, 1, latent]), &ae_clock),
+                prev_tick_on.then(|| last_clean_info.clone()),
                 decoder_caches,
             );
             decoder_caches =
@@ -1131,6 +1144,7 @@ pub fn generate_songs(
             // ---- settled + freeze-store update (non-frozen lanes) ----
             // a lane emitting stack bit 0 ("no more coming") has settled for this step.
             let stack_col = clean_info
+                .clone()
                 .narrow(2, io_dim - 1, 1)
                 .reshape([16])
                 .into_data()
@@ -1141,6 +1155,11 @@ pub fn generate_songs(
                     settled[l] = true;
                 }
             }
+            // Next tick's prev = this tick's cleaned io (frozen lanes keep their
+            // stored settled tick, same blend as `last_clean_z`).
+            let mask3 = keep_old.clone().reshape([16, 1, 1]);
+            last_clean_info = last_clean_info.clone() * mask3.clone()
+                + clean_info.clone() * (mask3.neg() + 1.);
             last_clean_z =
                 last_clean_z.clone() * mask2.clone() + clean_z_new.clone() * (mask2.neg() + 1.);
             clean_z = clean_z_new;

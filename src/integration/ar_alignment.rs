@@ -28,7 +28,7 @@ fn aligned_grid_widens_each_step_to_the_max_lane_change_count_and_freezes() {
         .collect();
 
     // a tiny AE supplies the encoder + codebook the aligner encodes lanes with.
-    let cfg = tiny_ae_config(outer.io_dim(), latent, K);
+    let cfg = tiny_ae_config_outer(&outer, K);
     let model = cfg.init(&device);
     let aligned = build_aligned_ar_song(
         &cn,
@@ -66,7 +66,7 @@ fn needed_global_ticks_truncates_the_grid_to_a_prefix() {
     let outer = outer_tiny();
     let latent = outer.latent_dim;
     let cn = notes_sequence(chord_plus_single_song(), &NoteSequenceConfig::new(), &outer);
-    let cfg = tiny_ae_config(outer.io_dim(), latent, K);
+    let cfg = tiny_ae_config_outer(&outer, K);
     let model = cfg.init(&device);
 
     // requesting a single global tick yields exactly the first musical step's worth of grid.

@@ -500,6 +500,10 @@ fn score_lane_batch(
 
     let mut loss_sum = vec![0f32; b];
     let mut cursors: Vec<ClockCursor> = vec![ClockCursor::default(); b];
+    // Prev-tick boundary carried across patches, mirroring the training inner loop
+    // (`None` = lane start ⇒ zeros inside the shift) — the sweep must match training
+    // exactly (both feed the same `LaneScores`).
+    let mut prev_boundary: Option<Tensor<2>> = None;
 
     for i in 0..lmax {
         // patch `i` of each lane, padding exhausted lanes with their final patch.
@@ -534,7 +538,20 @@ fn score_lane_batch(
                 .collect();
             Tensor::cat(per, 0)
         });
-        let (losses, enc2, dec2) = model.sweep_losses(inputs, clock_3, valid_mask, enc, dec, io);
+        let next_prev_boundary = inputs
+            .clone()
+            .narrow(1, io.patch_dim - 1, 1)
+            .squeeze_dim(1);
+        let (losses, enc2, dec2) = model.sweep_losses(
+            inputs,
+            prev_boundary.take(),
+            clock_3,
+            valid_mask,
+            enc,
+            dec,
+            io,
+        );
+        prev_boundary = Some(next_prev_boundary);
         enc = enc2;
         dec = dec2;
         for j in 0..b {

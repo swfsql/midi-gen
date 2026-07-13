@@ -125,6 +125,9 @@ pub fn reconstruct_song(
         let mut clock_cursor = crate::auto_encoder::clock::ClockCursor::default();
 
         let mut settled_ticks: Vec<Tensor<3>> = Vec::new();
+        // Prev-tick boundary carried across the decode windows (teacher-forced recon:
+        // prev = the input shifted by one; `None` = lane start ⇒ zeros in the shift).
+        let mut prev_boundary: Option<Tensor<2>> = None;
         // decode the expanded stream in patch_dim windows (truncated BPTT; caches carry).
         for (w, chunk) in expanded.chunks(patch_dim).enumerate() {
             let off = w * patch_dim;
@@ -138,10 +141,16 @@ pub fn reconstruct_song(
                 crate::auto_encoder::clock::clock_signals(clock_periods, &positions, device)
             });
 
+            let prev = model.prev_tick().then(|| {
+                crate::auto_encoder::shift_prev3(ipatch.clone(), prev_boundary.take())
+            });
+            prev_boundary = Some(ipatch.clone().narrow(1, len - 1, 1).squeeze_dim(1));
+
             let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) = model
                 .encoder
                 .forward_with_caches(
                     crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3),
+                    prev.clone(),
                     encoder_caches,
                 );
             encoder_caches = encoder_caches_;
@@ -150,6 +159,7 @@ pub fn reconstruct_song(
                 .decoder
                 .forward_with_caches(
                     crate::auto_encoder::clock::cat_clock3(z, &clock_3),
+                    prev,
                     decoder_caches,
                 );
             decoder_caches = decoder_caches_;

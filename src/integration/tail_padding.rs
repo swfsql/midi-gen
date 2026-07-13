@@ -96,7 +96,7 @@ fn legacy_from_single_song_keeps_and_hold_pads_the_tail() {
 fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
     let device = Device::default();
     let outer = outer_tiny();
-    let cfg = tiny_ae_config(outer.io_dim(), outer.latent_dim, 4);
+    let cfg = tiny_ae_config_outer(&outer, 4);
     let model = cfg.init(&device);
 
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer);
@@ -125,6 +125,7 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
 
     let (out_a, ..) = model.forward_regression_prefix(
         input_a,
+        None, // prev boundary: song start
         None,
         1.0,
         1,
@@ -135,6 +136,7 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
     );
     let (out_b, ..) = model.forward_regression_prefix(
         input_b,
+        None, // prev boundary: song start
         None,
         1.0,
         1,
