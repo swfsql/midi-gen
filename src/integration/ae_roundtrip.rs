@@ -90,7 +90,7 @@ fn prev_tick_off_restores_the_old_topology_and_ignores_prev() {
     assert_eq!([LATENT_DIM, 2], model.decoder.z_in_proj.weight.dims());
     assert!(model.decoder.prev_key_embed.is_none());
     assert!(model.decoder.prev_combiner.is_none());
-    assert!(model.decoder.copy_gate_proj.is_none());
+    assert!(model.decoder.path_gate_proj.is_none());
 
     let x = Tensor::<3>::from_floats([[[0.1; INPUT_DIM], [0.2; INPUT_DIM]]], &device);
     let out = model.forward_with_caches(

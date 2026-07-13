@@ -127,15 +127,15 @@ AR:       (z_{t-1} , state_{t-1})           ↦  (code_dist_t , state_t)
 `prev_t` = **prev-tick conditioning** (`CommonConfig::prev_tick`, default ON; not
 record-compatible with `false`): the previous io tick — teacher-forced `notes_{t-1}` in
 training (`shift_prev3`: zeros at song start, boundary carried across windows alongside
-the caches; the sweep/recon/AR-encode loops carry it identically), the previous
-**cleaned** decoded tick at generation. Both rims consume it as an input concat (embedded
-through the shared key alphabet, appended after the clock); the decoder additionally has
-a **gated rim copy**: a memoryless zero-init `prev_combiner` (factored→factored, expanded
-through `key_unembed` *bias-free*) times a `copy_gate_proj` gate read from the last Mamba
-layer's output (per finger + instrument + stack scalars, init-open). Division of labor:
-**rim copy owns holds, input concat owns deltas, state owns addressing** — identity-for-
-holds and delta computation stop costing state capacity (the rim realization of design
-item "G"). At the `step_infinite` fixed points prev = the held tick itself.
+the caches by every teacher-forced loop, sweep/recon/AR-encode identically), the previous
+**cleaned** decoded tick at generation, the held tick itself at the `step_infinite` fixed
+points. Both rims consume it as an input concat (embedded through the shared key
+alphabet, after the clock); the decoder additionally has a **gated rim copy** (see
+§Formulas) so a hold is structurally "temporal off, copy on" — no learned zeroing of
+`out_proj` — and `z` alone vetoes copy persistence during rests. Division of labor:
+**rim copy owns holds, input concat owns deltas, state owns addressing** —
+identity-for-holds and delta computation stop costing state capacity (the rim
+realization of design item "G").
 
 - **The carried state is *also* an input** — much larger and richer than the per-tick
   input; a head's per-tick input is the *small* part of what it conditions on.
@@ -181,40 +181,38 @@ MIDI (.mid) ──parse(midly)──► quantized note sequence ──► [Stage
 latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──►[VAE decoder]──decode──►generated MIDI
 ```
 
-- **Stage 1 — Auto-encoder** (`src/auto_encoder/`, `SoftVqVaeModel`): a soft **VQ-VAE**.
-  `Encoder` (in-proj → `Layers<Mamba3>` → latent `Linear`) → `ẑ`; `Codebook` = **soft** VQ
-  (softmax over squared distances, learnable temperature `tau_logit`) → `z` (the AR's
-  input/target is this blended `z = probs·codebook`); `Decoder` (in-proj →
-  `Layers<Mamba3>` → out-proj) reconstructs. `CommonConfig::key_factor_dim = Some(d_k)`
-  routes the per-finger 128-key blocks through a **shared key alphabet** on both rims
-  (encoder embed `Linear(keys→d_k)`; decoder readout `logits[f,k] = q_f·E'_k + b_k`) so
-  pitch structure is learned once across fingers; `None` = dense (not record-compatible
-  across the switch). Output splits 4-way (`OuterConfig::split`): **note-on / restrike /
-  instrument / stack**. Note-on = 8 polyphony "fingers", each a **gate×key split**:
-  sigmoid `gate` ("on?") × 128-key softmax ("which key") — detection and pitch decoupled
-  (`note_gate_pos_weight`, `note_key_loss_weight`; key NLL masked to active fingers).
-  **restrike** = per-finger sigmoid bit (re-articulation while note-on stays high).
-  **stack** = per-tick sigmoid bit (look-ahead, below). Loss = gate BCE + masked key NLL
-  + restrike + stack BCE (each pos-weighted against all-zero collapse, with logged
-  recall) + instrument NLL + codebook **usage/sharpness regularizer**
-  (`λ_sharp·mean_t H(p_t) − λ_use·H(p̄)`; `OuterConfig::codebook_{sharpness,usage}_weight`),
-  all folding in a per-tick **transition weight** (`transition_loss_weight`: changed
-  ticks > holds; `1.0` = off). The AE trains **one lane at a time on its stacked tick
-  stream**; the quality metric is per-tick JOINT (all fingers gate+key AND instrument)
-  correctness, split note-bearing/silent, and **settled-tick** (per-musical-step) — the
-  apples-to-apples number.
+- **Stage 1 — Auto-encoder** (`src/auto_encoder/`, `SoftVqVaeModel`): a soft **VQ-VAE**
+  (per-component math in §Formulas). `Encoder` (in-proj → `Layers<Mamba3>` → latent
+  `Linear`) → `ẑ`; `Codebook` = **soft** VQ (softmax over squared distances, learnable
+  temperature `tau_logit`) → `z` (the AR's input/target is this blended
+  `z = probs·codebook`); `Decoder` (in-proj → `Layers<Mamba3>` → out-proj + the gated rim
+  paths) reconstructs. `CommonConfig::key_factor_dim = Some(d_k)` routes the per-finger
+  128-key blocks through a **shared key alphabet** on both rims so pitch structure is
+  learned once across fingers; `None` = dense (not record-compatible across the switch).
+  Output splits 4-way (`OuterConfig::split`): **note-on / restrike / instrument /
+  stack**. Note-on = 8 polyphony "fingers", each a **gate×key split**: sigmoid `gate`
+  ("on?") × 128-key softmax ("which key") — detection and pitch decoupled
+  (`note_gate_pos_weight`, `note_key_loss_weight`). **restrike** = per-finger sigmoid bit
+  (re-articulation while note-on stays high). **stack** = per-tick sigmoid bit
+  (look-ahead, below). Loss = the §Formulas head sum: the bit heads pos-weighted against
+  all-zero collapse (with logged recall), the codebook **usage/sharpness regularizer**
+  (`OuterConfig::codebook_{sharpness,usage}_weight`), all folding in the per-tick
+  **transition weight** (`transition_loss_weight`: changed ticks > holds; `1.0` = off).
+  The AE trains **one lane at a time on its stacked tick stream**; the quality metric is
+  the per-tick JOINT correctness (§Formulas), split note-bearing/silent, and
+  **settled-tick** (per-musical-step) — the apples-to-apples number.
 - **Stage 2 — Auto-regressive** (`src/auto_regressive/`, `AutoRegressive`): in-proj →
   `Layers<Mamba3>` → `RmsNorm` → out-proj — a **discrete code prior over the soft-VQ
   codebook ("Regime B")**. Input = previous tick's continuous `z` per channel; output =
   per-channel categorical over `codebook_size`; target = the AE's soft `probs`; loss =
   soft-target CE (`codebook_ce_loss`), optionally re-weighted by active/transition knobs.
-  Both io rims can share a **lane-invariant alphabet** across the 16 channel slots:
-  input-side an optional shared `Linear(latents_per_channel→d_z)` per slot
-  (`latent_factor_dim`); output-side a factored readout `logits[ch,c] = q_ch·E'_c + b_c`
-  (`code_factor_dim`), with `E'` optionally **tied to the frozen AE codebook**
-  (`tie_code_unembed`; `d_c` = AE `latent_dim`, sourced in `ar_launch`; the soft target
-  is itself a dot-vs-codebook softmax, so the tied readout matches the target's
-  parametrization). `None`/`false` = dense; not record-compatible across the switch.
+  Both io rims can share a **lane-invariant alphabet** across the 16 channel slots
+  (§Formulas): input-side an optional shared `Linear(latents_per_channel→d_z)` per slot
+  (`latent_factor_dim`); output-side a factored code readout (`code_factor_dim`), with
+  `E'` optionally **tied to the frozen AE codebook** (`tie_code_unembed`; `d_c` = AE
+  `latent_dim`, sourced in `ar_launch`; the soft target is itself a dot-vs-codebook
+  softmax, so the tied readout matches the target's parametrization). `None`/`false` =
+  dense; not record-compatible across the switch.
   Operates on all 16 channels **globally aligned** (`build_aligned_ar_song`,
   **batch_size = 1**): lanes' stacked streams are encoded in-distribution, then placed on
   a shared grid where a musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its
@@ -233,6 +231,79 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   only settled ticks render. A teacher-forced **seed** (`build_aligned_seed_patches`,
   `sample_seed_ticks`) feeds the song's leading aligned ticks before free-running,
   escaping the silence fixed-point.
+
+### Formulas
+
+The canonical per-component math (matches the code; update together). Notation: `σ` =
+sigmoid, `H` = entropy, `⊙` = elementwise, `[a | b]` = feature concat, `?(·)` =
+config-optional, `x` = the **last Mamba layer's output** (`d_model`), `mamba(·)` =
+`Layers<Mamba3>` with carried caches. Every loss is a **weighted mean**
+`wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not the loss scale.
+
+**Shared key alphabet** (`key_factor_dim = Some(d_k)`; identity when `None`) — used by
+the encoder input, the decoder prev embed, and the decoder readout:
+
+```text
+embed   E(tick)      : per finger [rest | keys·E] ⧺ tails      # Linear(keys→d_k) shared over fingers; rest bin + restrike/instr/stack/clock tails dense
+readout logits[f,k]  = q_f · E'_k + b_k                        # expand_keys: per finger [rest | query(d_k)] → [rest | 128]; _nobias drops b_k
+```
+
+**AE forward** (`auto_encoder/auto_encoder/mod.rs`; enc/dec E's and the decoder's
+`prev_key_embed` are three separate alphabets):
+
+```text
+ẑ_t     = ?RmsNorm( latent( mamba_enc( in_proj([E(x_t) | clock_t | E(prev_t)]) ) ) )
+probs_t = softmax_c( −‖ẑ_t − code_c‖² · τ⁻¹ ),   τ⁻¹ = exp(−tau_logit) + 1
+z_t     = probs_t · codebook                     # dequantize(probs) = the same blend; both ẑ and rows L2-normalized first when is_unit_norm (MANDATORY true)
+P_t     = E_prev(prev_t)                         # embedded ONCE, two consumers below
+x       = mamba_dec( z_in_proj([z_t | clock_t | P_t]) )
+g_tmp, g_copy = σ(path_gate_proj(x))             # halves; per finger (bcast over its keys + restrike) + 1 instr + 1 stack scalar; init-open
+g_sil   = σ(gate_proj(z_t))                      # per finger, bare z (clock stripped); instr/stack slots pinned 1; init-open
+recon_t = g_sil ⊙ [ g_tmp ⊙ expand(out_proj(x)) + g_copy ⊙ expand_nobias(prev_combiner(P_t)) ]
+        + z_to_out(z_t)                          # always-on content skip, bare z, bias-free
+```
+
+**AE loss** (`regression.rs` heads; each folds `tick_w`;
+`bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)` = BCE of logit `ℓ` against bit `b`):
+
+```text
+tick_w      = (changed_from_prev_tick ? transition_loss_weight : 1) · valid_mask     # window tick 0 counts as changed; padded tail ticks = 0
+gate BCE    = wmean[(active ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )              # ℓ = gate logit, active = target finger sounding
+key NLL     = wmean[active·tick_w]( −log softmax₁₂₈(true key) )                      # rest fingers excluded
+restrike    = wmean[(bit ? restrike_pos_w : 1)·active·tick_w]( bce(ℓ, bit) )         # supervised on active fingers only
+stack       = wmean[(bit ? stack_pos_w : 1)·tick_w]( bce(ℓ, bit) )                   # supervised on every tick
+instr NLL   = wmean[tick_w]( −log softmax(true class) )
+mi          = λ_sharp · mean_t H(p_t) − λ_use · H(p̄)          # p̄ = mean probs over (b,t); usage ppl = exp(H(p̄)), tick ppl = exp(mean_t H(p_t))
+loss        = note_loss_scale·(gate + key_w·key) + restrike_w·restrike + instr + stack_w·stack + mi
+```
+
+Frontier **joint** metric (metric-only): a tick is correct iff ALL fingers gate+key
+argmax-correct AND instrument argmax-correct; split note-bearing/silent populations
+(empty population = vacuous 1.0 with count 0 ⇒ callers skip it), `settled` = next tick's
+target stack bit is 0; the curriculum gate advances on `min(active, silent)`.
+
+**AR forward + loss** (`auto_regressive/auto_regressive/mod.rs`; lane-shared alphabets
+are identity when dense):
+
+```text
+emb     = [z_ch · Emb]₁₆                          # latent_embed: Linear(lpc→d_z) shared over the 16 channel slots
+y_t     = expand_codes( early_out_proj( RmsNorm( mamba_ar( in_proj([emb_t | clock_t]) ) ) ) )
+expand_codes: logits[ch,c] = q_ch · E'_c + b_c    # code_unembed shared over slots; E' frozen = AE codebookᵀ when tie_code_unembed
+CE_t,ch = −Σ_c target_probs_{t+1,ch,c} · log softmax_K(y_t,ch)   # teacher-forced shift: input z_t ↦ AE soft probs of tick t+1
+loss    = wmean[w](CE)                            # w: active/transition re-weighting; hold-padded tail ticks = 0
+```
+
+**Clock** (`auto_encoder/clock`): per period `p`, the pair
+`sin/cos(TAU · (t mod p) / p)`; `t` advances once per musical step —
+`ClockCursor` advances iff the *previous* tick's stack bit was 0.
+
+**Generation per-tick** (`generation/mod.rs`; all AE calls take `prev = last cleaned tick`):
+
+```text
+AR(clean_z_{t-1}) → probs → dirty_z = dequantize(probs) → peek-decode (cache discarded)
+→ clean (sample/greedy → hard 0/1 io, MIDI emitted) → clean_z_t = codebook(encode(clean_tick))
+→ real-decode clean_z_t (decoder cache advances);   frozen lane: re-feed stored clean_z + prev, revert its cache slice
+```
 
 ### Mamba-3 usage
 

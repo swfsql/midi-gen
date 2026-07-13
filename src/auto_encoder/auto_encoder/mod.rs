@@ -89,9 +89,14 @@ pub struct CommonConfig {
     ///   (`prev_combiner`, factored → factored, expanded through the shared
     ///   `key_unembed` *without* its per-key bias) maps the embedded prev tick straight
     ///   to output logits, multiplied by a gate emitted from the last Mamba layer's
-    ///   output (`copy_gate_proj`: per finger + instrument + stack, init-open). So
-    ///   identity-for-holds costs no state — the state carries only the copy
-    ///   *decision*.
+    ///   output (`path_gate_proj`: per finger + instrument + stack, init-open, one
+    ///   half per rim path). So identity-for-holds costs no state — the state carries
+    ///   only the temporal-vs-copy *decision*. Both gated paths join INSIDE the
+    ///   silence gate
+    ///   (`recon = g_sil(z) ⊙ (g_tmp(x)⊙temporal + g_copy(x)⊙copy) + z_to_out(z)`):
+    ///   a hold is structurally "temporal off, copy on" (no learned zeroing of
+    ///   `out_proj`), and `z` alone can veto copy persistence during rests exactly as
+    ///   it vetoes temporal hallucination.
     ///
     /// Division of labor: rim copy owns holds, input concat owns deltas, state owns
     /// addressing. Teacher-forced prev at training = the input shifted by one tick
@@ -314,10 +319,12 @@ pub struct DecoderConfig {
 
     /// Add an independent **silence gate** on the temporal decoder path: a per-finger
     /// `sigmoid(Linear(latent_dim → note_on_fingers))` (clock-free, bare `z`) that
-    /// multiplies the temporal output `out_proj(mamba(...))` *before* the additive
-    /// `z_skip` is added — so the reconstruction is
-    /// `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z)`. The gate lets `z` *suppress*
-    /// temporal hallucination during rests (a true veto: `g→0` ⇒ `recon = z_to_out(z)`,
+    /// multiplies the temporal output `out_proj(mamba(...))` — plus the prev-tick copy
+    /// path when [`CommonConfig::prev_tick`] is on — *before* the additive `z_skip` is
+    /// added, so the reconstruction is
+    /// `recon = g(z) ⊙ (g_tmp⊙out_proj(temporal) + g_copy⊙copy) + z_to_out(z)`. The gate lets `z`
+    /// *suppress* temporal hallucination AND copy persistence during rests (a true
+    /// veto: `g→0` ⇒ `recon = z_to_out(z)`,
     /// whose `rest` logits then win), while the always-on additive skip keeps forcing
     /// `z` to carry per-key content (so the gate doesn't let `z` off the content hook).
     /// The per-finger gate is broadcast over each finger's key bins + its restrike bit;
@@ -419,7 +426,8 @@ pub struct Decoder {
     /// Prev-tick conditioning (see [`CommonConfig::prev_tick`]): when `true`, the
     /// previous io tick — embedded once through [`Self::prev_key_embed`] — is (a)
     /// appended to the decoder input after the clock and (b) fed through the gated rim
-    /// copy path ([`Self::prev_combiner`] × [`Self::copy_gate_proj`]).
+    /// copy path ([`Self::prev_combiner`] × [`Self::path_gate_proj`]), the temporal
+    /// content gated by the other `path_gate_proj` half.
     pub prev_tick: bool,
     /// Shared key embedding for the prev tick (`keys → d_k`, bias-free; the decoder-side
     /// analogue of the encoder's `key_embed`, untied). Present when both
@@ -429,15 +437,20 @@ pub struct Decoder {
     /// Memoryless prev-tick copy combiner (`factored_io_dim → factored_io_dim`,
     /// **zero-init**: the copy path starts as an exact no-op and grows as needed). Its
     /// output is expanded through the shared [`Self::key_unembed`] *without* the per-key
-    /// bias (the temporal path adds `b_k` once) and added to the reconstruction,
-    /// multiplied by the copy gate. Present iff [`Self::prev_tick`].
+    /// bias (the temporal path adds `b_k` once), multiplied by the copy gate, and added
+    /// to the temporal content INSIDE the silence gate (so `z` can veto copy
+    /// persistence). Present iff [`Self::prev_tick`].
     pub prev_combiner: Option<Linear>,
-    /// Copy gate (`d_model → note_on_fingers + 2`, init-open): emitted from the LAST
-    /// Mamba layer's output — the state carries the copy *decision*, not the content.
-    /// Per-finger scalars broadcast over each finger's key bins + its restrike bit, then
-    /// one scalar over the instrument tail and one over the stack bit. Present iff
-    /// [`Self::prev_tick`].
-    pub copy_gate_proj: Option<Linear>,
+    /// Rim path gates (`d_model → 2·(note_on_fingers + 2)`, both halves init-open):
+    /// emitted from the LAST Mamba layer's output — the state carries the
+    /// temporal-vs-copy *decision*, not the content. First half gates the temporal
+    /// content `expand(out_proj(x))` (`g_tmp`), second half the prev-tick copy
+    /// (`g_copy`) — independent (not convex-tied), so a hold is structurally "temporal
+    /// off, copy on" with no learned zeroing, while `copy + temporal_delta` stays
+    /// expressible. Each half: per-finger scalars broadcast over each finger's key bins
+    /// + its restrike bit, then one scalar over the instrument tail and one over the
+    /// stack bit. Present iff [`Self::prev_tick`].
+    pub path_gate_proj: Option<Linear>,
     /// Fully bypass the temporal decoder, reading `recon` from `z_to_out(z)` alone.
     /// See [`DecoderConfig::bypass`]. Ignores the prev tick entirely (diagnostic path).
     pub bypass: bool,
@@ -664,11 +677,12 @@ impl DecoderConfig {
                 .with_initializer(Initializer::Zeros)
                 .init(device)
         });
-        let copy_gate_proj = self.common.prev_tick.then(|| {
-            let mut lin = LinearConfig::new(d_model, gate_fingers + 2)
+        let path_gate_proj = self.common.prev_tick.then(|| {
+            let mut lin = LinearConfig::new(d_model, 2 * (gate_fingers + 2))
                 .with_bias(true)
                 .init(device);
-            let bias = Tensor::<1>::ones([gate_fingers + 2], device).mul_scalar(GATE_OPEN_BIAS);
+            let bias =
+                Tensor::<1>::ones([2 * (gate_fingers + 2)], device).mul_scalar(GATE_OPEN_BIAS);
             lin.bias = Some(Param::from_tensor(bias));
             lin
         });
@@ -686,7 +700,7 @@ impl DecoderConfig {
             prev_tick: self.common.prev_tick,
             prev_key_embed,
             prev_combiner,
-            copy_gate_proj,
+            path_gate_proj,
             bypass: self.bypass,
         }
     }
@@ -1212,20 +1226,13 @@ impl Decoder {
         ))
     }
 
-    /// Build the full-width **copy gate** `[b, seq, input_dim]` from the last Mamba
-    /// layer's output `x` (`d_model`): per-finger scalars broadcast over each finger's
-    /// key bins + its restrike bit, one scalar over the instrument tail, one over the
-    /// stack bit. The state emits the copy *decision*; the content comes from the
-    /// memoryless combiner. See [`Self::copy_gate_proj`].
-    fn copy_gate_full3(&self, x: &Tensor<3>) -> Tensor<3> {
-        let proj = self
-            .copy_gate_proj
-            .as_ref()
-            .expect("prev_tick decoder requires copy_gate_proj");
-        let [b, seq, _] = x.dims();
+    /// Broadcast one `[b, seq, fingers+2]` gate slice to the full io width: per-finger
+    /// scalars over each finger's key bins + its restrike bit, one scalar over the
+    /// instrument tail, one over the stack bit.
+    fn gate_slice_full3(&self, g: Tensor<3>) -> Tensor<3> {
+        let [b, seq, _] = g.dims();
         let f = self.gate_fingers;
         let bins = self.gate_note_on_bins;
-        let g = burn::tensor::activation::sigmoid(proj.forward(x.clone())); // [b, seq, f+2]
         let gf = g.clone().narrow(2, 0, f); // per-finger
         let note_on = gf
             .clone()
@@ -1243,18 +1250,38 @@ impl Decoder {
         Tensor::cat(vec![note_on, gf, instr, stack], 2)
     }
 
-    /// Gated rim copy path (see [`CommonConfig::prev_tick`]): `g_copy(x) ⊙
-    /// expand_nobias(prev_combiner(p_f))`, added to the reconstruction after the silence
-    /// gate and the `z_to_out` skip. `p_f` = the embedded prev tick (factored view); `x`
-    /// = the last Mamba layer's output. `None` when `prev_tick` is off.
-    fn copy_path3(&self, p_f: Option<Tensor<3>>, x: &Tensor<3>) -> Option<Tensor<3>> {
+    /// Build the two full-width **rim path gates** `(g_tmp, g_copy)` from the last
+    /// Mamba layer's output `x` (`d_model`): the first projection half gates the
+    /// temporal content, the second the prev-tick copy. The state emits the
+    /// temporal-vs-copy *decision*; the contents come from `out_proj` / the memoryless
+    /// combiner. See [`Self::path_gate_proj`].
+    fn path_gates_full3(&self, x: &Tensor<3>) -> (Tensor<3>, Tensor<3>) {
+        let proj = self
+            .path_gate_proj
+            .as_ref()
+            .expect("prev_tick decoder requires path_gate_proj");
+        let f = self.gate_fingers;
+        let g = burn::tensor::activation::sigmoid(proj.forward(x.clone())); // [b, seq, 2(f+2)]
+        let g_tmp = self.gate_slice_full3(g.clone().narrow(2, 0, f + 2));
+        let g_copy = self.gate_slice_full3(g.narrow(2, f + 2, f + 2));
+        (g_tmp, g_copy)
+    }
+
+    /// The two gated rim paths (see [`CommonConfig::prev_tick`]): the full-width
+    /// temporal gate `g_tmp(x)` (to be applied to `expand(out_proj(x))` by the caller)
+    /// and the already-gated copy `g_copy(x) ⊙ expand_nobias(prev_combiner(p_f))`. Both
+    /// join INSIDE the silence gate (before the `z_to_out` skip). `p_f` = the embedded
+    /// prev tick (factored view); `x` = the last Mamba layer's output. `None` when
+    /// `prev_tick` is off.
+    fn rim_paths3(&self, p_f: Option<Tensor<3>>, x: &Tensor<3>) -> Option<(Tensor<3>, Tensor<3>)> {
         let p_f = p_f?;
         let combiner = self
             .prev_combiner
             .as_ref()
             .expect("prev_tick decoder requires prev_combiner");
         let content = self.expand_keys3_nobias(combiner.forward(p_f));
-        Some(content * self.copy_gate_full3(x))
+        let (g_tmp, g_copy) = self.path_gates_full3(x);
+        Some((g_tmp, content * g_copy))
     }
 
     /// Build the full-width per-finger **silence gate** `[b, seq, input_dim]` from the
@@ -1363,24 +1390,28 @@ impl Decoder {
                 .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
         san(&x);
 
-        // gated rim copy from the prev tick (no-op when `prev_tick` off): the gate
-        // reads the last Mamba layer's output `x`, the content is memoryless.
-        let copy = self.copy_path3(p_f, &x);
+        // gated rim paths from the prev tick (no-op when `prev_tick` off): both gates
+        // read the last Mamba layer's output `x`, the copy content is memoryless.
+        let rim = self.rim_paths3(p_f, &x);
 
-        // de-embedding: `recon = g(z) ⊙ out_proj(temporal) + z_to_out(z) + copy` (gate
-        // first, then the always-on content skip, then the gated prev-tick copy — see
-        // `DecoderConfig::silence_gate` / `CommonConfig::prev_tick`). The shared-key
-        // expansion (no-op when off) restores the full io width before the gate/skip,
-        // which operate on the expanded layout.
+        // de-embedding:
+        // `recon = g_sil(z) ⊙ (g_tmp(x)⊙out_proj(temporal) + g_copy(x)⊙copy) + z_to_out(z)`
+        // — each rim path has its own state-driven gate (a hold is structurally
+        // "temporal off, copy on", no learned zeroing) and both join INSIDE the silence
+        // gate (so `z` alone can veto both: g_sil→0 ⇒ recon = z_to_out, whose rest
+        // logits win — copy persistence included), then the always-on content skip is
+        // added (see `DecoderConfig::silence_gate` / `CommonConfig::prev_tick`). The
+        // shared-key expansion (no-op when off) restores the full io width before the
+        // gates/skip, which operate on the expanded layout.
         let mut recon = self.expand_keys3(self.out_proj.forward(x));
+        if let Some((g_tmp, copy)) = rim {
+            recon = recon * g_tmp + copy;
+        }
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
-        }
-        if let Some(copy) = copy {
-            recon = recon + copy;
         }
         assert_eq!([batch_size, sequence_len, input_dim], recon.dims());
         san(&recon);
@@ -1440,21 +1471,22 @@ impl Decoder {
         let (x, caches) = self.layers.step(x, Some(caches), None, None);
         san(&x);
 
-        // gated rim copy from the prev tick (no-op when `prev_tick` off).
-        let copy = self
-            .copy_path3(p_f, &x.clone().unsqueeze_dim(1))
-            .map(|c| c.squeeze_dim(1));
+        // gated rim paths from the prev tick (no-op when `prev_tick` off).
+        let rim = self
+            .rim_paths3(p_f, &x.clone().unsqueeze_dim(1))
+            .map(|(g_tmp, c)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
 
-        // Shared-key expansion (no-op when off) before the full-width gate/skip/copy.
+        // Shared-key expansion (no-op when off), per-path gates INSIDE the silence
+        // gate, skip last — see the rank-3 `forward_with_caches` comment.
         let mut recon = self.expand_keys2(self.out_proj.forward(x));
+        if let Some((g_tmp, copy)) = rim {
+            recon = recon * g_tmp + copy;
+        }
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
-        }
-        if let Some(copy) = copy {
-            recon = recon + copy;
         }
         assert_eq!([batch_size, input_dim], recon.dims());
         san(&recon);
@@ -1511,21 +1543,22 @@ impl Decoder {
         let x = self.layers.step_infinite(x);
         san(&x);
 
-        // gated rim copy from the (held) prev tick (no-op when `prev_tick` off).
-        let copy = self
-            .copy_path3(p_f, &x.clone().unsqueeze_dim(1))
-            .map(|c| c.squeeze_dim(1));
+        // gated rim paths from the (held) prev tick (no-op when `prev_tick` off).
+        let rim = self
+            .rim_paths3(p_f, &x.clone().unsqueeze_dim(1))
+            .map(|(g_tmp, c)| (g_tmp.squeeze_dim::<2>(1), c.squeeze_dim::<2>(1)));
 
-        // Shared-key expansion (no-op when off) before the full-width gate/skip/copy.
+        // Shared-key expansion (no-op when off), per-path gates INSIDE the silence
+        // gate, skip last — see the rank-3 `forward_with_caches` comment.
         let mut recon = self.expand_keys2(self.out_proj.forward(x));
+        if let Some((g_tmp, copy)) = rim {
+            recon = recon * g_tmp + copy;
+        }
         if let Some(g) = gate {
             recon = recon * g;
         }
         if let Some(skip) = z_out_skip {
             recon = recon + skip;
-        }
-        if let Some(copy) = copy {
-            recon = recon + copy;
         }
         assert_eq!([batch_size, input_dim], recon.dims());
         san(&recon);
