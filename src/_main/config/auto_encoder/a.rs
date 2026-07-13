@@ -14,7 +14,7 @@ use midi_gen::train_harness::RunConfig;
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
         .with_cautious_weight_decay(true)
-        .weight_decay(0.1)
+        .with_weight_decay(0.1)
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
