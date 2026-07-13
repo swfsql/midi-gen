@@ -19,8 +19,7 @@ files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lan
 ```bash
 # default features = flex (CPU) backend
 cargo check
-cargo check --bins
-cargo test --lib
+cargo test --lib --features "check-inf,check-nan"
 ```
 
 - **Manual runs**: all non-test runs are slow and always executed by the user, via CUDA,
