@@ -41,6 +41,26 @@ cp -f cubecl.toml "$ARTIFACTS/cubecl.toml" \
   || { echo "cubecl.toml copy failed, stopping"; exit 1; }
 echo "binary + cubecl.toml copied to $ARTIFACTS"
 
+# Snapshot the exact code state the binary was built from (commit + clean/dirty +
+# uncommitted diff) so runs can be compared and reproduced later.
+{
+  echo "date:     $(date -Is)"
+  echo "branch:   $(git rev-parse --abbrev-ref HEAD)"
+  echo "commit:   $(git rev-parse HEAD)"
+  echo "subject:  $(git log -1 --format=%s)"
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "worktree: DIRTY"
+    echo
+    git status --short
+    echo
+    git diff HEAD
+  else
+    echo "worktree: clean"
+  fi
+} > "$ARTIFACTS/git-status.txt" \
+  || { echo "git snapshot failed, stopping"; exit 1; }
+echo "git snapshot written to $ARTIFACTS/git-status.txt"
+
 # Run from $ARTIFACTS so the binary finds its sibling cubecl.toml (max_streams=1,
 # the VRAM-leak guard). $BIN and --artifacts-path are absolute, so cwd is free.
 cd "$ARTIFACTS" || { echo "artifacts dir not found: $ARTIFACTS"; exit 1; }
