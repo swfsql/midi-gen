@@ -994,6 +994,18 @@ struct StepMetrics {
     acc_note_on_joint_active_settled_count: f32,
     acc_note_on_joint_silent_settled: f32,
     acc_note_on_joint_silent_settled_count: f32,
+    /// TRANSITION-masked joint correctness (readout only, never a gate): joint over
+    /// ticks whose target differs from the previous tick — the copy-mode-agnostic
+    /// "genuine work" rate (holds are ~free under the prev-tick copy path, so the
+    /// populations above are hold-inflated). Split by stack membership: `stacked` =
+    /// changed ticks inside a multi-tick stack (the rapid-dense-change hard case),
+    /// `isolated` = single-change musical steps. `*_count == 0` ⇒ skip logging.
+    acc_note_on_joint_changed: f32,
+    acc_note_on_joint_changed_count: f32,
+    acc_note_on_joint_changed_stacked: f32,
+    acc_note_on_joint_changed_stacked_count: f32,
+    acc_note_on_joint_changed_isolated: f32,
+    acc_note_on_joint_changed_isolated_count: f32,
     /// restrike head: recall (of true re-strikes, the fraction predicted —
     /// the honest #4 collapse guard) and specificity, each over active
     /// fingers. The *_count == 0 cases (no active re-strike / no active
@@ -1034,7 +1046,7 @@ impl StepMetrics {
 
 /// Batch every per-step metric read into ONE device sync. Each `into_scalar` is a
 /// blocking sync that stalls the GPU pipeline; a `Transaction` registers all the
-/// scalars and reads them in a single sync (32→1 per logged step). REGISTRATION ORDER
+/// scalars and reads them in a single sync (39→1 per logged step). REGISTRATION ORDER
 /// MUST match the destructuring order. `output.loss` is clone+`.inner()`'d so the
 /// autodiff graph tensor survives for `backward()` — it is returned alongside the
 /// scalars. Every registered tensor is on the inner backend (metrics from
@@ -1073,6 +1085,12 @@ fn read_step_metrics(
         d_acc_note_on_joint_active_settled_count,
         d_acc_note_on_joint_silent_settled,
         d_acc_note_on_joint_silent_settled_count,
+        d_acc_note_on_joint_changed,
+        d_acc_note_on_joint_changed_count,
+        d_acc_note_on_joint_changed_stacked,
+        d_acc_note_on_joint_changed_stacked_count,
+        d_acc_note_on_joint_changed_isolated,
+        d_acc_note_on_joint_changed_isolated_count,
         d_restrike_recall,
         d_restrike_recall_count,
         d_restrike_specificity,
@@ -1086,7 +1104,7 @@ fn read_step_metrics(
         d_codebook_tick_perplexity,
         d_tau_logit,
         d_path_gates,
-    ]: [burn::tensor::TensorData; 33] = burn::tensor::Transaction::default()
+    ]: [burn::tensor::TensorData; 39] = burn::tensor::Transaction::default()
         .register(output.loss.clone().inner())
         .register(output.codebook.mi_loss)
         .register(output.note_on.loss)
@@ -1107,6 +1125,12 @@ fn read_step_metrics(
         .register(output.joint.active_settled_count)
         .register(output.joint.silent_settled_acc)
         .register(output.joint.silent_settled_count)
+        .register(output.joint.changed_acc)
+        .register(output.joint.changed_count)
+        .register(output.joint.changed_stacked_acc)
+        .register(output.joint.changed_stacked_count)
+        .register(output.joint.changed_isolated_acc)
+        .register(output.joint.changed_isolated_count)
         .register(output.restrike.recall)
         .register(output.restrike.recall_count)
         .register(output.restrike.specificity)
@@ -1148,6 +1172,14 @@ fn read_step_metrics(
         acc_note_on_joint_active_settled_count: scalar(d_acc_note_on_joint_active_settled_count),
         acc_note_on_joint_silent_settled: scalar(d_acc_note_on_joint_silent_settled),
         acc_note_on_joint_silent_settled_count: scalar(d_acc_note_on_joint_silent_settled_count),
+        acc_note_on_joint_changed: scalar(d_acc_note_on_joint_changed),
+        acc_note_on_joint_changed_count: scalar(d_acc_note_on_joint_changed_count),
+        acc_note_on_joint_changed_stacked: scalar(d_acc_note_on_joint_changed_stacked),
+        acc_note_on_joint_changed_stacked_count: scalar(d_acc_note_on_joint_changed_stacked_count),
+        acc_note_on_joint_changed_isolated: scalar(d_acc_note_on_joint_changed_isolated),
+        acc_note_on_joint_changed_isolated_count: scalar(
+            d_acc_note_on_joint_changed_isolated_count,
+        ),
         restrike_recall: scalar(d_restrike_recall),
         restrike_recall_count: scalar(d_restrike_recall_count),
         restrike_specificity: scalar(d_restrike_specificity),
@@ -1229,6 +1261,29 @@ impl TrainerState {
             log_acc_write.insert(
                 "acc_note_on_joint_silent_settled".into(),
                 m.acc_note_on_joint_silent_settled * 100.,
+            );
+        }
+        // transition-masked joint (readout only, never a gate): the copy-mode-agnostic
+        // "genuine work" rate over changed ticks, split stacked (dense rapid changes)
+        // vs isolated (single-change steps). Expect these FAR below the hold-inflated
+        // rates above; the decision signal is `changed_stacked` plateauing while the
+        // unmasked joint still climbs.
+        if m.acc_note_on_joint_changed_count > 0. {
+            log_acc_write.insert(
+                "acc_note_on_joint_changed".into(),
+                m.acc_note_on_joint_changed * 100.,
+            );
+        }
+        if m.acc_note_on_joint_changed_stacked_count > 0. {
+            log_acc_write.insert(
+                "acc_note_on_joint_changed_stacked".into(),
+                m.acc_note_on_joint_changed_stacked * 100.,
+            );
+        }
+        if m.acc_note_on_joint_changed_isolated_count > 0. {
+            log_acc_write.insert(
+                "acc_note_on_joint_changed_isolated".into(),
+                m.acc_note_on_joint_changed_isolated * 100.,
             );
         }
         // restrike recall is the honest #4 collapse guard (mostly-zeros target);

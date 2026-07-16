@@ -90,6 +90,28 @@ pub struct JointMetrics {
     /// Per-tick joint correctness over **settled silent** ticks (the analog for silence).
     pub silent_settled_acc: Tensor<1>,
     pub silent_settled_count: Tensor<1>,
+    /// Per-tick joint correctness over **changed** ticks (io differs from the previous
+    /// tick in the window; same convention as the transition loss weight — window tick
+    /// 0 counts as changed). The transition-masked readout: with the prev-tick copy
+    /// path, argmax on hold ticks is ~free ("copy + spike the change"), so the
+    /// hold-inflated populations above overstate genuine per-tick work; conditioning
+    /// on target ≠ prev makes a correct tick genuine work regardless of the model's
+    /// internal copy mode. **Readout only** — the frontier gate stays
+    /// `min(active, silent)`. `count == 0` ⇒ skip logging (vacuous 1.0).
+    pub changed_acc: Tensor<1>,
+    pub changed_count: Tensor<1>,
+    /// The changed population's **stack-conditioned split**: changed ticks inside a
+    /// multi-tick stack (own OR previous tick's target stack bit set — mid-stack ticks
+    /// plus the settled tick of a stack). The rapid-dense-change hard case: long runs
+    /// of ticks each needing a distinct genuine command, no redundancy for the copy
+    /// path to exploit. `count == 0` ⇒ skip logging.
+    pub changed_stacked_acc: Tensor<1>,
+    pub changed_stacked_count: Tensor<1>,
+    /// The complement within the changed population: changed ticks that are whole
+    /// musical steps on their own (`c ≤ 1`, no stack on either side of the
+    /// transition). `count == 0` ⇒ skip logging.
+    pub changed_isolated_acc: Tensor<1>,
+    pub changed_isolated_count: Tensor<1>,
 }
 
 /// Output of a per-something sigmoid-bit head — shared by the **restrike** and
@@ -221,6 +243,31 @@ fn note_on_head(
     (term, head)
 }
 
+/// Per-tick "changed from the previous tick in the window" mask `[b, seq]`: `1.0`
+/// where the tick's io content differs from the previous tick in ANY head (onset /
+/// release / restrike / stack sub-change / instrument change), `0.0` on holds. Window
+/// tick 0 counts as changed (no previous tick to compare — also where the detached
+/// SSM state is coldest). Shared by the transition loss weight (on the loss device)
+/// and the transition-masked joint populations (on the inner backend) so the two
+/// definitions can never drift.
+pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
+    let [batch_size, sequence_len, _] = t.dims();
+    if sequence_len > 1 {
+        let cur = t.clone().narrow(1, 1, sequence_len - 1);
+        let prev = t.narrow(1, 0, sequence_len - 1);
+        let diff = (cur - prev)
+            .abs()
+            .sum_dim(2)
+            .reshape([batch_size, sequence_len - 1])
+            .greater_elem(0.5)
+            .float();
+        let first = Tensor::<2>::ones([batch_size, 1], &diff.device());
+        Tensor::cat(vec![first, diff], 1)
+    } else {
+        Tensor::<2>::ones([batch_size, 1], &t.device())
+    }
+}
+
 /// Per-tick JOINT correctness, split into its NOTE-BEARING and SILENT populations
 /// so the frontier gate can require BOTH (it advances on the worse of the two).
 /// A single all-ticks mean is dominated by whichever population is larger: silence
@@ -237,10 +284,14 @@ pub(super) fn joint_metrics(
     instruments_m: Tensor<3>,
     tgt_in_m: Tensor<3>,
     tgt_stack_m: Tensor<3>,
+    // Per-tick changed mask `[b, seq]` ([`changed_tick_mask`] of the full inner io) for
+    // the transition-masked populations.
+    changed_m: Tensor<2>,
     valid_m: Option<Tensor<2>>,
     fingers: usize,
 ) -> JointMetrics {
     let [batch_size, sequence_len, _] = tgt_stack_m.dims();
+    let stack = tgt_stack_m.reshape([batch_size, sequence_len]); // target stack bit
     let fingers_ok = loss::gate_key::all_correct_per_tick(notes_on_m, tgt_on_m.clone(), fingers);
     // [b, seq], 1.0 where all note-on fingers (gate+key) decode-correct
     let instr_ok = loss::categorical::correct_per_tick(instruments_m, tgt_in_m);
@@ -266,7 +317,6 @@ pub(super) fn joint_metrics(
     // inflated by the abundant easy stack-continuation ticks). `tgt_stack_m` is the
     // (inner) target stack bit [b, seq, 1].
     let settled = {
-        let stack = tgt_stack_m.reshape([batch_size, sequence_len]);
         let next_stack = if sequence_len > 1 {
             let shifted = stack.clone().narrow(1, 1, sequence_len - 1); // ticks 1..seq
             let pad = Tensor::<2>::zeros([batch_size, 1], &stack.device()); // last → settled
@@ -278,6 +328,31 @@ pub(super) fn joint_metrics(
     };
     let active_settled = active.clone() * settled.clone();
     let silent_settled = silent.clone() * settled;
+    // TRANSITION-masked populations (readout only — the frontier gate stays
+    // `min(active, silent)`): `changed` restricts the joint rate to ticks whose target
+    // differs from the previous tick, where a correct answer is genuine work regardless
+    // of the model's internal copy mode (holds are ~free under the prev-tick copy path).
+    // Stack-conditioned split: a changed tick is `stacked` iff it sits inside a
+    // multi-tick stack — own stack bit 1 (mid-stack) OR previous tick's bit 1 (the
+    // settled tick of a stack); window tick 0's previous bit is unknown ⇒ treated 0,
+    // like the boundary conventions above. `isolated` is the complement (single-change
+    // musical steps). Padding folds in via `valid_m` like the other populations.
+    let changed = match &valid_m {
+        Some(vm) => changed_m * vm.clone(),
+        None => changed_m,
+    };
+    let stacked = {
+        let prev_stack = if sequence_len > 1 {
+            let shifted = stack.clone().narrow(1, 0, sequence_len - 1); // ticks 0..seq-1
+            let pad = Tensor::<2>::zeros([batch_size, 1], &stack.device()); // tick 0 → not stacked
+            Tensor::cat(vec![pad, shifted], 1)
+        } else {
+            Tensor::<2>::zeros([batch_size, sequence_len], &stack.device())
+        };
+        (stack + prev_stack).clamp_max(1.)
+    };
+    let changed_stacked = changed.clone() * stacked.clone();
+    let changed_isolated = changed.clone() * (stacked.neg() + 1.);
     // Every input above is already on the inner (non-autodiff) backend (the `_m`
     // copies), so the two hard metrics share a backend and combine directly — no host
     // round-trip / device normalization needed (the whole metric is off autodiff).
@@ -297,7 +372,11 @@ pub(super) fn joint_metrics(
     let (active_acc, active_count) = masked_mean(full_ok.clone(), active);
     let (silent_acc, silent_count) = masked_mean(full_ok.clone(), silent);
     let (active_settled_acc, active_settled_count) = masked_mean(full_ok.clone(), active_settled);
-    let (silent_settled_acc, silent_settled_count) = masked_mean(full_ok, silent_settled);
+    let (silent_settled_acc, silent_settled_count) = masked_mean(full_ok.clone(), silent_settled);
+    let (changed_acc, changed_count) = masked_mean(full_ok.clone(), changed);
+    let (changed_stacked_acc, changed_stacked_count) =
+        masked_mean(full_ok.clone(), changed_stacked);
+    let (changed_isolated_acc, changed_isolated_count) = masked_mean(full_ok, changed_isolated);
     JointMetrics {
         active_acc,
         active_count,
@@ -307,6 +386,12 @@ pub(super) fn joint_metrics(
         active_settled_count,
         silent_settled_acc,
         silent_settled_count,
+        changed_acc,
+        changed_count,
+        changed_stacked_acc,
+        changed_stacked_count,
+        changed_isolated_acc,
+        changed_isolated_count,
     }
 }
 
@@ -578,21 +663,7 @@ impl SoftVqVaeModel {
         // constant weight = a no-op under the heads' normalized weighted means. `None` at
         // weight 1.0 keeps the unweighted path byte-identical.
         let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
-            let t = inputs.clone().detach(); // [b, seq, io]
-            let changed = if sequence_len > 1 {
-                let cur = t.clone().narrow(1, 1, sequence_len - 1);
-                let prev = t.narrow(1, 0, sequence_len - 1);
-                let diff = (cur - prev)
-                    .abs()
-                    .sum_dim(2)
-                    .reshape([batch_size, sequence_len - 1])
-                    .greater_elem(0.5)
-                    .float();
-                let first = Tensor::<2>::ones([batch_size, 1], &diff.device());
-                Tensor::cat(vec![first, diff], 1)
-            } else {
-                Tensor::<2>::ones([batch_size, 1], &t.device())
-            };
+            let changed = changed_tick_mask(inputs.clone().detach()); // [b, seq]
             let w = changed * (config.transition_loss_weight - 1.) + 1.; // [b, seq]
             san(&w);
             w.reshape([batch_size, sequence_len, 1])
@@ -618,8 +689,12 @@ impl SoftVqVaeModel {
         // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
         let [notes_on_m, restrike_m, instruments_m, stack_m] =
             config.split(strip_if(reconstructed, is_ad));
-        let [tgt_on_m, tgt_re_m, tgt_in_m, tgt_stack_m] =
-            config.split(strip_if(inputs, is_ad));
+        let inputs_m = strip_if(inputs, is_ad);
+        // Inner changed mask for the transition-masked joint populations (the same
+        // helper as the loss weight, on the metric topology; computed unconditionally —
+        // the metric exists even at transition_loss_weight 1.0).
+        let changed_m = changed_tick_mask(inputs_m.clone());
+        let [tgt_on_m, tgt_re_m, tgt_in_m, tgt_stack_m] = config.split(inputs_m);
 
         let (notes_on_term, note_on) = note_on_head(
             notes_on,
@@ -636,6 +711,7 @@ impl SoftVqVaeModel {
             instruments_m.clone(),
             tgt_in_m.clone(),
             tgt_stack_m.clone(),
+            changed_m,
             valid_m,
             config.note_on_fingers,
         );

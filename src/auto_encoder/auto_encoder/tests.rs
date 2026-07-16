@@ -514,14 +514,18 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
         &device,
     );
     let tgt_stack_m = Tensor::<3>::from_floats([[[0.], [0.], [1.], [0.]]], &device);
+    // hand-fed changed mask: t1 is a hold, the rest are transitions.
+    let changed_m = Tensor::<2>::from_floats([[1., 0., 1., 1.]], &device);
     // ⇒ fingers_ok [1,1,0,1] · instr_ok [1,0,1,1] · full_ok [1,0,0,1]
     //   active [1,0,1,0] · silent [0,1,0,1] · settled [1,0,1,1]
+    //   stacked (own OR prev stack bit) [0,0,1,1]
     let j = regression::joint_metrics(
         notes_on_m.clone(),
         tgt_on_m.clone(),
         instruments_m.clone(),
         tgt_in_m.clone(),
         tgt_stack_m.clone(),
+        changed_m.clone(),
         None,
         1,
     );
@@ -536,6 +540,14 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
     assert_eq!(2.0, sc(j.active_settled_count));
     assert_eq!(1.0, sc(j.silent_settled_acc));
     assert_eq!(1.0, sc(j.silent_settled_count));
+    // transition-masked: changed = t0(ok), t2(wrong), t3(ok) ⇒ 2 of 3. Stack split:
+    // stacked ∧ changed = t2(wrong), t3(ok) ⇒ ½ of 2; isolated = t0(ok) ⇒ 1 of 1.
+    assert_eq!(2. / 3., sc(j.changed_acc));
+    assert_eq!(3.0, sc(j.changed_count));
+    assert_eq!(0.5, sc(j.changed_stacked_acc));
+    assert_eq!(2.0, sc(j.changed_stacked_count));
+    assert_eq!(1.0, sc(j.changed_isolated_acc));
+    assert_eq!(1.0, sc(j.changed_isolated_count));
 
     // Masking out t3 (a hold-padded tail tick): actives unchanged; silents lose their
     // correct tick (acc 0 of 1); settled silents become EMPTY ⇒ the vacuous 1.0 + count 0.
@@ -546,6 +558,7 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
         instruments_m,
         tgt_in_m,
         tgt_stack_m,
+        changed_m,
         Some(valid_m),
         1,
     );
@@ -555,6 +568,35 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
     assert_eq!(1.0, sc(j.silent_count));
     assert_eq!(1.0, sc(j.silent_settled_acc), "empty population is vacuously 1.0");
     assert_eq!(0.0, sc(j.silent_settled_count), "…and the count says to skip it");
+    // the changed populations inherit the validity mask: t3 drops out everywhere.
+    assert_eq!(0.5, sc(j.changed_acc));
+    assert_eq!(2.0, sc(j.changed_count));
+    assert_eq!(0.0, sc(j.changed_stacked_acc));
+    assert_eq!(1.0, sc(j.changed_stacked_count));
+    assert_eq!(1.0, sc(j.changed_isolated_acc));
+    assert_eq!(1.0, sc(j.changed_isolated_count));
+}
+
+/// Hand-derived [`regression::changed_tick_mask`] pin: any-head io diff vs the
+/// previous tick in the window; window tick 0 always counts as changed; a length-1
+/// window is all-changed.
+#[test]
+fn changed_tick_mask_flags_any_io_diff_and_counts_tick_zero_as_changed() {
+    let device = Device::default();
+    // [1, 4, 2]: t1 holds t0; t2 changes one component; t3 holds t2.
+    let io = Tensor::<3>::from_floats([[[0., 1.], [0., 1.], [1., 1.], [1., 1.]]], &device);
+    let mask: Vec<f32> = regression::changed_tick_mask(io)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(vec![1., 0., 1., 0.], mask);
+
+    let single = Tensor::<3>::from_floats([[[0., 1.]]], &device);
+    let mask: Vec<f32> = regression::changed_tick_mask(single)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(vec![1.], mask);
 }
 
 /// Hand-derived [`regression::codebook_head`] pin, from the documented formulas:

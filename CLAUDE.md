@@ -280,7 +280,12 @@ loss        = note_loss_scale·(gate + key_w·key) + restrike_w·restrike + inst
 Frontier **joint** metric (metric-only): a tick is correct iff ALL fingers gate+key
 argmax-correct AND instrument argmax-correct; split note-bearing/silent populations
 (empty population = vacuous 1.0 with count 0 ⇒ callers skip it), `settled` = next tick's
-target stack bit is 0; the curriculum gate advances on `min(active, silent)`.
+target stack bit is 0; the curriculum gate advances on `min(active, silent)`. Plus
+**transition-masked** populations (readout only, never gated): the joint rate over
+`changed` ticks (io ≠ prev tick, same mask convention as `transition_loss_weight` — the
+copy-mode-agnostic "genuine work" rate; holds are ~free under the prev-tick copy), split
+`stacked` (own OR prev target stack bit set = inside a multi-tick stack, the
+dense-rapid-change hard case) vs `isolated` (single-change steps).
 
 **AR forward + loss** (`auto_regressive/auto_regressive/mod.rs`; lane-shared alphabets
 are identity when dense):
