@@ -183,30 +183,36 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sanity dumps: finger-count diagnostic + quantization + note-sequence
-/// round-trips (no training).
+/// Sanity dumps (no training): currently the V3 hand-frame feasibility analyzer; the
+/// earlier diagnostics are commented below — uncomment to re-run (each is its own full
+/// corpus parse, so run only what the question at hand needs).
 async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_encoder::a::training_config();
-    // stack-grammar dump (one song, fast): eyeball the V2 stacked event serialization
-    // (clock freeze + stack bit + Phase-B held keys) before a run.
-    let () =
-        midi_gen::utils::stack_dump::stack_dump(&tc.note_sequence_config, &tc.outer_io).await?;
-    // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
-    // Sticky? (Comment the others below to run only this.)
-    let () =
-        midi_gen::utils::finger_bands::finger_bands(&tc.note_sequence_config, &tc.outer_io).await?;
-    // corpus-wide polyphony scan: how many note-on/off fingers do we need?
-    let () =
-        midi_gen::utils::finger_count::finger_count(&tc.note_sequence_config, &tc.outer_io).await?;
-    let () =
-        midi_gen::utils::quantization::quantization("midi_gen-sanity-quant", tc.clone()).await?;
-    let () = midi_gen::utils::note_sequence::note_sequence(
-        "midi_gen-sanity-note-sequence",
-        &tc.outer_io,
-        &tc.note_sequence_config,
-        1,
-        tc.run.seed,
-    )
-    .await?;
+    // V3 hand-frame feasibility: bounded-lookahead set/frame segmentation over the
+    // corpus. The ONSETS/EVENT headline is the rare-command kill/green-light number
+    // (≳ 10–50 with a small reusable shape vocab = green light for the V3 rework).
+    let () = midi_gen::utils::frame_analysis::frame_analysis(&tc.note_sequence_config, &tc.outer_io)
+        .await?;
+    // // stack-grammar dump (one song, fast): eyeball the V2 stacked event serialization
+    // // (clock freeze + stack bit + Phase-B held keys) before a run.
+    // let () =
+    //     midi_gen::utils::stack_dump::stack_dump(&tc.note_sequence_config, &tc.outer_io).await?;
+    // // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
+    // // Sticky? Plus the transition-rarity (codebook-demand) grids.
+    // let () =
+    //     midi_gen::utils::finger_bands::finger_bands(&tc.note_sequence_config, &tc.outer_io).await?;
+    // // corpus-wide polyphony scan: how many note-on/off fingers do we need?
+    // let () =
+    //     midi_gen::utils::finger_count::finger_count(&tc.note_sequence_config, &tc.outer_io).await?;
+    // let () =
+    //     midi_gen::utils::quantization::quantization("midi_gen-sanity-quant", tc.clone()).await?;
+    // let () = midi_gen::utils::note_sequence::note_sequence(
+    //     "midi_gen-sanity-note-sequence",
+    //     &tc.outer_io,
+    //     &tc.note_sequence_config,
+    //     1,
+    //     tc.run.seed,
+    // )
+    // .await?;
     Ok(())
 }

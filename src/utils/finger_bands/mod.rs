@@ -375,7 +375,8 @@ fn pack(ev: u8, valbin: u8) -> u8 {
 /// Signed interval/Δ → a small bin (0..=16): exact for |d|≤4, signed coarse bands beyond
 /// (5-7, 8-12, 13-19, ≥20). Keeps common melodic steps distinct while collapsing rare leaps
 /// so the symbol alphabet doesn't fragment into all-unique (hence all-"rare") tokens.
-fn quant_delta(d: i32) -> u8 {
+/// (`pub(crate)`: also the interval quantizer of `frame_analysis`' command accounting.)
+pub(crate) fn quant_delta(d: i32) -> u8 {
     let a = d.abs();
     if a <= 4 {
         (d + 4) as u8 // 0..=8, centered at 4

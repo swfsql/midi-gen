@@ -97,6 +97,7 @@ src/
 │  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
 │  ├─ finger_bands       # `--stage sanity`: transition-rarity symbol/perplexity diagnostic
 │  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on
+│  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility (bounded-lookahead set/frame segmentation; ONSETS/EVENT = kill/green-light)
 │  ├─ note_sequence.rs   # async MIDI reader driver
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
@@ -349,8 +350,9 @@ rest-masked), all-zeros before its first strike. The instrument is a **sustained
 attribute**; its *change* is a stack event — no null/instrument-change block; the leading
 instrument-set/no-note tick doubles as the generation seed.
 
-`--stage sanity` prints the corpus finger histogram (`utils/finger_count.rs`) and a
-stacked-grammar sample (`utils/stack_dump.rs`). `NoteSequenceConfig` sets quantization /
+`--stage sanity` currently runs the V3 hand-frame feasibility analyzer
+(`utils/frame_analysis`); the earlier dumps (finger histogram, stacked-grammar sample,
+finger bands, …) are commented in `main.rs::sanity` — uncomment to re-run. `NoteSequenceConfig` sets quantization /
 TPQN / tempo; `OuterConfig` (`auto_encoder/data.rs`) the finger/bin counts → `io_dim()`,
 `latent_dim`, `patch_dim`, head weights. `InnerConfig` (`auto_regressive/data.rs`) = the
 AR's `latents_per_channel` + `codebook_size`, both sourced from the trained AE in
