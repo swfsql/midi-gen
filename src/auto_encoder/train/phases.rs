@@ -698,6 +698,7 @@ pub(super) fn run_deep_silence_phase(
         1.0, // note_loss_scale: train the silent notes (like wide-silence)
         1,   // n_valid (batch = 1)
         None, // synthetic full patch: no tail padding
+        None, // no collection masks (synthetic — the readout is the lane loop's)
         enc,
         dec,
         &config.outer_io,
@@ -741,6 +742,7 @@ pub(super) fn probe_deep_silence_acc(model: &SoftVqVaeModel, null_row_v: &Tensor
         1.0,
         1,
         None, // synthetic full patch: no tail padding
+        None, // no collection masks (synthetic — the readout is the lane loop's)
         enc,
         dec,
         &config.outer_io,

@@ -1006,6 +1006,13 @@ struct StepMetrics {
     acc_note_on_joint_changed_stacked_count: f32,
     acc_note_on_joint_changed_isolated: f32,
     acc_note_on_joint_changed_isolated_count: f32,
+    /// IN-MASK probability mass (readout only — the settled-collection reference
+    /// touches neither io nor loss): key-softmax mass on in-scale pitch classes over
+    /// active fingers. "Did the model DISCOVER the scale?" — diagnostics ceiling ≈ 97%,
+    /// uninformed 128-key spread ≈ the mask coverage (~75% at K=9). `*_count == 0`
+    /// (no masks / all-rest window) ⇒ skip logging.
+    acc_note_on_in_mask: f32,
+    acc_note_on_in_mask_count: f32,
     /// restrike head: recall (of true re-strikes, the fraction predicted —
     /// the honest #4 collapse guard) and specificity, each over active
     /// fingers. The *_count == 0 cases (no active re-strike / no active
@@ -1046,7 +1053,7 @@ impl StepMetrics {
 
 /// Batch every per-step metric read into ONE device sync. Each `into_scalar` is a
 /// blocking sync that stalls the GPU pipeline; a `Transaction` registers all the
-/// scalars and reads them in a single sync (39→1 per logged step). REGISTRATION ORDER
+/// scalars and reads them in a single sync (41→1 per logged step). REGISTRATION ORDER
 /// MUST match the destructuring order. `output.loss` is clone+`.inner()`'d so the
 /// autodiff graph tensor survives for `backward()` — it is returned alongside the
 /// scalars. Every registered tensor is on the inner backend (metrics from
@@ -1091,6 +1098,8 @@ fn read_step_metrics(
         d_acc_note_on_joint_changed_stacked_count,
         d_acc_note_on_joint_changed_isolated,
         d_acc_note_on_joint_changed_isolated_count,
+        d_acc_note_on_in_mask,
+        d_acc_note_on_in_mask_count,
         d_restrike_recall,
         d_restrike_recall_count,
         d_restrike_specificity,
@@ -1104,7 +1113,7 @@ fn read_step_metrics(
         d_codebook_tick_perplexity,
         d_tau_logit,
         d_path_gates,
-    ]: [burn::tensor::TensorData; 39] = burn::tensor::Transaction::default()
+    ]: [burn::tensor::TensorData; 41] = burn::tensor::Transaction::default()
         .register(output.loss.clone().inner())
         .register(output.codebook.mi_loss)
         .register(output.note_on.loss)
@@ -1131,6 +1140,8 @@ fn read_step_metrics(
         .register(output.joint.changed_stacked_count)
         .register(output.joint.changed_isolated_acc)
         .register(output.joint.changed_isolated_count)
+        .register(output.note_on.in_mask_mass)
+        .register(output.note_on.in_mask_count)
         .register(output.restrike.recall)
         .register(output.restrike.recall_count)
         .register(output.restrike.specificity)
@@ -1180,6 +1191,8 @@ fn read_step_metrics(
         acc_note_on_joint_changed_isolated_count: scalar(
             d_acc_note_on_joint_changed_isolated_count,
         ),
+        acc_note_on_in_mask: scalar(d_acc_note_on_in_mask),
+        acc_note_on_in_mask_count: scalar(d_acc_note_on_in_mask_count),
         restrike_recall: scalar(d_restrike_recall),
         restrike_recall_count: scalar(d_restrike_recall_count),
         restrike_specificity: scalar(d_restrike_specificity),
@@ -1285,6 +1298,13 @@ impl TrainerState {
                 "acc_note_on_joint_changed_isolated".into(),
                 m.acc_note_on_joint_changed_isolated * 100.,
             );
+        }
+        // IN-MASK probability mass (readout only): key-softmax mass on in-scale pitch
+        // classes over active fingers — "did the model DISCOVER the running scale?".
+        // Diagnostics ceiling ≈ 97%; an uninformed 128-key spread reads the mask's
+        // coverage (~75% at K=9), so the informative range starts above that.
+        if m.acc_note_on_in_mask_count > 0. {
+            log_acc_write.insert("acc_note_on_in_mask".into(), m.acc_note_on_in_mask * 100.);
         }
         // restrike recall is the honest #4 collapse guard (mostly-zeros target);
         // specificity is its complement. Both only over active fingers.
@@ -1514,6 +1534,34 @@ impl<'a> Env<'a> {
                 })
             };
 
+            // Settled-collection pc masks `[batch, patch_dim, 12]` for the in-mask-mass
+            // READOUT — built directly on the INNER `valid_device` (it only ever meets
+            // the stripped `_m` metric tensors; metric-only by the V3 io principle:
+            // never io, never loss). `None` when no lane carries masks this step (an
+            // all-zero batch would only produce a skipped count anyway).
+            let collection_m: Option<Tensor<3>> = {
+                let pd = config.outer_io.patch_dim;
+                let any = batch_lanes.iter().any(|(_, lane)| {
+                    lane[i.min(lane.len() - 1)].collection.iter().any(|&m| m != 0)
+                });
+                any.then(|| {
+                    let mut data = Vec::with_capacity(config.run.batch_size * pd * 12);
+                    for (_, lane) in &batch_lanes {
+                        let collection = &lane[i.min(lane.len() - 1)].collection;
+                        for t in 0..pd {
+                            let mask = collection.get(t).copied().unwrap_or(0);
+                            for p in 0..12 {
+                                data.push(if mask & (1 << p) != 0 { 1.0f32 } else { 0.0 });
+                            }
+                        }
+                    }
+                    Tensor::from_data(
+                        burn::tensor::TensorData::new(data, [config.run.batch_size, pd, 12]),
+                        &self.valid_device,
+                    )
+                })
+            };
+
             // Next patch's prev boundary = this patch's last tick (captured before the
             // tensor moves into the forward).
             let next_prev_boundary = channels_ipatch
@@ -1527,6 +1575,7 @@ impl<'a> Env<'a> {
                 1., // note_loss_scale: main training trains the notes
                 n_valid,
                 valid_mask,
+                collection_m,
                 encoder_caches,
                 decoder_caches,
                 &config.outer_io,

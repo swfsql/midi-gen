@@ -130,6 +130,7 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
         1.0,
         1,
         Some(mask.clone()),
+        None, // no collection masks in this test
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),
         &outer,
@@ -141,6 +142,7 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
         1.0,
         1,
         Some(mask),
+        None, // no collection masks in this test
         encoder_caches(&cfg, 1, &device),
         decoder_caches(&cfg, 1, &device),
         &outer,
@@ -167,4 +169,49 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
         out_b.joint.silent_acc,
         "joint_silent_acc",
     );
+}
+
+/// `step_masks_to_ticks` (the in-mask readout's step→tick alignment): every expanded
+/// tick inherits its musical step's mask, and the step index advances after each
+/// settled (`stack_bit == 0`) tick — the clock convention.
+#[test]
+fn step_masks_map_to_ticks_via_the_stack_grammar() {
+    let outer = outer_tiny();
+    let mk = |stack_bit: bool| {
+        let mut t = crate::auto_encoder::note_sequence::SingleTickNotes::new(&outer);
+        t.stack_bit = stack_bit;
+        t
+    };
+    // steps: [t0] (settled), [t1 t2 t3] (a 3-tick stack), [t4] (settled).
+    let ticks = vec![mk(false), mk(true), mk(true), mk(false), mk(false)];
+    let masks = crate::auto_encoder::train::step_masks_to_ticks(&ticks, &[10, 20, 30]);
+    assert_eq!(vec![10u16, 20, 20, 20, 30], masks);
+}
+
+/// The per-tick settled-collection masks (the in-mask-mass readout's reference —
+/// metric-only, never io/loss) ride the training patches: aligned with the expanded
+/// ticks, padded like them, carrying the lane's realized pitch classes; silent lanes
+/// carry none.
+#[test]
+fn stacked_song_patches_carry_the_settled_collection_masks() {
+    let outer0 = outer_tiny();
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer0);
+    let exp_len = expand_lane(&cn.channels[0].notes, &outer0).len();
+    let patch_dim = exp_len + 3;
+    let outer = outer0.with_patch_dim(patch_dim);
+    let me = MiniEpoch::from_single_song_stacked(&cn, &outer);
+
+    // two_note_song strikes MIDI keys 60 and 64 = key classes 61/65 = pcs 0/4: one
+    // settled segment, so every real tick's mask is {0, 4} — and the hold-padding
+    // repeats it (the readout is valid-masked anyway).
+    let p = &me.channels[0][0];
+    assert_eq!(patch_dim, p.collection.len());
+    let want = (1u16 << 0) | (1 << 4);
+    assert!(
+        p.collection.iter().all(|&m| m == want),
+        "expected every tick mask {want:#b}, got {:?}",
+        p.collection,
+    );
+    // a silent lane carries no reference masks (all zero ⇒ readout skips it).
+    assert!(me.channels[1][0].collection.iter().all(|&m| m == 0));
 }

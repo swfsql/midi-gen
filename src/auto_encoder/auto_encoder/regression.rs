@@ -52,6 +52,15 @@ pub struct NoteOnHead {
     /// See [`loss::gate_key::gate_recall`]. `gate_recall_count == 0` ⇒ skip logging.
     pub gate_recall: Tensor<1>,
     pub gate_recall_count: Tensor<1>,
+    /// **In-mask probability mass** (readout ONLY — the reference masks touch neither io
+    /// nor the loss, per the V3 io principle): over active fingers on ticks that carry a
+    /// settled-collection mask, the key softmax's total mass on keys whose pitch class is
+    /// in the mask. Measures whether the model DISCOVERED the running scale by itself —
+    /// the diagnostics-measured ceiling is ≈ 97%; a random 128-key spread reads the
+    /// mask's coverage (~9/12 ≈ 75% at K=9). `in_mask_count == 0` (no masks provided —
+    /// synthetic phases, `step_*` paths — or an all-rest window) ⇒ skip logging.
+    pub in_mask_mass: Tensor<1>,
+    pub in_mask_count: Tensor<1>,
 }
 
 /// Cross-head frontier **joint** correctness (note-on fingers AND instrument, per tick),
@@ -207,6 +216,10 @@ fn note_on_head(
     logits_m: Tensor<3>,
     targets_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
+    // Settled-collection pc masks `[b, seq, 12]` (inner backend, metric-only) for the
+    // in-mask-mass readout; `None` ⇒ the readout is skipped (count 0).
+    collection_m: Option<Tensor<3>>,
+    valid_m: Option<Tensor<2>>,
     is_ad: bool,
     config: &OuterConfig,
 ) -> (Tensor<1>, NoteOnHead) {
@@ -220,6 +233,13 @@ fn note_on_head(
         logits_m.clone(),
         targets_m.clone(),
         config.note_on_fingers,
+    );
+    let (in_mask_mass, in_mask_count) = in_mask_mass_metric(
+        logits_m.clone(),
+        targets_m.clone(),
+        collection_m,
+        valid_m,
+        config,
     );
     let (gate_recall, gate_recall_count) =
         loss::gate_key::gate_recall(logits_m, targets_m, config.note_on_fingers);
@@ -239,8 +259,77 @@ fn note_on_head(
         rest_count,
         gate_recall,
         gate_recall_count,
+        in_mask_mass,
+        in_mask_count,
     };
     (term, head)
+}
+
+/// **In-mask probability mass** (metric-only, inner backend — see
+/// [`NoteOnHead::in_mask_mass`]): per ACTIVE finger, the 128-key softmax's total mass on
+/// keys whose pitch class (`key column k` = key class `k+1` ⇒ `pc = k % 12`) is set in
+/// the tick's settled-collection mask. Weighted mean over active fingers × mask-carrying
+/// ticks (an all-zero mask = "no reference here", excluded) × the validity mask; empty
+/// population ⇒ vacuous `(1.0, 0)` like every count-gated readout. `None` masks (the
+/// synthetic phases / `step_*` paths never carry them) short-circuit to `(1.0, 0)`.
+pub(super) fn in_mask_mass_metric(
+    logits_m: Tensor<3>,
+    targets_m: Tensor<3>,
+    collection_m: Option<Tensor<3>>,
+    valid_m: Option<Tensor<2>>,
+    config: &OuterConfig,
+) -> (Tensor<1>, Tensor<1>) {
+    let device = logits_m.device();
+    let Some(mask_btp) = collection_m else {
+        return (Tensor::ones([1], &device), Tensor::zeros([1], &device));
+    };
+    let [batch_size, sequence_len, _] = logits_m.dims();
+    let fingers = config.note_on_fingers;
+    let bins = config.note_on_bins; // 129 = [gate/rest col | 128 keys]
+    let keys = bins - 1;
+    assert_eq!([batch_size, sequence_len, 12], mask_btp.dims());
+    // key softmax per finger (col 0 is the gate logit — the key head is cols 1..).
+    let logits_btfk = logits_m
+        .reshape([batch_size, sequence_len, fingers, bins])
+        .narrow(3, 1, keys);
+    let probs_btfk = burn::tensor::activation::softmax(logits_btfk, 3);
+    // pc → key indicator: `M[p, k] = 1 iff k % 12 == p`, so `mask · M` marks in-mask keys.
+    let pc_to_key: Vec<f32> = (0..12)
+        .flat_map(|p| (0..keys).map(move |k| if k % 12 == p { 1.0 } else { 0.0 }))
+        .collect();
+    let m_pk = Tensor::<2>::from_data(burn::tensor::TensorData::new(pc_to_key, [12, keys]), &device);
+    let in_keys_btk = mask_btp
+        .clone()
+        .reshape([batch_size * sequence_len, 12])
+        .matmul(m_pk)
+        .reshape([batch_size, sequence_len, 1, keys]);
+    let mass_btf = (probs_btfk * in_keys_btk).sum_dim(3).reshape([
+        batch_size,
+        sequence_len,
+        fingers,
+    ]);
+    // weights: active fingers, on ticks that actually carry a mask, minus padding.
+    let rest_btf = targets_m
+        .reshape([batch_size, sequence_len, fingers, bins])
+        .narrow(3, 0, 1)
+        .reshape([batch_size, sequence_len, fingers]);
+    let active_btf = rest_btf.neg() + 1.;
+    // all-zero mask = no settled collection at this tick (empty lanes / defensive) —
+    // excluded. All tensors here are already inner, so comparison → .float() is safe.
+    let present_bt1 = mask_btp
+        .sum_dim(2)
+        .greater_elem(0.5)
+        .float()
+        .reshape([batch_size, sequence_len, 1]);
+    let mut weight_btf = active_btf * present_bt1;
+    if let Some(vm) = valid_m {
+        weight_btf = weight_btf * vm.reshape([batch_size, sequence_len, 1]);
+    }
+    let count = weight_btf.clone().sum();
+    let has = count.clone().greater_elem(0.5).float();
+    let mean = has.clone() * ((mass_btf * weight_btf).sum() / count.clone().clamp_min(1.))
+        + (has.neg() + 1.);
+    (mean, count)
 }
 
 /// Per-tick "changed from the previous tick in the window" mask `[b, seq]`: `1.0`
@@ -616,6 +705,11 @@ impl SoftVqVaeModel {
         // ever the final patch of a short lane). `None` ⇒ every tick valid, the existing
         // path byte-identical.
         valid_mask: Option<Tensor<3>>,
+        // Optional settled-collection pc masks `[batch, seq, 12]` for the in-mask-mass
+        // READOUT ([`NoteOnHead::in_mask_mass`]) — already on the INNER backend (it is
+        // metric-only by the V3 io principle: it never conditions the model and never
+        // enters the loss). `None` (sweep / phases / step paths) ⇒ readout skipped.
+        collection_m: Option<Tensor<3>>,
         config: &OuterConfig,
     ) -> RegressionOutputVae {
         let [batch_size, sequence_len, input_dim] = inputs.dims();
@@ -702,6 +796,8 @@ impl SoftVqVaeModel {
             notes_on_m.clone(),
             tgt_on_m.clone(),
             tick_weight.clone(),
+            collection_m,
+            valid_m.clone(),
             is_ad,
             config,
         );

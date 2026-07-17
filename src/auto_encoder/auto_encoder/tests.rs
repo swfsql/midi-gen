@@ -638,3 +638,67 @@ fn codebook_head_perplexities_and_mi_loss_match_the_hand_derived_entropies() {
     close(head.tick_perplexity, 1.0, "one-hot tick ppl");
     close(head.mi_loss, -0.3 * 2.0f32.ln(), "one-hot mi_loss");
 }
+
+/// Hand-derived [`regression::in_mask_mass_metric`] pin (the in-mask probability mass
+/// readout — metric-only, per the V3 io principle): a uniform 128-key softmax puts
+/// `(in-mask keys)/128` of its mass in-mask; the population counts only ACTIVE fingers
+/// on ticks that CARRY a mask, minus the validity padding.
+#[test]
+fn in_mask_mass_metric_matches_hand_derived_masses_and_counts() {
+    let device = Device::default();
+    let config = OuterConfig::new().with_note_on_fingers(1);
+    let bins = config.note_on_bins; // 129 = [rest/gate col | 128 keys]
+    let close = |t: Tensor<1>, want: f32, name: &str| {
+        let got = t.into_scalar::<f32>();
+        assert!((got - want).abs() < 1e-5, "{name}: got {got}, want {want}");
+    };
+
+    // Targets: tick 0 active (key class 61), tick 1 rest. Masks: tick 0 = pc 0 only,
+    // tick 1 all-zero (= no reference, excluded). Logits all zero → uniform key softmax.
+    let logits = Tensor::<3>::zeros([1, 2, bins], &device);
+    let mut tgt = vec![0f32; 2 * bins];
+    tgt[61] = 1.; // tick 0: finger active on key class 61
+    tgt[bins] = 1.; // tick 1: rest sentinel
+    let targets = Tensor::<1>::from_data(burn::tensor::TensorData::new(tgt, [2 * bins]), &device)
+        .reshape([1, 2, bins]);
+    let mut m = vec![0f32; 2 * 12];
+    m[0] = 1.; // tick 0: pc 0 in the collection
+    let mask = Tensor::<1>::from_data(burn::tensor::TensorData::new(m, [2 * 12]), &device)
+        .reshape([1, 2, 12]);
+
+    // pc 0 covers key columns {0, 12, …, 120} = 11 of 128 ⇒ uniform mass 11/128;
+    // count = 1 (tick 1 is rest AND mask-less).
+    let (mass, count) = regression::in_mask_mass_metric(
+        logits.clone(),
+        targets.clone(),
+        Some(mask.clone()),
+        None,
+        &config,
+    );
+    close(mass, 11.0 / 128.0, "uniform in-mask mass");
+    close(count, 1.0, "one active masked finger-tick");
+
+    // A ln(3) logit on key column 0 (an in-mask key): softmax = 3/(3+127) there and
+    // 1/130 elsewhere ⇒ in-mask mass = (3 + 10·1)/130 = 0.1 exactly.
+    let mut lg = vec![0f32; 2 * bins];
+    lg[1] = 3f32.ln(); // finger-block col 1 = key column 0
+    let logits3 = Tensor::<1>::from_data(burn::tensor::TensorData::new(lg, [2 * bins]), &device)
+        .reshape([1, 2, bins]);
+    let (mass3, count3) =
+        regression::in_mask_mass_metric(logits3, targets.clone(), Some(mask.clone()), None, &config);
+    close(mass3, 0.1, "weighted in-mask mass");
+    close(count3, 1.0, "same population");
+
+    // No masks provided ⇒ the readout is vacuous (1.0, count 0) — skip-logging land.
+    let (m_none, c_none) =
+        regression::in_mask_mass_metric(logits.clone(), targets.clone(), None, None, &config);
+    close(m_none, 1.0, "no-mask vacuous mean");
+    close(c_none, 0.0, "no-mask count");
+
+    // A validity mask zeroing tick 0 empties the population (tick 1 is rest + mask-less).
+    let valid = Tensor::<2>::from_floats([[0., 1.]], &device);
+    let (m_v, c_v) =
+        regression::in_mask_mass_metric(logits, targets, Some(mask), Some(valid), &config);
+    close(m_v, 1.0, "validity-emptied vacuous mean");
+    close(c_v, 0.0, "validity-emptied count");
+}

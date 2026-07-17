@@ -1634,6 +1634,7 @@ impl SoftVqVaeModel {
             note_loss_scale,
             n,
             None, // no tail-padding: every row is a full patch here
+            None, // no collection masks: the in-mask readout is the lane loop's
             encoder_caches,
             decoder_caches,
             config,
@@ -1664,6 +1665,10 @@ impl SoftVqVaeModel {
         // dimension matches `inputs` (the full padded batch); it is narrowed to the valid
         // prefix alongside `inputs` below.
         valid_mask: Option<Tensor<3>>,
+        // Optional settled-collection pc masks `[batch, seq, 12]` (INNER backend,
+        // metric-only — the in-mask-mass readout; never io, never loss). Narrowed to the
+        // valid prefix like `valid_mask`.
+        collection_m: Option<Tensor<3>>,
         encoder_caches: Mamba3Caches,
         decoder_caches: Mamba3Caches,
         config: &OuterConfig,
@@ -1685,12 +1690,14 @@ impl SoftVqVaeModel {
         let reconstructed = output.reconstructed.narrow(0, 0, n_valid);
         let probabilities = output.probabilities.narrow(0, 0, n_valid);
         let valid_mask = valid_mask.map(|v| v.narrow(0, 0, n_valid));
+        let collection_m = collection_m.map(|c| c.narrow(0, 0, n_valid));
         let mut regression = self.regression_loss(
             inputs,
             reconstructed,
             probabilities,
             note_loss_scale,
             valid_mask,
+            collection_m,
             config,
         );
         // Diagnostic rim-gate means (whole padded batch — see `Output::path_gate_means`).
@@ -1747,7 +1754,7 @@ impl SoftVqVaeModel {
             let rec_b = out.reconstructed.clone().narrow(0, b, 1);
             let prob_b = out.probabilities.clone().narrow(0, b, 1);
             let mask_b = valid_mask.clone().map(|v| v.narrow(0, b, 1));
-            let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, mask_b, config);
+            let r = self.regression_loss(inp_b, rec_b, prob_b, 1.0, mask_b, None, config);
             // recon-only: strip the (lane-independent, ≤0) codebook regularizer from the
             // score — see the doc above. Both tensors are plain here (forward-only sweep),
             // so the subtraction stays on one backend and syncs once.
@@ -1810,6 +1817,7 @@ impl SoftVqVaeModel {
             probabilities.unsqueeze_dim::<3>(1),
             note_loss_scale,
             None, // single tick: no tail padding
+            None, // no collection masks on the step path
             config,
         );
         (regression, encoder_caches, decoder_caches)
@@ -1860,6 +1868,7 @@ impl SoftVqVaeModel {
             probabilities.unsqueeze_dim::<3>(1),
             note_loss_scale,
             None, // single tick: no tail padding
+            None, // no collection masks on the fixed-point path
             config,
         )
     }

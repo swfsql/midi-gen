@@ -23,7 +23,7 @@ fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
     let onsets: Vec<Vec<usize>> =
         vec![vec![60], vec![62], vec![64], vec![65], vec![67], vec![60], vec![62]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(7), 0, &params(8, 80, false, false), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(7), &no_coll(7), 0, &params(8, 80, false, false), &mut stats);
 
     // one initial move; fill collects 62,64,65,67 (dups skipped) → frame [60,62,64,65,67].
     assert_eq!(1, stats.moves);
@@ -65,7 +65,7 @@ fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
 fn out_of_frame_onset_that_fits_extends_in_place() {
     let onsets: Vec<Vec<usize>> = vec![vec![60], vec![62], vec![64]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(3), 0, &params(8, 1, false, false), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(3), &no_coll(3), 0, &params(8, 1, false, false), &mut stats);
 
     // t0: initial move, fill sees only t1 → frame [60,62]. t2: 64 fits → extend.
     assert_eq!(1, stats.moves);
@@ -101,7 +101,7 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
 
     // hatch ON: 63 alters position 1 (63−1 = 62, preferred and unused) — no event.
     let mut on = FrameStats::default();
-    analyze_lane(&onsets, core_with, &no_coll(2), 0, &params(3, 4, true, false), &mut on);
+    analyze_lane(&onsets, core_with, &no_coll(2), &no_coll(2), 0, &params(3, 4, true, false), &mut on);
     assert_eq!(1, on.moves); // the initial placement only
     assert_eq!(0, on.extends);
     assert_eq!(1, on.alterations);
@@ -114,16 +114,25 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
     assert_eq!(1, on.press[&0b111]);
 
     // same run with pc 2 outside the core ⇒ the alteration audits as chromatic — and
-    // with pc 2 in the running collection the two-level probe counts it absorbable.
+    // with pc 2 in the LANE collection (but not the song's) the probe columns split.
     let mut chroma = FrameStats::default();
-    analyze_lane(&onsets, core_without, &[0, 1 << 2], 0, &params(3, 4, true, false), &mut chroma);
+    analyze_lane(
+        &onsets,
+        core_without,
+        &[0, 1 << 2],
+        &no_coll(2),
+        0,
+        &params(3, 4, true, false),
+        &mut chroma,
+    );
     assert_eq!(1, chroma.alterations);
     assert_eq!(0, chroma.alt_in_core);
     assert_eq!(1, chroma.alt_in_coll);
+    assert_eq!(0, chroma.alt_in_song);
 
     // hatch OFF: frame [60,62,64] is at capacity (F=3) so 63 can't extend → move.
     let mut off = FrameStats::default();
-    analyze_lane(&onsets, core_with, &no_coll(2), 0, &params(3, 4, false, false), &mut off);
+    analyze_lane(&onsets, core_with, &no_coll(2), &no_coll(2), 0, &params(3, 4, false, false), &mut off);
     assert_eq!(2, off.moves);
     assert_eq!(1, off.initial_moves);
     assert_eq!(0, off.alterations);
@@ -147,7 +156,7 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
 fn overflow_at_a_move_drops_the_highest_and_presses_only_kept_positions() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(1), 0, &params(2, 4, false, false), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(1), &no_coll(1), 0, &params(2, 4, false, false), &mut stats);
 
     assert_eq!(1, stats.moves);
     assert_eq!(1, stats.overflow_dropped); // 67 dropped, [60,64] kept
@@ -164,7 +173,7 @@ fn overflow_at_a_move_drops_the_highest_and_presses_only_kept_positions() {
 fn upward_slide_evicts_the_bass_and_keeps_the_run_unbroken() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67], vec![69]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(2), 0, &params(3, 4, false, true), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(2), &no_coll(2), 0, &params(3, 4, false, true), &mut stats);
 
     // t0: initial move → [60,64,67] (full). t1: 69 > 67, evict = 3+1−3 = 1 < 3 → slide:
     // drop 60, admit 69 → [64,67,69].
@@ -197,7 +206,7 @@ fn upward_slide_evicts_the_bass_and_keeps_the_run_unbroken() {
 fn downward_slide_evicts_the_top() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67], vec![55]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(2), 0, &params(3, 4, false, true), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(2), &no_coll(2), 0, &params(3, 4, false, true), &mut stats);
 
     assert_eq!(1, stats.moves);
     assert_eq!(1, stats.slides);
@@ -217,8 +226,16 @@ fn downward_slide_evicts_the_top() {
 fn straddling_onsets_force_a_move_not_a_slide() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67], vec![55, 69]];
     let mut stats = FrameStats::default();
-    // pc(55) = 54%12 = 6 is in the t1 collection mask; pc(69) = 68%12 = 8 is not.
-    analyze_lane(&onsets, 0, &[0, 1 << 6], 0, &params(3, 4, false, true), &mut stats);
+    // pc(55) = 54%12 = 6 is in the t1 LANE mask; the SONG mask also holds pc(69) = 8.
+    analyze_lane(
+        &onsets,
+        0,
+        &[0, 1 << 6],
+        &[0, (1 << 6) | (1 << 8)],
+        0,
+        &params(3, 4, false, true),
+        &mut stats,
+    );
 
     assert_eq!(2, stats.moves);
     assert_eq!(0, stats.slides);
@@ -226,9 +243,11 @@ fn straddling_onsets_force_a_move_not_a_slide() {
     assert_eq!(vec![1u32, 1], stats.move_runs);
     // move command: Δbass=−5 → quant_delta(−5)=9; new frame [55,69] interval 14 → bin 13.
     assert_eq!(1, stats.cmd_move[&vec![9u8, 13]]);
-    // two-level probe: both out-pitches counted, only 55 (pc 6) in-collection.
+    // two-level probe: both out-pitches counted; only 55 (pc 6) is in the LANE
+    // collection, while the wider SONG collection holds both.
     assert_eq!(2, stats.out_pitches);
     assert_eq!(1, stats.out_in_coll);
+    assert_eq!(2, stats.out_in_song);
 }
 
 /// A "slide" that would evict the whole hand is a relocation: it degrades to a move
@@ -237,7 +256,7 @@ fn straddling_onsets_force_a_move_not_a_slide() {
 fn whole_hand_displacement_degrades_to_a_move() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 62], vec![70, 72, 74]];
     let mut stats = FrameStats::default();
-    analyze_lane(&onsets, 0, &no_coll(2), 0, &params(2, 4, false, true), &mut stats);
+    analyze_lane(&onsets, 0, &no_coll(2), &no_coll(2), 0, &params(2, 4, false, true), &mut stats);
 
     // t1: evict = 2+3−2 = 3 ≥ |frame| = 2 → move; [70,72,74] overflows to [70,72].
     assert_eq!(2, stats.moves);
@@ -254,8 +273,8 @@ fn whole_hand_displacement_degrades_to_a_move() {
 #[test]
 fn transposed_repeats_share_a_shape_across_songs_but_not_a_concrete_frame() {
     let mut stats = FrameStats::default();
-    analyze_lane(&[vec![60], vec![62]], 0, &no_coll(2), 0, &params(8, 80, false, false), &mut stats);
-    analyze_lane(&[vec![62], vec![64]], 0, &no_coll(2), 1, &params(8, 80, false, false), &mut stats);
+    analyze_lane(&[vec![60], vec![62]], 0, &no_coll(2), &no_coll(2), 0, &params(8, 80, false, false), &mut stats);
+    analyze_lane(&[vec![62], vec![64]], 0, &no_coll(2), &no_coll(2), 1, &params(8, 80, false, false), &mut stats);
 
     assert_eq!(2, stats.lanes);
     assert_eq!(2, stats.concrete.len()); // [60,62] and [62,64]
@@ -272,7 +291,7 @@ fn transition_decomposition_distinguishes_rotation_and_inversion_relations() {
     // octave-duplicate extend: [60,62] + 74 (= 62+12) keeps the pc-set {0,2} — the
     // shapes differ ([2] vs [2,12]) but the necklace is unchanged → rotation bucket.
     let mut rot = FrameStats::default();
-    analyze_lane(&[vec![60], vec![62], vec![74]], 0, &no_coll(3), 0, &params(8, 1, false, false), &mut rot);
+    analyze_lane(&[vec![60], vec![62], vec![74]], 0, &no_coll(3), &no_coll(3), 0, &params(8, 1, false, false), &mut rot);
     assert_eq!(1, rot.trans[TR_EXTEND][1]);
 
     // major triad → minor triad at another transposition: shapes ([4,3] vs [3,4]) and
@@ -281,6 +300,7 @@ fn transition_decomposition_distinguishes_rotation_and_inversion_relations() {
     analyze_lane(
         &[vec![60, 64, 67], vec![62, 65, 69]],
         0,
+        &no_coll(2),
         &no_coll(2),
         0,
         &params(3, 4, false, false),
@@ -351,8 +371,8 @@ fn interval_necklace_is_rotation_canonical_and_prime_folds_inversion() {
 #[test]
 fn symmetry_ladder_conflates_major_and_minor_only_at_the_prime_fold() {
     let mut stats = FrameStats::default();
-    analyze_lane(&[vec![60, 64, 67]], 0, &no_coll(1), 0, &params(3, 4, false, false), &mut stats); // major
-    analyze_lane(&[vec![60, 63, 67]], 0, &no_coll(1), 1, &params(3, 4, false, false), &mut stats); // minor
+    analyze_lane(&[vec![60, 64, 67]], 0, &no_coll(1), &no_coll(1), 0, &params(3, 4, false, false), &mut stats); // major
+    analyze_lane(&[vec![60, 63, 67]], 0, &no_coll(1), &no_coll(1), 1, &params(3, 4, false, false), &mut stats); // minor
     assert_eq!(2, stats.pcsets.len()); // [0,4,7] vs [0,3,7]
     assert_eq!(2, stats.necklace.len()); // (3,5,4) vs (3,4,5)
     assert_eq!(1, stats.prime.len()); // conflated only under inversion
@@ -437,6 +457,15 @@ fn degree_onsets_maps_scale_runs_to_consecutive_degrees() {
     assert_eq!(vec![vec![1usize, 2], vec![5]], d2);
 }
 
+/// Pooling unions lanes per step (deduped, sorted), padding ragged lanes with silence.
+#[test]
+fn pool_onsets_unions_and_dedups_lanes_per_step() {
+    let a: Vec<Vec<usize>> = vec![vec![60, 64], vec![62]];
+    let b: Vec<Vec<usize>> = vec![vec![64, 67]]; // shorter lane
+    let pooled = pool_onsets([a.as_slice(), b.as_slice()].into_iter());
+    assert_eq!(vec![vec![60usize, 64, 67], vec![62]], pooled);
+}
+
 /// Time-weighted occupancy folds the settled collection to its necklace/prime class.
 #[test]
 fn record_occupancy_folds_the_settled_collection_class() {
@@ -457,7 +486,7 @@ fn degree_space_scale_run_is_a_single_frame_of_unit_intervals() {
     let onsets: Vec<Vec<usize>> = vec![vec![61], vec![63], vec![65], vec![66], vec![68]];
     let (donsets, _u) = degree_onsets(&onsets, &vec![diatonic; 5]);
     let mut stats = FrameStats::default();
-    analyze_lane(&donsets, 0, &no_coll(5), 0, &params(8, 80, false, false), &mut stats);
+    analyze_lane(&donsets, 0, &no_coll(5), &no_coll(5), 0, &params(8, 80, false, false), &mut stats);
     assert_eq!(1, stats.moves); // the initial placement serves the whole run
     assert_eq!(0, stats.extends);
     assert_eq!(1, stats.shapes[&vec![1u8, 1, 1, 1]].count); // consecutive degrees

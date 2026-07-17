@@ -227,10 +227,17 @@ impl MiniEpoch {
             MiniEpoch::new(core::array::from_fn(|_i| Vec::new()), song.song_id);
         for i in 0..16 {
             assert!(song.channels.len() > i);
+            // Per-STEP settled-collection masks for the in-mask-mass READOUT (metric-only
+            // — never io, never loss), computed on the pre-expansion musical steps and
+            // mapped onto the expanded ticks below.
+            let step_masks = crate::utils::frame_analysis::settled_step_masks(
+                song.channels[i].notes.iter().map(|t| t.note_on.as_slice()),
+            );
             let ticks = crate::auto_encoder::note_sequence::expand_lane(
                 &song.channels[i].notes,
                 io_config,
             );
+            let tick_masks = step_masks_to_ticks(&ticks, &step_masks);
             let level1_lane = &mut level0_lanes.channels[i];
             // `chunks` (not `chunks_exact`) so the trailing partial chunk — the song's
             // ENDING (final cadence / note-offs), and the WHOLE of any lane shorter than
@@ -238,12 +245,20 @@ impl MiniEpoch {
             // hold-padded up to `patch_dim` and its real length recorded, so the tensor
             // shape stays exact (JIT / batched-stack) and the padding is masked out of
             // the loss. An empty lane yields no chunks (unchanged).
-            for chunk in ticks.chunks(io_config.patch_dim) {
-                let patch = if chunk.len() == io_config.patch_dim {
+            for (chunk, mask_chunk) in
+                ticks.chunks(io_config.patch_dim).zip(tick_masks.chunks(io_config.patch_dim))
+            {
+                let mut patch = if chunk.len() == io_config.patch_dim {
                     NotesPatch::new(chunk.to_vec())
                 } else {
                     NotesPatch::new_padded(chunk.to_vec(), io_config.patch_dim)
                 };
+                // masks pad like the ticks (repeat the last — immaterial, the readout
+                // is valid-masked like the loss).
+                let mut collection = mask_chunk.to_vec();
+                let last = collection.last().copied().unwrap_or(0);
+                collection.resize(io_config.patch_dim, last);
+                patch.collection = collection;
                 level1_lane.push(patch);
             }
         }
@@ -453,6 +468,14 @@ pub struct NotesPatch {
     /// full patch, so all non-tail patches (and the whole AR / synthetic paths) carry no
     /// padding.
     pub valid_len: usize,
+
+    /// Per-tick settled-collection pc bitmasks (bit `p` = pitch class `p` in the lane's
+    /// running scale — see `utils::frame_analysis::settled_step_masks`), aligned with
+    /// `patch` and padded like it. **Metric-only** by the standing V3 io principle: it
+    /// feeds the in-mask-mass READOUT and never enters io or the loss. All-zero (the
+    /// constructors' default) = "no reference" ⇒ the readout skips those ticks; only
+    /// [`MiniEpoch::from_single_song_stacked`] fills real masks.
+    pub collection: Vec<u16>,
 }
 
 impl NotesPatch {
@@ -460,7 +483,12 @@ impl NotesPatch {
     /// sites use this; only the song-tail chunk uses [`Self::new_padded`].
     pub fn new(patch: Vec<SingleTickNotes>) -> Self {
         let valid_len = patch.len();
-        Self { patch, valid_len }
+        let collection = vec![0; patch.len()];
+        Self {
+            patch,
+            valid_len,
+            collection,
+        }
     }
 
     /// The **final, partial** song-tail chunk: `real` (`1..=patch_dim` real ticks)
@@ -483,6 +511,7 @@ impl NotesPatch {
         Self {
             patch: real,
             valid_len,
+            collection: vec![0; patch_dim],
         }
     }
 
@@ -490,6 +519,7 @@ impl NotesPatch {
         Self {
             patch: vec![notes.clone(); outer_io.patch_dim],
             valid_len: outer_io.patch_dim,
+            collection: vec![0; outer_io.patch_dim],
         }
     }
 
@@ -522,6 +552,25 @@ pub async fn mini_epoch_builder_worker(
         }
     }
     Ok(())
+}
+
+/// Map per-STEP masks onto an expanded per-TICK stream: every expanded tick inherits
+/// its musical step's mask. Alignment rides the stack grammar — a step's LAST tick has
+/// `stack_bit == 0` (the clock convention), so the step index advances after each
+/// settled tick. Missing steps (defensive) inherit `0` = "no reference".
+pub(crate) fn step_masks_to_ticks(
+    ticks: &[SingleTickNotes],
+    step_masks: &[u16],
+) -> Vec<u16> {
+    let mut out = Vec::with_capacity(ticks.len());
+    let mut step = 0usize;
+    for tick in ticks {
+        out.push(step_masks.get(step).copied().unwrap_or(0));
+        if !tick.stack_bit {
+            step += 1;
+        }
+    }
+    out
 }
 
 /// Whether a lane has at least one note (on or off) within its first `ceiling`

@@ -97,7 +97,7 @@ src/
 │  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
 │  ├─ finger_bands       # `--stage sanity`: transition-rarity symbol/perplexity diagnostic
 │  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on
-│  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility (bounded-lookahead set/frame segmentation; ONSETS/EVENT = kill/green-light)
+│  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility diagnostics; settled_step_masks = the in-mask-mass readout's reference
 │  ├─ note_sequence.rs   # async MIDI reader driver
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
@@ -286,7 +286,13 @@ target stack bit is 0; the curriculum gate advances on `min(active, silent)`. Pl
 `changed` ticks (io ≠ prev tick, same mask convention as `transition_loss_weight` — the
 copy-mode-agnostic "genuine work" rate; holds are ~free under the prev-tick copy), split
 `stacked` (own OR prev target stack bit set = inside a multi-tick stack, the
-dense-rapid-change hard case) vs `isolated` (single-change steps).
+dense-rapid-change hard case) vs `isolated` (single-change steps). Plus the **in-mask
+probability mass** readout (`acc_note_on_in_mask`, metric-only): key-softmax mass on
+pitch classes inside the lane's settled running collection
+(`utils/frame_analysis::settled_step_masks`, carried per tick on
+`NotesPatch::collection`) — "did the model DISCOVER the scale by itself?"; the reference
+masks feed metrics ONLY, never io and never the loss (the standing V3 io principle:
+io/loss carry codec-minimal MIDI-derivable content, no analyzer annotations).
 
 **AR forward + loss** (`auto_regressive/auto_regressive/mod.rs`; lane-shared alphabets
 are identity when dense):
