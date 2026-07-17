@@ -59,9 +59,15 @@ pub fn model_config() -> AutoRegressiveConfig {
     // only keeps the standalone config valid (tie requires d_c == latents_per_channel).
     .with_code_factor_dim(Some(outer.latent_dim))
     .with_tie_code_unembed(true)
+    // Two-gate output rim (the AE decoder's rim-copy analogue): the copy path re-emits
+    // the input tick's own code assignment (`β·ẑ_in·E'`, β sourced from the AE tau), so
+    // freezes/holds are structurally free and the temporal path owes only the
+    // transition deltas — it no longer has to learn to output zero on freezes.
+    .with_prev_copy(true)
     // Input-rim analogue: one shared bias-free embed reads every channel slot's `z`
-    // (all slots are convex combos of the SAME codebook). Free knob — matching the AE
-    // latent width (HAR-19: 32) is pure sharing with no bottleneck.
+    // (all slots are convex combos of the SAME codebook). When `Some`, the width is
+    // re-sourced to the AE's actual latent width at runtime in `ar_launch` (pure
+    // sharing, no bottleneck); the value here only keeps the standalone config valid.
     .with_latent_factor_dim(Some(32))
     // The AR has its own independent positional-clock knob (off by default): fed to the
     // AR input, separate from the AE clock. `{AE on, AR off}` / `{AE off, AR on}` are both
@@ -101,7 +107,7 @@ pub fn training_config() -> TrainingConfig {
                     "/shared/data/runescape/runescape-harmony.mid".into(),
                 )),
         )
-        .with_max_consecutive_inner_patches(2)
+        .with_max_consecutive_inner_patches(20)
         .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
         .with_active_channel_loss_weight(10.)
         .with_transition_loss_weight(2.)

@@ -11,7 +11,7 @@
 //! `weighted_mean` excludes them from numerator AND denominator.
 
 use super::segment_steps;
-use super::trainer::{pad_hold_tail, pad_zeros_tail, tail_valid_weight};
+use super::trainer::{kl_norm_acc_perc, pad_hold_tail, pad_zeros_tail, tail_valid_weight};
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
 use crate::auto_regressive::codebook_ce_loss;
@@ -132,4 +132,24 @@ fn padded_masked_ce_equals_the_unpadded_prefix_ce() {
         (loss_a - loss_b).abs() < 1e-5,
         "{loss_a} vs {loss_b}: padding leaked past the validity weight"
     );
+}
+
+#[test]
+fn kl_norm_acc_spans_uniform_guess_to_exact_match() {
+    let ln_k = 4.0f32.ln();
+    let ln2 = core::f32::consts::LN_2;
+    // Two hard targets (H = 0 each): reducible budget = 2·ln4.
+    // KL = 0 ⇒ exact match ⇒ 100%.
+    assert!((kl_norm_acc_perc(0.0, 0.0, 2.0, ln_k) - 100.0).abs() < 1e-4);
+    // KL = lnK − H per channel-tick (a uniform-over-codes guess) ⇒ 0%.
+    assert!(kl_norm_acc_perc(2.0 * ln_k, 0.0, 2.0, ln_k).abs() < 1e-4);
+    // halfway KL ⇒ 50%.
+    assert!((kl_norm_acc_perc(ln_k, 0.0, 2.0, ln_k) - 50.0).abs() < 1e-4);
+    // Soft targets shrink the budget: H = ln2 each ⇒ budget = 2·(ln4 − ln2); half of
+    // it left as KL ⇒ still 50% (softness must not cap the metric).
+    let budget = 2.0 * (ln_k - ln2);
+    assert!((kl_norm_acc_perc(budget / 2.0, 2.0 * ln2, 2.0, ln_k) - 50.0).abs() < 1e-3);
+    // empty population (or vanishing budget) ⇒ NaN, the caller's skip signal.
+    assert!(kl_norm_acc_perc(0.0, 0.0, 0.0, ln_k).is_nan());
+    assert!(kl_norm_acc_perc(0.0, 2.0 * ln_k, 2.0, ln_k).is_nan());
 }

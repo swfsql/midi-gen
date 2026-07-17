@@ -144,3 +144,61 @@ fn tied_code_readout_is_the_frozen_codebook_and_the_shared_rims_train() {
     // frozen: the tied alphabet gets NO gradient.
     assert!(unembed.weight.val().grad(&grads).is_none());
 }
+
+#[test]
+fn the_two_gate_copy_rim_trains_and_keeps_its_frozen_pieces_frozen() {
+    // prev_copy on the exact train topology (checkpointing autodiff device, tie + β
+    // sourced from plain-device AE tensors): the teacher-forced loss must backprop into
+    // the gate projection and the temporal rims, while the copy path's frozen pieces
+    // (tied alphabet, β) receive no gradient.
+    let device = Device::default().autodiff().gradient_checkpointing();
+    let cfg = tiny_ar_config_factored(LPC, CODEBOOK, 3).with_prev_copy(true);
+    let codebook = Tensor::<2>::from_floats(
+        [[1.0, 0.0], [0.0, 1.0], [0.6, 0.8], [-1.0, 0.0]], // [K = 4, lpc = 2]
+        &Device::default(),
+    );
+    let model = cfg
+        .init(&device)
+        .tie_code_unembed(codebook)
+        .source_copy_scale(Tensor::<1>::zeros([1], &Device::default()));
+    let io = cfg.inner_io.clone();
+
+    let inputs = Tensor::<3>::zeros([1, SEQ, 16 * LPC], &device).add_scalar(0.1);
+    let target_probs =
+        Tensor::<3>::zeros([1, SEQ, 16 * CODEBOOK], &device).add_scalar(1.0 / CODEBOOK as f32);
+    let (out, ce, _caches) = model.forward_regression(
+        inputs,
+        None,
+        target_probs,
+        None,
+        ar_caches(&cfg, 1, &device),
+        io,
+    );
+    assert!(all_finite(&out.loss));
+    assert!(all_finite(&ce));
+
+    let grads = out.loss.backward();
+    let gg = model
+        .path_gate_proj
+        .as_ref()
+        .unwrap()
+        .weight
+        .val()
+        .grad(&grads);
+    let gg = gg.expect("the two-gate projection should receive a gradient");
+    assert_eq!([2, 32], gg.dims());
+    assert!(all_finite(&gg));
+    assert!(
+        model
+            .early_out_proj
+            .weight
+            .val()
+            .grad(&grads)
+            .is_some(),
+        "the gated temporal path must still train"
+    );
+    // frozen: neither the tied alphabet nor β accumulate gradient.
+    let unembed = model.code_unembed.as_ref().unwrap();
+    assert!(unembed.weight.val().grad(&grads).is_none());
+    assert!(model.copy_scale.as_ref().unwrap().val().grad(&grads).is_none());
+}

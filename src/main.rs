@@ -129,6 +129,12 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         if model_config.tie_code_unembed {
             model_config.code_factor_dim = Some(outer.latent_dim);
         }
+        // The shared input embed is "pure sharing, no bottleneck" only at the AE's
+        // actual latent width, so (when enabled) it is sourced here too instead of
+        // hand-syncing the config against whichever AE is being trained on.
+        if model_config.latent_factor_dim.is_some() {
+            model_config.latent_factor_dim = Some(outer.latent_dim);
+        }
         assert_eq!(
             16 * outer.latent_dim,
             model_config.inner_io.io_dim(),

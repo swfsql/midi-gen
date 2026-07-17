@@ -989,6 +989,7 @@ pub fn generate_songs(
         let io_dim = config.outer_io.io_dim();
         let k = config.auto_regressive_model.inner_io.codebook_size;
         let ae_clock_cfg = config.auto_encoder_model.common.clock.clone();
+        let ar_clock_cfg = config.auto_regressive_model.clock.clone();
         let seed_len = seed_patches.len();
         let null_io: Tensor<3> = SingleTickNotes::new(&config.outer_io)
             .to_tensor(device, &config.outer_io)
@@ -1045,6 +1046,10 @@ pub fn generate_songs(
             } else {
                 pos_in_step += 1;
             }
+            // The AR consumes tick t-1's `clean_z`, and training pairs each input tick
+            // with ITS OWN clock position — so the AR clock for this step is tick t-1's
+            // musical-step index: `ae_pos` BEFORE this tick's advance.
+            let ar_clock_pos = ae_pos;
             if smfs.seen_first[0] && new_step {
                 ae_pos += 1;
             }
@@ -1068,8 +1073,18 @@ pub fn generate_songs(
                 seed_patches.first().cloned().unwrap_or_else(|| null_io.clone())
             } else {
                 let ar_in = clean_z.clone().reshape([config.batch_size, 16 * latent]);
+                // AR positional clock (when enabled), mirroring training's per-input-tick
+                // pairing (see `ar_clock_pos` above). `[1, len=1, 2K]` → `[1, 2K]`.
+                let ar_clock: Option<Tensor<2>> = ar_clock_cfg.enabled.then(|| {
+                    crate::auto_encoder::clock::clock_signals(
+                        &ar_clock_cfg.periods,
+                        &[ar_clock_pos],
+                        device,
+                    )
+                    .reshape([config.batch_size, ar_clock_cfg.dim()])
+                });
                 let (early, caches_) =
-                    auto_regressive_model.step(ar_in, None, caches, &mut index, &mut indexes);
+                    auto_regressive_model.step(ar_in, ar_clock, caches, &mut index, &mut indexes);
                 caches = caches_;
                 if t < seed_len {
                     seed_patches[t].clone() // teacher-forced (AR prediction ignored)

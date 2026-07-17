@@ -122,7 +122,23 @@ struct SongGrids {
     probs_full: Tensor<3>,
     active_full: Tensor<3>,
     transition_full: Tensor<3>,
+    /// Metric-only stacked flag (own-or-prev stack bit; see `AlignedArSong::stacked`).
+    stacked_full: Tensor<3>,
     ar_clock_full: Option<Tensor<3>>,
+}
+
+/// KL-normalized accuracy (percent) over a masked channel-tick population: the target
+/// is the AE's SOFT code distribution, so the irreducible loss per channel-tick is its
+/// entropy `H` and the reducible budget is `lnK − H`; `acc = 1 − ΣKL/Σ(lnK − H)` over
+/// the population. 0% = uniform-over-codes guess, 100% = exact match. `NaN` when the
+/// population is empty or the budget vanishes (callers skip logging it).
+pub(super) fn kl_norm_acc_perc(masked_kl: f32, sum_masked_h: f32, count: f32, ln_k: f32) -> f32 {
+    let budget = count * ln_k - sum_masked_h;
+    if count >= 0.5 && budget > 1e-6 {
+        (1.0 - masked_kl / budget) * 100.0
+    } else {
+        f32::NAN
+    }
 }
 
 impl<'a> Env<'a> {
@@ -278,6 +294,11 @@ impl<'a> Env<'a> {
             &self.inference_device,
         )
         .cast(crate::PRECISION_D_TYPE);
+        let stacked_full: Tensor<3> = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(aligned.stacked, [1, t_global, 16]),
+            &self.inference_device,
+        )
+        .cast(crate::PRECISION_D_TYPE);
         // AR clock: one value per global tick (= its musical-step index, frozen across
         // the step's span); narrowed per inner-patch window below.
         let ar_clock_full: Option<Tensor<3>> = self.ar_clock_enabled.then(|| {
@@ -293,6 +314,7 @@ impl<'a> Env<'a> {
             probs_full,
             active_full,
             transition_full,
+            stacked_full,
             ar_clock_full,
         }
     }
@@ -435,6 +457,10 @@ impl<'a> Env<'a> {
             grids.transition_full.clone().narrow(1, start + 1, real - 1),
             pad,
         );
+        let stk_t = pad_zeros_tail(
+            grids.stacked_full.clone().narrow(1, start + 1, real - 1),
+            pad,
+        );
         // (active?acw:1) * (transition?tw:1) knob weight, × the tail-padding validity
         // factor (0.0 on padded targets — `weighted_mean` then excludes them from both
         // numerator and denominator); built inner then moved to train. `None` on the
@@ -462,7 +488,14 @@ impl<'a> Env<'a> {
         // Active-or-transition mask (metric-only, inner device) for the KL-
         // normalized active accuracy: `1.0` where the channel-tick bears a note OR
         // its content changed. Both are 0/1, so `min(sum,1)` is the OR.
-        let active_mask: Tensor<3> = (act_t + trans_t).clamp(0.0, 1.0); // [1, t-1, 16]
+        let active_mask: Tensor<3> = (act_t + trans_t.clone()).clamp(0.0, 1.0); // [1, t-1, 16]
+        // Transition-masked populations (metric-only; the AE convention): transitions
+        // are the "genuine work" rate — holds/freezes are ~free under the copy path —
+        // split `stacked` (inside a multi-tick serialization, the dense-rapid-change
+        // hard case) vs `isolated` (single-change steps).
+        let trans_stacked_mask: Tensor<3> = trans_t.clone() * stk_t.clone();
+        let trans_isolated_mask: Tensor<3> = trans_t.clone() * (stk_t.neg() + 1.0);
+        let trans_mask: Tensor<3> = trans_t;
         // per-(target-tick, channel) target entropy H (nats): the irreducible part
         // of the CE, so KL = CE - H per channel-tick. From an inner copy of this
         // window's target probs at ticks `1..t`.
@@ -502,16 +535,39 @@ impl<'a> Env<'a> {
         // homogeneous-inner (audited in debug).
         let kl_pc = (ce_per_channel.clone() - target_entropy_pc.clone()).clamp_min(0.0);
         crate::utils::debug_assert_inner(&kl_pc);
-        let [d_loss, d_masked_kl, d_sum_masked_h, d_active_count]: [burn::tensor::TensorData;
-            4] = burn::tensor::Transaction::default()
+        // One reduction triple (ΣKL·m, ΣH·m, Σm) per masked population, all in ONE
+        // device sync: active-or-transition, then the three transition splits.
+        let masked = |m: &Tensor<3>| {
+            [
+                (kl_pc.clone() * m.clone()).sum(),
+                (target_entropy_pc.clone() * m.clone()).sum(),
+                m.clone().sum(),
+            ]
+        };
+        let [a_kl, a_h, a_n] = masked(&active_mask);
+        let [t_kl, t_h, t_n] = masked(&trans_mask);
+        let [ts_kl, ts_h, ts_n] = masked(&trans_stacked_mask);
+        let [ti_kl, ti_h, ti_n] = masked(&trans_isolated_mask);
+        let d: [burn::tensor::TensorData; 13] = burn::tensor::Transaction::default()
             .register(output.loss.clone().inner())
-            .register((kl_pc * active_mask.clone()).sum())
-            .register((target_entropy_pc.clone() * active_mask.clone()).sum())
-            .register(active_mask.clone().sum())
+            .register(a_kl)
+            .register(a_h)
+            .register(a_n)
+            .register(t_kl)
+            .register(t_h)
+            .register(t_n)
+            .register(ts_kl)
+            .register(ts_h)
+            .register(ts_n)
+            .register(ti_kl)
+            .register(ti_h)
+            .register(ti_n)
             .execute()
             .try_into()
             .expect("transaction returned the wrong number of tensors");
-        let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+        let sc = |d: &burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+        let [d_loss, d_masked_kl, d_sum_masked_h, d_active_count, d_t_kl, d_t_h, d_t_n, d_ts_kl, d_ts_h, d_ts_n, d_ti_kl, d_ti_h, d_ti_n] =
+            &d;
         let f32_loss = sc(d_loss);
 
         // KL-normalized accuracy. The target is the AE's SOFT code distribution,
@@ -531,20 +587,21 @@ impl<'a> Env<'a> {
         // honest signal for whether the AR is learning the sparse note dynamics
         // rather than just predicting silence. `NaN` when the patch has no such
         // channel-ticks (a fully-silent stretch) → not logged for that step.
-        let acc_active_perc = {
-            let masked_kl = sc(d_masked_kl);
-            let sum_masked_h = sc(d_sum_masked_h);
-            let active_count = sc(d_active_count);
-            let masked_budget = active_count * ln_k - sum_masked_h;
-            if active_count >= 0.5 && masked_budget > 1e-6 {
-                (1.0 - masked_kl / masked_budget) * 100.0
-            } else {
-                f32::NAN
-            }
-        };
+        let acc_active_perc =
+            kl_norm_acc_perc(sc(d_masked_kl), sc(d_sum_masked_h), sc(d_active_count), ln_k);
+        // Transition-only accuracies (the genuine-work rate; NaN-skipped like
+        // `acc_active` when the window has no such channel-ticks).
+        let acc_transition_perc = kl_norm_acc_perc(sc(d_t_kl), sc(d_t_h), sc(d_t_n), ln_k);
+        let acc_transition_stacked_perc =
+            kl_norm_acc_perc(sc(d_ts_kl), sc(d_ts_h), sc(d_ts_n), ln_k);
+        let acc_transition_isolated_perc =
+            kl_norm_acc_perc(sc(d_ti_kl), sc(d_ti_h), sc(d_ti_n), ln_k);
 
         let acc_perc = acc * 100.;
-        if acc_active_perc >= 0.95 || acc_active_perc.is_nan() {
+        // Window-curriculum gate: advance only when the active/transition accuracy is
+        // high (or undefined — a fully-silent stretch shouldn't stall the curriculum).
+        // `acc_active_perc` is on the 0..100 percent scale, so the threshold is too.
+        if acc_active_perc >= 95.0 || acc_active_perc.is_nan() {
             *max_patch_index += 1;
         }
 
@@ -564,9 +621,18 @@ impl<'a> Env<'a> {
             let mut log_write: HashMap<String, f32> = HashMap::new();
             log_write.insert("loss".into(), f32_loss);
             log_write.insert("acc".into(), acc_perc);
-            // active/transition-only accuracy (skip when undefined this step).
+            // active/transition-only accuracies (skip when undefined this step).
             if acc_active_perc.is_finite() {
                 log_write.insert("acc_active".into(), acc_active_perc);
+            }
+            if acc_transition_perc.is_finite() {
+                log_write.insert("acc_transition".into(), acc_transition_perc);
+            }
+            if acc_transition_stacked_perc.is_finite() {
+                log_write.insert("acc_transition_stacked".into(), acc_transition_stacked_perc);
+            }
+            if acc_transition_isolated_perc.is_finite() {
+                log_write.insert("acc_transition_isolated".into(), acc_transition_isolated_perc);
             }
             log_write.insert("lr".into(), lr as f32);
             // AE per-tick code-distribution peakedness (soft↔hard probe).
@@ -585,7 +651,7 @@ impl<'a> Env<'a> {
             .update(&LossInput::new(loss.clone()), &st.metric_meta);
         st.iter_speed_metric.update(&(), &st.metric_meta);
         log::info!(
-            "e {}/{}; it {}/{max_patch_index}; loss {:0>7.4} (acc {acc_perc:0>5.1}%, active {acc_active_perc:0>5.1}%); code ppl {probs_ppl:0>5.1}/{k} (top1 {probs_top1:0>5.2}); lr {:.2e}",
+            "e {}/{}; it {}/{max_patch_index}; loss {:0>7.4} (acc {acc_perc:0>5.1}%, active {acc_active_perc:0>5.1}%, trans {acc_transition_perc:0>5.1}%); code ppl {probs_ppl:0>5.1}/{k} (top1 {probs_top1:0>5.2}); lr {:.2e}",
             st.epoch,
             self.config.run.num_epochs,
             i + 1,
@@ -733,6 +799,11 @@ pub(super) fn run_training(
     // the model's (checkpointing autodiff) device itself.
     if model_config.tie_code_unembed {
         model = model.tie_code_unembed(env.ae_model.codebook.codebook.val());
+    }
+    // Source the copy path's frozen β = 2·τ⁻¹ from the AE's learned tau. Idempotent
+    // like the tie (the AE is fixed for the run), so it survives checkpoint round-trips.
+    if model_config.prev_copy {
+        model = model.source_copy_scale(env.ae_model.codebook.tau_logit.val());
     }
     log::info!("Number of parameters: {}", model.num_params());
 

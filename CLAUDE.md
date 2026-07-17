@@ -211,9 +211,19 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   (§Formulas): input-side an optional shared `Linear(latents_per_channel→d_z)` per slot
   (`latent_factor_dim`); output-side a factored code readout (`code_factor_dim`), with
   `E'` optionally **tied to the frozen AE codebook** (`tie_code_unembed`; `d_c` = AE
-  `latent_dim`, sourced in `ar_launch`; the soft target is itself a dot-vs-codebook
+  `latent_dim`, sourced in `ar_launch` — like `latent_factor_dim`, re-sourced to the
+  AE's actual latent width when enabled; the soft target is itself a dot-vs-codebook
   softmax, so the tied readout matches the target's parametrization). `None`/`false` =
-  dense; not record-compatible across the switch.
+  dense; not record-compatible across the switch. **`prev_copy`** adds the **two-gate
+  rim copy** (§Formulas, the AE decoder's rim-copy analogue over the hold/freeze-
+  dominated grid): a copy path re-emits the input tick's own code assignment
+  (`g_copy·β·ẑ_in·E'`, β = 2/τ frozen from the AE) against the gated temporal logits
+  (`g_tmp`) — holds/freezes structurally free, the temporal path owes only transition
+  deltas, no learned zeroing on freezes; requires the tie. Training logs KL-normalized
+  accuracies: `acc`/`acc_active` plus the **transition-masked** populations
+  (`acc_transition`, split `_stacked` own-or-prev stack bit vs `_isolated`) — the
+  genuine-work rate, since holds are ~free under the copy; the window curriculum gates
+  on `acc_active ≥ 95%`.
   Operates on all 16 channels **globally aligned** (`build_aligned_ar_song`,
   **batch_size = 1**): lanes' stacked streams are encoded in-distribution, then placed on
   a shared grid where a musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its
@@ -229,7 +239,9 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   **frozen** lane (settled while another still stacks) re-feeds its stored `clean_z` and
   keeps its `last_clean_info` slice pinned, its enc/dec cache slices
   reverted via `utils::cache::clone_caches`/`blend_caches`. Clock frozen across a stack;
-  only settled ticks render. A teacher-forced **seed** (`build_aligned_seed_patches`,
+  only settled ticks render; the AR clock (when enabled) is fed per step at the
+  *consumed* tick's step index (tick t−1 — training pairs each input tick with its own
+  clock position). A teacher-forced **seed** (`build_aligned_seed_patches`,
   `sample_seed_ticks`) feeds the song's leading aligned ticks before free-running,
   escaping the silence fixed-point.
 
@@ -299,8 +311,11 @@ are identity when dense):
 
 ```text
 emb     = [z_ch · Emb]₁₆                          # latent_embed: Linear(lpc→d_z) shared over the 16 channel slots
-y_t     = expand_codes( early_out_proj( RmsNorm( mamba_ar( in_proj([emb_t | clock_t]) ) ) ) )
-expand_codes: logits[ch,c] = q_ch · E'_c + b_c    # code_unembed shared over slots; E' frozen = AE codebookᵀ when tie_code_unembed
+x       = RmsNorm( mamba_ar( in_proj([emb_t | clock_t]) ) )
+tmp[ch] = q_ch · E' + b                           # expand_codes(early_out_proj(x)); code_unembed shared over slots; E' frozen = AE codebookᵀ when tie_code_unembed
+copy[ch]= β · (ẑ_ch · E')                         # prev_copy two-gate rim: ẑ = the RAW input slot z L2-normalized; bias-free;
+                                                  #   β = 2·τ⁻¹ frozen from the AE tau (softmax(β·ẑ·e_c+b) ≈ the input's own soft assignment)
+y_t[ch] = g_tmp[ch]·tmp[ch] + g_copy[ch]·copy[ch] # g halves = σ(path_gate_proj(x)), init-open; y = tmp when prev_copy off (requires tie)
 CE_t,ch = −Σ_c target_probs_{t+1,ch,c} · log softmax_K(y_t,ch)   # teacher-forced shift: input z_t ↦ AE soft probs of tick t+1
 loss    = wmean[w](CE)                            # w: active/transition re-weighting; hold-padded tail ticks = 0
 ```

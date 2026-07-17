@@ -25,6 +25,11 @@ pub(crate) struct AlignedArSong {
     /// `[t_global * 16]` — 1.0 where the channel's content changed vs the previous global
     /// tick (a serialize step; a freeze tick repeats the settled state ⇒ no transition).
     pub(crate) transition: Vec<f32>,
+    /// `[t_global * 16]` — 1.0 where the channel-tick is inside a multi-tick stack: its
+    /// own OR the previous global tick's stack bit is set (the AE metric convention).
+    /// Metric-only: splits the transition accuracy into the dense-rapid-change stacked
+    /// case vs isolated single-change steps.
+    pub(crate) stacked: Vec<f32>,
 }
 
 /// Segment a lane's **expanded** stream into musical steps: each step is the run
@@ -167,6 +172,7 @@ pub(crate) fn build_aligned_ar_song(
     let mut clock_positions: Vec<usize> = Vec::new();
     let mut active: Vec<f32> = Vec::new();
     let mut transition: Vec<f32> = Vec::new();
+    let mut stacked: Vec<f32> = Vec::new();
     // previous global tick's local index per channel (for the transition flag).
     let mut prev_local: [Option<usize>; 16] = [None; 16];
     for s in 0..needed_steps {
@@ -185,6 +191,11 @@ pub(crate) fn build_aligned_ar_song(
                     None => false, // first global tick: no transition (not a target tick)
                 };
                 transition.push(if trans { 1. } else { 0. });
+                // Inside a multi-tick stack iff the own OR previous grid tick's stack
+                // bit is set (a freeze tick repeats the settled bit-0 tick, so a frozen
+                // span is never "stacked").
+                let prev_stack = prev_local[c].map(|p| expanded[c][p].stack_bit).unwrap_or(false);
+                stacked.push(if tick.stack_bit || prev_stack { 1. } else { 0. });
                 prev_local[c] = Some(local);
             }
         }
@@ -197,5 +208,6 @@ pub(crate) fn build_aligned_ar_song(
         clock_positions,
         active,
         transition,
+        stacked,
     }
 }

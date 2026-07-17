@@ -61,6 +61,51 @@ fn aligned_grid_widens_each_step_to_the_max_lane_change_count_and_freezes() {
 }
 
 #[test]
+fn stacked_flags_mark_exactly_the_serialization_ticks_of_multi_tick_steps() {
+    let device = Device::default();
+    let outer = outer_tiny();
+    let cn = notes_sequence(chord_plus_single_song(), &NoteSequenceConfig::new(), &outer);
+    let steps: Vec<Vec<(usize, usize)>> = (0..16)
+        .map(|c| segment_steps(&expand_lane(&cn.channels[c].notes, &outer)))
+        .collect();
+    let n_steps = steps[0].len();
+    let d_of = |s: usize| (0..16).map(|c| steps[c][s].1).max().unwrap().max(1);
+
+    let cfg = tiny_ae_config_outer(&outer, K);
+    let model = cfg.init(&device);
+    let aligned = build_aligned_ar_song(
+        &cn, &model.encoder, &model.codebook, &cfg, &outer, outer.latent_dim, K, usize::MAX,
+        &device,
+    );
+    assert_eq!(aligned.t_global * 16, aligned.stacked.len());
+
+    // Hand-derived from the own-OR-prev convention: a stack of `len` ticks carries bits
+    // `[1 × (len−1), 0]`, and the grid tick BEFORE any step's first tick is always a
+    // settled or freeze tick (bit 0). So within a step spanning `D` grid ticks, a lane's
+    // stacked flags are `[1 × len, 0 × (D − len)]` when `len > 1` (the settled tick is
+    // still stacked via its predecessor), and all-0 for a single-change step — freezes
+    // are never "stacked".
+    let mut g = 0usize; // global tick cursor
+    for s in 0..n_steps {
+        let d = d_of(s);
+        for dd in 0..d {
+            for c in 0..16 {
+                let len = steps[c][s].1;
+                let expected = if len > 1 && dd < len { 1.0 } else { 0.0 };
+                assert_eq!(
+                    expected,
+                    aligned.stacked[(g + dd) * 16 + c],
+                    "step {s}, in-step tick {dd}, channel {c} (len {len}, D {d})"
+                );
+            }
+        }
+        g += d;
+    }
+    // the chord lane exercises the stacked=1 branch at least once.
+    assert!(aligned.stacked.iter().any(|&v| v == 1.0));
+}
+
+#[test]
 fn needed_global_ticks_truncates_the_grid_to_a_prefix() {
     let device = Device::default();
     let outer = outer_tiny();

@@ -207,7 +207,7 @@ pub fn shift_prev3(x: Tensor<3>, boundary: Option<Tensor<2>>) -> Tensor<3> {
 
 /// Init-open gate bias: `sigmoid(4) ≈ 0.982`, so a freshly-initialized gate is ~open and
 /// training learns to *close* it. Used by the decoder's silence gate and copy gate.
-const GATE_OPEN_BIAS: f32 = 4.0;
+pub(crate) const GATE_OPEN_BIAS: f32 = 4.0;
 
 #[derive(Config, Debug)]
 pub struct SoftVqVaeConfig {
