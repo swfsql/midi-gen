@@ -140,7 +140,7 @@ pub fn model_config() -> SoftVqVaeConfig {
     SoftVqVaeConfig::new(common, encoder, codebook, decoder)
 }
 
-const N_SONGS: usize = 415;
+pub const N_SONGS: usize = 415;
 
 /// The default auto-encoder training config.
 pub fn training_config() -> TrainingConfig {

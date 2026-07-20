@@ -10,6 +10,7 @@ use midi_gen::auto_encoder::data::OuterConfig;
 use midi_gen::auto_encoder::note_sequence::NoteSequenceConfig;
 use midi_gen::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
 use midi_gen::train_harness::RunConfig;
+use crate::_main::config::auto_encoder::a::N_SONGS;
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
