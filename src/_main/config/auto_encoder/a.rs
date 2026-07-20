@@ -178,7 +178,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_num_epochs(N_SONGS * 10 * 8) // 33200
                 .with_lr(lr)
                 .with_randomize_seed(true)
-                .with_checkpoint_secs(600)
+                .with_checkpoint_secs(900)
                 .with_max_runtime_secs(Some(7200))
                 .with_sample_song_path(Some(
                     "/shared/data/runescape/runescape-harmony.mid".into(),

@@ -97,11 +97,11 @@ pub fn training_config() -> TrainingConfig {
         // resumes from the latest checkpoint. checkpoint_secs < this. Mirrors the AE config.
         .with_run(
             RunConfig::new()
-                .with_num_epochs(1_000)
+                .with_num_epochs(N_SONGS * 80 * 4)
                 .with_batch_size(1)
                 .with_lr(lr)
                 .with_randomize_seed(true)
-                .with_checkpoint_secs(300)
+                .with_checkpoint_secs(1800)
                 .with_max_runtime_secs(Some(7200))
                 .with_sample_song_path(Some(
                     "/shared/data/runescape/runescape-harmony.mid".into(),
