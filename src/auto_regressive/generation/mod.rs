@@ -1222,9 +1222,23 @@ pub async fn generate(
             .load_ae_model(&ae_config, &device)
             .expect("no trained auto-encoder model found in the AE artifacts directory");
         log::info!("auto-encoder model loaded");
-        let auto_regressive_model: AutoRegressive = app_args
+        let mut auto_regressive_model: AutoRegressive = app_args
             .load_model(&model_config, &device)
             .expect("no trained auto-regressive model found in the artifacts directory");
+        // Re-apply the frozen ties against the loaded AE, mirroring training
+        // (`train/trainer.rs`): the codebook tie and copy-β are frozen params, so the
+        // load restores them from the record — but re-sourcing here re-derives them from
+        // THIS AE, so standalone generation can't silently run stale frozen params
+        // against a different/continued AE (the same train/gen-divergence class as the
+        // AR clock). Idempotent: the AE is fixed, so this is a no-op when they matched.
+        if model_config.tie_code_unembed {
+            auto_regressive_model =
+                auto_regressive_model.tie_code_unembed(ae_model.codebook.codebook.val());
+        }
+        if model_config.prev_copy {
+            auto_regressive_model =
+                auto_regressive_model.source_copy_scale(ae_model.codebook.tau_logit.val());
+        }
         log::info!("auto-regressive model loaded");
 
         let gen_config = GenerationConfig::new(

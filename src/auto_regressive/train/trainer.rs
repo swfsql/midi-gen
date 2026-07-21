@@ -598,10 +598,13 @@ impl<'a> Env<'a> {
             kl_norm_acc_perc(sc(d_ti_kl), sc(d_ti_h), sc(d_ti_n), ln_k);
 
         let acc_perc = acc * 100.;
-        // Window-curriculum gate: advance only when the active/transition accuracy is
-        // high (or undefined — a fully-silent stretch shouldn't stall the curriculum).
-        // `acc_active_perc` is on the 0..100 percent scale, so the threshold is too.
-        if acc_active_perc >= 95.0 || acc_active_perc.is_nan() {
+        // Window-curriculum gate: advance only when the model actually predicts the
+        // TRANSITION ticks well (or the window has none — a fully-silent/hold-only
+        // stretch shouldn't stall the curriculum). `acc_transition` is the genuine-work
+        // rate: holds/freezes are ~free under the `prev_copy` path, so `acc_active` is
+        // copy-inflated and would advance the frontier while the model can still only
+        // hold. `acc_transition_perc` is on the 0..100 percent scale, so the threshold is.
+        if acc_transition_perc >= 70.0 || acc_transition_perc.is_nan() {
             *max_patch_index += 1;
         }
 

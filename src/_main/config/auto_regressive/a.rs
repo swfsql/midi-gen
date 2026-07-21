@@ -108,7 +108,7 @@ pub fn training_config() -> TrainingConfig {
                     "/shared/data/runescape/runescape-harmony.mid".into(),
                 )),
         )
-        .with_max_consecutive_inner_patches(20)
+        .with_max_consecutive_inner_patches(40)
         .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
         .with_active_channel_loss_weight(10.)
         .with_transition_loss_weight(2.)
