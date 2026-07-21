@@ -12,6 +12,9 @@
 
 use super::segment_steps;
 use super::trainer::{kl_norm_acc_perc, pad_hold_tail, pad_zeros_tail, tail_valid_weight};
+use super::TrainingConfig;
+use crate::auto_encoder::note_sequence::NoteSequenceConfig;
+use burn::optim::AdamWConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
 use crate::auto_regressive::codebook_ce_loss;
@@ -152,4 +155,23 @@ fn kl_norm_acc_spans_uniform_guess_to_exact_match() {
     // empty population (or vanishing budget) ⇒ NaN, the caller's skip signal.
     assert!(kl_norm_acc_perc(0.0, 0.0, 0.0, ln_k).is_nan());
     assert!(kl_norm_acc_perc(0.0, 2.0 * ln_k, 2.0, ln_k).is_nan());
+}
+
+/// The cache knobs' defaults ARE the production behaviour, so nothing has to be set in
+/// the experiment config for the cache to work.
+#[test]
+fn z_cache_defaults_are_the_production_behaviour() {
+    let cfg = TrainingConfig::new(
+        NoteSequenceConfig::new(),
+        OuterConfig::new(),
+        AdamWConfig::new(),
+    );
+    assert!(cfg.z_cache.read, "serve cached latents by default");
+    assert!(cfg.z_cache.write, "persist newly-encoded latents by default");
+    assert_eq!(0, cfg.z_cache.max_bytes, "no size ceiling by default");
+
+    // The block is persisted, so a run dir records what the cache was doing.
+    let json: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert!(json.get("z_cache").is_some_and(|v| v.is_object()));
 }

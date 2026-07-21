@@ -30,6 +30,7 @@ mod ae_roundtrip;
 mod ar_alignment;
 mod ar_regression;
 mod ar_roundtrip;
+mod ar_z_cache;
 mod data_pipeline;
 mod generation_clean;
 mod tail_padding;

@@ -48,6 +48,7 @@ cargo test --lib --features "check-inf,check-nan"
   state must survive a restart (hence on-disk lane scores/catalog).
 - **Per-run artifact dir** (`name--NNN/`, files stage-prefixed `ae-`/`ar-`): model/optim/
   step records, `tensorboard/`, `…lane_scores.txt` + `…lane_catalog.txt`,
+  `ar-zcache/` + `ar-zcache_catalog.csv` (AR ẑ cache; NOT wiped on `-r`),
   `…training_state.json`, `…COMPLETE` sentinel.
 
 ## Entry Point & Configs
@@ -88,8 +89,11 @@ src/
 │  ├─ data               # InnerConfig: per-channel z / codebook widths (×16 channels)
 │  ├─ generation         # z-space per-tick rollout w/ per-lane freeze; SmfState::clean_decoded_latents(DecodeSource, CleanMode); build_aligned_seed_patches
 │  ├─ regression_output2.rs  # AR loss wrapper struct
-│  └─ train/             # AR training. mod = TrainingConfig + thin async train entry (re-exports data::*);
-│     │                  #   data = global-grid alignment (build_aligned_ar_song, segment_steps);
+│  └─ train/             # AR training. mod = TrainingConfig + ZCacheConfig + async train entry (re-exports data::*);
+│     │                  #   data = ArGridPlan (expand/segment) → encode_song_lane_z_hat (AE encode, the only GPU part)
+│     │                  #          → align_z_hat + build_sidecars (global-grid alignment; segment_steps);
+│     │                  #   z_cache = on-disk ẑ cache: FNV ae/layout identity, burnpack blob, CSV catalog,
+│     │                  #          loader + cacher workers (CPU-only, see §z-cache);
 │     └─                 #   trainer = Env/TrainerState epoch driver (mirrors the AE trainer) + tail-window hold-pad/mask helpers
 ├─ utils/
 │  ├─ auto_encode.rs     # AE reconstruction render (reconstruct_song): stacked → settled-tick collapse
@@ -223,8 +227,10 @@ latents ──► [Stage 2: autoregressive Mamba-3 ──►──latents──�
   accuracies: `acc`/`acc_active` plus the **transition-masked** populations
   (`acc_transition`, split `_stacked` own-or-prev stack bit vs `_isolated`) — the
   genuine-work rate, since holds are ~free under the copy; the window curriculum gates
-  on `acc_active ≥ 95%`.
-  Operates on all 16 channels **globally aligned** (`build_aligned_ar_song`,
+  on **`acc_transition ≥ 70%`** (NaN — a window with no transitions — also advances, so a
+  silent/hold-only stretch never stalls it). It deliberately does NOT gate on `acc_active`,
+  which the copy path inflates.
+  Operates on all 16 channels **globally aligned** (`ArGridPlan`+`align_z_hat`,
   **batch_size = 1**): lanes' stacked streams are encoded in-distribution, then placed on
   a shared grid where a musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its
   `cᵢ` change-ticks then **freezes** (repeats its settled `z` + target code). It reads
@@ -398,13 +404,59 @@ threaded by value through `run_epoch` → synthetic phases → `train_lane_batch
 change-phase → checkpoint. The **AR** mirrors that decomposition (`train/trainer.rs`: `Env` /
 `TrainerState`, one song per epoch, model + per-epoch caches threaded by value through
 `run_epoch` → `train_window` → `run_checkpoint`), building its aligned per-song grid with
-`build_aligned_ar_song` (`train/data.rs`, batch_size = 1). Sequences stream in
+`ArGridPlan`/`align_z_hat` (`train/data.rs`, batch_size = 1), served by the `z_cache`
+loader (§z-cache). Sequences stream in
 `inner_patch_dim` windows carrying SSM caches forward (truncated BPTT); the **final partial
 window is kept** — hold-padded to the exact window shape (freeze-style settled repeats, one
 JIT kernel) with the padded target ticks zero-weighted out of the CE (`weighted_mean`
 excludes them from numerator and denominator), so song endings train. Song tails are likewise
 kept on the AE side (`from_single_song_stacked`) and the sanity dump (`from_single_song`),
 hold-padded with `NotesPatch::valid_len` masking.
+
+### The AR `ẑ` disk cache (`auto_regressive/train/z_cache`)
+
+The AR's per-epoch cost was dominated by re-running the **frozen** AE encoder over the
+whole song (~20s at `max_consecutive_inner_patches=20`, ~40s at 40) on *every* revisit
+(~320/song). Since the AE is frozen for the run and the encode path is deterministic (no
+dropout, no RNG), the result is a pure function of (AE weights, data layout, song) — so it
+is computed **once ever** and cached.
+
+- **What**: the **whole song's aligned `ẑ`**, uncapped — never a per-window slice and never
+  capped by `max_consecutive_inner_patches`, so the cache is config-independent (raising
+  that knob is a non-event) and a partial cache never needs *extending*. That matters
+  because the encoder is causal + **stateful**: a window cannot be encoded without the
+  state at its start. Causality makes any prefix of a cached grid exact ("cache whole,
+  slice N").
+- **Why `ẑ` and not `z`/`probs`**: `probs` is `codebook_size`-wide (512) vs `latent_dim`
+  (32) — ~250MB/song vs ~8MB (~3.5GB corpus-wide). The trainer recovers both with
+  `Codebook::forward`, sound because that is a pure per-row map, so
+  `align(codebook(ẑ)) == codebook(align(ẑ))` (pinned by
+  `integration/ar_z_cache::codebook_commutes_with_freeze_alignment`). The
+  `active/transition/stacked/clock` sidecars are **recomputed**, not stored.
+- **Storage**: burnpack `.bpk` via the **low-level `burn_pack::Reader`/`Writer`** (as
+  `cli::load_optim` does) — NOT a `Module` record, which would need a `&Device` at load
+  (building CUDA tensors inside the loader worker) and a known shape before `load_record`.
+  Payload is always f32 so `dev-f16` does not invalidate it. Writes are temp+rename.
+- **Identity**: every blob and catalog row is gated on `ae_hash` (FNV-1a over
+  `ae-model.bpk` + `ae-model_config.json`) **and** `layout_hash` (over `NoteSequenceConfig`
+  + `OuterConfig` — these change `ẑ` without changing the AE). A mismatch = miss = re-encode
+  + overwrite, so stale entries self-heal and a changed AE degrades to today's behaviour for
+  one pass. FNV, not `DefaultHasher` (not stable across Rust releases).
+- **Catalog** (`ar-zcache_catalog.csv`) is the sole authority — the cache dir is **never
+  scanned**. Mirrors `LaneCatalog` (skippable header, malformed rows dropped, new columns
+  appended last). Saved after **every** blob flush, which is what makes the cache survive a
+  `SIGKILL` at the 2h cap; blob renamed *then* catalogued (the reverse would leave a row
+  pointing at nothing).
+- **Pipeline**: `midi_reader_worker → z_cache_loader_worker → trainer → z_cacher_worker`,
+  all `bounded(2)`. Both new workers are **CPU-only** (expand/segment/sidecars/disk); every
+  GPU op (encode on a miss, codebook on both paths) stays on the trainer thread — one CUDA
+  stream (`max_streams=1`), so nothing may overlap the train step. The cacher is **drained,
+  not aborted** at shutdown (an abort at the runtime cap would discard a just-computed
+  encode). `upload_and_quantize` chunks the codebook over ticks: a whole 7680-tick prefix
+  would transient ~1GB+ against the ~4.6GB silent-OOM budget.
+- **Knobs**: `ZCacheConfig { read, write, max_bytes }`, nested in the AR `TrainingConfig`.
+  Note burn's `Config` derive drops field attributes, so every field is mandatory in the
+  persisted JSON — adding a config field requires a fresh `name--NNN` dir (long-standing).
 
 ## Conventions
 

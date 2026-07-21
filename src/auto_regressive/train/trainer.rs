@@ -6,7 +6,8 @@
 //! The per-epoch SSM `caches` and the curriculum `max_patch_index` are loop-carried values
 //! threaded alongside the model, not struct fields.
 
-use super::{TrainingConfig, build_aligned_ar_song};
+use super::z_cache::{self, PreparedSong, ZCacheCtx};
+use super::{ArGridPlan, TrainingConfig, align_z_hat, encode_song_lane_z_hat};
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::{SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::generation::GenerationConfig;
@@ -47,8 +48,14 @@ pub(super) struct Env<'a> {
     /// = `inner_io.codebook_size` (per-channel target vocabulary).
     k: usize,
     ar_clock_enabled: bool,
-    /// Global-grid curriculum prefix: `max_consecutive_inner_patches * inner_patch_dim`.
-    needed_global: usize,
+    /// Whether newly-encoded whole-song `ẑ` is queued for the disk cache
+    /// (`z_cache.write`). Reads happen in the loader worker, not here.
+    z_cache_write: bool,
+    /// Outbound queue to the cacher worker (see [`z_cache::z_cacher_worker`]).
+    cache_tx: async_channel::Sender<z_cache::CacheWrite>,
+    /// Shared cache identity + catalog, so the checkpoint can persist the catalog
+    /// alongside the model (belt-and-braces; the cacher already saves on every write).
+    z_cache_ctx: ZCacheCtx,
 }
 
 /// Everything the loop mutates (besides the by-value model/caches).
@@ -71,8 +78,8 @@ pub(super) struct TrainerState {
     /// from the first streamed song (mirrors the AE's stable held-out sample).
     sample_channels: Option<ChannelsNotes>,
     /// Batch buffer (`batch_size == 1` asserted for the V2 global-grid alignment).
-    songs: Vec<ChannelsNotes>,
-    songs_rx: async_channel::Receiver<ChannelsNotes>,
+    songs: Vec<PreparedSong>,
+    songs_rx: async_channel::Receiver<PreparedSong>,
 }
 
 /// Hold-pad `x` `[1, n, f]` to `[1, n + pad, f]` by repeating its final tick — the
@@ -148,6 +155,8 @@ impl<'a> Env<'a> {
         ae_config: SoftVqVaeConfig,
         app_args: &'a AppArgs,
         train_device: Device,
+        cache_tx: async_channel::Sender<z_cache::CacheWrite>,
+        z_cache_ctx: ZCacheCtx,
     ) -> Self {
         let mut inference_device = train_device.clone().inner();
         crate::utils::device::configure_dtype(&mut inference_device);
@@ -175,7 +184,6 @@ impl<'a> Env<'a> {
         assert_eq!(16 * latent_dim, model_config.inner_io.io_dim());
         assert_eq!(16 * k, model_config.inner_io.early_output_dim());
         let ar_clock_enabled = model_config.clock.enabled;
-        let needed_global = config.max_consecutive_inner_patches * config.inner_patch_dim;
 
         Self {
             config,
@@ -188,7 +196,9 @@ impl<'a> Env<'a> {
             latent_dim,
             k,
             ar_clock_enabled,
-            needed_global,
+            z_cache_write: config.z_cache.write,
+            cache_tx,
+            z_cache_ctx,
         }
     }
 
@@ -198,7 +208,7 @@ impl<'a> Env<'a> {
         log_dir: &Path,
         rng: ChaCha8Rng,
         sample_channels: Option<ChannelsNotes>,
-        songs_rx: async_channel::Receiver<ChannelsNotes>,
+        songs_rx: async_channel::Receiver<PreparedSong>,
     ) -> TrainerState {
         let log_dir_str = log_dir.to_string_lossy().to_string();
         let log_writer = SummaryWriter::new(&log_dir_str);
@@ -257,45 +267,81 @@ impl<'a> Env<'a> {
     /// ragged lanes are aligned onto a shared grid where step `s` spans
     /// `D(s)=max_i c_i(s)` ticks; a lane serializes its `c_i` changes then FREEZES
     /// (repeat-z + repeat target code). Only the curriculum prefix is built/encoded.
-    fn build_song_grids(&self, song: &ChannelsNotes) -> SongGrids {
-        let aligned = build_aligned_ar_song(
-            song,
-            &self.ae_model.encoder,
-            &self.ae_model.codebook,
-            &self.ae_config,
-            &self.config.outer_io,
-            self.latent_dim,
-            self.k,
-            self.needed_global,
-            &self.inference_device,
+    fn build_song_grids(&self, item: &mut PreparedSong) -> SongGrids {
+        let t_global = item.t_prefix;
+        let width = 16 * self.latent_dim;
+        let want = t_global * width;
+        // `align_z_hat` and `build_sidecars` walk the same freeze recurrence separately
+        // (only the ẑ half can come from disk), so pin that they agree on the tick count —
+        // a divergence here would silently misalign every per-tick weight and metric.
+        assert_eq!(
+            t_global, item.sidecars.t_global,
+            "the sidecars span a different number of global ticks than the grid prefix"
         );
-        let t_global = aligned.t_global;
-        // AR input `z` + target `probs` uploaded to the autodiff device once. The host
-        // data is f32; `.cast` to the working dtype (no-op for the f32 default; F16
-        // under `dev-f16`) so it matches the model params.
-        let z_full: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(aligned.z, [1, t_global, 16 * self.latent_dim]),
-            &self.train_device,
-        )
-        .cast(crate::PRECISION_D_TYPE);
-        let probs_full: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(aligned.probs, [1, t_global, 16 * self.k]),
-            &self.train_device,
-        )
-        .cast(crate::PRECISION_D_TYPE);
+
+        let z_hat_prefix: Vec<f32> = match item.z_hat.take() {
+            // HIT — the blob is whole-song, so the curriculum prefix is a plain prefix of
+            // it (the alignment lays steps down in order). No encoder runs at all.
+            Some(full) => {
+                assert!(
+                    full.len() >= want,
+                    "z_cache: cached ẑ holds {} floats, short of the {want} the curriculum \
+                     prefix needs — the blob should always be whole-song",
+                    full.len()
+                );
+                full[..want].to_vec()
+            }
+            // MISS — encode the WHOLE song here (the only place it can run: one CUDA
+            // stream, so this cannot overlap the train step), train on the prefix, and
+            // hand the full grid to the cacher so this never happens for this song again.
+            None => {
+                let plan = ArGridPlan::new(&item.song, &self.config.outer_io);
+                let lanes = encode_song_lane_z_hat(
+                    &plan,
+                    &self.ae_model.encoder,
+                    &self.ae_config,
+                    &self.config.outer_io,
+                    &self.inference_device,
+                );
+                let (t_full, full) = align_z_hat(&plan, &lanes, self.latent_dim, usize::MAX);
+                let prefix = full[..want].to_vec();
+                if self.z_cache_write {
+                    // Non-blocking: the trainer must never stall on disk. A dropped write
+                    // only costs a re-encode next time (the cacher is orders of magnitude
+                    // faster than the encode, so a full channel is not expected).
+                    if let Err(e) = self.cache_tx.try_send(z_cache::CacheWrite {
+                        song_id: item.song.song_id,
+                        t_global: t_full,
+                        latent_dim: self.latent_dim,
+                        z_hat: full,
+                    }) {
+                        log::warn!(
+                            "z_cache: could not queue song {:016x} for caching ({e}); it will \
+                             be re-encoded on the next visit",
+                            item.song.song_id
+                        );
+                    }
+                }
+                prefix
+            }
+        };
+
+        // AR input `z` + target `probs`, recovered from `ẑ` through the frozen codebook.
+        let (z_full, probs_full) = self.upload_and_quantize(&z_hat_prefix, t_global);
         // active / transition (loss-weight + metric source), inner device `[1, t, 16]`.
+        let sidecars = &item.sidecars;
         let active_full: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(aligned.active, [1, t_global, 16]),
+            burn::tensor::TensorData::new(sidecars.active.clone(), [1, t_global, 16]),
             &self.inference_device,
         )
         .cast(crate::PRECISION_D_TYPE);
         let transition_full: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(aligned.transition, [1, t_global, 16]),
+            burn::tensor::TensorData::new(sidecars.transition.clone(), [1, t_global, 16]),
             &self.inference_device,
         )
         .cast(crate::PRECISION_D_TYPE);
         let stacked_full: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(aligned.stacked, [1, t_global, 16]),
+            burn::tensor::TensorData::new(sidecars.stacked.clone(), [1, t_global, 16]),
             &self.inference_device,
         )
         .cast(crate::PRECISION_D_TYPE);
@@ -304,7 +350,7 @@ impl<'a> Env<'a> {
         let ar_clock_full: Option<Tensor<3>> = self.ar_clock_enabled.then(|| {
             crate::auto_encoder::clock::clock_signals(
                 &self.model_config.clock.periods,
-                &aligned.clock_positions,
+                &sidecars.clock_positions,
                 &self.train_device,
             )
         });
@@ -319,23 +365,79 @@ impl<'a> Env<'a> {
         }
     }
 
+    /// Recover the AR's input `z` and target `probs` from the prefix `ẑ` through the
+    /// frozen codebook, and upload them to the train device.
+    ///
+    /// **Chunked over ticks on purpose.** `probs` is `codebook_size`-wide (512) against
+    /// `latent_dim` (32), so quantizing a whole 7680-tick prefix in one call would
+    /// materialize ~251 MB for the output alone, plus same-shaped distance/softmax
+    /// intermediates inside [`Codebook::forward`] — comfortably over 1 GB transient
+    /// against a ~4.6 GB budget where burn OOMs **silently and corrupts memory**. With
+    /// chunking the device only ever holds one chunk (~17 MB); the full `probs` is
+    /// accumulated on the HOST, exactly as the pre-cache code did, and uploaded once.
+    /// Do not raise `CHUNK_TICKS` without measuring VRAM.
+    ///
+    /// The codebook runs on the INNER (plain) device: it is gradient-free work, and the
+    /// autodiff-device discipline keeps it off the train device. The two grids are then
+    /// *created on* the train device from host data (never `from_inner`, which would
+    /// carry the source's checkpointing strategy into tensors that must meet a
+    /// gradient-checkpointed model).
+    fn upload_and_quantize(&self, z_hat: &[f32], t_global: usize) -> (Tensor<3>, Tensor<3>) {
+        const CHUNK_TICKS: usize = 512;
+        let width = 16 * self.latent_dim;
+        let mut z_host: Vec<f32> = Vec::with_capacity(t_global * width);
+        let mut probs_host: Vec<f32> = Vec::with_capacity(t_global * 16 * self.k);
+
+        let mut start = 0usize;
+        while start < t_global {
+            let n = CHUNK_TICKS.min(t_global - start);
+            // The codebook is a pure per-row map, so ticks and channels flatten together.
+            let chunk: Tensor<3> = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(
+                    z_hat[start * width..(start + n) * width].to_vec(),
+                    [1, n * 16, self.latent_dim],
+                ),
+                &self.inference_device,
+            )
+            .cast(crate::PRECISION_D_TYPE);
+            let (probs, z) = self.ae_model.codebook.forward(chunk);
+            z_host.extend(z.into_data().iter::<f32>());
+            probs_host.extend(probs.into_data().iter::<f32>());
+            start += n;
+        }
+
+        // Host data is f32; `.cast` to the working dtype (no-op for the f32 default, F16
+        // under `dev-f16`) so it matches the model params.
+        let z_full: Tensor<3> = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(z_host, [1, t_global, width]),
+            &self.train_device,
+        )
+        .cast(crate::PRECISION_D_TYPE);
+        let probs_full: Tensor<3> = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(probs_host, [1, t_global, 16 * self.k]),
+            &self.train_device,
+        )
+        .cast(crate::PRECISION_D_TYPE);
+        (z_full, probs_full)
+    }
+
     /// One epoch = one song: buffer it, build its aligned grid, then run the inner
     /// patch-window loop. Returns the model with the epoch's [`EpochOutcome`].
     pub(super) fn run_epoch(
         &self,
         st: &mut TrainerState,
         mut model: AutoRegressive,
-        channels_notes: ChannelsNotes,
+        item: PreparedSong,
     ) -> (AutoRegressive, EpochOutcome) {
         // Capture the first streamed song as the fixed generation seed when no
         // `sample_song_path` was configured, so every checkpoint's sample is
         // teacher-forced from the SAME song (stable across checkpoints).
         if st.sample_channels.is_none() {
-            st.sample_channels = Some(channels_notes.clone());
+            st.sample_channels = Some(item.song.clone());
         }
 
         // Buffer `batch_size` songs before processing.
-        st.songs.push(channels_notes);
+        st.songs.push(item);
         if st.songs.len() < self.config.run.batch_size {
             if st.epoch == 0 {
                 log::info!("added song");
@@ -359,7 +461,7 @@ impl<'a> Env<'a> {
         .init(&self.train_device)
         .into();
 
-        let grids = self.build_song_grids(&st.songs[0]);
+        let grids = self.build_song_grids(&mut st.songs[0]);
 
         let mut outcome = EpochOutcome::Continue;
         let mut max_patch_index = 1;
@@ -712,6 +814,15 @@ impl<'a> Env<'a> {
             &st.optim,
             self.config.run.checkpoint_history_limit,
         );
+        // Persist the ẑ-cache catalog alongside the checkpoint. Belt-and-braces: the
+        // cacher already saves it after every blob write (which is what actually makes
+        // the cache survive a SIGKILL at the runtime cap); this just keeps the on-disk
+        // catalog consistent with the step we just saved.
+        if let Ok(catalog) = self.z_cache_ctx.catalog.lock() {
+            if let Err(e) = catalog.save(&self.z_cache_ctx.catalog_path) {
+                log::warn!("z_cache: failed to save the catalog at checkpoint: {e}");
+            }
+        }
 
         let gen_config = GenerationConfig::new(
             self.model_config.clone(),
@@ -789,9 +900,19 @@ pub(super) fn run_training(
     log_dir: &Path,
     rng: ChaCha8Rng,
     sample_channels: Option<ChannelsNotes>,
-    songs_rx: async_channel::Receiver<ChannelsNotes>,
+    songs_rx: async_channel::Receiver<PreparedSong>,
+    cache_tx: async_channel::Sender<z_cache::CacheWrite>,
+    z_cache_ctx: ZCacheCtx,
 ) {
-    let env = Env::new(config, model_config, ae_config, app_args, train_device);
+    let env = Env::new(
+        config,
+        model_config,
+        ae_config,
+        app_args,
+        train_device,
+        cache_tx,
+        z_cache_ctx,
+    );
 
     // load (or init and save) the AR model and its optimizer.
     let mut model: AutoRegressive = app_args.load_or_save_model(model_config, &env.train_device);
@@ -814,14 +935,14 @@ pub(super) fn run_training(
 
     log::info!("starting training loop");
     loop {
-        let Ok(channels_notes) =
+        let Ok(item) =
             tokio::runtime::Handle::current().block_on(async { st.songs_rx.recv().await })
         else {
             // The reader channel closed — end the loop (no completion sentinel;
             // mirrors the pre-decomposition `while let` semantics).
             break;
         };
-        let (model_, outcome) = env.run_epoch(&mut st, model, channels_notes);
+        let (model_, outcome) = env.run_epoch(&mut st, model, item);
         model = model_;
         match outcome {
             EpochOutcome::Continue => {}

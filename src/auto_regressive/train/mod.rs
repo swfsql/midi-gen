@@ -1,5 +1,6 @@
 mod data;
 mod trainer;
+pub(crate) mod z_cache;
 
 pub(crate) use data::*;
 
@@ -18,6 +19,29 @@ use burn::prelude::*;
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+
+/// Knobs for the on-disk cache of AE-encoded latents (see [`z_cache`]).
+///
+/// The cache makes each song's ~20-40 s GPU encode a once-ever cost instead of a
+/// per-revisit one. Both directions default ON; the defaults are the production
+/// behaviour, so nothing needs setting in the experiment config.
+#[derive(Config, Debug)]
+pub struct ZCacheConfig {
+    /// Serve `ẑ` from disk when a valid blob exists. `false` = always re-encode (the
+    /// pre-cache behaviour), useful for A/B-ing the cache itself.
+    #[config(default = true)]
+    pub read: bool,
+    /// Persist newly-encoded whole-song `ẑ`. `false` = read-only, e.g. when pointing at
+    /// a cache directory shared from another run.
+    #[config(default = true)]
+    pub write: bool,
+    /// Soft ceiling on total cached bytes (`0` = unlimited). Past it the cacher stops
+    /// writing NEW blobs and logs once; existing entries are kept and still served.
+    /// The corpus is ~3.5 GB at `latent_dim = 32`, so this is a safety valve, not a
+    /// routine constraint.
+    #[config(default = 0)]
+    pub max_bytes: u64,
+}
 
 /// Training-side configuration for the auto-regressive model.
 ///
@@ -38,6 +62,10 @@ pub struct TrainingConfig {
     /// sample song) — see [`RunConfig`]. Persisted as a nested `"run"` JSON object.
     #[config(default = "RunConfig::new()")]
     pub run: RunConfig,
+
+    /// On-disk cache of the AE-encoded latents (see [`ZCacheConfig`]).
+    #[config(default = "ZCacheConfig::new()")]
+    pub z_cache: ZCacheConfig,
 
     /// How many inner (latent) timesteps are trained as a sequence (in parallel).
     ///
@@ -138,11 +166,60 @@ pub async fn train(
         songs_tx,
     ));
     // V2: the AR consumes the RAW musical-step `ChannelsNotes` directly and does its own
-    // per-lane stack expansion + global alignment (`build_aligned_ar_song`) — no
-    // `mini_epoch_builder_worker` (which prepends the pre-stack null/instrument lead-in the
-    // V2 AE never sees).
+    // per-lane stack expansion + global alignment — no `mini_epoch_builder_worker` (which
+    // prepends the pre-stack null/instrument lead-in the V2 AE never sees).
 
-    let () = tokio::task::block_in_place(move || {
+    // ---- ẑ disk cache (see `z_cache`) --------------------------------------------
+    // Identity of the (frozen) AE and of the data layout: either changing must invalidate
+    // every cached blob, so both are computed once here and carried into the workers.
+    let z_cache_ctx = z_cache::ZCacheCtx {
+        ae_hash: z_cache::ae_identity_hash(app_args),
+        layout_hash: z_cache::layout_hash(&config.note_sequence_config, &config.outer_io),
+        latent_dim: config.outer_io.latent_dim,
+        dir: app_args
+            .artifacts_path
+            .join(format!("{}zcache", app_args.prefix())),
+        catalog_path: app_args
+            .artifacts_path
+            .join(format!("{}{}", app_args.prefix(), crate::cli::Z_CACHE_CATALOG_FILE)),
+        catalog: std::sync::Arc::new(std::sync::Mutex::new(z_cache::ZCacheCatalog::default())),
+    };
+    std::fs::create_dir_all(&z_cache_ctx.dir).ok();
+    {
+        // The catalog is the ONLY authority on what is cached — the directory is never
+        // scanned. A missing/partial file loads as empty, which just means a cold start.
+        let mut catalog = z_cache::ZCacheCatalog::load(&z_cache_ctx.catalog_path);
+        log::info!(
+            "z_cache: {} songs already cached in {:?} (ae {:016x}, layout {:016x})",
+            catalog.len(),
+            z_cache_ctx.dir,
+            z_cache_ctx.ae_hash,
+            z_cache_ctx.layout_hash,
+        );
+        *z_cache_ctx.catalog.lock().unwrap() = std::mem::take(&mut catalog);
+    }
+    let needed_global = config.max_consecutive_inner_patches * config.inner_patch_dim;
+
+    // reader → LOADER (cache read + host-side expand/segment/sidecars) → trainer
+    let (prep_tx, prep_rx) = async_channel::bounded::<z_cache::PreparedSong>(2);
+    let loader_handle = tokio::spawn(z_cache::z_cache_loader_worker(
+        z_cache_ctx.clone(),
+        config.outer_io.clone(),
+        needed_global,
+        config.z_cache.read,
+        songs_rx,
+        prep_tx,
+    ));
+    // trainer → CACHER (blob write + catalog update)
+    let (cache_tx, cache_rx) = async_channel::bounded::<z_cache::CacheWrite>(2);
+    let cacher_handle = tokio::spawn(z_cache::z_cacher_worker(
+        z_cache_ctx.clone(),
+        config.z_cache.max_bytes,
+        z_cache::glob_song_names(),
+        cache_rx,
+    ));
+
+    let () = tokio::task::block_in_place(|| {
         trainer::run_training(
             &config,
             &model_config,
@@ -152,11 +229,20 @@ pub async fn train(
             &log_dir,
             rng,
             sample_channels,
-            songs_rx,
+            prep_rx,
+            cache_tx.clone(),
+            z_cache_ctx.clone(),
         )
     });
-    // the data workers loop forever; stop them now that training has finished.
+    // The producer-side workers loop forever; stop them now that training has finished.
     midi_reader_handle.abort();
+    loader_handle.abort();
+    // The CACHER is drained, not aborted: it may still hold a just-encoded whole-song `ẑ`,
+    // and the overwhelmingly common exit here is the ~2 h `max_runtime_secs` cap — exactly
+    // the moment where discarding a 20-40 s encode would hurt most. Dropping the last
+    // sender closes the channel, which ends the worker once its queue is empty.
+    drop(cache_tx);
+    let _ = cacher_handle.await;
 
     Ok(())
 }
