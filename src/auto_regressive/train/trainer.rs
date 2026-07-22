@@ -706,7 +706,9 @@ impl<'a> Env<'a> {
         // rate: holds/freezes are ~free under the `prev_copy` path, so `acc_active` is
         // copy-inflated and would advance the frontier while the model can still only
         // hold. `acc_transition_perc` is on the 0..100 percent scale, so the threshold is.
-        if (acc_transition_stacked_perc >= 85.0 || acc_transition_stacked_perc.is_nan()) && (acc_transition_isolated_perc >= 85.0 || acc_transition_isolated_perc.is_nan()) {
+        let mut frontier_gate = if acc_transition_stacked_perc.is_nan() { 1.0 } else { acc_transition_stacked_perc / 100. };
+        frontier_gate *= if acc_transition_isolated_perc.is_nan() { 1.0 } else { acc_transition_isolated_perc / 100. };
+        if frontier_gate >= .90 {
             *max_patch_index += 1;
         }
 
