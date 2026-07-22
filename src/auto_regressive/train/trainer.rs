@@ -706,7 +706,7 @@ impl<'a> Env<'a> {
         // rate: holds/freezes are ~free under the `prev_copy` path, so `acc_active` is
         // copy-inflated and would advance the frontier while the model can still only
         // hold. `acc_transition_perc` is on the 0..100 percent scale, so the threshold is.
-        if (acc_transition_stacked_perc >= 70.0 || acc_transition_stacked_perc.is_nan()) && (acc_transition_isolated_perc >= 70.0 || acc_transition_isolated_perc.is_nan()) {
+        if (acc_transition_stacked_perc >= 85.0 || acc_transition_stacked_perc.is_nan()) && (acc_transition_isolated_perc >= 85.0 || acc_transition_isolated_perc.is_nan()) {
             *max_patch_index += 1;
         }
 
