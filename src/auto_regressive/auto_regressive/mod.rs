@@ -481,7 +481,8 @@ impl AutoRegressive {
         &self,
         inputs: Tensor<3>,
         // Optional AR positional clock `[b, sequence, 2K]` (same length as `inputs`);
-        // narrowed to the input ticks `0..T-1` alongside `inputs`.
+        // narrowed to the TARGET ticks `1..T` (output-aligned, mirroring the AE, where
+        // the decoder produces tick `t` conditioned on `clock_t`) — see below.
         clock: Option<Tensor<3>>,
         target_probs: Tensor<3>,
         weight: Option<Tensor<3>>,
@@ -493,8 +494,12 @@ impl AutoRegressive {
         let sequence_narrow = sequence - 1;
         // input: z at ticks 0..T-1; target: code distribution at the next tick 1..T.
         // `weight` (if any) is already laid out for the target ticks 1..T → [b, T-1, 16].
+        // The clock is **output-aligned**: input z[i] is paired with `clock[i+1]` (the
+        // TARGET tick's position), so the AR is told where the tick it is predicting sits
+        // — the same way the AE decoder produces tick `t` under `clock_t`. This spares the
+        // AR from having to re-derive the target's metrical position by accumulation.
         let inputs_narrow = inputs.narrow(1, 0, sequence_narrow);
-        let clock_narrow = clock.map(|c| c.narrow(1, 0, sequence_narrow));
+        let clock_narrow = clock.map(|c| c.narrow(1, 1, sequence_narrow));
         let targets_narrow = target_probs.narrow(1, 1, sequence_narrow);
 
         let early_output_dim = io_config.early_output_dim();

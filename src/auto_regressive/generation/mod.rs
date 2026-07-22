@@ -1046,13 +1046,14 @@ pub fn generate_songs(
             } else {
                 pos_in_step += 1;
             }
-            // The AR consumes tick t-1's `clean_z`, and training pairs each input tick
-            // with ITS OWN clock position — so the AR clock for this step is tick t-1's
-            // musical-step index: `ae_pos` BEFORE this tick's advance.
-            let ar_clock_pos = ae_pos;
             if smfs.seen_first[0] && new_step {
                 ae_pos += 1;
             }
+            // The AR consumes tick t-1's `clean_z` to predict tick t. Training is
+            // **output-aligned** (each input tick is paired with its TARGET tick's clock),
+            // so the AR clock here is tick t's musical-step index — the SAME position the
+            // AE clock uses for the tick being produced (`ae_pos` AFTER this tick's advance).
+            let ar_clock_pos = ae_pos;
             let frozen: Vec<bool> = (0..16).map(|l| smfs.prev_more[0] && settled[l]).collect();
             let keep_old = Tensor::<1>::from_floats(
                 frozen
@@ -1073,8 +1074,8 @@ pub fn generate_songs(
                 seed_patches.first().cloned().unwrap_or_else(|| null_io.clone())
             } else {
                 let ar_in = clean_z.clone().reshape([config.batch_size, 16 * latent]);
-                // AR positional clock (when enabled), mirroring training's per-input-tick
-                // pairing (see `ar_clock_pos` above). `[1, len=1, 2K]` → `[1, 2K]`.
+                // AR positional clock (when enabled), output-aligned to the tick being
+                // predicted (see `ar_clock_pos` above). `[1, len=1, 2K]` → `[1, 2K]`.
                 let ar_clock: Option<Tensor<2>> = ar_clock_cfg.enabled.then(|| {
                     crate::auto_encoder::clock::clock_signals(
                         &ar_clock_cfg.periods,

@@ -469,6 +469,10 @@ is computed **once ever** and cached.
 - `crate::Error` (`lib.rs`, `thiserror`) wraps IO/`midly`/`soundfont`/glob/tokio errors;
   `crate::Result<E>` is the alias.
 - `src/_main/` is binary-only; everything else is the `midi_gen` lib.
+- **Commit messages**: runs always launch from a **clean working tree**, so the user asks
+  for a commit message before each run. **Just write the message as text** (a title line +
+  a short body) for the user to copy — do NOT run `git commit` or any git command to create
+  the commit. End the message with the `Co-Authored-By:` trailer.
 
 ### Autodiff device discipline (gradient-free work)
 
