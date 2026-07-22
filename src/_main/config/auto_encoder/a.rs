@@ -158,9 +158,9 @@ pub fn training_config() -> TrainingConfig {
     // gradient clip (see `adam_w`), which keeps spike protection while preserving
     // gradient direction. If instability appears, drop back to 1e-4 first.
     let lr = Lr::CosineAnnealing(
-        CosineAnnealingLr::new(200_000)
+        CosineAnnealingLr::new(400_000)
             .with_max_lr(2e-4)
-            .with_min_lr(1e-5)
+            .with_min_lr(4e-5)
             .with_warmup_steps(warmup),
     );
 
@@ -175,11 +175,11 @@ pub fn training_config() -> TrainingConfig {
             RunConfig::new()
                 .with_batch_size(1)
                 // with batch==1, each song's instrument consumes one epoch
-                .with_num_epochs(N_SONGS * 10 * 8) // 33200
+                .with_num_epochs(N_SONGS * 10 * 8 * 3) // 99600
                 .with_lr(lr)
                 .with_randomize_seed(true)
-                .with_checkpoint_secs(900)
-                .with_max_runtime_secs(Some(7200))
+                .with_checkpoint_secs(900) // 15 min
+                .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some(
                     "/shared/data/runescape/runescape-harmony.mid".into(),
                 )),
@@ -189,7 +189,7 @@ pub fn training_config() -> TrainingConfig {
         .with_instrument_change_phase(false)
         .with_wide_phase_grad_accum(false)
         .with_checkpoint_phase_acc_target(0.995)
-        .with_max_consecutive_patches(20)
+        .with_max_consecutive_patches(24)
         .with_tau_anneal(false)
         // .with_tau_inv_start(2.0) // soft start
         // .with_tau_inv_end(30.0)

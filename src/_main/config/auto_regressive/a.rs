@@ -15,6 +15,7 @@ use crate::_main::config::auto_encoder::a::N_SONGS;
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
         .with_cautious_weight_decay(true)
+        .with_weight_decay(0.1)
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
@@ -83,9 +84,9 @@ pub fn training_config() -> TrainingConfig {
     // the rationale). `total_steps` is in optimizer steps (one per patch), a
     // tunable decay horizon rather than an exact run length.
     let lr = Lr::CosineAnnealing(
-        CosineAnnealingLr::new(200_000)
-            .with_max_lr(1e-4)
-            .with_min_lr(1e-5)
+        CosineAnnealingLr::new(400_000)
+            .with_max_lr(2e-4)
+            .with_min_lr(4e-5)
             .with_warmup_steps(warmup),
     );
 
@@ -98,17 +99,17 @@ pub fn training_config() -> TrainingConfig {
         // resumes from the latest checkpoint. checkpoint_secs < this. Mirrors the AE config.
         .with_run(
             RunConfig::new()
-                .with_num_epochs(N_SONGS * 80 * 4)
+                .with_num_epochs(N_SONGS * 10 * 8 * 3) // 99600
                 .with_batch_size(1)
                 .with_lr(lr)
                 .with_randomize_seed(true)
-                .with_checkpoint_secs(1800)
-                .with_max_runtime_secs(Some(7200))
+                .with_checkpoint_secs(1800) // 30 min
+                .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some(
                     "/shared/data/runescape/runescape-harmony.mid".into(),
                 )),
         )
-        .with_max_consecutive_inner_patches(40)
+        .with_max_consecutive_inner_patches(60)
         .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
         .with_active_channel_loss_weight(10.)
         .with_transition_loss_weight(2.)
