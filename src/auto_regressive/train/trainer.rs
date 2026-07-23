@@ -708,7 +708,7 @@ impl<'a> Env<'a> {
         // hold. `acc_transition_perc` is on the 0..100 percent scale, so the threshold is.
         let mut frontier_gate = if acc_transition_stacked_perc.is_nan() { 1.0 } else { acc_transition_stacked_perc / 100. };
         frontier_gate *= if acc_transition_isolated_perc.is_nan() { 1.0 } else { acc_transition_isolated_perc / 100. };
-        if frontier_gate >= .90 {
+        if frontier_gate >= 0.90 {
             *max_patch_index += 1;
         }
 
