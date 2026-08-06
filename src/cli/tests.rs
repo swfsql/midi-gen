@@ -7,6 +7,7 @@
 //! newest `limit` snapshots (model + optim) by mtime.
 
 use super::*;
+use burn::module::Param;
 
 #[test]
 fn stage_parse_accepts_aliases_and_rejects_junk() {
@@ -133,15 +134,15 @@ fn prune_checkpoints_limit_zero_is_a_noop() {
     assert_eq!(Some((0, 10)), args_in(&d.0).latest_checkpoint());
 }
 
-// ---- ParamId persistence + optimizer-record GC ------------------------------------
+// ---- ParamId persistence across relaunches ----------------------------------------
 //
-// Optimizer state is keyed by `ParamId`, but `init()` mints fresh random ids on every
-// process launch and burn's `load_record` keeps them (discarding the record's persisted
-// ids). Unfixed, each restart-loop relaunch therefore orphaned the whole loaded AdamW
-// state (silent moment reset) and every checkpoint re-saved the dead entries alongside
-// the new cohort — the optim record grew by ~2× model size per relaunch (seen live:
-// ALL-021 at 1.13 GB = 8 dead cohorts). These tests pin the fix: `load_model` restores
-// the persisted ids, and `load_optim` prunes entries orphaned before the fix.
+// Optimizer state is keyed by `ParamId`, and `init()` mints fresh random ids on every
+// process launch — so a resumed run only keeps its AdamW state if `load_record` restores
+// each param's persisted id. Burn used to discard them (the workaround this crate carried
+// until burn PR #5177 fixed it upstream): every restart-loop relaunch orphaned the whole
+// loaded state (silent moment reset) and each checkpoint re-saved the dead entries
+// alongside the new cohort — the optim record grew by ~2× model size per relaunch (seen
+// live: ALL-021 at 1.13 GB = 8 dead cohorts). These tests pin the restored behaviour.
 
 /// One-param model + config, the minimal unit the generic load/save helpers accept.
 #[derive(Module, Debug)]
@@ -219,7 +220,7 @@ fn optim_state_survives_relaunch_without_growing() {
     // Process 1: init, one step (creates the AdamW state), checkpoint.
     let model = args.load_or_save_model(&TinyConfig {}, &device);
     let live_id = model.w.id.val();
-    let mut optim = args.load_or_save_optim(&optim_config, &model);
+    let mut optim = args.load_or_save_optim(&optim_config);
     let model = step_once(model, &mut optim);
     args.save_model(&model);
     args.save_optim(&optim);
@@ -239,7 +240,7 @@ fn optim_state_survives_relaunch_without_growing() {
             model.w.id.val(),
             "relaunch {relaunch}: id restored"
         );
-        let mut optim = args.load_or_save_optim(&optim_config, &model);
+        let mut optim = args.load_or_save_optim(&optim_config);
         let model = step_once(model, &mut optim);
         args.save_model(&model);
         args.save_optim(&optim);
@@ -256,24 +257,4 @@ fn optim_state_survives_relaunch_without_growing() {
             "relaunch {relaunch}: moments carried over"
         );
     }
-}
-
-#[test]
-fn load_optim_drops_orphaned_state_entries() {
-    let d = TmpDir::new("optim_orphans");
-    let args = args_in(&d.0);
-    let device = Device::default().autodiff();
-    let optim_config = AdamWConfig::new();
-
-    // State created for model A's param id...
-    let model_a = TinyConfig {}.init(&device);
-    let mut optim = optim_config.init();
-    let _ = step_once(model_a, &mut optim);
-    args.save_optim(&optim);
-
-    // ...loaded against an unrelated model B (fresh id): every entry is orphaned and
-    // pruned — the healing path for records bloated by pre-fix relaunch cohorts.
-    let model_b = TinyConfig {}.init(&device);
-    let optim = args.load_optim(&optim_config, &model_b).unwrap();
-    assert!(optim.to_record().is_empty());
 }

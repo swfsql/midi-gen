@@ -106,7 +106,7 @@ src/
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
-├─ cli                   # AppArgs (pico-args); checkpoint prune/load; ParamId restore + optim-record GC on load; Stage::parse
+├─ cli                   # AppArgs (pico-args); checkpoint prune/load; model+optim record load/save; Stage::parse
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
 ├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor multinomial/binary/finger-collapse decode
 └─ train_harness         # shared AE/AR run lifecycle: RunConfig (nested in both TrainingConfigs) + resume/checkpoint_due/save_checkpoint/sentinel/runtime_capped over cli's primitives

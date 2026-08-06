@@ -211,7 +211,6 @@ impl<'a> Env<'a> {
 
     pub(super) fn init_state(
         &self,
-        model: &AutoRegressive,
         log_dir: &Path,
         rng: ChaCha8Rng,
         sample_channels: Option<ChannelsNotes>,
@@ -220,12 +219,7 @@ impl<'a> Env<'a> {
         let log_dir_str = log_dir.to_string_lossy().to_string();
         let log_writer = SummaryWriter::new(&log_dir_str);
 
-        // NOTE: the optimizer is loaded against the post-tie model — the tie re-mints
-        // the tied weight's ParamId, but that param is frozen (never optimizer-tracked),
-        // so pruning against the post-tie live-id set drops nothing that matters.
-        let optim = self
-            .app_args
-            .load_or_save_optim(&self.config.optimizer, model);
+        let optim = self.app_args.load_or_save_optim(&self.config.optimizer);
 
         let loss_metric = LossMetric::new();
         let iter_speed_metric = IterationSpeedMetric::new();
@@ -969,7 +963,7 @@ pub(super) fn run_training(
     }
     log::info!("Number of parameters: {}", model.num_params());
 
-    let mut st = env.init_state(&model, log_dir, rng, sample_channels, songs_rx);
+    let mut st = env.init_state(log_dir, rng, sample_channels, songs_rx);
 
     log::info!("starting training loop");
     loop {

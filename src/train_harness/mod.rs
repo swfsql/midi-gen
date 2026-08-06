@@ -7,9 +7,9 @@
 //! that logic once.
 //!
 //! The low-level primitives ([`AppArgs::save_model_as`], [`AppArgs::latest_checkpoint`], the
-//! ParamId restore, the optim GC, …) already live in [`crate::cli`]; this is only the
-//! orchestration layer above them, plus the shared [`RunConfig`] both `TrainingConfig`s embed
-//! as a nested field.
+//! model/optim record load+save, the checkpoint prune, …) already live in [`crate::cli`]; this
+//! is only the orchestration layer above them, plus the shared [`RunConfig`] both
+//! `TrainingConfig`s embed as a nested field.
 
 #[cfg(test)]
 mod tests;

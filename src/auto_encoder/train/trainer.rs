@@ -440,7 +440,7 @@ impl<'a> Env<'a> {
     /// Build the mutable state: load/init the optimizer, resume the epoch/step counters
     /// from the newest checkpoint, bootstrap the lane catalog (+ optional startup sweep)
     /// and spawn the background lane-prefetch worker. `model` is only borrowed — for the
-    /// optimizer shape and the sweep's forward passes.
+    /// sweep's forward passes.
     pub(super) fn init_state(
         &self,
         model: &SoftVqVaeModel,
@@ -452,7 +452,7 @@ impl<'a> Env<'a> {
         let log_loss_writer = SummaryWriter::new(&log_dir_str);
         let mut log_acc_writer = SummaryWriter::new(&log_dir_str);
 
-        let optim = self.app_args.load_or_save_optim(&config.optimizer, model);
+        let optim = self.app_args.load_or_save_optim(&config.optimizer);
 
         let metric_meta = MetricMetadata {
             progress: Progress::new(0, 1, None),

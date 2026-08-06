@@ -96,11 +96,8 @@ default-features = false
 #features = ["autodiff", "dataset", "autotune", "std"]
 features = ["safetensors", "std"]
 
-# burnpack file format (same rev as burn). Used by `cli` to restore each param's
-# persisted ParamId onto loaded models and to GC orphaned optimizer-state entries —
-# burn's `load_record` keeps the fresh `init()` ids, which orphans the ParamId-keyed
-# optimizer state on every relaunch (the record then grows by one dead AdamW cohort,
-# ~2x model size, per restart).
+# burnpack file format (same rev as burn). Used by the AR ẑ disk cache to read/write
+# device-free tensor blobs through the low-level `Reader`/`Writer`.
 [dependencies.burn-pack]
 ## path = "../burn/crates/burn-pack"
 git = "https://github.com/tracel-ai/burn.git"

@@ -30,7 +30,7 @@
 //! # Storage
 //!
 //! Blobs are burnpack `.bpk` containers written through the **low-level**
-//! [`burn_pack::Reader`]/[`burn_pack::Writer`] — the same API `cli::load_optim` uses.
+//! [`burn_pack::Reader`]/[`burn_pack::Writer`].
 //! Deliberately not a `Module`/`into_record()`: [`burn_pack::Tensor`] is
 //! tensor-library-agnostic and carries only `(name, dtype, shape, param_id, raw bytes)`,
 //! so **no device is ever involved**. A module record would instead need a `&Device` at
