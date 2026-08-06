@@ -17,6 +17,7 @@ mod tests;
 use crate::cli::AppArgs;
 use burn::optim::ModuleOptimizer;
 use burn::prelude::*;
+use burn::train::metric::NumericEntry;
 use burn_mamba::utils::{ConstantLr, Lr};
 use std::path::PathBuf;
 use tokio::time::Instant;
@@ -99,6 +100,13 @@ pub enum EpochOutcome {
     /// outer restart loop relaunches and resumes from the just-saved state (the RAM-leak
     /// mitigation).
     RuntimeCapped,
+}
+
+/// Current value of a burn `Numeric` metric, `NaN` when the metric has nothing yet (it only
+/// accumulates per batch and computes its value at epoch end). Mirrors the same helper in the
+/// burn-mamba examples (`examples/common/training.rs`); both trainers log through it.
+pub fn metric_current(entry: Option<NumericEntry>) -> f64 {
+    entry.map_or(f64::NAN, |entry| entry.current())
 }
 
 /// Counters resumed from the newest on-disk checkpoint at process start.

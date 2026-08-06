@@ -223,7 +223,7 @@ impl<'a> Env<'a> {
         let metric_meta = MetricMetadata {
             progress: Progress::new(0, 1, None),
             iteration: Some(0),
-            lr: Some(self.config.run.lr.get_lr(0)),
+            lr: Some(self.config.run.lr.get_lr(0).into()),
         };
 
         // Resume counters from the newest on-disk checkpoint, if the artifacts dir
@@ -752,7 +752,7 @@ impl<'a> Env<'a> {
 
         // structured loss / iteration-speed metrics (burn-mamba style).
         st.metric_meta.iteration = Some(st.total_batch_iterations + 1);
-        st.metric_meta.lr = Some(lr);
+        st.metric_meta.lr = Some(lr.into());
         st.metric_meta.progress.items_processed += 1;
         st.loss_metric
             .update(&LossInput::new(loss.clone()), &st.metric_meta);
@@ -762,7 +762,7 @@ impl<'a> Env<'a> {
             st.epoch,
             self.config.run.num_epochs,
             i + 1,
-            st.loss_metric.value().current(),
+            train_harness::metric_current(st.loss_metric.value()),
             lr,
         );
 
