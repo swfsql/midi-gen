@@ -10,15 +10,15 @@
 //! the grid tensors, zero-pad active/transition, and zero-weight the padded targets so
 //! `weighted_mean` excludes them from numerator AND denominator.
 
+use super::TrainingConfig;
 use super::segment_steps;
 use super::trainer::{kl_norm_acc_perc, pad_hold_tail, pad_zeros_tail, tail_valid_weight};
-use super::TrainingConfig;
-use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use burn::optim::AdamWConfig;
 use crate::auto_encoder::data::OuterConfig;
+use crate::auto_encoder::note_sequence::NoteSequenceConfig;
 use crate::auto_encoder::note_sequence::SingleTickNotes;
 use crate::auto_regressive::codebook_ce_loss;
 use crate::auto_regressive::data::InnerConfig;
+use burn::optim::AdamWConfig;
 use burn::prelude::*;
 
 /// Expanded ticks carrying just the look-ahead stack bits (`true` = more coming).
@@ -35,7 +35,10 @@ fn ticks(bits: &[bool]) -> Vec<SingleTickNotes> {
 
 #[test]
 fn normal_ticks_are_one_tick_steps() {
-    assert_eq!(vec![(0, 1), (1, 1), (2, 1)], segment_steps(&ticks(&[false, false, false])));
+    assert_eq!(
+        vec![(0, 1), (1, 1), (2, 1)],
+        segment_steps(&ticks(&[false, false, false]))
+    );
 }
 
 #[test]
@@ -60,7 +63,10 @@ fn unterminated_trailing_stack_is_taken_as_one_step() {
 }
 
 fn t3(data: Vec<f32>, dims: [usize; 3]) -> Tensor<3> {
-    Tensor::<3>::from_data(burn::tensor::TensorData::new(data, dims), &Device::default())
+    Tensor::<3>::from_data(
+        burn::tensor::TensorData::new(data, dims),
+        &Device::default(),
+    )
 }
 
 #[test]
@@ -86,8 +92,14 @@ fn tail_valid_weight_is_a_target_tick_prefix() {
     let w = tail_valid_weight(4, 3, &Device::default());
     assert_eq!([1, 4, 16], w.dims());
     let v: Vec<f32> = w.into_data().iter::<f32>().collect();
-    assert!(v[0..3 * 16].iter().all(|&x| x == 1.0), "real targets weigh 1.0");
-    assert!(v[3 * 16..].iter().all(|&x| x == 0.0), "padded targets weigh 0.0");
+    assert!(
+        v[0..3 * 16].iter().all(|&x| x == 1.0),
+        "real targets weigh 1.0"
+    );
+    assert!(
+        v[3 * 16..].iter().all(|&x| x == 0.0),
+        "padded targets weigh 0.0"
+    );
 }
 
 /// A-vs-B: the hold-padded window with the validity weight yields the SAME codebook CE
@@ -101,7 +113,9 @@ fn padded_masked_ce_equals_the_unpadded_prefix_ce() {
     let io = InnerConfig::new().with_codebook_size(k);
     let f = 16 * k;
     // deterministic pseudo-content: arbitrary logits, valid per-channel target simplexes.
-    let logits_real: Vec<f32> = (0..real * f).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
+    let logits_real: Vec<f32> = (0..real * f)
+        .map(|i| ((i % 7) as f32) * 0.25 - 0.5)
+        .collect();
     let targets_real: Vec<f32> = (0..real * 16)
         .flat_map(|i| {
             let p = 0.25 + 0.25 * ((i % 3) as f32); // in [0.25, 0.75]
@@ -167,7 +181,10 @@ fn z_cache_defaults_are_the_production_behaviour() {
         AdamWConfig::new(),
     );
     assert!(cfg.z_cache.read, "serve cached latents by default");
-    assert!(cfg.z_cache.write, "persist newly-encoded latents by default");
+    assert!(
+        cfg.z_cache.write,
+        "persist newly-encoded latents by default"
+    );
     assert_eq!(0, cfg.z_cache.max_bytes, "no size ceiling by default");
 
     // The block is persisted, so a run dir records what the cache was doing.

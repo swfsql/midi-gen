@@ -422,12 +422,11 @@ pub async fn infer(
             // does its own per-lane stack expansion, matching training) — no
             // `mini_epoch_builder_worker` (which prepends the pre-stack null/instrument
             // lead-in the V2 AE never sees).
-            let channels_notes = match tokio::runtime::Handle::current()
-                .block_on(async { songs_rx.recv().await })
-            {
-                Ok(c) => c,
-                Err(_) => break,
-            };
+            let channels_notes =
+                match tokio::runtime::Handle::current().block_on(async { songs_rx.recv().await }) {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
             let out_dir = app_args.artifacts_path.join(format!("inference/song-{k}"));
             crate::utils::auto_encode::reconstruct_song(
                 &model,

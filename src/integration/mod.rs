@@ -137,7 +137,10 @@ pub(super) fn decoder_caches(cfg: &SoftVqVaeConfig, batch: usize, device: &Devic
 
 /// A tiny AR config over 16 channels: `latents_per_channel`/`codebook_size` set small so the
 /// io/early-output widths (`16··`) stay manageable.
-pub(super) fn tiny_ar_config(latents_per_channel: usize, codebook_size: usize) -> AutoRegressiveConfig {
+pub(super) fn tiny_ar_config(
+    latents_per_channel: usize,
+    codebook_size: usize,
+) -> AutoRegressiveConfig {
     let inner = InnerConfig::new()
         .with_latents_per_channel(latents_per_channel)
         .with_codebook_size(codebook_size);
@@ -159,13 +162,9 @@ pub(super) fn tiny_ar_config_factored(
 
 /// Fresh single-SSD caches for the tiny AR, at `batch` on `device`.
 pub(super) fn ar_caches(cfg: &AutoRegressiveConfig, batch: usize, device: &Device) -> Mamba3Caches {
-    Mamba3SingleSsdCachesConfig::new_from_block_config(
-        cfg.n_layer,
-        batch,
-        cfg.mamba_block.clone(),
-    )
-    .init(device)
-    .into()
+    Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
+        .init(device)
+        .into()
 }
 
 /// True iff every element of `t` is finite (no NaN/Inf) — the basic health check for a
@@ -179,15 +178,24 @@ pub(super) fn all_finite<const D: usize>(t: &Tensor<D>) -> bool {
 const TPQN: u16 = 960;
 
 fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
-    TrackEvent { delta: u28::new(delta), kind }
+    TrackEvent {
+        delta: u28::new(delta),
+        kind,
+    }
 }
 fn note(ch: u8, key: u8, on: bool) -> TrackEventKind<'static> {
     TrackEventKind::Midi {
         channel: u4::new(ch),
         message: if on {
-            MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(64) }
+            MidiMessage::NoteOn {
+                key: u7::new(key),
+                vel: u7::new(64),
+            }
         } else {
-            MidiMessage::NoteOff { key: u7::new(key), vel: u7::new(0) }
+            MidiMessage::NoteOff {
+                key: u7::new(key),
+                vel: u7::new(0),
+            }
         },
     }
 }
@@ -244,7 +252,11 @@ pub(super) fn outer_tiny() -> OuterConfig {
 }
 
 /// Stack a lane's expanded ticks into a `[1, seq, io_dim]` model input.
-pub(super) fn lane_tensor(ticks: &[SingleTickNotes], outer: &OuterConfig, device: &Device) -> Tensor<3> {
+pub(super) fn lane_tensor(
+    ticks: &[SingleTickNotes],
+    outer: &OuterConfig,
+    device: &Device,
+) -> Tensor<3> {
     let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(device, outer)).collect();
     Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(0)
 }

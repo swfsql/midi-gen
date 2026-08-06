@@ -99,7 +99,14 @@ impl LaneScores {
     /// sweep uses [`Self::record_sweep`] instead, so `visits > 0` means "trained at least
     /// once" and `last_seen_step` is a true training-staleness clock. `lanes_trained` is
     /// the lanes-trained clock (`epoch × batch_size`), the recency bonus's time base.
-    pub fn record(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, reached: usize, lanes_trained: usize) {
+    pub fn record(
+        &mut self,
+        id: LaneId,
+        mean_loss: f32,
+        max_iters: usize,
+        reached: usize,
+        lanes_trained: usize,
+    ) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,
@@ -123,7 +130,13 @@ impl LaneScores {
     /// shortfall, and the sweep is the only time scores persist). Keeping `visits`/
     /// `last_seen_step` sweep-blind means a sweep-only lane stays `visits == 0` (counts as
     /// 0% frontier / never-trained) and the recency clock only ticks on real training.
-    pub fn record_sweep(&mut self, id: LaneId, mean_loss: f32, max_iters: usize, lanes_trained: usize) {
+    pub fn record_sweep(
+        &mut self,
+        id: LaneId,
+        mean_loss: f32,
+        max_iters: usize,
+        lanes_trained: usize,
+    ) {
         let e = self.stats.entry(id).or_insert(LaneStat {
             mean_loss,
             score: 0.,

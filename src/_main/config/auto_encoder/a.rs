@@ -6,8 +6,10 @@ use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
 use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_encoder::{
-    self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig, data::{OuterConfig, FingerLayout},
-    note_sequence::NoteSequenceConfig, train::TrainingConfig,
+    self, CodebookConfig, DecoderConfig, EncoderConfig, SoftVqVaeConfig,
+    data::{FingerLayout, OuterConfig},
+    note_sequence::NoteSequenceConfig,
+    train::TrainingConfig,
 };
 use midi_gen::train_harness::RunConfig;
 
@@ -87,9 +89,7 @@ pub fn model_config() -> SoftVqVaeConfig {
         .with_note_on_fingers(outer.note_on_fingers)
         .with_instrument_bins(outer.instrument_bins)
         .with_stack_bins(outer.stack_width())
-        .with_clock(
-            midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true),
-        )
+        .with_clock(midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true))
         // Factorized key heads ("C"): one shared key alphabet across all 8 fingers on
         // both the encoder input embed and the decoder key readout, so pitch structure
         // is learned once from all fingers' data instead of 8× independently — the
@@ -97,8 +97,7 @@ pub fn model_config() -> SoftVqVaeConfig {
         // starved, which is exactly the frontier's cold-onset cost. io contract, loss
         // and sampling untouched. `None` restores the dense projections (the HAR-18
         // baseline). NOT record-compatible with dense checkpoints — fresh runs only.
-        .with_key_factor_dim(Some(64))
-        ;
+        .with_key_factor_dim(Some(64));
     let common = common;
     let encoder = EncoderConfig::new(common.clone(), 6, mamba_block.clone())
         .with_multi_gate_residual(false)
@@ -180,9 +179,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(900) // 15 min
                 .with_max_runtime_secs(Some(7200)) // 2h
-                .with_sample_song_path(Some(
-                    "/shared/data/runescape/runescape-harmony.mid".into(),
-                )),
+                .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
         // TODO: None has wrong behavior, it should default to the max.
         .with_wide_phase_max_batch(Some(64))

@@ -30,7 +30,9 @@ fn config_dim_is_zero_when_disabled_else_two_per_period() {
     assert!(!off.enabled);
     assert_eq!(0, off.dim());
 
-    let on = ClockConfig::new().with_enabled(true).with_periods(vec![2, 3, 5]);
+    let on = ClockConfig::new()
+        .with_enabled(true)
+        .with_periods(vec![2, 3, 5]);
     assert_eq!(2 * 3, on.dim());
 }
 
@@ -173,15 +175,24 @@ fn all_channels_null_detects_the_empty_marker_tick() {
 
     // all 16 channels rest + no-instrument ⇒ the null marker.
     let nulls: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
-    assert_eq!(vec![true], all_channels_null(channels_input(&c, nulls), 1, &c));
+    assert_eq!(
+        vec![true],
+        all_channels_null(channels_input(&c, nulls), 1, &c)
+    );
 
     // one channel sounding a note breaks the marker.
     let mut with_note: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
     with_note[3].set_on(u7::new(60));
-    assert_eq!(vec![false], all_channels_null(channels_input(&c, with_note), 1, &c));
+    assert_eq!(
+        vec![false],
+        all_channels_null(channels_input(&c, with_note), 1, &c)
+    );
 
     // an established instrument (no-instrument sentinel off) also breaks it.
     let mut with_instr: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
     with_instr[0].set_instrument(Some(InstrumentIndex(0)));
-    assert_eq!(vec![false], all_channels_null(channels_input(&c, with_instr), 1, &c));
+    assert_eq!(
+        vec![false],
+        all_channels_null(channels_input(&c, with_instr), 1, &c)
+    );
 }

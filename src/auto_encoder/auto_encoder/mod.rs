@@ -634,11 +634,9 @@ impl DecoderConfig {
         let gate_fingers = self.common.note_on_fingers;
         let gate_instrument_bins = self.common.instrument_bins;
         let gate_stack_bins = self.common.stack_bins;
-        let gate_note_on_bins = (self.common.input_dim
-            - gate_fingers
-            - gate_instrument_bins
-            - gate_stack_bins)
-            / gate_fingers.max(1);
+        let gate_note_on_bins =
+            (self.common.input_dim - gate_fingers - gate_instrument_bins - gate_stack_bins)
+                / gate_fingers.max(1);
         // Independent per-finger silence gate on the temporal path (clock-free). Ignored
         // under `bypass` (there is no temporal path to gate). Init-open: the bias is set
         // to a large positive constant so `sigmoid ≈ 1` and the initial reconstruction
@@ -780,12 +778,22 @@ impl Encoder {
     /// when factorization is off — see [`CommonConfig::key_factor_dim`]). Input is the
     /// full io tick (optionally clock-tailed); see [`embed_keys3`].
     fn embed_keys3(&self, x: Tensor<3>) -> Tensor<3> {
-        embed_keys3(self.key_embed.as_ref(), self.key_fingers, self.key_note_on_bins, x)
+        embed_keys3(
+            self.key_embed.as_ref(),
+            self.key_fingers,
+            self.key_note_on_bins,
+            x,
+        )
     }
 
     /// Rank-2 (single-tick) variant of [`Self::embed_keys3`].
     fn embed_keys2(&self, x: Tensor<2>) -> Tensor<2> {
-        embed_keys2(self.key_embed.as_ref(), self.key_fingers, self.key_note_on_bins, x)
+        embed_keys2(
+            self.key_embed.as_ref(),
+            self.key_fingers,
+            self.key_note_on_bins,
+            x,
+        )
     }
 
     /// Append the embedded previous io tick to the (already embedded, clock-tailed)
@@ -1210,8 +1218,7 @@ impl Decoder {
         // shared alphabet, weight-only: `logits[f, k] = q_f · E'_k` (no `b_k`).
         let q = head.narrow(3, 1, d_k).reshape([b * seq * f, d_k]);
         let k = q.matmul(unembed.weight.val()).reshape([b, seq, f, keys]);
-        let note_on =
-            Tensor::cat(vec![rest, k], 3).reshape([b, seq, f * self.gate_note_on_bins]);
+        let note_on = Tensor::cat(vec![rest, k], 3).reshape([b, seq, f * self.gate_note_on_bins]);
         Tensor::cat(vec![note_on, tail], 2)
     }
 
@@ -1250,9 +1257,7 @@ impl Decoder {
             .clone()
             .narrow(2, f, 1)
             .expand([b, seq, self.gate_instrument_bins]);
-        let stack = g
-            .narrow(2, f + 1, 1)
-            .expand([b, seq, self.gate_stack_bins]);
+        let stack = g.narrow(2, f + 1, 1).expand([b, seq, self.gate_stack_bins]);
         // io layout: [note_on (f*bins) | restrike (f) | instrument | stack].
         Tensor::cat(vec![note_on, gf, instr, stack], 2)
     }

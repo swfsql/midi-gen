@@ -571,14 +571,15 @@ impl<'a> Env<'a> {
         let (batch_tx, batch_rx) = async_channel::bounded::<Vec<(LaneId, Vec<NotesPatch>)>>(2);
         let shared_epoch = Arc::new(AtomicUsize::new(epoch));
         // Dropping the JoinHandle detaches the worker; it exits when `batch_rx` closes.
-        let _prefetch_handle = tokio::runtime::Handle::current().spawn(lane_hunter.prefetch_worker(
-            lane_scores.clone(),
-            shared_epoch.clone(),
-            config.run.batch_size,
-            config.max_consecutive_patches,
-            config.run.seed ^ 0x1a2e_5c3d_7b9f_4e61,
-            batch_tx,
-        ));
+        let _prefetch_handle =
+            tokio::runtime::Handle::current().spawn(lane_hunter.prefetch_worker(
+                lane_scores.clone(),
+                shared_epoch.clone(),
+                config.run.batch_size,
+                config.max_consecutive_patches,
+                config.run.seed ^ 0x1a2e_5c3d_7b9f_4e61,
+                batch_tx,
+            ));
 
         // ===== all-instruments phases: micro-batch budget (startup log) =====
         //
@@ -717,17 +718,20 @@ impl<'a> Env<'a> {
                 "set-phase (pre-silence)",
                 config.instrument_pretrain_acc_target,
                 || {
-                    self.set_phase_inputs_valid.as_ref().map(|(null_v, instr_v)| {
-                        let instr_probe = select_instr_batch(
-                            instr_v,
-                            &st.wide_instr_shuffle,
-                            &mut st.wide_instr_cursor,
-                            config.wide_phase_max_batch,
-                        );
-                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
-                        // instrument acc over the select + hold ticks.
-                        (accs[0][2] + accs[1][2]) / 2.
-                    })
+                    self.set_phase_inputs_valid
+                        .as_ref()
+                        .map(|(null_v, instr_v)| {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &st.wide_instr_shuffle,
+                                &mut st.wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs =
+                                probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
+                            // instrument acc over the select + hold ticks.
+                            (accs[0][2] + accs[1][2]) / 2.
+                        })
                 },
             );
             if run {
@@ -824,16 +828,19 @@ impl<'a> Env<'a> {
                 "set-phase (pre-deep-silence)",
                 config.instrument_pretrain_acc_target,
                 || {
-                    self.set_phase_inputs_valid.as_ref().map(|(null_v, instr_v)| {
-                        let instr_probe = select_instr_batch(
-                            instr_v,
-                            &st.wide_instr_shuffle,
-                            &mut st.wide_instr_cursor,
-                            config.wide_phase_max_batch,
-                        );
-                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
-                        (accs[0][2] + accs[1][2]) / 2.
-                    })
+                    self.set_phase_inputs_valid
+                        .as_ref()
+                        .map(|(null_v, instr_v)| {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &st.wide_instr_shuffle,
+                                &mut st.wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs =
+                                probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
+                            (accs[0][2] + accs[1][2]) / 2.
+                        })
                 },
             );
             if run {
@@ -915,16 +922,19 @@ impl<'a> Env<'a> {
                 "set-phase (pre-main)",
                 config.instrument_pretrain_acc_target,
                 || {
-                    self.set_phase_inputs_valid.as_ref().map(|(null_v, instr_v)| {
-                        let instr_probe = select_instr_batch(
-                            instr_v,
-                            &st.wide_instr_shuffle,
-                            &mut st.wide_instr_cursor,
-                            config.wide_phase_max_batch,
-                        );
-                        let accs = probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
-                        (accs[0][2] + accs[1][2]) / 2.
-                    })
+                    self.set_phase_inputs_valid
+                        .as_ref()
+                        .map(|(null_v, instr_v)| {
+                            let instr_probe = select_instr_batch(
+                                instr_v,
+                                &st.wide_instr_shuffle,
+                                &mut st.wide_instr_cursor,
+                                config.wide_phase_max_batch,
+                            );
+                            let accs =
+                                probe_wide_acc(&model, null_v, &instr_probe, 0., false, &ctx);
+                            (accs[0][2] + accs[1][2]) / 2.
+                        })
                 },
             );
             if run {
@@ -1345,7 +1355,8 @@ impl TrainerState {
             let mut log_gates_write: HashMap<String, f32> = HashMap::new();
             log_gates_write.insert("gate_tmp_mean".into(), g_tmp);
             log_gates_write.insert("gate_copy_mean".into(), g_copy);
-            self.log_acc_writer.add_scalars("gates", &log_gates_write, step);
+            self.log_acc_writer
+                .add_scalars("gates", &log_gates_write, step);
         }
         // note: tensorboard flush may be delayed
     }
@@ -1410,7 +1421,11 @@ impl<'a> Env<'a> {
         // Run to the LONGEST lane in the batch; shorter lanes are padded with their last
         // patch and masked out of the loss (sorted descending above, so the valid lanes
         // at patch `i` are the prefix `[0, n_valid)`).
-        let patches_maxlen: usize = batch_lanes.iter().map(|(_, lane)| lane.len()).max().unwrap();
+        let patches_maxlen: usize = batch_lanes
+            .iter()
+            .map(|(_, lane)| lane.len())
+            .max()
+            .unwrap();
         let mut max_patch_index = 1;
         // accumulate this lane-batch's per-iteration RECON-ONLY loss (total − the MI
         // codebook regularizer, see the accumulation site) for the per-lane score
@@ -1429,8 +1444,7 @@ impl<'a> Env<'a> {
         let mut prev_boundary: Option<Tensor<2>> = None;
         for i in 0.. {
             // `i` represents patch advancement
-            if i >= max_patch_index || i >= patches_maxlen || i >= config.max_consecutive_patches
-            {
+            if i >= max_patch_index || i >= patches_maxlen || i >= config.max_consecutive_patches {
                 break;
             }
 
@@ -1495,16 +1509,20 @@ impl<'a> Env<'a> {
                 let tau_inv =
                     config.tau_inv_start * (config.tau_inv_end / config.tau_inv_start).powf(t);
                 let tau_logit = -((tau_inv - 1.0).max(1e-6)).ln();
-                model.codebook.tau_logit = burn::module::Param::from_tensor(
-                    Tensor::from_floats([tau_logit], &train_device),
-                )
+                model.codebook.tau_logit = burn::module::Param::from_tensor(Tensor::from_floats(
+                    [tau_logit],
+                    &train_device,
+                ))
                 .no_grad();
             }
 
             // Valid (non-padding) lanes at this patch step: those still within their own
             // length. Sorted descending above, so they are the prefix `[0, n_valid)`; the
             // padded suffix is excluded from the loss / metrics.
-            let n_valid = batch_lanes.iter().filter(|(_, lane)| i < lane.len()).count();
+            let n_valid = batch_lanes
+                .iter()
+                .filter(|(_, lane)| i < lane.len())
+                .count();
 
             // Per-tick validity mask for the tail padding: the final song-tail chunk is
             // now kept (was discarded by `chunks_exact`) and hold-padded up to `patch_dim`
@@ -1542,7 +1560,10 @@ impl<'a> Env<'a> {
             let collection_m: Option<Tensor<3>> = {
                 let pd = config.outer_io.patch_dim;
                 let any = batch_lanes.iter().any(|(_, lane)| {
-                    lane[i.min(lane.len() - 1)].collection.iter().any(|&m| m != 0)
+                    lane[i.min(lane.len() - 1)]
+                        .collection
+                        .iter()
+                        .any(|&m| m != 0)
                 });
                 any.then(|| {
                     let mut data = Vec::with_capacity(config.run.batch_size * pd * 12);
@@ -1589,8 +1610,7 @@ impl<'a> Env<'a> {
 
             // One device sync for all ~32 scalar readouts; `loss` keeps the autodiff
             // graph for `backward()` below.
-            let (loss, m) =
-                read_step_metrics(output, model.codebook.tau_logit.val().inner());
+            let (loss, m) = read_step_metrics(output, model.codebook.tau_logit.val().inner());
 
             // Lane score accumulates the RECON-ONLY loss (total − regularizer): the MI
             // term is a global codebook statistic (~lane-independent, and ≤ 0 with

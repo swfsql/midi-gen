@@ -273,8 +273,10 @@ pub mod fingers {
             } else {
                 // softmax-weighted draw (shift by max for numerical stability).
                 let max = key_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let weights: Vec<f64> =
-                    key_logits.iter().map(|&l| ((l - max) as f64).exp()).collect();
+                let weights: Vec<f64> = key_logits
+                    .iter()
+                    .map(|&l| ((l - max) as f64).exp())
+                    .collect();
                 rand::seq::index::sample_weighted(rng, keys, |i| weights[i], 1)
                     .unwrap()
                     .iter()

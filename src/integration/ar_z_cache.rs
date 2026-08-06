@@ -15,7 +15,9 @@ use super::ar_alignment::aligned_grid;
 use super::*;
 use crate::auto_encoder::note_sequence::{NoteSequenceConfig, notes_sequence};
 use crate::auto_regressive::train::z_cache::{ZBlobMeta, read_blob, write_blob_atomic};
-use crate::auto_regressive::train::{ArGridPlan, align_z_hat, build_sidecars, encode_song_lane_z_hat};
+use crate::auto_regressive::train::{
+    ArGridPlan, align_z_hat, build_sidecars, encode_song_lane_z_hat,
+};
 
 const K: usize = 4; // codebook size
 

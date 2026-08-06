@@ -83,12 +83,18 @@ impl ArGridPlan {
     /// (they are the same song's timeline).
     pub(crate) fn new(song: &ChannelsNotes, outer_io: &OuterConfig) -> Self {
         let expanded: Vec<Vec<SingleTickNotes>> = (0..16)
-            .map(|c| crate::auto_encoder::note_sequence::expand_lane(&song.channels[c].notes, outer_io))
+            .map(|c| {
+                crate::auto_encoder::note_sequence::expand_lane(&song.channels[c].notes, outer_io)
+            })
             .collect();
         let steps: Vec<Vec<(usize, usize)>> = expanded.iter().map(|e| segment_steps(e)).collect();
         let n_steps = steps[0].len();
         for c in 1..16 {
-            assert_eq!(n_steps, steps[c].len(), "lanes disagree on musical-step count");
+            assert_eq!(
+                n_steps,
+                steps[c].len(),
+                "lanes disagree on musical-step count"
+            );
         }
         Self {
             expanded,
@@ -100,7 +106,11 @@ impl ArGridPlan {
     /// `D(s)` — the global grid's width at musical step `s`: the max serialized-change
     /// count over the 16 lanes (at least 1).
     pub(crate) fn d_of(&self, s: usize) -> usize {
-        (0..16).map(|c| self.steps[c][s].1).max().unwrap_or(1).max(1)
+        (0..16)
+            .map(|c| self.steps[c][s].1)
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// How many whole musical steps fit in the requested global-tick budget, and the
@@ -177,7 +187,10 @@ fn encode_lane_z_hat(
     // change it casually and then wonder why a metric wobbled.
     const CHUNK: usize = 256;
     for chunk in ticks.chunks(CHUNK) {
-        let ts: Vec<Tensor<1>> = chunk.iter().map(|t| t.to_tensor(device, outer_io)).collect();
+        let ts: Vec<Tensor<1>> = chunk
+            .iter()
+            .map(|t| t.to_tensor(device, outer_io))
+            .collect();
         let ipatch: Tensor<3> = Tensor::stack::<2>(ts, 0).unsqueeze_dim::<3>(0); // [1, len, io]
         let clock_3: Option<Tensor<3>> = clock_enabled.then(|| {
             let positions = clock_cursor.positions_ticks(chunk);
@@ -221,8 +234,14 @@ pub(crate) fn align_z_hat(
         for dd in 0..d {
             for c in 0..16 {
                 let (start, len) = plan.steps[c][s];
-                let local = if dd < len { start + dd } else { start + len - 1 }; // freeze=settled
-                z_hat.extend_from_slice(&lane_z_hat[c][local * latent_dim..(local + 1) * latent_dim]);
+                let local = if dd < len {
+                    start + dd
+                } else {
+                    start + len - 1
+                }; // freeze=settled
+                z_hat.extend_from_slice(
+                    &lane_z_hat[c][local * latent_dim..(local + 1) * latent_dim],
+                );
             }
         }
     }
@@ -245,7 +264,11 @@ pub(crate) fn build_sidecars(plan: &ArGridPlan, budget: usize) -> GridSidecars {
             clock_positions.push(s);
             for c in 0..16 {
                 let (start, len) = plan.steps[c][s];
-                let local = if dd < len { start + dd } else { start + len - 1 }; // freeze=settled
+                let local = if dd < len {
+                    start + dd
+                } else {
+                    start + len - 1
+                }; // freeze=settled
                 let tick = &plan.expanded[c][local];
                 active.push(if tick.has_any_note() { 1. } else { 0. });
                 let trans = match prev_local[c] {

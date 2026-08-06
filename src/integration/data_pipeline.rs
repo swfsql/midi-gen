@@ -59,5 +59,8 @@ fn expanded_settled_ticks_carry_the_stack_bit_grammar() {
     let outer = outer_tiny();
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer);
     let ticks = expand_lane(&cn.channels[0].notes, &outer);
-    assert!(!ticks.last().unwrap().stack_bit, "the lane's final tick must be settled");
+    assert!(
+        !ticks.last().unwrap().stack_bit,
+        "the lane's final tick must be settled"
+    );
 }

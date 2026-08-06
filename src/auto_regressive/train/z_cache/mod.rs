@@ -174,10 +174,17 @@ pub(crate) fn write_blob_atomic(
         .with_scalar(S_LAYOUT_HASH, burn_pack::Scalar::UInt(meta.layout_hash))
         .with_scalar(S_SONG_ID, burn_pack::Scalar::UInt(meta.song_id))
         .with_scalar(S_T_GLOBAL, burn_pack::Scalar::UInt(meta.t_global as u64))
-        .with_scalar(S_LATENT_DIM, burn_pack::Scalar::UInt(meta.latent_dim as u64));
+        .with_scalar(
+            S_LATENT_DIM,
+            burn_pack::Scalar::UInt(meta.latent_dim as u64),
+        );
 
     let final_path = blob_path(dir, meta.song_id);
-    let tmp_path = dir.join(format!("{:016x}.bpk.tmp-{}", meta.song_id, std::process::id()));
+    let tmp_path = dir.join(format!(
+        "{:016x}.bpk.tmp-{}",
+        meta.song_id,
+        std::process::id()
+    ));
     writer.write_to_file(&tmp_path).map_err(|e| {
         std::io::Error::other(format!("z_cache: failed to write {tmp_path:?}: {e:?}"))
     })?;

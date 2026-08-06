@@ -10,7 +10,9 @@
 //! byte-identical tensor twice.
 
 use super::*;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence};
+use crate::auto_encoder::note_sequence::{
+    NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
+};
 use crate::auto_regressive::generation::{CleanMode, SmfState};
 use crate::sampling::DecodeSource;
 use midly::TrackEventKind;
@@ -60,7 +62,13 @@ fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
 }
 
 /// Clean a decoded tensor with the reconstruction-path arguments (mirrors `reconstruct_song`).
-fn clean(state: &mut SmfState, decoded: Tensor<3>, seq: usize, outer: &OuterConfig, rng: &mut ChaCha8Rng) -> Tensor<3> {
+fn clean(
+    state: &mut SmfState,
+    decoded: Tensor<3>,
+    seq: usize,
+    outer: &OuterConfig,
+    rng: &mut ChaCha8Rng,
+) -> Tensor<3> {
     let _ = seq;
     state.clean_decoded_latents(
         decoded,
@@ -92,7 +100,10 @@ fn clean_decoded_latents_preserves_shape_and_stays_finite() {
     let has_tempo = state.smfs[0].tracks[0]
         .iter()
         .any(|e| matches!(e.kind, TrackEventKind::Meta(midly::MetaMessage::Tempo(_))));
-    assert!(has_tempo, "the seeded tempo event must remain in the emitted track");
+    assert!(
+        has_tempo,
+        "the seeded tempo event must remain in the emitted track"
+    );
 }
 
 #[test]
@@ -102,8 +113,20 @@ fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
     let (decoded, seq) = decoded_16ch(&outer, &device);
 
     // clean the identical decoded tensor twice with fresh state + equal rng seeds.
-    let a = clean(&mut SmfState::new(1, &NoteSequenceConfig::new()), decoded.clone(), seq, &outer, &mut ChaCha8Rng::seed_from_u64(1));
-    let b = clean(&mut SmfState::new(1, &NoteSequenceConfig::new()), decoded, seq, &outer, &mut ChaCha8Rng::seed_from_u64(1));
+    let a = clean(
+        &mut SmfState::new(1, &NoteSequenceConfig::new()),
+        decoded.clone(),
+        seq,
+        &outer,
+        &mut ChaCha8Rng::seed_from_u64(1),
+    );
+    let b = clean(
+        &mut SmfState::new(1, &NoteSequenceConfig::new()),
+        decoded,
+        seq,
+        &outer,
+        &mut ChaCha8Rng::seed_from_u64(1),
+    );
 
     let va: Vec<f32> = a.into_data().iter::<f32>().collect();
     let vb: Vec<f32> = b.into_data().iter::<f32>().collect();

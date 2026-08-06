@@ -22,7 +22,12 @@ fn default_widths_and_io_dim_are_consistent() {
 
     // io_lengths is the ordered segmentation; io_dim is its sum.
     assert_eq!(
-        vec![c.note_on_width(), c.restrike_width(), c.instrument_bins, c.stack_width()],
+        vec![
+            c.note_on_width(),
+            c.restrike_width(),
+            c.instrument_bins,
+            c.stack_width()
+        ],
         c.io_lengths()
     );
     assert_eq!(c.io_lengths().iter().sum::<usize>(), c.io_dim());
@@ -54,7 +59,11 @@ fn split_cuts_at_the_io_lengths_boundaries() {
 
     // The first feature of each segment equals the running offset (contiguous, in order).
     let first = |t: Tensor<3>| -> f32 {
-        t.slice([0..1, 0..1, 0..1]).into_data().iter::<f32>().next().unwrap()
+        t.slice([0..1, 0..1, 0..1])
+            .into_data()
+            .iter::<f32>()
+            .next()
+            .unwrap()
     };
     let mut off = 0usize;
     assert_eq!(off as f32, first(notes_on));

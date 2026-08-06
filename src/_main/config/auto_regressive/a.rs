@@ -3,6 +3,7 @@
 //! data layout (note-sequence + outer io) must match the auto-encoder it is
 //! trained against (loaded from `--ae-artifacts-path`).
 
+use crate::_main::config::auto_encoder::a::N_SONGS;
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
 use burn_mamba::utils::{CosineAnnealingLr, Lr};
@@ -10,7 +11,6 @@ use midi_gen::auto_encoder::data::OuterConfig;
 use midi_gen::auto_encoder::note_sequence::NoteSequenceConfig;
 use midi_gen::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
 use midi_gen::train_harness::RunConfig;
-use crate::_main::config::auto_encoder::a::N_SONGS;
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
@@ -105,9 +105,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(1800) // 30 min
                 .with_max_runtime_secs(Some(7200)) // 2h
-                .with_sample_song_path(Some(
-                    "/shared/data/runescape/runescape-harmony.mid".into(),
-                )),
+                .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
         .with_max_consecutive_inner_patches(60)
         .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call

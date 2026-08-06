@@ -110,15 +110,22 @@ pub(super) fn pad_zeros_tail(x: Tensor<3>, pad: usize) -> Tensor<3> {
 /// `1.0` on the `real_targets` leading real target ticks, `0.0` on the padding.
 /// Folded into the CE loss weight so `weighted_mean` excludes the padding from both
 /// the numerator and the denominator (the padding never dilutes the real ticks).
-pub(super) fn tail_valid_weight(n_targets: usize, real_targets: usize, device: &Device) -> Tensor<3> {
+pub(super) fn tail_valid_weight(
+    n_targets: usize,
+    real_targets: usize,
+    device: &Device,
+) -> Tensor<3> {
     let data: Vec<f32> = (0..n_targets)
         .flat_map(|j| {
             let v = if j < real_targets { 1.0f32 } else { 0.0 };
             core::iter::repeat(v).take(16)
         })
         .collect();
-    Tensor::<3>::from_data(burn::tensor::TensorData::new(data, [1, n_targets, 16]), device)
-        .cast(crate::PRECISION_D_TYPE)
+    Tensor::<3>::from_data(
+        burn::tensor::TensorData::new(data, [1, n_targets, 16]),
+        device,
+    )
+    .cast(crate::PRECISION_D_TYPE)
 }
 
 /// One song's aligned grid uploaded to its devices: `z`/`probs`/clock on the train
@@ -216,7 +223,9 @@ impl<'a> Env<'a> {
         // NOTE: the optimizer is loaded against the post-tie model — the tie re-mints
         // the tied weight's ParamId, but that param is frozen (never optimizer-tracked),
         // so pruning against the post-tie live-id set drops nothing that matters.
-        let optim = self.app_args.load_or_save_optim(&self.config.optimizer, model);
+        let optim = self
+            .app_args
+            .load_or_save_optim(&self.config.optimizer, model);
 
         let loss_metric = LossMetric::new();
         let iter_speed_metric = IterationSpeedMetric::new();
@@ -533,13 +542,12 @@ impl<'a> Env<'a> {
             let p = target_probs.clone().inner().reshape([t * 16, k]);
             let eps = 1e-9f32;
             let h = -(p.clone() * (p.clone() + eps).log()).sum_dim(1);
-            let [d_h, d_top1]: [burn::tensor::TensorData; 2] =
-                burn::tensor::Transaction::default()
-                    .register(h.mean())
-                    .register(p.max_dim(1).mean())
-                    .execute()
-                    .try_into()
-                    .expect("transaction returned the wrong number of tensors");
+            let [d_h, d_top1]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
+                .register(h.mean())
+                .register(p.max_dim(1).mean())
+                .execute()
+                .try_into()
+                .expect("transaction returned the wrong number of tensors");
             let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
             (sc(d_h), sc(d_top1))
         };
@@ -668,8 +676,21 @@ impl<'a> Env<'a> {
             .try_into()
             .expect("transaction returned the wrong number of tensors");
         let sc = |d: &burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
-        let [d_loss, d_masked_kl, d_sum_masked_h, d_active_count, d_t_kl, d_t_h, d_t_n, d_ts_kl, d_ts_h, d_ts_n, d_ti_kl, d_ti_h, d_ti_n] =
-            &d;
+        let [
+            d_loss,
+            d_masked_kl,
+            d_sum_masked_h,
+            d_active_count,
+            d_t_kl,
+            d_t_h,
+            d_t_n,
+            d_ts_kl,
+            d_ts_h,
+            d_ts_n,
+            d_ti_kl,
+            d_ti_h,
+            d_ti_n,
+        ] = &d;
         let f32_loss = sc(d_loss);
 
         // KL-normalized accuracy. The target is the AE's SOFT code distribution,
@@ -689,8 +710,12 @@ impl<'a> Env<'a> {
         // honest signal for whether the AR is learning the sparse note dynamics
         // rather than just predicting silence. `NaN` when the patch has no such
         // channel-ticks (a fully-silent stretch) → not logged for that step.
-        let acc_active_perc =
-            kl_norm_acc_perc(sc(d_masked_kl), sc(d_sum_masked_h), sc(d_active_count), ln_k);
+        let acc_active_perc = kl_norm_acc_perc(
+            sc(d_masked_kl),
+            sc(d_sum_masked_h),
+            sc(d_active_count),
+            ln_k,
+        );
         // Transition-only accuracies (the genuine-work rate; NaN-skipped like
         // `acc_active` when the window has no such channel-ticks).
         let acc_transition_perc = kl_norm_acc_perc(sc(d_t_kl), sc(d_t_h), sc(d_t_n), ln_k);
@@ -706,8 +731,16 @@ impl<'a> Env<'a> {
         // rate: holds/freezes are ~free under the `prev_copy` path, so `acc_active` is
         // copy-inflated and would advance the frontier while the model can still only
         // hold. `acc_transition_perc` is on the 0..100 percent scale, so the threshold is.
-        let mut frontier_gate = if acc_transition_stacked_perc.is_nan() { 1.0 } else { acc_transition_stacked_perc / 100. };
-        frontier_gate *= if acc_transition_isolated_perc.is_nan() { 1.0 } else { acc_transition_isolated_perc / 100. };
+        let mut frontier_gate = if acc_transition_stacked_perc.is_nan() {
+            1.0
+        } else {
+            acc_transition_stacked_perc / 100.
+        };
+        frontier_gate *= if acc_transition_isolated_perc.is_nan() {
+            1.0
+        } else {
+            acc_transition_isolated_perc / 100.
+        };
         if frontier_gate >= 0.90 {
             *max_patch_index += 1;
         }
@@ -739,7 +772,10 @@ impl<'a> Env<'a> {
                 log_write.insert("acc_transition_stacked".into(), acc_transition_stacked_perc);
             }
             if acc_transition_isolated_perc.is_finite() {
-                log_write.insert("acc_transition_isolated".into(), acc_transition_isolated_perc);
+                log_write.insert(
+                    "acc_transition_isolated".into(),
+                    acc_transition_isolated_perc,
+                );
             }
             log_write.insert("lr".into(), lr as f32);
             // AE per-tick code-distribution peakedness (soft↔hard probe).

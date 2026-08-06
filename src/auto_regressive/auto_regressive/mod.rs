@@ -217,18 +217,20 @@ impl AutoRegressiveConfig {
                 "prev_copy scores the raw input z against the code alphabet, which is \
                  the codebook geometry only under tie_code_unembed"
             );
-            let mut gate = LinearConfig::new(d_model, 2 * 16).with_bias(true).init(device);
+            let mut gate = LinearConfig::new(d_model, 2 * 16)
+                .with_bias(true)
+                .init(device);
             // Init-open (AE convention): sigmoid(4) ≈ 0.982, so from step 0 the copy
             // path already re-emits the input code (holds are right immediately) and
             // training learns to CLOSE gates where a path shouldn't contribute.
-            let bias = Tensor::<1>::ones([2 * 16], device)
-                .mul_scalar(crate::auto_encoder::GATE_OPEN_BIAS);
+            let bias =
+                Tensor::<1>::ones([2 * 16], device).mul_scalar(crate::auto_encoder::GATE_OPEN_BIAS);
             gate.bias = Some(burn::module::Param::from_tensor(bias));
             // Placeholder β = 2 (τ = 1); the real value is sourced from the trained
             // AE's `tau_logit` at launch (`source_copy_scale`), idempotently re-applied
             // after every checkpoint load like the codebook tie.
-            let scale = burn::module::Param::from_tensor(Tensor::<1>::from_floats([2.0], device))
-                .no_grad();
+            let scale =
+                burn::module::Param::from_tensor(Tensor::<1>::from_floats([2.0], device)).no_grad();
             (Some(gate), Some(scale))
         } else {
             (None, None)
@@ -353,11 +355,8 @@ impl AutoRegressive {
 
     /// Rank-2 (single-tick) variant of [`Self::output_logits3`].
     fn output_logits2(&self, x: Tensor<2>, raw_z: Option<Tensor<2>>) -> Tensor<2> {
-        self.output_logits3(
-            x.unsqueeze_dim(1),
-            raw_z.map(|z| z.unsqueeze_dim(1)),
-        )
-        .squeeze_dim(1)
+        self.output_logits3(x.unsqueeze_dim(1), raw_z.map(|z| z.unsqueeze_dim(1)))
+            .squeeze_dim(1)
     }
 
     /// Tie the shared code readout to the AE codebook (see
@@ -426,7 +425,9 @@ impl AutoRegressive {
         let raw_z = self.path_gate_proj.is_some().then(|| x.clone());
         // Shared-alphabet rims (no-ops when dense): embed the channel slots before the
         // clock concat; expand the per-channel queries back to full code logits.
-        let x = self.in_proj.forward(cat_clock3(self.embed_latents3(x), &clock));
+        let x = self
+            .in_proj
+            .forward(cat_clock3(self.embed_latents3(x), &clock));
 
         let (x, caches) =
             self.layers
@@ -515,11 +516,7 @@ impl AutoRegressive {
         let ce_per_channel = codebook_ce_per_channel(early_output, targets_narrow, &io_config);
         let loss = weighted_mean(ce_per_channel.clone(), weight);
 
-        (
-            RegressionOutput2::new(loss),
-            ce_per_channel.inner(),
-            caches,
-        )
+        (RegressionOutput2::new(loss), ce_per_channel.inner(), caches)
     }
 }
 

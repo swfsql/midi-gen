@@ -16,7 +16,10 @@ fn strip_if_moves_an_autodiff_tensor_to_the_inner_backend() {
     // is_autodiff = true ⇒ strip via `.inner()` → plain backend, values preserved.
     let stripped = strip_if(t, true);
     assert!(!stripped.device().is_autodiff());
-    assert_eq!(vec![1.0, 2.0], stripped.into_data().iter::<f32>().collect::<Vec<f32>>());
+    assert_eq!(
+        vec![1.0, 2.0],
+        stripped.into_data().iter::<f32>().collect::<Vec<f32>>()
+    );
 }
 
 #[test]
@@ -27,7 +30,10 @@ fn strip_if_is_a_no_op_on_an_already_plain_tensor() {
     // is_autodiff = false ⇒ must NOT call `.inner()` (would panic); returns the tensor as-is.
     let same = strip_if(t, false);
     assert!(!same.device().is_autodiff());
-    assert_eq!(vec![3.0, 4.0], same.into_data().iter::<f32>().collect::<Vec<f32>>());
+    assert_eq!(
+        vec![3.0, 4.0],
+        same.into_data().iter::<f32>().collect::<Vec<f32>>()
+    );
 }
 
 #[test]

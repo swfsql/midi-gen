@@ -121,7 +121,8 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
     let q = config.quantization;
     let mut st = SmfState::new(1, &config);
     // channel 5 is mid-note on the marker key: the marker must not note-off it.
-    st.active_notes.insert((0, u4::new(5), u7::new(MARKER_KEY_SWITCH)));
+    st.active_notes
+        .insert((0, u4::new(5), u7::new(MARKER_KEY_SWITCH)));
     let before = st.smfs[0].tracks[0].len();
 
     st.emit_marker_note(0, q, MARKER_KEY_SWITCH, 2);
@@ -129,7 +130,10 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
     // 15 ons + 15 offs (channel 5 skipped in both), tracking untouched.
     let events = st.smfs[0].tracks[0][before..].to_vec();
     assert_eq!(15 + 15, events.len());
-    assert!(st.active_notes.contains(&(0, u4::new(5), u7::new(MARKER_KEY_SWITCH))));
+    assert!(
+        st.active_notes
+            .contains(&(0, u4::new(5), u7::new(MARKER_KEY_SWITCH)))
+    );
     for e in &events {
         let TrackEventKind::Midi { channel, message } = e.kind else {
             panic!("marker events must be channel messages");

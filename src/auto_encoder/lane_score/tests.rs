@@ -16,8 +16,7 @@ struct TmpCsv(std::path::PathBuf);
 impl TmpCsv {
     fn new(tag: &str) -> Self {
         // tag is unique per test and the pid disambiguates parallel test binaries.
-        let p =
-            std::env::temp_dir().join(format!("midi_gen_{tag}_{}.csv", std::process::id()));
+        let p = std::env::temp_dir().join(format!("midi_gen_{tag}_{}.csv", std::process::id()));
         TmpCsv(p)
     }
     fn path(&self) -> &std::path::Path {
@@ -93,7 +92,10 @@ fn percentiles_are_nearest_rank() {
         s.record(id(0, i as u8), loss, 1, 1, 0); // score == loss (max_iters 1)
     }
     // nearest-rank: idx = round((n−1)·q). q=0→v[0], q=0.5→v[2], q=1→v[4].
-    assert_eq!(vec![1.0, 3.0, 5.0], s.mean_loss_percentiles(&[0.0, 0.5, 1.0]));
+    assert_eq!(
+        vec![1.0, 3.0, 5.0],
+        s.mean_loss_percentiles(&[0.0, 0.5, 1.0])
+    );
     assert_eq!(vec![1.0, 3.0, 5.0], s.score_percentiles(&[0.0, 0.5, 1.0]));
 
     // empty tracker → all NaN.

@@ -245,8 +245,7 @@ impl LaneHunter {
                 }
             }
         }
-        let unexplored: VecDeque<usize> =
-            (0..songs.len()).filter(|&i| !parsed[i]).collect();
+        let unexplored: VecDeque<usize> = (0..songs.len()).filter(|&i| !parsed[i]).collect();
 
         log::info!(
             "lane hunter: {} songs, {} lanes pre-catalogued, {} songs to discover (eps {explore_eps}, beta {score_beta}, cache {cache_cap})",
@@ -328,7 +327,12 @@ impl LaneHunter {
     /// staleness term inside `effective_score` revives long-unvisited lanes —
     /// `lanes_trained` is the lanes-trained clock (`epoch × batch_size`), and the rate is
     /// normalized per lane trained ([`Self::per_lane_recency_rate`]).
-    fn weighted_pick(&self, scores: &LaneScores, lanes_trained: usize, rng: &mut ChaCha8Rng) -> LaneId {
+    fn weighted_pick(
+        &self,
+        scores: &LaneScores,
+        lanes_trained: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> LaneId {
         let optimistic = scores.max_score().max(1e-3);
         let per_lane_rate = self.per_lane_recency_rate();
         let mut total = 0.0f32;
@@ -337,7 +341,9 @@ impl LaneHunter {
             let base = scores
                 .effective_score(&lane_id, lanes_trained, per_lane_rate, self.unknown_weight)
                 .unwrap_or(optimistic);
-            let w = (base + self.starvation_floor).max(1e-6).powf(self.score_beta);
+            let w = (base + self.starvation_floor)
+                .max(1e-6)
+                .powf(self.score_beta);
             total += w;
             weights.push((lane_id, w));
         }
@@ -507,7 +513,8 @@ fn score_lane_batch(
 
     for i in 0..lmax {
         // patch `i` of each lane, padding exhausted lanes with their final patch.
-        let patches_i: Vec<&NotesPatch> = batch.iter().map(|(_, p)| &p[i.min(p.len() - 1)]).collect();
+        let patches_i: Vec<&NotesPatch> =
+            batch.iter().map(|(_, p)| &p[i.min(p.len() - 1)]).collect();
         let stacked: Vec<Tensor<2>> = patches_i.iter().map(|p| p.to_tensor(io, device)).collect();
         let inputs = Tensor::stack(stacked, 0);
         // Tail-padding validity mask `[b, patch_dim, 1]`: hold-padded song-tail ticks are
@@ -538,10 +545,7 @@ fn score_lane_batch(
                 .collect();
             Tensor::cat(per, 0)
         });
-        let next_prev_boundary = inputs
-            .clone()
-            .narrow(1, io.patch_dim - 1, 1)
-            .squeeze_dim(1);
+        let next_prev_boundary = inputs.clone().narrow(1, io.patch_dim - 1, 1).squeeze_dim(1);
         let (losses, enc2, dec2) = model.sweep_losses(
             inputs,
             prev_boundary.take(),
@@ -682,13 +686,22 @@ pub fn sweep_lanes(
     }
 
     // Score full `batch_size` chunks out of the pool (and, when `all`, the final remainder).
-    let flush = |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &Mutex<LaneScores>, all: bool| {
-        while pending.len() >= batch_size || (all && !pending.is_empty()) {
-            let take = batch_size.min(pending.len());
-            let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();
-            score_lane_batch(model, model_config, io, device, lanes_trained, &batch, scores);
-        }
-    };
+    let flush =
+        |pending: &mut Vec<(LaneId, Vec<NotesPatch>)>, scores: &Mutex<LaneScores>, all: bool| {
+            while pending.len() >= batch_size || (all && !pending.is_empty()) {
+                let take = batch_size.min(pending.len());
+                let batch: Vec<(LaneId, Vec<NotesPatch>)> = pending.drain(..take).collect();
+                score_lane_batch(
+                    model,
+                    model_config,
+                    io,
+                    device,
+                    lanes_trained,
+                    &batch,
+                    scores,
+                );
+            }
+        };
 
     for path in paths {
         let filename = path.file_name().unwrap().to_string_lossy().to_string();

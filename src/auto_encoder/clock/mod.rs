@@ -22,8 +22,7 @@ use burn::prelude::*;
 fn default_periods() -> Vec<usize> {
     vec![
         // Resonance — consecutive integers 2…12
-        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-        // Bar→phrase — coprime geometric
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, // Bar→phrase — coprime geometric
         13, 17, 23, 31, 43, 59, 79, 107, 149,
         // Section — 199, 263, 349. 8–16-bar sections (~20–35 s wall-clock)
         199, 263, 349,

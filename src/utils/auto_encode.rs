@@ -132,7 +132,10 @@ pub fn reconstruct_song(
         for (w, chunk) in expanded.chunks(patch_dim).enumerate() {
             let off = w * patch_dim;
             let len = chunk.len();
-            let ticks: Vec<Tensor<1>> = chunk.iter().map(|t| t.to_tensor(device, outer_io)).collect();
+            let ticks: Vec<Tensor<1>> = chunk
+                .iter()
+                .map(|t| t.to_tensor(device, outer_io))
+                .collect();
             let ipatch: Tensor<3> = Tensor::stack::<2>(ticks, 0).unsqueeze_dim::<3>(0); // [1, len, io]
             assert_eq!([batch_size, len, outer_io.io_dim()], ipatch.dims());
 
@@ -141,14 +144,13 @@ pub fn reconstruct_song(
                 crate::auto_encoder::clock::clock_signals(clock_periods, &positions, device)
             });
 
-            let prev = model.prev_tick().then(|| {
-                crate::auto_encoder::shift_prev3(ipatch.clone(), prev_boundary.take())
-            });
+            let prev = model
+                .prev_tick()
+                .then(|| crate::auto_encoder::shift_prev3(ipatch.clone(), prev_boundary.take()));
             prev_boundary = Some(ipatch.clone().narrow(1, len - 1, 1).squeeze_dim(1));
 
-            let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) = model
-                .encoder
-                .forward_with_caches(
+            let (z_hat, encoder_caches_): (Tensor<3>, Mamba3Caches) =
+                model.encoder.forward_with_caches(
                     crate::auto_encoder::clock::cat_clock3(ipatch, &clock_3),
                     prev.clone(),
                     encoder_caches,

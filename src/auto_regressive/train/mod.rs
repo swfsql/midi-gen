@@ -4,13 +4,11 @@ pub(crate) mod z_cache;
 
 pub(crate) use data::*;
 
+use crate::auto_encoder::SoftVqVaeConfig;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::note_sequence::ChannelsNotes;
 use crate::auto_encoder::note_sequence::NoteSequenceConfig;
-use crate::auto_encoder::train::{
-    midi_reader_worker, smf_to_channels_notes,
-};
-use crate::auto_encoder::SoftVqVaeConfig;
+use crate::auto_encoder::train::{midi_reader_worker, smf_to_channels_notes};
 use crate::auto_regressive::AutoRegressiveConfig;
 use crate::cli::AppArgs;
 use crate::train_harness::RunConfig;
@@ -110,7 +108,6 @@ pub struct TrainingConfig {
     /// Multiplies with [`Self::active_channel_loss_weight`].
     #[config(default = 1.0)]
     pub transition_loss_weight: f32,
-
 }
 
 pub async fn train(
@@ -179,9 +176,11 @@ pub async fn train(
         dir: app_args
             .artifacts_path
             .join(format!("{}zcache", app_args.prefix())),
-        catalog_path: app_args
-            .artifacts_path
-            .join(format!("{}{}", app_args.prefix(), crate::cli::Z_CACHE_CATALOG_FILE)),
+        catalog_path: app_args.artifacts_path.join(format!(
+            "{}{}",
+            app_args.prefix(),
+            crate::cli::Z_CACHE_CATALOG_FILE
+        )),
         catalog: std::sync::Arc::new(std::sync::Mutex::new(z_cache::ZCacheCatalog::default())),
     };
     std::fs::create_dir_all(&z_cache_ctx.dir).ok();

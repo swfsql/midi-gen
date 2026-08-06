@@ -26,8 +26,14 @@ fn teacher_forced_ar_loss_backpropagates_and_reports_per_channel_ce() {
     let target_probs =
         Tensor::<3>::zeros([1, SEQ, early], &device).add_scalar(1.0 / CODEBOOK as f32);
 
-    let (out, ce_per_channel, _caches) =
-        model.forward_regression(inputs, None, target_probs, None, ar_caches(&cfg, 1, &device), io);
+    let (out, ce_per_channel, _caches) = model.forward_regression(
+        inputs,
+        None,
+        target_probs,
+        None,
+        ar_caches(&cfg, 1, &device),
+        io,
+    );
 
     // loss keeps the autodiff graph; the per-channel CE comes back on the inner backend.
     assert!(out.loss.device().is_autodiff());
@@ -38,7 +44,12 @@ fn teacher_forced_ar_loss_backpropagates_and_reports_per_channel_ce() {
 
     // gradients flow back to the AR's input projection.
     let grads = out.loss.backward();
-    let g = model.in_proj.weight.val().grad(&grads).expect("AR in_proj should receive a gradient");
+    let g = model
+        .in_proj
+        .weight
+        .val()
+        .grad(&grads)
+        .expect("AR in_proj should receive a gradient");
     assert!(all_finite(&g));
     assert_eq!(model.in_proj.weight.val().dims(), g.dims());
 }
@@ -126,17 +137,33 @@ fn tied_code_readout_is_the_frozen_codebook_and_the_shared_rims_train() {
     let inputs = Tensor::<3>::zeros([1, SEQ, 16 * LPC], &device).add_scalar(0.1);
     let target_probs =
         Tensor::<3>::zeros([1, SEQ, 16 * CODEBOOK], &device).add_scalar(1.0 / CODEBOOK as f32);
-    let (out, _ce, _caches) =
-        model.forward_regression(inputs, None, target_probs, None, ar_caches(&cfg, 1, &device), io);
+    let (out, _ce, _caches) = model.forward_regression(
+        inputs,
+        None,
+        target_probs,
+        None,
+        ar_caches(&cfg, 1, &device),
+        io,
+    );
     assert!(all_finite(&out.loss));
 
     let grads = out.loss.backward();
-    let ge = model.latent_embed.as_ref().unwrap().weight.val().grad(&grads);
+    let ge = model
+        .latent_embed
+        .as_ref()
+        .unwrap()
+        .weight
+        .val()
+        .grad(&grads);
     let ge = ge.expect("shared latent embed should receive a gradient");
     assert!(all_finite(&ge));
     assert_eq!([LPC, 3], ge.dims());
     let gq = model.early_out_proj.weight.val().grad(&grads);
-    assert!(gq.expect("query projection should receive a gradient").dims() == [2, 16 * LPC]);
+    assert!(
+        gq.expect("query projection should receive a gradient")
+            .dims()
+            == [2, 16 * LPC]
+    );
     let unembed = model.code_unembed.as_ref().unwrap();
     let gb = unembed.bias.as_ref().unwrap().val().grad(&grads);
     let gb = gb.expect("per-code bias should receive a gradient");
@@ -189,16 +216,19 @@ fn the_two_gate_copy_rim_trains_and_keeps_its_frozen_pieces_frozen() {
     assert_eq!([2, 32], gg.dims());
     assert!(all_finite(&gg));
     assert!(
-        model
-            .early_out_proj
-            .weight
-            .val()
-            .grad(&grads)
-            .is_some(),
+        model.early_out_proj.weight.val().grad(&grads).is_some(),
         "the gated temporal path must still train"
     );
     // frozen: neither the tied alphabet nor β accumulate gradient.
     let unembed = model.code_unembed.as_ref().unwrap();
     assert!(unembed.weight.val().grad(&grads).is_none());
-    assert!(model.copy_scale.as_ref().unwrap().val().grad(&grads).is_none());
+    assert!(
+        model
+            .copy_scale
+            .as_ref()
+            .unwrap()
+            .val()
+            .grad(&grads)
+            .is_none()
+    );
 }

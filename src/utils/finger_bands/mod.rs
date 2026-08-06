@@ -278,8 +278,12 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
                 -p * p.log2()
             })
             .sum();
-        let mean: f64 =
-            h.iter().enumerate().map(|(k, &c)| k as f64 * c as f64).sum::<f64>() / n as f64;
+        let mean: f64 = h
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| k as f64 * c as f64)
+            .sum::<f64>()
+            / n as f64;
         let var: f64 = h
             .iter()
             .enumerate()
@@ -324,7 +328,15 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
         "  -- finger replacements: total={tot_repl}, {repl_per_tick:.4}/tick, \
          {repl_pct_active:.1}% of active note-slots (lower = cheaper for the SSM)"
     );
-    (went, tot_move, jump, balance_w, afrac, tot_repl as f64, repl_per_tick)
+    (
+        went,
+        tot_move,
+        jump,
+        balance_w,
+        afrac,
+        tot_repl as f64,
+        repl_per_tick,
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -431,7 +443,11 @@ impl Interner {
 
 /// Bucket-row label: `0..4` literal, last row is `N+`.
 fn churn_label(c: usize) -> String {
-    if c + 1 == CHURN_BUCKETS { format!("{c}+") } else { c.to_string() }
+    if c + 1 == CHURN_BUCKETS {
+        format!("{c}+")
+    } else {
+        c.to_string()
+    }
 }
 
 /// One counted record: an interned symbol/event id + its (churn, prior-occupancy) grid bucket.
@@ -540,11 +556,19 @@ fn accumulate_transitions(notes: &[SingleTickNotes], fingers: usize, stats: &mut
             stats.sensitive_reg.intern(sens_reg);
             stats.floor_reg.intern(floor_reg);
             stats.absolute.intern(abs);
-            stats.recs.push(Rec { id: sid, churn: churn_b, occ: occ_b });
+            stats.recs.push(Rec {
+                id: sid,
+                churn: churn_b,
+                occ: occ_b,
+            });
             // one record per moving finger ⇒ multi-finger churn counts as a multiple.
             for ev in &pf_events {
                 let id = stats.per_finger.intern(ev.to_vec());
-                stats.pf_recs.push(Rec { id, churn: churn_b, occ: occ_b });
+                stats.pf_recs.push(Rec {
+                    id,
+                    churn: churn_b,
+                    occ: occ_b,
+                });
             }
         }
         prev.copy_from_slice(slots);
@@ -572,7 +596,11 @@ fn log_mass_grid(name: &str, sum: &[Vec<f64>], cnt: &[Vec<u64>], total_mass: f64
     let tm = total_mass.max(1e-9);
     log::info!(
         "  {:>9} {:>14} {:>14} {:>14} {:>14}",
-        "churn\\occ", OCC_LABELS[0], OCC_LABELS[1], OCC_LABELS[2], OCC_LABELS[3],
+        "churn\\occ",
+        OCC_LABELS[0],
+        OCC_LABELS[1],
+        OCC_LABELS[2],
+        OCC_LABELS[3],
     );
     for c in 0..CHURN_BUCKETS {
         let cell = |o: usize| -> String {
@@ -580,15 +608,35 @@ fn log_mass_grid(name: &str, sum: &[Vec<f64>], cnt: &[Vec<u64>], total_mass: f64
             if n == 0 {
                 return format!("{:>14}", "·");
             }
-            format!("{:>14}", format!("{:4.1}% {:4.1}b", sum[c][o] / tm * 100., sum[c][o] / n as f64))
+            format!(
+                "{:>14}",
+                format!(
+                    "{:4.1}% {:4.1}b",
+                    sum[c][o] / tm * 100.,
+                    sum[c][o] / n as f64
+                )
+            )
         };
-        log::info!("  {:>9} {} {} {} {}", churn_label(c), cell(0), cell(1), cell(2), cell(3));
+        log::info!(
+            "  {:>9} {} {} {} {}",
+            churn_label(c),
+            cell(0),
+            cell(1),
+            cell(2),
+            cell(3)
+        );
     }
     let mut cells: Vec<(f64, usize, usize, u64, f64)> = Vec::new();
     for c in 0..CHURN_BUCKETS {
         for o in 0..OCC_BUCKETS {
             if cnt[c][o] > 0 {
-                cells.push((sum[c][o] / tm * 100., c, o, cnt[c][o], sum[c][o] / cnt[c][o] as f64));
+                cells.push((
+                    sum[c][o] / tm * 100.,
+                    c,
+                    o,
+                    cnt[c][o],
+                    sum[c][o] / cnt[c][o] as f64,
+                ));
             }
         }
     }
@@ -597,7 +645,11 @@ fn log_mass_grid(name: &str, sum: &[Vec<f64>], cnt: &[Vec<u64>], total_mass: f64
         .iter()
         .take(3)
         .map(|(mass, c, o, n, mean)| {
-            format!("[churn {}, {}] {mass:.1}% ({mean:.1}b, n={n})", churn_label(*c), OCC_LABELS[*o])
+            format!(
+                "[churn {}, {}] {mass:.1}% ({mean:.1}b, n={n})",
+                churn_label(*c),
+                OCC_LABELS[*o]
+            )
         })
         .collect();
     log::info!("  top mass cells ({name}): {}", top.join("  |  "));

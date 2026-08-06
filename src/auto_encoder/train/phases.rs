@@ -179,7 +179,11 @@ pub(super) struct PhaseCtx<'a> {
 
 /// Fresh encoder SSM caches at `batch`, on `device`. Factored from the inline per-batch
 /// builders so the main loop and the synthetic-phase functions share one constructor.
-pub(super) fn build_encoder_caches(model_config: &SoftVqVaeConfig, batch: usize, device: &Device) -> Mamba3Caches {
+pub(super) fn build_encoder_caches(
+    model_config: &SoftVqVaeConfig,
+    batch: usize,
+    device: &Device,
+) -> Mamba3Caches {
     cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
         model_config.encoder.n_layer,
         batch,
@@ -190,7 +194,11 @@ pub(super) fn build_encoder_caches(model_config: &SoftVqVaeConfig, batch: usize,
 }
 
 /// Fresh decoder SSM caches at `batch`, on `device`.
-pub(super) fn build_decoder_caches(model_config: &SoftVqVaeConfig, batch: usize, device: &Device) -> Mamba3Caches {
+pub(super) fn build_decoder_caches(
+    model_config: &SoftVqVaeConfig,
+    batch: usize,
+    device: &Device,
+) -> Mamba3Caches {
     cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
         model_config.decoder.n_layer,
         batch,
@@ -230,98 +238,96 @@ fn wide_phase_step(
     // comment below). Returns the (unweighted) loss and the per-tick `[note_on,
     // note_on_silence, instrument]` accuracies. Borrows `&model` (the forward needs no
     // ownership), so the caller keeps it for the step.
-    let forward_slice = |model: &SoftVqVaeModel,
-                         start: usize,
-                         m: usize|
-     -> (Tensor<1>, [f32; 3], [f32; 3]) {
-        let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
+    let forward_slice =
+        |model: &SoftVqVaeModel, start: usize, m: usize| -> (Tensor<1>, [f32; 3], [f32; 3]) {
+            let instr_slice = instr_input.clone().narrow(0, start, m); // [m, io]
 
-        // fresh null step (batch=1, under grad) → broadcast to this slice. The null
-        // tick is the stream's first tick, so its teacher-forced prev is zeros.
-        let enc = build_encoder_caches(ctx.model_config, 1, ctx.train_device);
-        let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
-        let (.., enc, dec) = model.step(
-            null_input.clone(),
-            Some(null_input.zeros_like()),
-            ctx.clock_step0_train.clone(),
-            enc,
-            dec,
-        );
-        let enc = crate::utils::cache::broadcast_batch(enc, m);
-        let dec = crate::utils::cache::broadcast_batch(dec, m);
-        // Prev for tick 2 = the (broadcast) null tick just fed.
-        let io_w = null_input.dims()[1];
-        let prev_null = null_input.clone().expand([m, io_w]);
+            // fresh null step (batch=1, under grad) → broadcast to this slice. The null
+            // tick is the stream's first tick, so its teacher-forced prev is zeros.
+            let enc = build_encoder_caches(ctx.model_config, 1, ctx.train_device);
+            let dec = build_decoder_caches(ctx.model_config, 1, ctx.train_device);
+            let (.., enc, dec) = model.step(
+                null_input.clone(),
+                Some(null_input.zeros_like()),
+                ctx.clock_step0_train.clone(),
+                enc,
+                dec,
+            );
+            let enc = crate::utils::cache::broadcast_batch(enc, m);
+            let dec = crate::utils::cache::broadcast_batch(dec, m);
+            // Prev for tick 2 = the (broadcast) null tick just fed.
+            let io_w = null_input.dims()[1];
+            let prev_null = null_input.clone().expand([m, io_w]);
 
-        // tick 2: instrument-SELECT — a single `step` out of the broadcast null state
-        // (carries the caches). tick 3: the HOLD, in one of two flavours selected by
-        // `tick3_infinite`:
-        //   • finite (`false`, the set-phase): a normal `step` carrying tick-2's caches —
-        //     one extra held tick via the real cache dynamics. Holding an arbitrary
-        //     instrument *forever* is OOD (real songs don't repeat a lone instrument tick
-        //     to infinity), so the set-phase stays on-data and lets the model learn to
-        //     hold instruments from actual sequences.
-        //   • infinite (`true`, wide-silence): the constant-input fixed point of feeding
-        //     `instr_slice` *forever* (`step_infinite`, cacheless, state-forgetting).
-        //     Sustained silence IS data-coherent (rest genuinely persists), and the
-        //     cacheless limit gives silence a direct shortcut to the codebook/output
-        //     without riding the cache dynamics. This infinite silence-limit is what made
-        //     the time-deep `deep-silence` phase redundant.
-        let (out2, enc2, dec2) = model.step_regression(
-            instr_slice.clone(),
-            Some(prev_null),
-            ctx.clock_step0_train.clone(),
-            note_loss_scale,
-            enc,
-            dec,
-            &config.outer_io,
-        );
-        let out3 = if tick3_infinite {
-            model.step_infinite_regression(
+            // tick 2: instrument-SELECT — a single `step` out of the broadcast null state
+            // (carries the caches). tick 3: the HOLD, in one of two flavours selected by
+            // `tick3_infinite`:
+            //   • finite (`false`, the set-phase): a normal `step` carrying tick-2's caches —
+            //     one extra held tick via the real cache dynamics. Holding an arbitrary
+            //     instrument *forever* is OOD (real songs don't repeat a lone instrument tick
+            //     to infinity), so the set-phase stays on-data and lets the model learn to
+            //     hold instruments from actual sequences.
+            //   • infinite (`true`, wide-silence): the constant-input fixed point of feeding
+            //     `instr_slice` *forever* (`step_infinite`, cacheless, state-forgetting).
+            //     Sustained silence IS data-coherent (rest genuinely persists), and the
+            //     cacheless limit gives silence a direct shortcut to the codebook/output
+            //     without riding the cache dynamics. This infinite silence-limit is what made
+            //     the time-deep `deep-silence` phase redundant.
+            let (out2, enc2, dec2) = model.step_regression(
                 instr_slice.clone(),
-                ctx.clock_zeros_train.clone(),
-                note_loss_scale,
-                &config.outer_io,
-            )
-        } else {
-            // Prev for the finite hold = the instrument tick itself (tick 2 = tick 3).
-            let (out3, _enc, _dec) = model.step_regression(
-                instr_slice.clone(),
-                Some(instr_slice.clone()),
+                Some(prev_null),
                 ctx.clock_step0_train.clone(),
                 note_loss_scale,
-                enc2,
-                dec2,
+                enc,
+                dec,
                 &config.outer_io,
             );
-            out3
+            let out3 = if tick3_infinite {
+                model.step_infinite_regression(
+                    instr_slice.clone(),
+                    ctx.clock_zeros_train.clone(),
+                    note_loss_scale,
+                    &config.outer_io,
+                )
+            } else {
+                // Prev for the finite hold = the instrument tick itself (tick 2 = tick 3).
+                let (out3, _enc, _dec) = model.step_regression(
+                    instr_slice.clone(),
+                    Some(instr_slice.clone()),
+                    ctx.clock_step0_train.clone(),
+                    note_loss_scale,
+                    enc2,
+                    dec2,
+                    &config.outer_io,
+                );
+                out3
+            };
+            let loss = out2.loss.clone() + out3.loss.clone();
+            // Batch the 6 accuracy reads into one device sync. These synthetic phases are
+            // silence/instrument-only (no active notes ever), so the gate×key split's standalone
+            // note-on soft acc is gone: both the (formerly "on") and "rest" columns track gate
+            // **specificity** (`NoteOnHead::rest_acc`) — silence reconstruction quality, all these
+            // probes care about; col 2 stays instrument acc.
+            // A Transaction must be homogeneous (the Dispatch transaction dispatches on the first
+            // tensor and unwraps the rest as that kind); these are all gradient-free metric fields
+            // and must be off the autodiff backend — audited in debug.
+            crate::utils::debug_assert_inner(&out2.note_on.rest_acc);
+            let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
+                6] = burn::tensor::Transaction::default()
+                .register(out2.note_on.rest_acc.clone())
+                .register(out2.note_on.rest_acc.clone())
+                .register(out2.instrument.acc.clone())
+                .register(out3.note_on.rest_acc.clone())
+                .register(out3.note_on.rest_acc.clone())
+                .register(out3.instrument.acc.clone())
+                .execute()
+                .try_into()
+                .expect("transaction returned the wrong number of tensors");
+            let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
+            let a2 = [sc(a2_on), sc(a2_rest), sc(a2_instr)];
+            let a3 = [sc(a3_on), sc(a3_rest), sc(a3_instr)];
+            (loss, a2, a3)
         };
-        let loss = out2.loss.clone() + out3.loss.clone();
-        // Batch the 6 accuracy reads into one device sync. These synthetic phases are
-        // silence/instrument-only (no active notes ever), so the gate×key split's standalone
-        // note-on soft acc is gone: both the (formerly "on") and "rest" columns track gate
-        // **specificity** (`NoteOnHead::rest_acc`) — silence reconstruction quality, all these
-        // probes care about; col 2 stays instrument acc.
-        // A Transaction must be homogeneous (the Dispatch transaction dispatches on the first
-        // tensor and unwraps the rest as that kind); these are all gradient-free metric fields
-        // and must be off the autodiff backend — audited in debug.
-        crate::utils::debug_assert_inner(&out2.note_on.rest_acc);
-        let [a2_on, a2_rest, a2_instr, a3_on, a3_rest, a3_instr]: [burn::tensor::TensorData;
-            6] = burn::tensor::Transaction::default()
-            .register(out2.note_on.rest_acc.clone())
-            .register(out2.note_on.rest_acc.clone())
-            .register(out2.instrument.acc.clone())
-            .register(out3.note_on.rest_acc.clone())
-            .register(out3.note_on.rest_acc.clone())
-            .register(out3.instrument.acc.clone())
-            .execute()
-            .try_into()
-            .expect("transaction returned the wrong number of tensors");
-        let sc = |d: burn::tensor::TensorData| d.iter::<f32>().next().unwrap();
-        let a2 = [sc(a2_on), sc(a2_rest), sc(a2_instr)];
-        let a3 = [sc(a3_on), sc(a3_rest), sc(a3_instr)];
-        (loss, a2, a3)
-    };
 
     // Batch size = however many instruments were passed in (the full `instrument_bins`,
     // or a `wide_phase_max_batch`-capped subset). The micro-batch cap is recomputed
@@ -523,8 +529,16 @@ pub(super) fn run_set_phase(
             // set-phase trains instrument only (note_loss_scale = 0); its hold tick is
             // FINITE (`tick3_infinite = false`) — holding an arbitrary instrument forever
             // would be OOD, so it stays on-data.
-            let (model_, f32_loss, accs) =
-                wide_phase_step(model, optim, null_input, &iter_instr, 0., false, set_lr, ctx);
+            let (model_, f32_loss, accs) = wide_phase_step(
+                model,
+                optim,
+                null_input,
+                &iter_instr,
+                0.,
+                false,
+                set_lr,
+                ctx,
+            );
             model = model_;
             *set_phase_step += 1;
 
@@ -695,8 +709,8 @@ pub(super) fn run_deep_silence_phase(
         input,
         None, // prev boundary: synthetic stream start ⇒ zeros
         clock,
-        1.0, // note_loss_scale: train the silent notes (like wide-silence)
-        1,   // n_valid (batch = 1)
+        1.0,  // note_loss_scale: train the silent notes (like wide-silence)
+        1,    // n_valid (batch = 1)
         None, // synthetic full patch: no tail padding
         None, // no collection masks (synthetic — the readout is the lane loop's)
         enc,
@@ -729,7 +743,11 @@ pub(super) fn run_deep_silence_phase(
 /// `valid` backend (`model.valid()`) — no autograd graph, no step. Mirrors
 /// [`run_deep_silence_phase`]'s forward and returns the same combined silence-health acc
 /// the per-epoch gate reduces against `deep_silence_phase_acc_target`.
-pub(super) fn probe_deep_silence_acc(model: &SoftVqVaeModel, null_row_v: &Tensor<2>, ctx: &PhaseCtx) -> f32 {
+pub(super) fn probe_deep_silence_acc(
+    model: &SoftVqVaeModel,
+    null_row_v: &Tensor<2>,
+    ctx: &PhaseCtx,
+) -> f32 {
     let config = ctx.config;
     let model_v = model.valid();
     let (input, clock) = deep_silence_input_and_clock(null_row_v, ctx.valid_device, ctx);

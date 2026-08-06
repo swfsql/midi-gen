@@ -8,7 +8,9 @@ use super::*;
 
 #[test]
 fn io_dims_are_sixteen_channel_blocks() {
-    let c = InnerConfig::new().with_latents_per_channel(4).with_codebook_size(32);
+    let c = InnerConfig::new()
+        .with_latents_per_channel(4)
+        .with_codebook_size(32);
 
     assert_eq!(vec![4usize; 16], c.io_lengths());
     assert_eq!(16 * 4, c.io_dim());

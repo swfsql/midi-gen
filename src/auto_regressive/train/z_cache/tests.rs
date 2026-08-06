@@ -117,7 +117,11 @@ fn truncated_blob_is_a_miss_not_a_panic() {
 fn garbage_blob_is_a_miss_not_a_panic() {
     let dir = temp_dir::TempDir::new().unwrap();
     let m = meta(9, 2, 2);
-    std::fs::write(blob_path(dir.path(), m.song_id), b"not a burnpack container").unwrap();
+    std::fs::write(
+        blob_path(dir.path(), m.song_id),
+        b"not a burnpack container",
+    )
+    .unwrap();
     assert!(read_blob(dir.path(), &m).is_none());
 }
 
@@ -133,7 +137,10 @@ fn atomic_write_leaves_no_temp_files() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
 }
 
 #[test]
@@ -249,7 +256,10 @@ fn catalog_get_valid_rejects_a_stale_identity() {
         "matching identity hits"
     );
     assert!(cat.get_valid(1, 99, 22, 32).is_none(), "changed AE misses");
-    assert!(cat.get_valid(1, 11, 99, 32).is_none(), "changed layout misses");
+    assert!(
+        cat.get_valid(1, 11, 99, 32).is_none(),
+        "changed layout misses"
+    );
     assert!(
         cat.get_valid(1, 11, 22, 64).is_none(),
         "changed latent width misses"

@@ -546,8 +546,8 @@ pub mod restrike {
         assert_eq!([b, s, f], targets.dims());
         assert_eq!([b, s, f], active_mask.dims());
 
-        let bce =
-            (targets.clone().neg() + 1.) * logits.clone() - burn::tensor::activation::log_sigmoid(logits);
+        let bce = (targets.clone().neg() + 1.) * logits.clone()
+            - burn::tensor::activation::log_sigmoid(logits);
         // per-element weight: restrike=1 → pos_weight, restrike=0 → 1.0, then masked.
         let weight = (targets * (pos_weight - 1.) + 1.) * active_mask;
         let dtype = weight.dtype();

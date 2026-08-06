@@ -749,8 +749,9 @@ fn restore_param_ids<M: Module>(model: M, record_path_ext: &Path) -> M {
 /// Read the `module path → persisted ParamId` map from a burnpack record file.
 /// Header/metadata only — no tensor data is read.
 fn read_param_ids(path_ext: &Path) -> HashMap<String, ParamId> {
-    let reader = burn_pack::Reader::from_file(path_ext)
-        .unwrap_or_else(|e| panic!("Failed to re-read the record {path_ext:?} for ParamIds: {e:?}"));
+    let reader = burn_pack::Reader::from_file(path_ext).unwrap_or_else(|e| {
+        panic!("Failed to re-read the record {path_ext:?} for ParamIds: {e:?}")
+    });
     reader
         .into_tensors()
         .unwrap_or_else(|e| panic!("Failed to list the record tensors of {path_ext:?}: {e:?}"))
@@ -872,7 +873,10 @@ pub fn load_optim<M: Module>(
     let total = tensors.len();
     let tensors: Vec<_> = tensors
         .into_iter()
-        .filter(|t| t.param_id.is_some_and(|id| live.contains(&ParamId::from(id))))
+        .filter(|t| {
+            t.param_id
+                .is_some_and(|id| live.contains(&ParamId::from(id)))
+        })
         .collect();
     if tensors.len() < total {
         log::warn!(

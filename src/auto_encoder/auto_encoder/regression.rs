@@ -224,11 +224,8 @@ fn note_on_head(
     config: &OuterConfig,
 ) -> (Tensor<1>, NoteOnHead) {
     let [batch_size, sequence_len, _] = logits_m.dims();
-    let (active_acc, active_count) = loss::gate_key::key_acc_active(
-        logits_m.clone(),
-        targets_m.clone(),
-        config.note_on_fingers,
-    );
+    let (active_acc, active_count) =
+        loss::gate_key::key_acc_active(logits_m.clone(), targets_m.clone(), config.note_on_fingers);
     let (rest_acc, rest_count) = loss::gate_key::gate_specificity(
         logits_m.clone(),
         targets_m.clone(),
@@ -297,17 +294,19 @@ pub(super) fn in_mask_mass_metric(
     let pc_to_key: Vec<f32> = (0..12)
         .flat_map(|p| (0..keys).map(move |k| if k % 12 == p { 1.0 } else { 0.0 }))
         .collect();
-    let m_pk = Tensor::<2>::from_data(burn::tensor::TensorData::new(pc_to_key, [12, keys]), &device);
+    let m_pk = Tensor::<2>::from_data(
+        burn::tensor::TensorData::new(pc_to_key, [12, keys]),
+        &device,
+    );
     let in_keys_btk = mask_btp
         .clone()
         .reshape([batch_size * sequence_len, 12])
         .matmul(m_pk)
         .reshape([batch_size, sequence_len, 1, keys]);
-    let mass_btf = (probs_btfk * in_keys_btk).sum_dim(3).reshape([
-        batch_size,
-        sequence_len,
-        fingers,
-    ]);
+    let mass_btf =
+        (probs_btfk * in_keys_btk)
+            .sum_dim(3)
+            .reshape([batch_size, sequence_len, fingers]);
     // weights: active fingers, on ticks that actually carry a mask, minus padding.
     let rest_btf = targets_m
         .reshape([batch_size, sequence_len, fingers, bins])
@@ -316,11 +315,12 @@ pub(super) fn in_mask_mass_metric(
     let active_btf = rest_btf.neg() + 1.;
     // all-zero mask = no settled collection at this tick (empty lanes / defensive) —
     // excluded. All tensors here are already inner, so comparison → .float() is safe.
-    let present_bt1 = mask_btp
-        .sum_dim(2)
-        .greater_elem(0.5)
-        .float()
-        .reshape([batch_size, sequence_len, 1]);
+    let present_bt1 =
+        mask_btp
+            .sum_dim(2)
+            .greater_elem(0.5)
+            .float()
+            .reshape([batch_size, sequence_len, 1]);
     let mut weight_btf = active_btf * present_bt1;
     if let Some(vm) = valid_m {
         weight_btf = weight_btf * vm.reshape([batch_size, sequence_len, 1]);
@@ -569,8 +569,12 @@ fn stack_head(
         Some(w) => w.clone().expand([bsz, slen, stack_w]),
         None => Tensor::<3>::ones([bsz, slen, stack_w], &logits.device()),
     };
-    let term =
-        loss::restrike::bce_loss_masked_pos_weighted(logits, targets, mask, config.stack_pos_weight);
+    let term = loss::restrike::bce_loss_masked_pos_weighted(
+        logits,
+        targets,
+        mask,
+        config.stack_pos_weight,
+    );
     // Stack recall/specificity METRIC (all inner): the stripped stack head + target,
     // all-ones mask. `recall` = mean σ over true stack ticks (the collapse guard).
     let (recall, recall_count, specificity, specificity_count) = {
@@ -739,8 +743,12 @@ impl SoftVqVaeModel {
         );
 
         // Targets for the LOSS: grad-free but on the logits' device (autodiff in training).
-        let [targets_notes_on, targets_restrike, targets_instruments, targets_stack] =
-            config.split(inputs.clone().detach());
+        let [
+            targets_notes_on,
+            targets_restrike,
+            targets_instruments,
+            targets_stack,
+        ] = config.split(inputs.clone().detach());
         // Logits for the LOSS (grad-carrying in training).
         let [notes_on, restrike_logits, instruments, stack_logits] =
             config.split(reconstructed.clone());
@@ -756,12 +764,13 @@ impl SoftVqVaeModel {
         // also where the detached SSM state is coldest); a length-1 window is therefore a
         // constant weight = a no-op under the heads' normalized weighted means. `None` at
         // weight 1.0 keeps the unweighted path byte-identical.
-        let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
-            let changed = changed_tick_mask(inputs.clone().detach()); // [b, seq]
-            let w = changed * (config.transition_loss_weight - 1.) + 1.; // [b, seq]
-            san(&w);
-            w.reshape([batch_size, sequence_len, 1])
-        });
+        let transition_weight: Option<Tensor<3>> =
+            (config.transition_loss_weight != 1.0).then(|| {
+                let changed = changed_tick_mask(inputs.clone().detach()); // [b, seq]
+                let w = changed * (config.transition_loss_weight - 1.) + 1.; // [b, seq]
+                san(&w);
+                w.reshape([batch_size, sequence_len, 1])
+            });
         // Fold the tail-padding validity mask (0 on hold-padded song-tail ticks) into the
         // per-tick weight: padding ticks then contribute 0 to every reconstruction head
         // (gate/key, restrike, stack, instrument — all normalized weighted means over

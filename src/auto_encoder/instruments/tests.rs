@@ -22,7 +22,10 @@ fn table_sizes_match_the_documented_counts() {
 fn non_drum_program_roundtrips_for_every_table_entry() {
     for (expected_index, &program) in NON_DRUM_PROGRAMS.iter().enumerate() {
         let idx = InstrumentIndex::from_non_drum_program(u7::new(program));
-        assert_eq!(expected_index, idx.0, "program {program} mapped to a surprising index");
+        assert_eq!(
+            expected_index, idx.0,
+            "program {program} mapped to a surprising index"
+        );
         // 0..=113 is the non-drum range: not a drum, and it recovers its program.
         assert!(!idx.is_drum());
         assert_eq!(Some(u7::new(program)), idx.non_drum_program());

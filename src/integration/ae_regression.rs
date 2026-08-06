@@ -12,7 +12,13 @@ use super::*;
 
 /// A tiny AE whose `latent_dim`/`io_dim` match `outer_tiny()` (the `regression_loss` layout
 /// asserts require it): `latent_dim = 2`, `codebook_size = 4`.
-fn model_and_outer(device: &Device) -> (crate::auto_encoder::SoftVqVaeModel, OuterConfig, SoftVqVaeConfig) {
+fn model_and_outer(
+    device: &Device,
+) -> (
+    crate::auto_encoder::SoftVqVaeModel,
+    OuterConfig,
+    SoftVqVaeConfig,
+) {
     let outer = outer_tiny();
     let cfg = tiny_ae_config_outer(&outer, 4);
     (cfg.init(device), outer, cfg)
@@ -48,7 +54,10 @@ fn plain_backend_regression_loss_and_metrics_are_finite_and_in_range() {
     }
     // instrument accuracy is a probability.
     let acc = out.instrument.acc.into_scalar::<f32>();
-    assert!((0.0..=1.0).contains(&acc), "instrument acc out of range: {acc}");
+    assert!(
+        (0.0..=1.0).contains(&acc),
+        "instrument acc out of range: {acc}"
+    );
 }
 
 #[test]
@@ -104,11 +113,15 @@ fn factorized_key_heads_train_the_shared_alphabet_on_both_sides() {
 
     let grads = out.loss.backward();
     let e = model.encoder.key_embed.as_ref().unwrap().weight.val();
-    let ge = e.grad(&grads).expect("encoder shared key embedding should receive a gradient");
+    let ge = e
+        .grad(&grads)
+        .expect("encoder shared key embedding should receive a gradient");
     assert!(all_finite(&ge));
     assert_eq!([128, 2], ge.dims()); // `[keys, d_k]`
     let d = model.decoder.key_unembed.as_ref().unwrap().weight.val();
-    let gd = d.grad(&grads).expect("decoder shared key readout should receive a gradient");
+    let gd = d
+        .grad(&grads)
+        .expect("decoder shared key readout should receive a gradient");
     assert!(all_finite(&gd));
     assert_eq!([2, 128], gd.dims()); // `[d_k, keys]`
 }

@@ -86,7 +86,10 @@ fn aligned_grid_widens_each_step_to_the_max_lane_change_count_and_freezes() {
     assert_eq!(g.t_global * 16, g.sidecars.transition.len());
 
     // the chord makes at least one step span >1 global tick (the freeze path is exercised).
-    assert!((0..n_steps).any(|s| d_of(s) > 1), "expected a stacked (D>1) step");
+    assert!(
+        (0..n_steps).any(|s| d_of(s) > 1),
+        "expected a stacked (D>1) step"
+    );
 
     // every payload value is finite (encoder/codebook produced usable z/probs).
     assert!(g.z_hat.iter().all(|v| v.is_finite()));

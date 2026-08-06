@@ -59,11 +59,19 @@ fn codebook_assignment_is_a_probability_simplex() {
 
     // soft-VQ is a softmax over codebook distances ⇒ each tick's assignment is non-negative
     // and sums to 1.
-    let probs: Vec<f32> = out.probabilities.clone().into_data().iter::<f32>().collect();
+    let probs: Vec<f32> = out
+        .probabilities
+        .clone()
+        .into_data()
+        .iter::<f32>()
+        .collect();
     assert!(probs.iter().all(|&p| p >= 0.0 && p <= 1.0));
     let per_tick_sum = out.probabilities.sum_dim(2); // [1, 2, 1]
     for s in per_tick_sum.into_data().iter::<f32>() {
-        assert!((s - 1.0).abs() < 1e-5, "codebook probs must sum to 1, got {s}");
+        assert!(
+            (s - 1.0).abs() < 1e-5,
+            "codebook probs must sum to 1, got {s}"
+        );
     }
 }
 
@@ -114,7 +122,9 @@ fn encoder_step_matches_forward_latent_width() {
     // so training (forward) and generation (step) stay interchangeable.
     let x1 = Tensor::<2>::from_floats([[0.1; INPUT_DIM]], &device);
     let prev = x1.zeros_like(); // first tick ⇒ prev = zeros
-    let (z_hat, _caches) = model.encoder.step(x1, Some(prev), encoder_caches(&cfg, 1, &device));
+    let (z_hat, _caches) = model
+        .encoder
+        .step(x1, Some(prev), encoder_caches(&cfg, 1, &device));
     assert_eq!([1, LATENT_DIM], z_hat.dims());
     assert!(all_finite(&z_hat));
 }

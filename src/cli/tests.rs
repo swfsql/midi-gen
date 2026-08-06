@@ -76,7 +76,10 @@ fn write_ckpt(dir: &std::path::Path, ckpt: &str, mtime: std::time::SystemTime) {
     for base in [MODEL_NAME, OPTIM_NAME] {
         let p = dir.join(format!("ae-{base}-{ckpt}.{RECORD_EXT}"));
         std::fs::write(&p, b"x").unwrap();
-        std::fs::File::open(&p).unwrap().set_modified(mtime).unwrap();
+        std::fs::File::open(&p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
     }
 }
 
@@ -111,8 +114,11 @@ fn prune_checkpoints_keeps_the_newest_limit_by_mtime() {
     args_in(&d.0).prune_checkpoints(2);
 
     let exists = |ckpt: &str| {
-        d.0.join(format!("ae-{MODEL_NAME}-{ckpt}.{RECORD_EXT}")).exists()
-            && d.0.join(format!("ae-{OPTIM_NAME}-{ckpt}.{RECORD_EXT}")).exists()
+        d.0.join(format!("ae-{MODEL_NAME}-{ckpt}.{RECORD_EXT}"))
+            .exists()
+            && d.0
+                .join(format!("ae-{OPTIM_NAME}-{ckpt}.{RECORD_EXT}"))
+                .exists()
     };
     assert!(!exists("e0-it10"), "oldest pair should be pruned");
     assert!(exists("e0-it20"));
@@ -228,15 +234,27 @@ fn optim_state_survives_relaunch_without_growing() {
     // record must not grow (unfixed, each pass appended 2 more dead tensors).
     for relaunch in 1..=2u64 {
         let model = args.load_or_save_model(&TinyConfig {}, &device);
-        assert_eq!(live_id, model.w.id.val(), "relaunch {relaunch}: id restored");
+        assert_eq!(
+            live_id,
+            model.w.id.val(),
+            "relaunch {relaunch}: id restored"
+        );
         let mut optim = args.load_or_save_optim(&optim_config, &model);
         let model = step_once(model, &mut optim);
         args.save_model(&model);
         args.save_optim(&optim);
 
         let (ids, time) = optim_file_facts(&d.0);
-        assert_eq!(vec![Some(live_id); 2], ids, "relaunch {relaunch}: no growth");
-        assert_eq!(1 + relaunch, time, "relaunch {relaunch}: moments carried over");
+        assert_eq!(
+            vec![Some(live_id); 2],
+            ids,
+            "relaunch {relaunch}: no growth"
+        );
+        assert_eq!(
+            1 + relaunch,
+            time,
+            "relaunch {relaunch}: moments carried over"
+        );
     }
 }
 

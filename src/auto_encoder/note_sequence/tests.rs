@@ -40,7 +40,10 @@ fn sorted_finger_slots_sorts_ascending_and_pads_with_rest() {
     multi[61] = 1.; // key 60
     multi[65] = 1.; // key 64
     // ascending by class index, unused fingers = rest (0).
-    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], sorted_finger_slots(&multi, 8));
+    assert_eq!(
+        vec![61, 65, 68, 0, 0, 0, 0, 0],
+        sorted_finger_slots(&multi, 8)
+    );
 }
 
 #[test]
@@ -86,7 +89,10 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
     assert_eq!(vec![true, true, true, false], bits);
 
     // instrument is slotted first, so every emitted tick already carries it.
-    assert!(out.iter().all(|t| t.get_instrument() == Some(InstrumentIndex(0))));
+    assert!(
+        out.iter()
+            .all(|t| t.get_instrument() == Some(InstrumentIndex(0)))
+    );
 
     // fingers apply one per tick, ascending: {} → {60} → {60,64} → {60,64,67}.
     let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
@@ -283,7 +289,11 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     // and it is 0 when the tick is settled.
     let mut t0 = t.clone();
     t0.stack_bit = false;
-    let v0: Vec<f32> = t0.to_tensor(&device, &c).into_data().iter::<f32>().collect();
+    let v0: Vec<f32> = t0
+        .to_tensor(&device, &c)
+        .into_data()
+        .iter::<f32>()
+        .collect();
     assert_eq!(0., v0[c.io_dim() - 1]);
 }
 
@@ -344,10 +354,19 @@ fn sticky_fingers_keep_a_held_key_on_its_finger() {
         step(&c, None, &[64]),     // 60 released — 64 STAYS on finger1 (sticky)
     ];
     assign_sticky_fingers(&mut lane, &c);
-    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], lane[0].note_on_finger_slots.clone().unwrap());
-    assert_eq!(vec![61, 65, 0, 0, 0, 0, 0, 0], lane[1].note_on_finger_slots.clone().unwrap());
+    assert_eq!(
+        vec![61, 0, 0, 0, 0, 0, 0, 0],
+        lane[0].note_on_finger_slots.clone().unwrap()
+    );
+    assert_eq!(
+        vec![61, 65, 0, 0, 0, 0, 0, 0],
+        lane[1].note_on_finger_slots.clone().unwrap()
+    );
     // the distinguishing sticky behavior: 64 is on finger1, NOT re-sorted down to finger0.
-    assert_eq!(vec![0, 65, 0, 0, 0, 0, 0, 0], lane[2].note_on_finger_slots.clone().unwrap());
+    assert_eq!(
+        vec![0, 65, 0, 0, 0, 0, 0, 0],
+        lane[2].note_on_finger_slots.clone().unwrap()
+    );
 }
 
 #[test]
@@ -375,7 +394,10 @@ fn moving_hand_chord_fingers_are_pitch_ordered() {
     let mut lane = vec![step(&c, None, &[60, 64, 67])];
     assign_moving_hand_fingers(&mut lane, &c);
     // a simultaneous chord lays the three keys onto fingers 0,1,2 ascending by pitch.
-    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], lane[0].note_on_finger_slots.clone().unwrap());
+    assert_eq!(
+        vec![61, 65, 68, 0, 0, 0, 0, 0],
+        lane[0].note_on_finger_slots.clone().unwrap()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +410,10 @@ fn note_sequence_config_timing_matches_the_documented_grid() {
     // (the worked example in note_sequence.rs / CLAUDE.md).
     let c = NoteSequenceConfig::new();
     assert!((c.ticks_per_minute() - 600.0).abs() < 1e-9);
-    assert_eq!(core::time::Duration::from_millis(100), c.duration_per_tick());
+    assert_eq!(
+        core::time::Duration::from_millis(100),
+        c.duration_per_tick()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -407,12 +432,18 @@ mod merge {
     const US_PER_TICK: f64 = 500_000.0 / TPQN as f64;
 
     fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
-        TrackEvent { delta: u28::new(delta), kind }
+        TrackEvent {
+            delta: u28::new(delta),
+            kind,
+        }
     }
     fn note_on(ch: u8, key: u8) -> TrackEventKind<'static> {
         TrackEventKind::Midi {
             channel: u4::new(ch),
-            message: MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(64) },
+            message: MidiMessage::NoteOn {
+                key: u7::new(key),
+                vel: u7::new(64),
+            },
         }
     }
     fn tempo(us_per_qn: u32) -> TrackEventKind<'static> {
@@ -451,9 +482,9 @@ mod merge {
     #[test]
     fn a_tempo_change_rescales_later_microseconds_not_ticks() {
         let s = smf(vec![vec![
-            ev(480, note_on(0, 60)),  // tick 480 @ 500_000 µs/qn
-            ev(0, tempo(250_000)),    // halve the tempo (µs/tick) from here
-            ev(480, note_on(0, 60)),  // tick 960, but only +half the µs
+            ev(480, note_on(0, 60)), // tick 480 @ 500_000 µs/qn
+            ev(0, tempo(250_000)),   // halve the tempo (µs/tick) from here
+            ev(480, note_on(0, 60)), // tick 960, but only +half the µs
             ev(0, eot()),
         ]]);
         let res = merge_events(s);

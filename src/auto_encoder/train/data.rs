@@ -63,8 +63,7 @@ pub async fn midi_reader_worker(
             );
             // Stamp the canonical per-song id so the AE trainer can key per-lane
             // loss scores by `(song, original_channel)`.
-            channels_notes.song_id =
-                crate::auto_encoder::lane_score::LaneId::song_hash(&song.0);
+            channels_notes.song_id = crate::auto_encoder::lane_score::LaneId::song_hash(&song.0);
             if let Err(_err) = songs_tx.send(channels_notes).await {
                 break 'outer;
             }
@@ -233,10 +232,8 @@ impl MiniEpoch {
             let step_masks = crate::utils::frame_analysis::settled_step_masks(
                 song.channels[i].notes.iter().map(|t| t.note_on.as_slice()),
             );
-            let ticks = crate::auto_encoder::note_sequence::expand_lane(
-                &song.channels[i].notes,
-                io_config,
-            );
+            let ticks =
+                crate::auto_encoder::note_sequence::expand_lane(&song.channels[i].notes, io_config);
             let tick_masks = step_masks_to_ticks(&ticks, &step_masks);
             let level1_lane = &mut level0_lanes.channels[i];
             // `chunks` (not `chunks_exact`) so the trailing partial chunk — the song's
@@ -245,8 +242,9 @@ impl MiniEpoch {
             // hold-padded up to `patch_dim` and its real length recorded, so the tensor
             // shape stays exact (JIT / batched-stack) and the padding is masked out of
             // the loss. An empty lane yields no chunks (unchanged).
-            for (chunk, mask_chunk) in
-                ticks.chunks(io_config.patch_dim).zip(tick_masks.chunks(io_config.patch_dim))
+            for (chunk, mask_chunk) in ticks
+                .chunks(io_config.patch_dim)
+                .zip(tick_masks.chunks(io_config.patch_dim))
             {
                 let mut patch = if chunk.len() == io_config.patch_dim {
                     NotesPatch::new(chunk.to_vec())
@@ -558,10 +556,7 @@ pub async fn mini_epoch_builder_worker(
 /// its musical step's mask. Alignment rides the stack grammar — a step's LAST tick has
 /// `stack_bit == 0` (the clock convention), so the step index advances after each
 /// settled tick. Missing steps (defensive) inherit `0` = "no reference".
-pub(crate) fn step_masks_to_ticks(
-    ticks: &[SingleTickNotes],
-    step_masks: &[u16],
-) -> Vec<u16> {
+pub(crate) fn step_masks_to_ticks(ticks: &[SingleTickNotes], step_masks: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(ticks.len());
     let mut step = 0usize;
     for tick in ticks {

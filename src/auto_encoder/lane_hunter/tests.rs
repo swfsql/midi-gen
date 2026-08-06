@@ -9,23 +9,32 @@
 
 use super::*;
 use crate::auto_encoder::data::FingerLayout;
-use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use midly::num::*;
 use midly::{Format, Header, MetaMessage, MidiMessage, Timing, TrackEvent, TrackEventKind};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 
 const TPQN: u16 = 960;
 
 fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
-    TrackEvent { delta: u28::new(delta), kind }
+    TrackEvent {
+        delta: u28::new(delta),
+        kind,
+    }
 }
 fn note(ch: u8, key: u8, on: bool) -> TrackEventKind<'static> {
     TrackEventKind::Midi {
         channel: u4::new(ch),
         message: if on {
-            MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(64) }
+            MidiMessage::NoteOn {
+                key: u7::new(key),
+                vel: u7::new(64),
+            }
         } else {
-            MidiMessage::NoteOff { key: u7::new(key), vel: u7::new(0) }
+            MidiMessage::NoteOff {
+                key: u7::new(key),
+                vel: u7::new(0),
+            }
         },
     }
 }
@@ -48,7 +57,13 @@ fn song_entry(filename: &str, channels: &[u8]) -> (SongEntry, u64) {
         tracks: vec![track],
     };
     let song_id = LaneId::song_hash(filename);
-    (SongEntry { song_id, smf: smf.make_static() }, song_id)
+    (
+        SongEntry {
+            song_id,
+            smf: smf.make_static(),
+        },
+        song_id,
+    )
 }
 
 /// `patch_dim = 1` so even a short lane yields ≥1 patch (else `lane_has_any_note` sees none).
@@ -92,9 +107,18 @@ fn discover_one_catalogs_only_note_bearing_lanes() {
 
     // exactly the two played channels are catalogued; the silent channels are skipped.
     assert_eq!(2, h.catalog.len());
-    assert!(h.catalog.contains_key(&LaneId { song: id, channel: 0 }));
-    assert!(h.catalog.contains_key(&LaneId { song: id, channel: 2 }));
-    assert!(!h.catalog.contains_key(&LaneId { song: id, channel: 1 }));
+    assert!(h.catalog.contains_key(&LaneId {
+        song: id,
+        channel: 0
+    }));
+    assert!(h.catalog.contains_key(&LaneId {
+        song: id,
+        channel: 2
+    }));
+    assert!(!h.catalog.contains_key(&LaneId {
+        song: id,
+        channel: 1
+    }));
 }
 
 #[test]
@@ -117,8 +141,14 @@ fn weighted_pick_strongly_prefers_the_higher_scored_lane() {
     let mut h = hunter(vec![entry], vec![id]);
     h.discover_one();
 
-    let low = LaneId { song: id, channel: 0 };
-    let high = LaneId { song: id, channel: 1 };
+    let low = LaneId {
+        song: id,
+        channel: 0,
+    };
+    let high = LaneId {
+        song: id,
+        channel: 1,
+    };
     let mut scores = LaneScores::default();
     // score = mean_loss · max_iters: lane 0 fully-learned (≈0), lane 1 high-loss.
     scores.record(low, 0.0, 1, 1, 0);
@@ -150,8 +180,14 @@ fn weighted_pick_revives_the_staler_of_two_learned_lanes() {
     let mut h = hunter_with_recency(vec![entry], vec![id], 1.0);
     h.discover_one();
 
-    let stale = LaneId { song: id, channel: 0 };
-    let fresh = LaneId { song: id, channel: 1 };
+    let stale = LaneId {
+        song: id,
+        channel: 0,
+    };
+    let fresh = LaneId {
+        song: id,
+        channel: 1,
+    };
     let mut scores = LaneScores::default();
     // Both fully learned (score 0); `stale` last visited at clock 0, `fresh` at clock 2.
     scores.record(stale, 0.0, 1, 1, 0);

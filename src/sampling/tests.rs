@@ -91,8 +91,15 @@ fn collapse_greedy_gates_keys_and_restrike() {
         -1.0, 0.0, 5.0, // finger1: gate -1 (off)
     ];
     let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
-    let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, DecodeSource::Greedy, &mut rng());
+    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        1,
+        2,
+        3,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
     // class layout is [rest, key0→class1, key1→class2].
     assert_eq!(vec![false, true, false], on);
     assert_eq!(vec![false, true, false], restrike);
@@ -103,8 +110,15 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
     // equal key logits ⇒ lowest key wins (key0 → class 1), same first-index contract.
     let on_logits = [1.0f32, 5.0, 5.0]; // gate on, keys [5,5]
     let restrike_logits = [-5.0f32];
-    let (on, _restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, DecodeSource::Greedy, &mut rng());
+    let (on, _restrike) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        1,
+        1,
+        3,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
     assert_eq!(vec![false, true, false], on);
 }
 
@@ -112,8 +126,15 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
 fn collapse_off_finger_emits_nothing() {
     let on_logits = [-3.0f32, 5.0, 0.0]; // single finger, gate off
     let restrike_logits = [5.0f32];
-    let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 1, 3, DecodeSource::Greedy, &mut rng());
+    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        1,
+        1,
+        3,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
     assert_eq!(vec![false, false, false], on);
     assert_eq!(vec![false, false, false], restrike);
 }
@@ -126,8 +147,15 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
         1.0, 5.0, 0.0, // finger1 → class 1
     ];
     let restrike_logits = [3.0f32, -3.0];
-    let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on_logits, &restrike_logits, 1, 2, 3, DecodeSource::Greedy, &mut rng());
+    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        1,
+        2,
+        3,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
     assert_eq!(vec![false, true, false], on); // collapsed to one note
     assert_eq!(vec![false, true, false], restrike); // OR of the two bits
 }
@@ -146,8 +174,15 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
         1.0, 0.0, 0.0, // finger2: REST + all-zero unknown keys — must NOT fire (no C0)
     ];
     let restrike = [0.0f32, 0.0, 0.0]; // real-io zeros: no restrikes
-    let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 3, 3, DecodeSource::RealIo, &mut rng());
+    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+        &on,
+        &restrike,
+        1,
+        3,
+        3,
+        DecodeSource::RealIo,
+        &mut rng(),
+    );
     assert_eq!(vec![false, false, true], on);
     assert_eq!(vec![false, false, false], restrike);
 }
@@ -157,8 +192,15 @@ fn collapse_real_io_active_finger_with_restrike_fires_it() {
     // real-io restrike bit 1 must decode as a strike (strict `> 0` is exact on 0/1).
     let on = [0.0f32, 1.0, 0.0]; // active, key one-hot [1,0] → class 1
     let restrike = [1.0f32];
-    let (on, restrike) =
-        fingers::collapse_on_and_restrike_host(&on, &restrike, 1, 1, 3, DecodeSource::RealIo, &mut rng());
+    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+        &on,
+        &restrike,
+        1,
+        1,
+        3,
+        DecodeSource::RealIo,
+        &mut rng(),
+    );
     assert_eq!(vec![false, true, false], on);
     assert_eq!(vec![false, true, false], restrike);
 }

@@ -228,10 +228,10 @@ impl OuterConfig {
     /// - Stack bit, see [`Self::stack_width`] (single sigmoid bit).
     pub fn io_lengths(&self) -> Vec<usize> {
         vec![
-            self.note_on_width(),   // note_on_fingers categoricals
-            self.restrike_width(),  // note_on_fingers sigmoid bits
-            self.instrument_bins,   // classification
-            self.stack_width(),     // single sigmoid bit
+            self.note_on_width(),  // note_on_fingers categoricals
+            self.restrike_width(), // note_on_fingers sigmoid bits
+            self.instrument_bins,  // classification
+            self.stack_width(),    // single sigmoid bit
         ]
     }
 

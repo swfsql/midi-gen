@@ -503,12 +503,15 @@ fn moving_hand_intervals(kept: &[Vec<usize>]) -> Vec<NoteInterval> {
     let mut open: HashMap<usize, usize> = HashMap::new(); // key -> start tick
     for (t, now_vec) in kept.iter().enumerate() {
         let now: HashSet<usize> = now_vec.iter().copied().collect();
-        let mut to_close: Vec<usize> =
-            open.keys().copied().filter(|k| !now.contains(k)).collect();
+        let mut to_close: Vec<usize> = open.keys().copied().filter(|k| !now.contains(k)).collect();
         to_close.sort_unstable();
         for k in to_close {
             let start = open.remove(&k).unwrap();
-            intervals.push(NoteInterval { key: k, start, end: t });
+            intervals.push(NoteInterval {
+                key: k,
+                start,
+                end: t,
+            });
         }
         for &k in now_vec {
             open.entry(k).or_insert(t);
@@ -702,8 +705,11 @@ pub fn expand_lane(lane: &[SingleTickNotes], config: &OuterConfig) -> Vec<Single
             let stack_bit = j < c;
             let applied_instr = instr_changed && j >= 1;
             let applied_finger_count = j.saturating_sub(instr_offset);
-            let applied_set: std::collections::HashSet<usize> =
-                ordered_fingers[0..applied_finger_count].iter().copied().collect();
+            let applied_set: std::collections::HashSet<usize> = ordered_fingers
+                [0..applied_finger_count]
+                .iter()
+                .copied()
+                .collect();
 
             // applied slots: changed-and-applied (or unchanged) fingers take their cur key,
             // the rest revert to their previous-step key.

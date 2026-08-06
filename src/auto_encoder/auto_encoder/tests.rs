@@ -24,29 +24,44 @@ fn codebook(rows: Tensor<2>, is_unit_norm: bool) -> Codebook {
 fn dequantize_of_a_one_hot_prob_recovers_that_codebook_row() {
     let device = Device::default();
     // 3 entries, latent_dim 2.
-    let cb = codebook(Tensor::<2>::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device), false);
+    let cb = codebook(
+        Tensor::<2>::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device),
+        false,
+    );
     // probs [b=1, seq=1, codebook=3], one-hot on entry 1 ⇒ z = row 1 = [3, 4].
     let probs = Tensor::<3>::from_floats([[[0., 1., 0.]]], &device);
     let z = cb.dequantize(probs);
     assert_eq!([1, 1, 2], z.dims());
-    assert_eq!(vec![3.0, 4.0], z.into_data().iter::<f32>().collect::<Vec<f32>>());
+    assert_eq!(
+        vec![3.0, 4.0],
+        z.into_data().iter::<f32>().collect::<Vec<f32>>()
+    );
 }
 
 #[test]
 fn dequantize_of_a_blend_returns_the_convex_combination() {
     let device = Device::default();
-    let cb = codebook(Tensor::<2>::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device), false);
+    let cb = codebook(
+        Tensor::<2>::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device),
+        false,
+    );
     // 0.5·row0 + 0.5·row2 = 0.5·[1,2] + 0.5·[5,6] = [3, 4].
     let probs = Tensor::<3>::from_floats([[[0.5, 0.0, 0.5]]], &device);
     let z = cb.dequantize(probs);
-    assert_eq!(vec![3.0, 4.0], z.into_data().iter::<f32>().collect::<Vec<f32>>());
+    assert_eq!(
+        vec![3.0, 4.0],
+        z.into_data().iter::<f32>().collect::<Vec<f32>>()
+    );
 }
 
 #[test]
 fn dequantize_unit_norm_projects_rows_onto_the_unit_sphere_first() {
     let device = Device::default();
     // row0 = [3,4] (‖·‖=5) → [0.6, 0.8]; row1 = [0,1] already unit.
-    let cb = codebook(Tensor::<2>::from_floats([[3., 4.], [0., 1.]], &device), true);
+    let cb = codebook(
+        Tensor::<2>::from_floats([[3., 4.], [0., 1.]], &device),
+        true,
+    );
     let probs = Tensor::<3>::from_floats([[[1., 0.]]], &device);
     let z = cb.dequantize(probs);
     let v: Vec<f32> = z.into_data().iter::<f32>().collect();
@@ -73,7 +88,10 @@ fn codebook_forward_concentrates_probs_on_the_nearest_entry() {
     assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     // z = probs·codebook ≈ entry 0.
     let zv: Vec<f32> = z.into_data().iter::<f32>().collect();
-    assert!((zv[0] - 10.0).abs() < 0.2 && zv[1].abs() < 0.2, "z ≈ entry 0, got {zv:?}");
+    assert!(
+        (zv[0] - 10.0).abs() < 0.2 && zv[1].abs() < 0.2,
+        "z ≈ entry 0, got {zv:?}"
+    );
 }
 
 #[test]
@@ -230,7 +248,10 @@ fn decoder_shared_key_readout_expands_queries_through_one_alphabet() {
     // both fingers, so logits[f, k] = q_f·E'_k + b_k.
     let mut lin = dec.key_unembed.take().unwrap();
     lin.weight = Param::from_tensor(Tensor::<2>::from_floats([[4., 5.]], &device));
-    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats([1., -1.], &device)));
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats(
+        [1., -1.],
+        &device,
+    )));
     dec.key_unembed = Some(lin);
     // One factored tick: f0 = [rest 7 | q 2], f1 = [rest 0 | q 1], tail = 9..4.
     let y = Tensor::<3>::from_floats([[[7., 2., 0., 1., 9., 8., 7., 6., 5., 4.]]], &device);
@@ -272,12 +293,18 @@ fn shift_prev3_window_boundary_carry_equals_the_unchunked_shift() {
     // relies on.
     let device = Device::default();
     let x = Tensor::<3>::from_floats([[[1.], [2.], [3.], [4.]]], &device);
-    let full: Vec<f32> = shift_prev3(x.clone(), None).into_data().iter::<f32>().collect();
+    let full: Vec<f32> = shift_prev3(x.clone(), None)
+        .into_data()
+        .iter::<f32>()
+        .collect();
     let w1 = x.clone().narrow(1, 0, 2);
     let w2 = x.narrow(1, 2, 2);
     let boundary = w1.clone().narrow(1, 1, 1).squeeze_dim(1); // w1's last tick
     let p1: Vec<f32> = shift_prev3(w1, None).into_data().iter::<f32>().collect();
-    let p2: Vec<f32> = shift_prev3(w2, Some(boundary)).into_data().iter::<f32>().collect();
+    let p2: Vec<f32> = shift_prev3(w2, Some(boundary))
+        .into_data()
+        .iter::<f32>()
+        .collect();
     assert_eq!(full, [p1, p2].concat());
 }
 
@@ -301,7 +328,14 @@ fn prev_tick_widens_both_in_projections_by_the_factored_io_width() {
     assert_eq!(0.0, combiner.weight.val().abs().sum().into_scalar::<f32>());
     assert_eq!(
         0.0,
-        combiner.bias.as_ref().unwrap().val().abs().sum().into_scalar::<f32>()
+        combiner
+            .bias
+            .as_ref()
+            .unwrap()
+            .val()
+            .abs()
+            .sum()
+            .into_scalar::<f32>()
     );
     assert_eq!([2, 8], dec.path_gate_proj.as_ref().unwrap().weight.dims());
     // io contract unchanged: the copy path lives inside the decoder.
@@ -333,19 +367,28 @@ fn path_gates_broadcast_per_finger_then_instrument_then_stack_per_half() {
     let means: Vec<f32> = gate_means.into_data().iter::<f32>().collect();
     assert_eq!(2, means.len());
     for (i, m) in means.iter().enumerate() {
-        assert!((m - 0.5).abs() < 1e-4, "gate mean half {i}: got {m}, want 0.5");
+        assert!(
+            (m - 0.5).abs() < 1e-4,
+            "gate mean half {i}: got {m}, want 0.5"
+        );
     }
     // io layout: [f0 bins ×3 | f1 bins ×3 | restrike f0, f1 | instr ×3 | stack].
     let want_tmp = [1., 1., 1., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
     let vt: Vec<f32> = g_tmp.into_data().iter::<f32>().collect();
     for (i, (a, b)) in vt.iter().zip(want_tmp).enumerate() {
-        assert!((a - b).abs() < 1e-4, "g_tmp slot {i}: got {a}, want {b} ({vt:?})");
+        assert!(
+            (a - b).abs() < 1e-4,
+            "g_tmp slot {i}: got {a}, want {b} ({vt:?})"
+        );
     }
     // g_copy = the complement (its bias half is negated).
     let vc: Vec<f32> = g_copy.into_data().iter::<f32>().collect();
     for (i, (a, b)) in vc.iter().zip(want_tmp).enumerate() {
         let b = 1.0 - b;
-        assert!((a - b).abs() < 1e-4, "g_copy slot {i}: got {a}, want {b} ({vc:?})");
+        assert!(
+            (a - b).abs() < 1e-4,
+            "g_copy slot {i}: got {a}, want {b} ({vc:?})"
+        );
     }
 }
 
@@ -357,7 +400,10 @@ fn expand_keys_nobias_is_the_shared_readout_without_the_per_key_bias() {
     // Same hand alphabet as the biased-expansion pin: E' = [[4, 5]], b = [1, −1].
     let mut lin = dec.key_unembed.take().unwrap();
     lin.weight = Param::from_tensor(Tensor::<2>::from_floats([[4., 5.]], &device));
-    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats([1., -1.], &device)));
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::from_floats(
+        [1., -1.],
+        &device,
+    )));
     dec.key_unembed = Some(lin);
     let y = Tensor::<3>::from_floats([[[7., 2., 0., 1., 9., 8., 7., 6., 5., 4.]]], &device);
     let out = dec.expand_keys3_nobias(y);
@@ -395,10 +441,8 @@ fn copy_path_reproduces_the_prev_tick_when_the_combiner_is_identity() {
     let mut gate = dec.path_gate_proj.take().unwrap();
     gate.weight = Param::from_tensor(Tensor::<2>::zeros([2, 8], &device));
     dec.path_gate_proj = Some(gate); // bias stays at the init-open +4 (both halves)
-    let prev = Tensor::<2>::from_floats(
-        [[0., 1., 0., 1., 0., 0., 1., 0., 0., 0., 1., 0.]],
-        &device,
-    );
+    let prev =
+        Tensor::<2>::from_floats([[0., 1., 0., 1., 0., 0., 1., 0., 0., 0., 1., 0.]], &device);
     let z = Tensor::<2>::zeros([1, 2], &device);
     let caches =
         burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
@@ -413,7 +457,10 @@ fn copy_path_reproduces_the_prev_tick_when_the_combiner_is_identity() {
     let want: Vec<f32> = prev.into_data().iter::<f32>().map(|p: f32| g * p).collect();
     let got: Vec<f32> = recon.into_data().iter::<f32>().collect();
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
-        assert!((a - b).abs() < 1e-5, "slot {i}: got {a}, want {b} ({got:?})");
+        assert!(
+            (a - b).abs() < 1e-5,
+            "slot {i}: got {a}, want {b} ({got:?})"
+        );
     }
 }
 
@@ -455,10 +502,8 @@ fn silence_gate_vetoes_the_copy_path_on_finger_slots_but_not_the_tails() {
     dec.gate_proj = Some(sil);
     // prev holds a note on each finger (key slots), a restrike, an instrument, the
     // stack bit — every io group carries signal so the veto split is visible.
-    let prev = Tensor::<2>::from_floats(
-        [[0., 1., 0., 0., 0., 1., 1., 1., 0., 1., 0., 1.]],
-        &device,
-    );
+    let prev =
+        Tensor::<2>::from_floats([[0., 1., 0., 0., 0., 1., 1., 1., 0., 1., 0., 1.]], &device);
     let z = Tensor::<2>::zeros([1, 2], &device);
     let caches =
         burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
@@ -475,7 +520,10 @@ fn silence_gate_vetoes_the_copy_path_on_finger_slots_but_not_the_tails() {
     // io layout: [f0 bins ×3 | f1 bins ×3 | restrike ×2] gated ≈ 0 | [instr ×3 | stack] = g·prev.
     for (i, a) in got.iter().enumerate() {
         let want = if i < 8 { 0.0 } else { g * pv[i] };
-        assert!((a - want).abs() < 1e-4, "slot {i}: got {a}, want {want} ({got:?})");
+        assert!(
+            (a - want).abs() < 1e-4,
+            "slot {i}: got {a}, want {want} ({got:?})"
+        );
     }
 }
 
@@ -505,14 +553,9 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
         &device,
     );
     // instrument argmax is always class 0; only t1's target disagrees.
-    let instruments_m = Tensor::<3>::from_floats(
-        [[[2., 1.], [2., 1.], [2., 1.], [2., 1.]]],
-        &device,
-    );
-    let tgt_in_m = Tensor::<3>::from_floats(
-        [[[1., 0.], [0., 1.], [1., 0.], [1., 0.]]],
-        &device,
-    );
+    let instruments_m =
+        Tensor::<3>::from_floats([[[2., 1.], [2., 1.], [2., 1.], [2., 1.]]], &device);
+    let tgt_in_m = Tensor::<3>::from_floats([[[1., 0.], [0., 1.], [1., 0.], [1., 0.]]], &device);
     let tgt_stack_m = Tensor::<3>::from_floats([[[0.], [0.], [1.], [0.]]], &device);
     // hand-fed changed mask: t1 is a hold, the rest are transitions.
     let changed_m = Tensor::<2>::from_floats([[1., 0., 1., 1.]], &device);
@@ -566,8 +609,16 @@ fn joint_metrics_split_populations_settled_and_validity_masks_are_exact() {
     assert_eq!(2.0, sc(j.active_count));
     assert_eq!(0.0, sc(j.silent_acc));
     assert_eq!(1.0, sc(j.silent_count));
-    assert_eq!(1.0, sc(j.silent_settled_acc), "empty population is vacuously 1.0");
-    assert_eq!(0.0, sc(j.silent_settled_count), "…and the count says to skip it");
+    assert_eq!(
+        1.0,
+        sc(j.silent_settled_acc),
+        "empty population is vacuously 1.0"
+    );
+    assert_eq!(
+        0.0,
+        sc(j.silent_settled_count),
+        "…and the count says to skip it"
+    );
     // the changed populations inherit the validity mask: t3 drops out everywhere.
     assert_eq!(0.5, sc(j.changed_acc));
     assert_eq!(2.0, sc(j.changed_count));
@@ -629,10 +680,7 @@ fn codebook_head_perplexities_and_mi_loss_match_the_hand_derived_entropies() {
 
     // One-hot rotating over 2 of the 4 codes: H(p_t) = 0 ⇒ tick ppl 1 (sharp), while
     // p̄ = [½, ½, 0, 0] ⇒ usage ppl 2; mi = 0.7·0 − 0.3·ln 2 (negative: usage-dominated).
-    let one_hot = Tensor::<3>::from_floats(
-        [[[1., 0., 0., 0.], [0., 1., 0., 0.]]],
-        &device,
-    );
+    let one_hot = Tensor::<3>::from_floats([[[1., 0., 0., 0.], [0., 1., 0., 0.]]], &device);
     let (_, head) = regression::codebook_head(one_hot, false, &config);
     close(head.perplexity, 2.0, "one-hot usage ppl");
     close(head.tick_perplexity, 1.0, "one-hot tick ppl");
@@ -684,8 +732,13 @@ fn in_mask_mass_metric_matches_hand_derived_masses_and_counts() {
     lg[1] = 3f32.ln(); // finger-block col 1 = key column 0
     let logits3 = Tensor::<1>::from_data(burn::tensor::TensorData::new(lg, [2 * bins]), &device)
         .reshape([1, 2, bins]);
-    let (mass3, count3) =
-        regression::in_mask_mass_metric(logits3, targets.clone(), Some(mask.clone()), None, &config);
+    let (mass3, count3) = regression::in_mask_mass_metric(
+        logits3,
+        targets.clone(),
+        Some(mask.clone()),
+        None,
+        &config,
+    );
     close(mass3, 0.1, "weighted in-mask mass");
     close(count3, 1.0, "same population");
 

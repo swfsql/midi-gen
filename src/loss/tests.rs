@@ -234,8 +234,7 @@ mod numeric {
         // = (3·ln2)/3 = ln2 ⇒ total = 2·ln2. A CONSTANT weight must also be a no-op:
         // both are hand-derivable checks that the normalization keeps the scale.
         let logits = Tensor::<3>::zeros([1, 2, 3], &Device::default());
-        let targets =
-            Tensor::<3>::from_floats([[[0., 1., 0.], [1., 0., 0.]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[0., 1., 0.], [1., 0., 0.]]], &Device::default());
         let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
         let loss = gate_key::loss(logits.clone(), targets.clone(), 1, 1.0, 1.0, Some(w));
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
@@ -260,8 +259,7 @@ mod numeric {
         // must pull the weighted mean toward tick0's larger BCE:
         //   (3·b0 + 1·b1)/4  with  b0 = 2 + ln(1+e⁻²), b1 = ln2.
         let logits = Tensor::<3>::from_floats([[[2., 0., 0.], [0., 0., 0.]]], &Device::default());
-        let targets =
-            Tensor::<3>::from_floats([[[1., 0., 0.], [1., 0., 0.]]], &Device::default());
+        let targets = Tensor::<3>::from_floats([[[1., 0., 0.], [1., 0., 0.]]], &Device::default());
         let b0 = 2.0 + (1.0f32 + (-2.0f32).exp()).ln();
         let b1 = LN2;
         let expected = (3.0 * b0 + b1) / 4.0;
@@ -318,7 +316,10 @@ mod autodiff_implicit_recast {
         assert!(!x_idx.device().is_autodiff()); // ok (plain — Int drops the autodiff kind)
         let x_idx = x_idx.float(); // int->float
         // BUG: re-promoted to autodiff via the inherited `checkpointing` marker.
-        assert!(x_idx.device().is_autodiff(), "expected int->float to re-promote (current burn bug)");
+        assert!(
+            x_idx.device().is_autodiff(),
+            "expected int->float to re-promote (current burn bug)"
+        );
     }
 
     #[test]
@@ -341,7 +342,10 @@ mod autodiff_implicit_recast {
         assert!(!x_mask.device().is_autodiff()); // ok (plain — Bool drops the autodiff kind)
         let x_mask = x_mask.float(); // bool->float
         // BUG: re-promoted to autodiff via the inherited `checkpointing` marker.
-        assert!(x_mask.device().is_autodiff(), "expected bool->float to re-promote (current burn bug)");
+        assert!(
+            x_mask.device().is_autodiff(),
+            "expected bool->float to re-promote (current burn bug)"
+        );
     }
 
     #[test]

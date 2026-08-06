@@ -308,7 +308,12 @@ pub async fn frame_analysis(
         for alteration in [false, true] {
             for lookahead in LOOKAHEADS {
                 variants.push((
-                    FrameParams { fingers, lookahead, alteration, slide },
+                    FrameParams {
+                        fingers,
+                        lookahead,
+                        alteration,
+                        slide,
+                    },
                     FrameStats::default(),
                 ));
             }
@@ -320,16 +325,25 @@ pub async fn frame_analysis(
     for slide in [false, true] {
         for lookahead in LOOKAHEADS {
             degree_variants.push((
-                FrameParams { fingers, lookahead, alteration: false, slide },
+                FrameParams {
+                    fingers,
+                    lookahead,
+                    alteration: false,
+                    slide,
+                },
                 FrameStats::default(),
             ));
         }
     }
     let mut lane_meta: Vec<LaneMeta> = Vec::new();
-    let mut coll_stats: Vec<(usize, CollectionStats)> =
-        COLLECTION_CAPS.iter().map(|&k| (k, CollectionStats::default())).collect();
-    let mut song_coll_stats: Vec<(usize, CollectionStats)> =
-        COLLECTION_CAPS.iter().map(|&k| (k, CollectionStats::default())).collect();
+    let mut coll_stats: Vec<(usize, CollectionStats)> = COLLECTION_CAPS
+        .iter()
+        .map(|&k| (k, CollectionStats::default()))
+        .collect();
+    let mut song_coll_stats: Vec<(usize, CollectionStats)> = COLLECTION_CAPS
+        .iter()
+        .map(|&k| (k, CollectionStats::default()))
+        .collect();
     // [n] = songs whose melodic lanes use exactly n distinct pcs over the whole song.
     let mut song_pc_hist = [0u64; 13];
     let mut unmapped = 0u64;
@@ -387,7 +401,10 @@ pub async fn frame_analysis(
                     song_masks = trace.probe;
                 }
             }
-            let song_pcs = pooled.iter().flatten().fold(0u16, |m, &p| m | 1 << ((p - 1) % 12));
+            let song_pcs = pooled
+                .iter()
+                .flatten()
+                .fold(0u16, |m, &p| m | 1 << ((p - 1) % 12));
             song_pc_hist[song_pcs.count_ones() as usize] += 1;
             // second pass: per-lane trackers + analyses.
             for (onsets, core_pcs) in &lanes {
@@ -408,7 +425,15 @@ pub async fn frame_analysis(
                     }
                 }
                 for (params, stats) in variants.iter_mut() {
-                    analyze_lane(onsets, *core_pcs, &masks, &song_masks, song_idx, params, stats);
+                    analyze_lane(
+                        onsets,
+                        *core_pcs,
+                        &masks,
+                        &song_masks,
+                        song_idx,
+                        params,
+                        stats,
+                    );
                 }
                 let (donsets, un) = degree_onsets(onsets, &canonical_finals);
                 unmapped += un;
@@ -506,7 +531,9 @@ pub async fn frame_analysis(
         let m = &lane_meta[*i];
         log::info!(
             "  {ratio:5.1} onsets/event  (onsets={on:>6}, events={ev:>5})  ch={:>2} instr={:>3}  {}",
-            m.channel, m.instrument, m.song,
+            m.channel,
+            m.instrument,
+            m.song,
         );
     }
 
@@ -532,8 +559,12 @@ pub async fn frame_analysis(
 pub(crate) fn settled_step_masks<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<u16> {
     let onsets = lane_onsets(note_ons);
     let mut stats = CollectionStats::default();
-    let trace =
-        track_collection(&onsets, CANONICAL_COLLECTION_CAP, COLLECTION_LOOKAHEAD, &mut stats);
+    let trace = track_collection(
+        &onsets,
+        CANONICAL_COLLECTION_CAP,
+        COLLECTION_LOOKAHEAD,
+        &mut stats,
+    );
     segment_final_masks(&trace)
 }
 
@@ -688,8 +719,10 @@ fn analyze_lane(
                 // extend: the out onsets fit in place — the hand stretches, no relocation.
                 // command symbol: per added pitch, its interval to the nearest member of
                 // the PRE-extend frame (captured before the mutation).
-                let sym: Vec<u8> =
-                    out.iter().map(|&p| quant_delta(nearest_member_delta(p, &frame))).collect();
+                let sym: Vec<u8> = out
+                    .iter()
+                    .map(|&p| quant_delta(nearest_member_delta(p, &frame)))
+                    .collect();
                 *stats.cmd_extend.entry(sym).or_insert(0) += 1;
                 let old_sig = frame_sig(&frame);
                 frame.extend_from_slice(&out);
@@ -992,7 +1025,10 @@ fn record_occupancy(mask: u16, stats: &mut CollectionStats) {
     let pcs: Vec<u8> = (0..12u8).filter(|i| mask & (1 << i) != 0).collect();
     let rel: Vec<u8> = pcs.iter().map(|&pc| pc - pcs[0]).collect();
     let neck = interval_necklace(&rel);
-    *stats.occupancy_prime.entry(prime_necklace(&neck)).or_insert(0) += 1;
+    *stats
+        .occupancy_prime
+        .entry(prime_necklace(&neck))
+        .or_insert(0) += 1;
     *stats.occupancy.entry(neck).or_insert(0) += 1;
 }
 
@@ -1097,7 +1133,11 @@ fn prime_necklace(neck: &[u8]) -> Vec<u8> {
     let mut rev = neck.to_vec();
     rev.reverse();
     let rev_canon = canonical_rotation(&rev);
-    if rev_canon < neck.to_vec() { rev_canon } else { neck.to_vec() }
+    if rev_canon < neck.to_vec() {
+        rev_canon
+    } else {
+        neck.to_vec()
+    }
 }
 
 /// Perplexity `2^H` of an occurrence-count distribution (0 if empty).
@@ -1183,7 +1223,8 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
     let mut occ: Vec<u64> = stats.occupancy.values().copied().collect();
     occ.sort_unstable_by(|a, b| b.cmp(a));
     let occ_total: u64 = occ.iter().sum();
-    let occ_top = |n: usize| occ.iter().take(n).sum::<u64>() as f64 / occ_total.max(1) as f64 * 100.;
+    let occ_top =
+        |n: usize| occ.iter().take(n).sum::<u64>() as f64 / occ_total.max(1) as f64 * 100.;
     log::info!(
         "       time-weighted occupancy (onset-steps under the SETTLED segment \
          collection — accretion-smear-free): necklace vocab={} ppl {:.1} (top-1 {:.1}%, \
@@ -1214,7 +1255,11 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     log::info!(
         "  frame events={events} (moves={} [lane-initial {}], slides={}, extends={}) → \
          ONSETS/EVENT={ope:.1} (onsets={})",
-        stats.moves, stats.initial_moves, stats.slides, stats.extends, stats.onsets,
+        stats.moves,
+        stats.initial_moves,
+        stats.slides,
+        stats.extends,
+        stats.onsets,
     );
     let mut segs = stats.seg_lens.clone();
     segs.sort_unstable();
@@ -1263,9 +1308,10 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     let ppl_cs = ppl(stats.cmd_slide.values().copied());
     let ppl_cm = ppl(stats.cmd_move.values().copied());
     let amort = |count: u64, p: f64| count as f64 / os * p.max(1.).log2();
-    let total =
-        h_class + amort(stats.extends, ppl_ce) + amort(stats.slides, ppl_cs)
-            + amort(stats.moves - stats.initial_moves, ppl_cm);
+    let total = h_class
+        + amort(stats.extends, ppl_ce)
+        + amort(stats.slides, ppl_cs)
+        + amort(stats.moves - stats.initial_moves, ppl_cm);
     log::info!(
         "  command accounting: class-select H={h_class:.3} b; extend vocab={} ppl {ppl_ce:.1}, \
          slide vocab={} ppl {ppl_cs:.1}, move[non-init] vocab={} ppl {ppl_cm:.1} → \
@@ -1292,12 +1338,18 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     );
     log::info!(
         "  lanes={}, musical steps={}, onset-steps={}, onsets={}",
-        stats.lanes, stats.steps, stats.onset_steps, stats.onsets,
+        stats.lanes,
+        stats.steps,
+        stats.onset_steps,
+        stats.onsets,
     );
     log::info!(
         "  frame events={events} (moves={} [lane-initial {}], slides={}, extends={}) → \
          ONSETS/EVENT={ope:.1}, onset-steps/event={ospe:.1}",
-        stats.moves, stats.initial_moves, stats.slides, stats.extends,
+        stats.moves,
+        stats.initial_moves,
+        stats.slides,
+        stats.extends,
     );
     let mut segs = stats.seg_lens.clone();
     segs.sort_unstable();
@@ -1332,8 +1384,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         format!(
             " [audit: in-core (scale) {:.1}%, chromatic {:.1}%]",
             stats.alt_in_core as f64 / stats.alterations.max(1) as f64 * 100.,
-            (stats.alterations - stats.alt_in_core) as f64 / stats.alterations.max(1) as f64
-                * 100.,
+            (stats.alterations - stats.alt_in_core) as f64 / stats.alterations.max(1) as f64 * 100.,
         )
     } else {
         String::new()
@@ -1354,7 +1405,10 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         .filter(|(_s, c)| **c > 0)
         .map(|(s, &c)| format!("{s}:{:.1}%", c as f64 / events.max(1) as f64 * 100.))
         .collect();
-    log::info!("  frame sizes at events (positions: % of events): {}", sizes.join(" "));
+    log::info!(
+        "  frame sizes at events (positions: % of events): {}",
+        sizes.join(" ")
+    );
     log::info!(
         "  transitions (old→new frame relation): extend {}; slide {}; move[non-init] {}",
         rel_str(&stats.trans[TR_EXTEND]),
@@ -1417,7 +1471,11 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     by_count.sort_by_key(|e| std::cmp::Reverse(e.count));
     let total_ev: u64 = by_count.iter().map(|e| e.count).sum();
     let top10: u64 = by_count.iter().take(10).map(|e| e.count).sum();
-    let multi_song: u64 = by_count.iter().filter(|e| e.songs.len() >= 2).map(|e| e.count).sum();
+    let multi_song: u64 = by_count
+        .iter()
+        .filter(|e| e.songs.len() >= 2)
+        .map(|e| e.count)
+        .sum();
     log::info!(
         "  shape reuse: top-10 shapes cover {:.1}% of events; multi-song shapes cover {:.1}%",
         top10 as f64 / total_ev.max(1) as f64 * 100.,

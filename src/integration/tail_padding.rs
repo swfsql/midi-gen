@@ -31,16 +31,30 @@ fn stacked_song_keeps_and_hold_pads_the_short_tail_lane() {
     let me = MiniEpoch::from_single_song_stacked(&cn, &outer);
     let lane = &me.channels[0];
 
-    assert_eq!(lane.len(), 1, "short lane must survive as one patch (was 0 before)");
-    assert_eq!(lane[0].patch.len(), patch_dim, "shape must be exactly patch_dim");
-    assert_eq!(lane[0].valid_len, exp_len, "valid_len = real (unpadded) length");
+    assert_eq!(
+        lane.len(),
+        1,
+        "short lane must survive as one patch (was 0 before)"
+    );
+    assert_eq!(
+        lane[0].patch.len(),
+        patch_dim,
+        "shape must be exactly patch_dim"
+    );
+    assert_eq!(
+        lane[0].valid_len, exp_len,
+        "valid_len = real (unpadded) length"
+    );
 
     // every padding tick is a hold (exact clone) of the last real tick.
     let last_real = lane[0].patch[exp_len - 1].to_tensor(&device, &outer);
     for t in exp_len..patch_dim {
         let padt = lane[0].patch[t].to_tensor(&device, &outer);
         let d = (last_real.clone() - padt).abs().sum().into_scalar::<f32>();
-        assert_eq!(d, 0.0, "padding tick {t} must be a hold of the last real tick");
+        assert_eq!(
+            d, 0.0,
+            "padding tick {t} must be a hold of the last real tick"
+        );
     }
 }
 
@@ -61,15 +75,29 @@ fn legacy_from_single_song_keeps_and_hold_pads_the_tail() {
     let outer = outer0.clone().with_patch_dim(patch_dim);
     let me = MiniEpoch::from_single_song(&cn, &outer);
     let lane = &me.channels[0];
-    assert_eq!(lane.len(), 1, "short lane must survive as one patch (was 0 before)");
-    assert_eq!(lane[0].patch.len(), patch_dim, "shape must be exactly patch_dim");
-    assert_eq!(lane[0].valid_len, full, "valid_len = lead-in + real song length");
+    assert_eq!(
+        lane.len(),
+        1,
+        "short lane must survive as one patch (was 0 before)"
+    );
+    assert_eq!(
+        lane[0].patch.len(),
+        patch_dim,
+        "shape must be exactly patch_dim"
+    );
+    assert_eq!(
+        lane[0].valid_len, full,
+        "valid_len = lead-in + real song length"
+    );
     // every padding tick is a hold (exact clone) of the last real tick.
     let last_real = lane[0].patch[full - 1].to_tensor(&device, &outer);
     for t in full..patch_dim {
         let padt = lane[0].patch[t].to_tensor(&device, &outer);
         let d = (last_real.clone() - padt).abs().sum().into_scalar::<f32>();
-        assert_eq!(d, 0.0, "padding tick {t} must be a hold of the last real tick");
+        assert_eq!(
+            d, 0.0,
+            "padding tick {t} must be a hold of the last real tick"
+        );
     }
     // the sanity-dump consumer's exact-shape contract holds on the padded tail patch.
     let t3 = me.single_patch_to_tensor(0, &outer, &device);
@@ -115,13 +143,18 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
 
     let input_a = lane_tensor(&a, &outer, &device);
     let input_b = lane_tensor(&b, &outer, &device);
-    let diff = (input_a.clone() - input_b.clone()).abs().sum().into_scalar::<f32>();
-    assert!(diff > 0.0, "padding regions must differ for a meaningful test");
+    let diff = (input_a.clone() - input_b.clone())
+        .abs()
+        .sum()
+        .into_scalar::<f32>();
+    assert!(
+        diff > 0.0,
+        "padding regions must differ for a meaningful test"
+    );
 
     // real prefix [0,k) = 1, padding [k,l) = 0.
     let mask_data: Vec<f32> = (0..l).map(|t| if t < k { 1.0 } else { 0.0 }).collect();
-    let mask =
-        Tensor::<3>::from_data(burn::tensor::TensorData::new(mask_data, [1, l, 1]), &device);
+    let mask = Tensor::<3>::from_data(burn::tensor::TensorData::new(mask_data, [1, l, 1]), &device);
 
     let (out_a, ..) = model.forward_regression_prefix(
         input_a,
@@ -157,7 +190,11 @@ fn tail_padding_mask_nullifies_padding_content_in_the_recon_loss() {
     };
     close(out_a.note_on.loss, out_b.note_on.loss, "notes_on_loss");
     close(out_a.restrike.loss, out_b.restrike.loss, "restrike_loss");
-    close(out_a.instrument.loss, out_b.instrument.loss, "instruments_loss");
+    close(
+        out_a.instrument.loss,
+        out_b.instrument.loss,
+        "instruments_loss",
+    );
     close(out_a.stack.loss, out_b.stack.loss, "stack_loss");
     close(
         out_a.joint.active_acc,

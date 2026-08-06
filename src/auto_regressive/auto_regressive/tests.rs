@@ -14,7 +14,9 @@ const TOL: f32 = 1e-5;
 
 /// `K = 2` codebook ⇒ each channel is a 2-way categorical, 16·2 = 32 wide.
 fn cfg_k2() -> InnerConfig {
-    InnerConfig::new().with_latents_per_channel(1).with_codebook_size(2)
+    InnerConfig::new()
+        .with_latents_per_channel(1)
+        .with_codebook_size(2)
 }
 
 #[test]
@@ -52,7 +54,12 @@ fn codebook_ce_per_channel_is_ln2_at_zero_logits_with_a_one_hot_target() {
     let target = Tensor::<1>::from_floats(target.as_slice(), &device).reshape([1, 1, 32]);
     let per_ch = codebook_ce_per_channel(logits, target, &io);
     assert_eq!([1, 1, 16], per_ch.dims());
-    assert!(per_ch.into_data().iter::<f32>().all(|c| (c - LN2).abs() < TOL));
+    assert!(
+        per_ch
+            .into_data()
+            .iter::<f32>()
+            .all(|c| (c - LN2).abs() < TOL)
+    );
 }
 
 #[test]
@@ -100,8 +107,7 @@ fn tiny_copy_model() -> (AutoRegressive, Device) {
         .with_code_factor_dim(Some(2))
         .with_tie_code_unembed(true)
         .with_prev_copy(true);
-    let codebook =
-        Tensor::<2>::from_floats([[1.0, 0.0], [0.0, 1.0], [0.6, 0.8]], &device);
+    let codebook = Tensor::<2>::from_floats([[1.0, 0.0], [0.0, 1.0], [0.6, 0.8]], &device);
     (cfg.init(&device).tie_code_unembed(codebook), device)
 }
 
@@ -142,7 +148,11 @@ fn copy_logits_are_flat_for_an_all_zero_input_slot() {
     let (model, device) = tiny_copy_model();
     // a silent-start all-zero slot must stay finite and score 0 everywhere (flat copy).
     let raw_z = Tensor::<3>::zeros([1, 1, 32], &device);
-    let got: Vec<f32> = model.copy_logits3(raw_z).into_data().iter::<f32>().collect();
+    let got: Vec<f32> = model
+        .copy_logits3(raw_z)
+        .into_data()
+        .iter::<f32>()
+        .collect();
     assert!(got.iter().all(|v| v.abs() < 1e-4));
 }
 

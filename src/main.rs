@@ -53,7 +53,10 @@ async fn ae_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
     // pin it back into the config (clearing `randomize_seed`) so `train` persists the
     // actual value used and a resume reproduces this exact run.
-    resolve_random_seed(&mut training_config.run.seed, &training_config.run.randomize_seed);
+    resolve_random_seed(
+        &mut training_config.run.seed,
+        &training_config.run.randomize_seed,
+    );
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
@@ -151,7 +154,10 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     // Resolve a randomized seed ONCE here, before it seeds the model-init device, and
     // pin it back into the config (clearing `randomize_seed`) so `train` persists the
     // actual value used and a resume reproduces this exact run.
-    resolve_random_seed(&mut training_config.run.seed, &training_config.run.randomize_seed);
+    resolve_random_seed(
+        &mut training_config.run.seed,
+        &training_config.run.randomize_seed,
+    );
 
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
@@ -197,8 +203,9 @@ async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
     // V3 hand-frame feasibility: bounded-lookahead set/frame segmentation over the
     // corpus. The ONSETS/EVENT headline is the rare-command kill/green-light number
     // (≳ 10–50 with a small reusable shape vocab = green light for the V3 rework).
-    let () = midi_gen::utils::frame_analysis::frame_analysis(&tc.note_sequence_config, &tc.outer_io)
-        .await?;
+    let () =
+        midi_gen::utils::frame_analysis::frame_analysis(&tc.note_sequence_config, &tc.outer_io)
+            .await?;
     // // stack-grammar dump (one song, fast): eyeball the V2 stacked event serialization
     // // (clock freeze + stack bit + Phase-B held keys) before a run.
     // let () =

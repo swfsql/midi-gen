@@ -1,8 +1,8 @@
+use crate::auto_encoder::clock::cat_clock3;
 use crate::auto_encoder::data::OuterConfig;
 use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_encoder::note_sequence::{ChannelsNotes, NoteSequenceConfig, SingleTickNotes};
 use crate::auto_encoder::train::{MiniEpoch, NotesPatch};
-use crate::auto_encoder::clock::cat_clock3;
 use crate::auto_encoder::{Codebook, Decoder, Encoder, SoftVqVaeConfig, SoftVqVaeModel};
 use crate::auto_regressive::{AutoRegressive, AutoRegressiveConfig};
 use crate::cli::AppArgs;
@@ -227,10 +227,7 @@ fn decode_tick_heads(
         channels_stack,
     ] = outer_io.split(single_batch_decoded_tick);
     assert_eq!([16, 1, outer_io.note_on_width()], channels_notes_on.dims());
-    assert_eq!(
-        [16, 1, outer_io.restrike_width()],
-        channels_restrike.dims()
-    );
+    assert_eq!([16, 1, outer_io.restrike_width()], channels_restrike.dims());
     assert_eq!(
         [16, 1, outer_io.instrument_bins],
         channels_instruments.dims()
@@ -846,7 +843,6 @@ impl<'a> SmfState<'a> {
     }
 }
 
-
 /// Build the V2 teacher-forcing **seed** for a rollout: the leading `n_ticks` of the seed
 /// song's globally-aligned grid, as `[16, 1, io_dim]` per global tick (the AR INPUT
 /// sequence). Each lane is stack-expanded (as training), then the 16 ragged lanes are
@@ -892,7 +888,11 @@ pub fn build_aligned_seed_patches(
             let chans: Vec<Tensor<2>> = (0..16)
                 .map(|c| {
                     let (start, len) = steps[c][s];
-                    let local = if dd < len { start + dd } else { start + len - 1 };
+                    let local = if dd < len {
+                        start + dd
+                    } else {
+                        start + len - 1
+                    };
                     expanded[c][local]
                         .to_tensor(device, outer_io)
                         .reshape([1, outer_io.io_dim()])
@@ -1071,7 +1071,10 @@ pub fn generate_songs(
 
             // ---- AR predict (t≥1) + this tick's io ----
             let io: Tensor<3> = if t == 0 {
-                seed_patches.first().cloned().unwrap_or_else(|| null_io.clone())
+                seed_patches
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| null_io.clone())
             } else {
                 let ar_in = clean_z.clone().reshape([config.batch_size, 16 * latent]);
                 // AR positional clock (when enabled), output-aligned to the tick being
@@ -1174,8 +1177,8 @@ pub fn generate_songs(
             // Next tick's prev = this tick's cleaned io (frozen lanes keep their
             // stored settled tick, same blend as `last_clean_z`).
             let mask3 = keep_old.clone().reshape([16, 1, 1]);
-            last_clean_info = last_clean_info.clone() * mask3.clone()
-                + clean_info.clone() * (mask3.neg() + 1.);
+            last_clean_info =
+                last_clean_info.clone() * mask3.clone() + clean_info.clone() * (mask3.neg() + 1.);
             last_clean_z =
                 last_clean_z.clone() * mask2.clone() + clean_z_new.clone() * (mask2.neg() + 1.);
             clean_z = clean_z_new;

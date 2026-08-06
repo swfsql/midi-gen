@@ -61,7 +61,12 @@ fn rotation_first(caches: &Mamba3Caches, i: usize) -> f32 {
     let RotationState::Angle(t) = &cs.caches[0].rotation else {
         panic!("expected Angle");
     };
-    t.clone().narrow(0, i, 1).into_data().iter::<f32>().next().unwrap()
+    t.clone()
+        .narrow(0, i, 1)
+        .into_data()
+        .iter::<f32>()
+        .next()
+        .unwrap()
 }
 
 #[test]
@@ -73,8 +78,14 @@ fn blend_caches_reverts_frozen_lanes_and_advances_the_rest() {
     let blended = blend_caches(new, old, keep_old);
 
     let rows = ssm_rows(&blended);
-    assert!(rows[0].iter().all(|&v| (v - 1.0).abs() < 1e-6), "frozen lane keeps old");
-    assert!(rows[1].iter().all(|&v| (v - 2.0).abs() < 1e-6), "active lane takes new");
+    assert!(
+        rows[0].iter().all(|&v| (v - 1.0).abs() < 1e-6),
+        "frozen lane keeps old"
+    );
+    assert!(
+        rows[1].iter().all(|&v| (v - 2.0).abs() < 1e-6),
+        "active lane takes new"
+    );
     // the rotation state is blended by the same rule.
     assert!((rotation_first(&blended, 0) - 1.0).abs() < 1e-6);
     assert!((rotation_first(&blended, 1) - 2.0).abs() < 1e-6);
@@ -83,11 +94,29 @@ fn blend_caches_reverts_frozen_lanes_and_advances_the_rest() {
 #[test]
 fn blend_caches_all_frozen_or_all_active_are_identities() {
     let device = Device::default();
-    let both_new = blend_caches(filled(2, 2.0), filled(2, 1.0), Tensor::<1>::zeros([2], &device));
-    assert!(ssm_rows(&both_new).iter().flatten().all(|&v| (v - 2.0).abs() < 1e-6));
+    let both_new = blend_caches(
+        filled(2, 2.0),
+        filled(2, 1.0),
+        Tensor::<1>::zeros([2], &device),
+    );
+    assert!(
+        ssm_rows(&both_new)
+            .iter()
+            .flatten()
+            .all(|&v| (v - 2.0).abs() < 1e-6)
+    );
 
-    let both_old = blend_caches(filled(2, 2.0), filled(2, 1.0), Tensor::<1>::ones([2], &device));
-    assert!(ssm_rows(&both_old).iter().flatten().all(|&v| (v - 1.0).abs() < 1e-6));
+    let both_old = blend_caches(
+        filled(2, 2.0),
+        filled(2, 1.0),
+        Tensor::<1>::ones([2], &device),
+    );
+    assert!(
+        ssm_rows(&both_old)
+            .iter()
+            .flatten()
+            .all(|&v| (v - 1.0).abs() < 1e-6)
+    );
 }
 
 #[test]
