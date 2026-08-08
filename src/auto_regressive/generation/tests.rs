@@ -151,3 +151,83 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
     assert_eq!(u28::new(2 * q as u32), events[15].delta);
     assert_eq!(u28::new(0), events[16].delta);
 }
+
+/// Class-indexed `note_on` multi-hot of the CLEANED tick (index 0 = the rest sentinel).
+fn on_mask(classes: usize, sounding: &[usize]) -> Vec<f32> {
+    let mut v = vec![0f32; classes];
+    for &c in sounding {
+        v[c] = 1.;
+    }
+    v
+}
+
+#[test]
+fn finger_slots_keep_the_decodes_own_layout_instead_of_re_deriving_one() {
+    // The decode put class 3 on finger1 (e.g. its register band under MovingHand). The
+    // re-encoded feedback must keep it there: re-deriving the layout here (the old
+    // sticky pass) would fill the lowest free finger and hand back [3, 0, 0] — a key on
+    // a finger the AE never trained to see it on.
+    let slots = reconcile_finger_slots(&[0, 3, 0], &[0, 0, 0], &on_mask(5, &[3]), true, 3);
+    assert_eq!(vec![0, 3, 0], slots);
+}
+
+#[test]
+fn a_sustained_key_is_pinned_to_the_finger_already_holding_it() {
+    // finger2 holds class 2; the decode drifted it to finger0 without the note ending.
+    // Both parse-path layouts hold a key on ONE finger for its whole sounding run, and
+    // an un-erased drift reads as two slot changes in one tick (one-change-per-tick).
+    let slots = reconcile_finger_slots(&[2, 0, 0], &[0, 0, 2], &on_mask(5, &[2]), true, 3);
+    assert_eq!(vec![0, 0, 2], slots);
+}
+
+#[test]
+fn a_released_key_frees_its_finger_for_whatever_the_decode_put_there() {
+    // class 3 stopped sounding, so finger0 is not pinned; the decode's new class 4 on
+    // finger1 stays on finger1 (a genuine relocation is never erased).
+    let slots = reconcile_finger_slots(&[0, 4, 0], &[3, 0, 0], &on_mask(5, &[4]), true, 3);
+    assert_eq!(vec![0, 4, 0], slots);
+}
+
+#[test]
+fn a_new_key_displaced_by_a_pinned_one_falls_back_to_the_lowest_free_finger() {
+    // finger1 sustains class 2 (pinned) while the decode moved 2 to finger0 and asked
+    // for a new class 4 on finger1. The pin wins; the new key takes the lowest free
+    // finger — the rare arbitration case, and the only place a fallback rule applies.
+    let slots = reconcile_finger_slots(&[2, 4, 0], &[0, 2, 0], &on_mask(5, &[2, 4]), true, 3);
+    assert_eq!(vec![4, 2, 0], slots);
+}
+
+#[test]
+fn keys_dropped_by_the_cleaning_keep_no_finger() {
+    // A channel with no instrument emits no notes, so the cleaned tick sounds nothing —
+    // the slots must not carry keys the re-encode would then feed back as sounding.
+    let slots = reconcile_finger_slots(&[1, 3, 0], &[0, 3, 0], &on_mask(5, &[]), true, 3);
+    assert_eq!(vec![0, 0, 0], slots);
+}
+
+#[test]
+fn a_mid_stack_two_fingers_one_key_collision_passes_through_untouched() {
+    // `expand_lane` emits exactly this transient on a register re-rank: one change per
+    // tick means the arriving finger takes the key a tick BEFORE the leaving one gives
+    // it up, so both hold class 3 while the stack bit still says "more coming". Erasing
+    // it here would hand the encoder a state its training stream never contains.
+    let slots = reconcile_finger_slots(&[3, 3, 0], &[0, 3, 0], &on_mask(5, &[3]), false, 3);
+    assert_eq!(vec![3, 3, 0], slots);
+}
+
+#[test]
+fn a_collision_on_a_settled_tick_releases_the_newcomer() {
+    // Same decode, but the tick settles — the grammar admits no collision there (nor on
+    // any single-change tick). Finger1 already held class 3, so finger0 is the newcomer
+    // and rests; the note keeps sounding on finger1 rather than being dropped.
+    let slots = reconcile_finger_slots(&[3, 3, 0], &[0, 3, 0], &on_mask(5, &[3]), true, 3);
+    assert_eq!(vec![0, 3, 0], slots);
+}
+
+#[test]
+fn a_collision_carried_in_from_a_stack_resolves_when_the_stack_settles() {
+    // The previous (mid-stack) tick legally left class 3 on two fingers. At the settled
+    // tick the lowest-index holder keeps it, even when the decode still asks for both.
+    let slots = reconcile_finger_slots(&[3, 3, 0], &[3, 3, 0], &on_mask(5, &[3]), true, 3);
+    assert_eq!(vec![3, 0, 0], slots);
+}

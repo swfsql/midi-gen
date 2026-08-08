@@ -232,10 +232,22 @@ pub mod fingers {
     /// both domains (real-io `0` = no restrike). Rest fingers emit nothing. Two fingers
     /// landing on the same key collapse to one note, OR-ing their restrike bits.
     ///
+    /// Besides the two key-aligned multi-hots, the **per-finger slot assignment** the
+    /// decode itself produced is returned (class index per finger, `0` = rest): the
+    /// key-indexed collapse above is lossy about *which* finger played what, and the
+    /// generation cleaning needs that identity to re-encode the tick in the model's own
+    /// finger layout rather than re-deriving one (see
+    /// `crate::auto_regressive::generation::reconcile_finger_slots`). Slots are reported
+    /// **as decoded**, duplicates included: two fingers on one key is a legal transient
+    /// mid-stack state (`expand_lane` emits it on a register re-rank), so whether a
+    /// collision survives is the cleaning's call — it is the side that knows the tick's
+    /// stack bit — not this decode's.
+    ///
     /// # Shapes
     ///   - `on_logits_flat` `[channels*fingers, classes]` raw, gate at column 0
     ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
-    ///   - output.0 note-on `[channels * classes]`, output.1 restrike `[channels * classes]`
+    ///   - output.0 note-on `[channels * classes]`, output.1 restrike `[channels * classes]`,
+    ///     output.2 finger slots `[channels * fingers]` (class indices, `0` = rest)
     pub fn collapse_on_and_restrike_host<R: Rng + ?Sized>(
         on_logits_flat: &[f32],
         restrike_logits_flat: &[f32],
@@ -244,11 +256,12 @@ pub mod fingers {
         classes: usize,
         source: DecodeSource,
         rng: &mut R,
-    ) -> (Vec<bool>, Vec<bool>) {
+    ) -> (Vec<bool>, Vec<bool>, Vec<usize>) {
         let greedy = source.is_greedy();
         let keys = classes - 1;
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
+        let mut slots = vec![0usize; channels * fingers];
         for row in 0..channels * fingers {
             let base = row * classes;
             // gate: is this finger on? (domain-dependent read — see the doc above)
@@ -285,6 +298,9 @@ pub mod fingers {
             };
             let class = key + 1; // 1..=128
             let channel = row / fingers;
+            // the slot is the finger's own pick (collisions preserved); the note-on
+            // multi-hot merges them into the single sounding note.
+            slots[row] = class;
             on[channel * classes + class] = true;
             // restrike bit for the key this finger picked.
             let rp = restrike_logits_flat[row];
@@ -297,7 +313,7 @@ pub mod fingers {
                 restrike[channel * classes + class] = true;
             }
         }
-        (on, restrike)
+        (on, restrike, slots)
     }
 }
 

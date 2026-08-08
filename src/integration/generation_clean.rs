@@ -168,3 +168,44 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
     assert_eq!(va, vb, "real-io cleaning must be seed-independent");
 }
+
+#[test]
+fn a_teacher_forced_seed_tick_re_encodes_in_the_layout_it_arrived_in() {
+    // The rollout feeds its seed ticks (real 0/1 io, parsed under the production
+    // MovingHand layout) through the SAME cleaning stage, and it is the CLEANED tensor —
+    // not the seed patch — that the encoder consumes. So cleaning must return the seed's
+    // own finger layout untouched, or the seed puts the AE in a state it never trained on.
+    //
+    // `two_note_song` is the discriminating case at `note_on_fingers = 2`: key 60 sounds,
+    // ends, then key 64 sounds. MovingHand parks 60 on finger0 and gives 64 a fresh
+    // finger1 (register-ordered); re-deriving the layout here — as a sticky pass does —
+    // refills the lowest FREE finger and puts 64 back on finger0. Comparing the note-on
+    // block (gates, keys, and the Phase-B held-key overlay on resting fingers) pins it.
+    let device = Device::default();
+    let outer = outer_tiny();
+    let (real_io, seq) = real_io_16ch(&outer, &device);
+
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let cleaned = state.clean_decoded_latents(
+        real_io.clone(),
+        DecodeSource::RealIo, // the seed domain: real 0/1 io, always greedy
+        CleanMode::Generation {
+            frozen: &[false; 16],
+        },
+        1, // batch_size
+        &outer,
+        NoteSequenceConfig::new().quantization,
+        &mut rng,
+    );
+    assert_eq!([16, seq, outer.io_dim()], cleaned.dims());
+
+    let [on_in, ..] = outer.split(real_io);
+    let [on_out, ..] = outer.split(cleaned);
+    let expected: Vec<f32> = on_in.into_data().iter::<f32>().collect();
+    let actual: Vec<f32> = on_out.into_data().iter::<f32>().collect();
+    assert_eq!(
+        expected, actual,
+        "the cleaned seed tick must keep the finger→key assignment it arrived with"
+    );
+}

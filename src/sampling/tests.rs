@@ -91,7 +91,7 @@ fn collapse_greedy_gates_keys_and_restrike() {
         -1.0, 0.0, 5.0, // finger1: gate -1 (off)
     ];
     let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
-    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
         1,
@@ -110,7 +110,7 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
     // equal key logits ⇒ lowest key wins (key0 → class 1), same first-index contract.
     let on_logits = [1.0f32, 5.0, 5.0]; // gate on, keys [5,5]
     let restrike_logits = [-5.0f32];
-    let (on, _restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, _restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
         1,
@@ -126,7 +126,7 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
 fn collapse_off_finger_emits_nothing() {
     let on_logits = [-3.0f32, 5.0, 0.0]; // single finger, gate off
     let restrike_logits = [5.0f32];
-    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
         1,
@@ -147,7 +147,7 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
         1.0, 5.0, 0.0, // finger1 → class 1
     ];
     let restrike_logits = [3.0f32, -3.0];
-    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
         1,
@@ -158,6 +158,36 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
     );
     assert_eq!(vec![false, true, false], on); // collapsed to one note
     assert_eq!(vec![false, true, false], restrike); // OR of the two bits
+}
+
+#[test]
+fn collapse_reports_the_per_finger_slots_the_flat_key_collapse_hides() {
+    // The generation cleaning re-encodes the tick in the model's OWN finger layout, so
+    // the decode must report WHICH finger picked each key — `on` alone cannot say.
+    // channels=2, fingers=2, classes=3. ch0: finger0 rests, finger1 → class 2.
+    // ch1: both fingers pick class 1 — the note-on multi-hot merges them into the one
+    // sounding note, but BOTH slots keep the pick: two fingers on one key is a legal
+    // transient mid-stack state, so resolving it belongs to the cleaning (which knows
+    // the tick's stack bit), not here.
+    let on_logits = [
+        -1.0f32, 5.0, 0.0, // ch0 finger0: gate off → rest slot
+        1.0, 0.0, 5.0, // ch0 finger1: → class 2
+        1.0, 5.0, 0.0, // ch1 finger0: → class 1
+        1.0, 5.0, 0.0, // ch1 finger1: → class 1 (merged away)
+    ];
+    let restrike_logits = [-1.0f32, -1.0, -1.0, -1.0];
+    let (on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        2,
+        2,
+        3,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
+    assert_eq!(vec![0, 2, 1, 1], slots);
+    // the flat multi-hot is unchanged by the slot bookkeeping: ch1's pair is ONE note.
+    assert_eq!(vec![false, false, true, false, true, false], on);
 }
 
 #[test]
@@ -174,7 +204,7 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
         1.0, 0.0, 0.0, // finger2: REST + all-zero unknown keys — must NOT fire (no C0)
     ];
     let restrike = [0.0f32, 0.0, 0.0]; // real-io zeros: no restrikes
-    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on,
         &restrike,
         1,
@@ -192,7 +222,7 @@ fn collapse_real_io_active_finger_with_restrike_fires_it() {
     // real-io restrike bit 1 must decode as a strike (strict `> 0` is exact on 0/1).
     let on = [0.0f32, 1.0, 0.0]; // active, key one-hot [1,0] → class 1
     let restrike = [1.0f32];
-    let (on, restrike) = fingers::collapse_on_and_restrike_host(
+    let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on,
         &restrike,
         1,
