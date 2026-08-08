@@ -119,13 +119,13 @@ pub struct SmfState<'a> {
     ///
     /// See [`Self::inc_delta`] and [`Self::get_and_reset_delta`].
     delta_acc: Vec<usize>,
-    /// Per-`(batch, channel)` previous-tick sticky **note-on** finger assignment (class
-    /// indices, `0` = rest), carried across the streaming `clean_decoded_latents` calls
-    /// so the re-encoded feedback lays fingers out the way the model was trained (sticky
-    /// is the only supported layout). The restrike bits are derived off these slots +
-    /// `note_off_after` in [`SingleTickNotes::to_tensor`]. See
-    /// [`SingleTickNotes::assign_sticky_fingers_streaming`].
-    sticky_on: HashMap<(Batch, usize), Vec<usize>>,
+    /// Per-`(batch, channel)` previous cleaned tick's **note-on** finger assignment
+    /// (class indices, `0` = rest), carried across the streaming `clean_decoded_latents`
+    /// calls. It is the model's OWN decoded layout (not a re-derived one), and is what
+    /// pins a sustained key to the finger already holding it — see
+    /// [`reconcile_finger_slots`]. The restrike bits are derived off these slots +
+    /// `note_off_after` in [`SingleTickNotes::to_tensor`].
+    prev_slots: HashMap<(Batch, usize), Vec<usize>>,
     /// Per-batch flag: the previous decoded tick was a fully-null (all-lanes-silent,
     /// no-instrument) tick — the marker that the current tick is the **instrument
     /// tick** of a transparent instrument-(re)set block. Carried across the per-tick
@@ -169,6 +169,99 @@ fn resolve_decoded_instrument(instr_class: usize, ichannel: usize) -> Option<Ins
     }
 }
 
+/// The cleaned tick's per-finger note-on slot layout (class indices, `0` = rest) for one
+/// channel — **the model's own decoded assignment**, kept rather than re-derived.
+///
+/// Re-deriving here (the old sticky pass) silently imposed
+/// [`FingerLayout::Sticky`](crate::song::io::FingerLayout::Sticky) on the re-encoded
+/// feedback no matter which layout the model was trained under: the decode collapses
+/// fingers to flat keys, so a re-derivation loses the register bands and the across-rest
+/// parking that
+/// [`assign_moving_hand_fingers`](crate::song::note_sequence::assign_moving_hand_fingers)
+/// builds. Keeping the decode's own slots is causal by construction and layout-agnostic.
+///
+/// Inputs: `decoded` = the decode's per-finger classes, `prev` = the previous cleaned
+/// tick's slots for this channel, `note_on` = the CLEANED tick's `note_on` multi-hot
+/// (class-indexed, `note_on_bins` wide) — cleaning can drop notes (a channel with no
+/// instrument emits none), and a dropped key must not keep a finger — and `settled` =
+/// this tick's decoded stack bit says no more stack ticks follow.
+///
+/// **Two fingers on one key is legal mid-stack**:
+/// [`expand_lane`](crate::song::note_sequence::expand_lane) emits exactly that transient
+/// on a register re-rank (one change per tick means the arriving finger takes the key a
+/// tick before the leaving one gives it up), and the note-on multi-hot folds the pair into
+/// the single sounding note. So a collision passes through untouched while `settled` is
+/// false, and is resolved only where the grammar forbids it — the settled tick of a stack
+/// and every single-change tick. There the newcomer is **released** (left resting) rather
+/// than the key being dropped: the note keeps sounding on the finger that already held it,
+/// which is the recoverable outcome.
+///
+/// Three passes:
+/// 1. **Sustained keys are pinned** to the finger already holding them — the "erase
+///    non-strike finger movement" cleaning rule. Both parse-path layouts hold a key on
+///    one finger for its whole sounding run (a `NoteInterval` is never split by a
+///    restrike), so this only erases spurious movement; a genuine relocation ends the
+///    note and is unaffected. Without it a sustained key drifting one finger reads as
+///    TWO slot changes in one tick, violating the one-change-per-tick stack grammar.
+///    A collision carried in from a mid-stack `prev` resolves here at a settled tick:
+///    the lowest-index holder keeps the key.
+/// 2. The remaining decoded keys stay on the finger that decoded them.
+/// 3. A key whose finger was taken by a pinned one falls back to the lowest free finger
+///    (rare arbitration only). Distinct kept keys ≤ `fingers`, so there is always room.
+fn reconcile_finger_slots(
+    decoded: &[usize],
+    prev: &[usize],
+    note_on: &[f32],
+    settled: bool,
+    fingers: usize,
+) -> Vec<usize> {
+    debug_assert_eq!(fingers, decoded.len());
+    debug_assert_eq!(fingers, prev.len());
+    // a class survives iff it is still sounding on the CLEANED tick (index 0 = rest).
+    let kept = |class: usize| class != 0 && note_on.get(class).copied().unwrap_or(0.) != 0.;
+
+    let mut slots = vec![0usize; fingers];
+    let mut taken: HashSet<usize> = HashSet::new();
+
+    // 1. sustained keys keep the finger they already hold (lowest index wins a carried-in
+    //    collision, since `insert` fails for the second holder).
+    for f in 0..fingers {
+        let k = prev[f];
+        if kept(k) && taken.insert(k) {
+            slots[f] = k;
+        }
+    }
+    // 2. every other surviving decoded key stays where the model put it.
+    let mut displaced: Vec<usize> = Vec::new();
+    for f in 0..fingers {
+        let k = decoded[f];
+        // already pinned onto this very finger in pass 1 — nothing to place.
+        if !kept(k) || slots[f] == k {
+            continue;
+        }
+        // a settled tick admits no collision: this finger is the newcomer, so release it.
+        if settled && taken.contains(&k) {
+            continue;
+        }
+        if slots[f] == 0 {
+            slots[f] = k;
+            taken.insert(k);
+        } else {
+            displaced.push(k); // its finger is pinned by a sustained key
+        }
+    }
+    // 3. displaced keys fill the free fingers ascending.
+    let free: Vec<usize> = (0..fingers).filter(|&f| slots[f] == 0).collect();
+    let mut free = free.into_iter();
+    for k in displaced {
+        match free.next() {
+            Some(f) => slots[f] = k,
+            None => break,
+        }
+    }
+    slots
+}
+
 /// One tick's four decoded heads, collapsed to host-side discrete events by
 /// [`decode_tick_heads`].
 struct TickHeads {
@@ -182,6 +275,11 @@ struct TickHeads {
     /// Per-channel decoded stack bit, `[16]`; only meaningful under
     /// [`CleanMode::Generation`] (drives timing + the re-encoded feedback feature).
     stack_bits: Vec<bool>,
+    /// The decode's own per-finger slot assignment, `[16 * note_on_fingers]` (class
+    /// indices, `0` = rest) — the finger identity that `notes_on`/`restrike` collapse
+    /// away, kept so the re-encoded feedback can reproduce the model's layout instead of
+    /// re-deriving one (see [`reconcile_finger_slots`]).
+    slots: Vec<usize>,
 }
 
 /// Decode one batch element's single tick `[16, 1, io_dim]` into discrete events.
@@ -251,7 +349,7 @@ fn decode_tick_heads(
         .iter()
         .map(|&v| v > 0.5)
         .collect();
-    let (notes_on, restrike) = crate::sampling::fingers::collapse_on_and_restrike_host(
+    let (notes_on, restrike, slots) = crate::sampling::fingers::collapse_on_and_restrike_host(
         &on_flat,
         &restrike_flat,
         16,
@@ -272,6 +370,7 @@ fn decode_tick_heads(
         restrike,
         instr,
         stack_bits,
+        slots,
     }
 }
 
@@ -307,7 +406,7 @@ impl<'a> SmfState<'a> {
             active_notes: HashSet::new(),
             active_instruments: HashMap::new(),
             delta_acc: vec![0; batch_size],
-            sticky_on: HashMap::new(),
+            prev_slots: HashMap::new(),
             prev_all_null: vec![false; batch_size],
             seen_first: vec![false; batch_size],
             prev_more: vec![false; batch_size],
@@ -414,17 +513,19 @@ impl<'a> SmfState<'a> {
 
     /// Clean + emit ONE channel of one decoded tick — the per-channel body of
     /// [`Self::clean_decoded_latents`]: instrument lock / initial set, note
-    /// on/off/restrike MIDI emission, the sticky-finger re-encode assignment, and
+    /// on/off/restrike MIDI emission, the finger-slot re-encode assignment, and
     /// (under [`CleanMode::Generation`]) the Phase-B held-keys + stack-bit feedback.
     /// `notes_on`/`restrike` are the channel's key-aligned multi-hot slices
-    /// (`note_on_bins` wide), `instr` its decoded instrument class, and `note_clean`
-    /// the cleaned tick being built for the re-encode.
+    /// (`note_on_bins` wide), `decoded_slots` its `note_on_fingers`-wide decoded slot
+    /// assignment, `instr` its decoded instrument class, and `note_clean` the cleaned
+    /// tick being built for the re-encode.
     fn emit_channel_tick(
         &mut self,
         ibatch: usize,
         ichannel: usize,
         notes_on: &[bool],
         restrike: &[bool],
+        decoded_slots: &[usize],
         instr: usize,
         stack_bit: bool,
         note_clean: &mut SingleTickNotes,
@@ -528,28 +629,38 @@ impl<'a> SmfState<'a> {
             }
         } // note-on loop
 
-        // keep the re-encoded feedback consistent with sticky training:
-        // assign this tick's note-on finger slots from the channel's carried
-        // previous-tick assignment, so the re-encode lays fingers out
-        // the same way the model was trained (a held key keeps its finger
-        // instead of re-sorting). The slots are read by `to_tensor` (which
-        // derives the restrike bits off them + `note_off_after`); the decode
-        // above already collapsed fingers→flat keys, so MIDI emission is
-        // unaffected. No-op effect for the discarded reconstruction output;
-        // matters for the generation rollout, whose re-encode feeds the next
-        // AR step.
+        // Note-on finger slots for the re-encoded feedback: keep the DECODE's own
+        // per-finger assignment (the flat-key collapse above is lossy about finger
+        // identity, and re-deriving one here would impose the sticky layout on a
+        // model trained under whatever `IoConfig::finger_layout` says), with
+        // sustained keys pinned to the finger already holding them — see
+        // [`reconcile_finger_slots`]. The slots are read by `to_tensor` (which derives
+        // the restrike bits off them + `note_off_after`); MIDI emission above is
+        // finger-agnostic, so it is unaffected. No-op effect for the discarded
+        // reconstruction output; matters for the generation rollout, whose re-encode
+        // feeds the next AR step.
         {
-            let key = (ibatch, ichannel);
-            let prev_on = self
-                .sticky_on
-                .entry(key)
-                .or_insert_with(|| vec![0usize; io.note_on_fingers]);
-            note_clean.assign_sticky_fingers_streaming(prev_on, io);
+            let fingers = io.note_on_fingers;
+            let prev = self
+                .prev_slots
+                .entry((ibatch, ichannel))
+                .or_insert_with(|| vec![0usize; fingers]);
+            // `stack_bit` = "more stack ticks follow", so a settled tick is its negation:
+            // that is where a two-fingers-one-key collision stops being legal.
+            let slots = reconcile_finger_slots(
+                decoded_slots,
+                prev,
+                &note_clean.note_on,
+                !stack_bit,
+                fingers,
+            );
+            *prev = slots.clone();
+            note_clean.note_on_finger_slots = Some(slots);
         }
 
         // V2 generation: carry Phase-B held keys + the per-channel stack bit on
         // the re-encoded feedback, matching the aligned training input. The
-        // sticky slots above already erase movement on non-striking fingers (a
+        // slots above already erase movement on non-striking fingers (a
         // sustained key keeps its finger/key); here we record each finger's
         // last-struck key so `to_tensor` writes it on the RESTING fingers (a
         // resting finger repeats its held key, so a lane where nothing strikes
@@ -637,6 +748,7 @@ impl<'a> SmfState<'a> {
                     restrike: channels_restrike,
                     instr: channels_instr,
                     stack_bits: channels_stack_bit,
+                    slots: channels_slots,
                 } = decode_tick_heads(single_batch_decoded_tick, io, source, rng);
 
                 // Per-channel "null" = no note-on and no instrument: the building block
@@ -739,14 +851,16 @@ impl<'a> SmfState<'a> {
                 }
 
                 // loop over the channel sequence
-                for (ichannel, ((notes_on, restrike), instr)) in channels_notes_on
+                for (ichannel, (((notes_on, restrike), decoded_slots), instr)) in channels_notes_on
                     .chunks_exact(io.note_on_bins)
                     .zip(channels_restrike.chunks_exact(io.note_on_bins))
+                    .zip(channels_slots.chunks_exact(io.note_on_fingers))
                     .zip(channels_instr.into_iter())
                     .enumerate()
                 {
                     assert_eq!(io.note_on_bins, notes_on.len());
                     assert_eq!(io.note_on_bins, restrike.len());
+                    assert_eq!(io.note_on_fingers, decoded_slots.len());
                     // V2 generation: a frozen lane is settled (nothing new) while another
                     // lane stacks — it emits nothing and the caller repeats its stored `z`,
                     // so skip its emission + re-encode entirely.
@@ -760,6 +874,7 @@ impl<'a> SmfState<'a> {
                         ichannel,
                         notes_on,
                         restrike,
+                        decoded_slots,
                         instr,
                         channels_stack_bit[ichannel],
                         note_clean,

@@ -48,12 +48,15 @@ pub struct SingleTickNotes {
     /// Shape: [ [`IoConfig::instrument_bins`] ].
     pub instrument: Vec<f32>,
 
-    /// Precomputed **sticky** per-finger assignment for the note-on head: class
-    /// indices (`0` = rest), length [`IoConfig::note_on_fingers`]. `Some` once the
-    /// lane was passed through [`assign_sticky_fingers`]; then [`Self::to_tensor`]
-    /// writes these slots (and derives the restrike bits off them) instead of the
-    /// per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the parse path)
-    /// → fall back to the per-tick pitch sort (`sorted_finger_slots`).
+    /// Precomputed per-finger assignment for the note-on head: class indices (`0` =
+    /// rest), length [`IoConfig::note_on_fingers`]. `Some` once the lane was passed
+    /// through the layout selected by [`crate::song::io::FingerLayout`]
+    /// ([`assign_sticky_fingers`] / [`assign_moving_hand_fingers`]), or — at generation
+    /// — taken from the decode itself
+    /// (`crate::auto_regressive::generation::reconcile_finger_slots`); then
+    /// [`Self::to_tensor`] writes these slots (and derives the restrike bits off them)
+    /// instead of the per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the
+    /// parse path) → fall back to the per-tick pitch sort (`sorted_finger_slots`).
     pub note_on_finger_slots: Option<Vec<usize>>,
 
     /// **Phase-B held keys** for the note-on head's *input* encoding: per finger, the
@@ -578,8 +581,10 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
 /// **register relabel** (finger index ordered by the median played pitch) so each finger's
 /// key distribution is a narrow band and the labeling is forced toward sorted order at
 /// saturation ticks. Offline / non-causal (needs the whole lane), which is fine: this only
-/// computes training-target encodings — generation reads fingers from the decoder and
-/// collapses them, so the slot identity is never reproduced causally.
+/// computes training-target encodings — generation never re-runs a layout, it KEEPS the
+/// finger identity its own decode produced
+/// (`crate::auto_regressive::generation::reconcile_finger_slots`), which is causal by
+/// construction and reproduces whichever layout the model actually learned.
 pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     let fingers = config.note_on_fingers;
     if notes.is_empty() {
