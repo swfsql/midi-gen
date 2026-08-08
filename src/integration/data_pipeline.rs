@@ -3,15 +3,16 @@
 //! effect is out of scope here). This is the one place the whole data path is exercised as a
 //! unit: parse + quantize + finger assignment ([`notes_sequence`]) → event-stack serialization
 //! ([`expand_lane`]) → per-tick `io_dim` tensor ([`SingleTickNotes::to_tensor`]) → a tiny real
-//! VQ-VAE forward. A regression anywhere in that chain (a layout width drift, a finger/stack
-//! wiring break) surfaces as a shape mismatch or a non-finite reconstruction here.
+//! model forward. A regression anywhere in that chain (a layout width drift, a finger/stack
+//! wiring break) surfaces as a shape mismatch or a non-finite prediction here.
 
 use super::*;
+use crate::auto_regressive::model::LANES;
 
 #[test]
 fn notes_sequence_places_notes_only_on_the_played_channel() {
-    let outer = outer_tiny();
-    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer);
+    let io = io_tiny();
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &io);
     // channel 0 was played; every other channel is silent.
     assert!(cn.channels[0].notes.iter().any(|t| t.has_any_note()));
     for ch in 1..16 {
@@ -23,42 +24,37 @@ fn notes_sequence_places_notes_only_on_the_played_channel() {
 }
 
 #[test]
-fn parse_expand_tensorize_feeds_a_tiny_ae_end_to_end() {
+fn parse_expand_tensorize_feeds_the_model_end_to_end() {
     let device = Device::default();
-    let outer = outer_tiny();
-    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer);
+    let io = io_tiny();
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &io);
 
     // event-stack serialization of channel 0's musical steps → the tick stream the model reads.
-    let ticks = expand_lane(&cn.channels[0].notes, &outer);
+    let ticks = expand_lane(&cn.channels[0].notes, &io);
     assert!(!ticks.is_empty());
 
-    // per-tick tensor is exactly the model's io width.
-    let x = lane_tensor(&ticks, &outer, &device);
-    assert_eq!([1, ticks.len(), outer.io_dim()], x.dims());
+    // per-tick tensor is exactly one lane's io width.
+    let x = lane_tensor(&ticks, &io, &device);
+    assert_eq!([1, ticks.len(), io.io_dim()], x.dims());
     assert!(all_finite(&x));
 
-    // feed the real parsed lane through a tiny VQ-VAE.
-    let cfg = tiny_ae_config_outer(&outer, 4);
+    // the same song through the whole 16-lane pipeline the model actually reads.
+    let a = aligned(two_note_song(), &io);
+    let window = aligned_window(&a, &io, &device);
+    let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
-    let out = model.forward_with_caches(
-        x.clone(),
-        Some(shift_prev3(x, None)), // teacher-forced prev (zeros at song start)
-        None,
-        encoder_caches(&cfg, 1, &device),
-        decoder_caches(&cfg, 1, &device),
-    );
-    assert_eq!([1, ticks.len(), outer.io_dim()], out.reconstructed.dims());
-    assert!(all_finite(&out.reconstructed));
-    assert!(all_finite(&out.probabilities));
+    let (y, _caches, _gates) = model.forward_with_caches(window, None, ar_caches(&cfg, 1, &device));
+    assert_eq!([1, a.t_global(), LANES * io.io_dim()], y.dims());
+    assert!(all_finite(&y));
 }
 
 #[test]
 fn expanded_settled_ticks_carry_the_stack_bit_grammar() {
     // every expanded tick's stack bit is a look-ahead flag: the settled (last) tick of each
     // musical step clears it. So the final tick of the whole lane must be settled (bit 0).
-    let outer = outer_tiny();
-    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &outer);
-    let ticks = expand_lane(&cn.channels[0].notes, &outer);
+    let io = io_tiny();
+    let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &io);
+    let ticks = expand_lane(&cn.channels[0].notes, &io);
     assert!(
         !ticks.last().unwrap().stack_bit,
         "the lane's final tick must be settled"

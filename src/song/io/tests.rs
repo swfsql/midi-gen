@@ -1,4 +1,4 @@
-//! Tests for [`OuterConfig`]'s io layout.
+//! Tests for [`IoConfig`]'s io layout.
 //!
 //! The io vector is a fixed concatenation `[note_on | restrike | instrument | stack]`;
 //! every head (and `to_tensor` / `split`) indexes into it by these widths, so a wrong
@@ -9,7 +9,7 @@ use super::*;
 
 #[test]
 fn default_widths_and_io_dim_are_consistent() {
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
     // 8 fingers × 129 key-classes.
     assert_eq!(8 * 129, c.note_on_width());
     // one sigmoid bit per finger.
@@ -36,7 +36,7 @@ fn default_widths_and_io_dim_are_consistent() {
 
 #[test]
 fn split_cuts_at_the_io_lengths_boundaries() {
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
     let io = c.io_dim();
     let (b, s) = (2usize, 3usize);
 

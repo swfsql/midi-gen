@@ -1,27 +1,28 @@
-//! The generation/reconstruction cleaning stage: [`SmfState::clean_decoded_latents`] turns a
-//! decoder's raw per-tick output into the canonical, re-encodable "clean" tick stream (and
-//! emits MIDI into the carried `SmfState`). It is the stateful heart of both reconstruction
-//! and the AR rollout's decode→clean→re-encode loop.
+//! The generation cleaning stage: [`SmfState::clean_decoded_latents`] turns the model's raw
+//! per-tick output into the canonical, re-feedable "clean" tick stream (and emits MIDI into
+//! the carried `SmfState`). It is the stateful heart of the rollout's predict→clean→feed-back
+//! loop — and, since the cleaned tick IS the next input, the seam where the model's output
+//! language must match its input language exactly.
 //!
 //! Rather than assert specific emitted notes (whose gate×key polarity is subtle), we pin the
-//! robust contract on a real (tiny) decoder output: the cleaned tensor keeps the
+//! robust contract on a real (tiny) model output: the cleaned tensor keeps the
 //! `[16, seq, io_dim]` shape and stays finite, the carried `SmfState` remains a well-formed
 //! SMF, and — since greedy cleaning is deterministic — the same decoded input cleans to the
 //! byte-identical tensor twice.
 
 use super::*;
-use crate::auto_encoder::note_sequence::{
-    NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
-};
 use crate::auto_regressive::generation::{CleanMode, SmfState};
 use crate::sampling::DecodeSource;
+use crate::song::note_sequence::{
+    NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
+};
 use midly::TrackEventKind;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 /// Build a REAL 0/1 io stream `[16, seq, io_dim]` (channel 0 = a real parsed lane, the
 /// rest silent) — the domain the teacher-forced generation seed feeds.
-fn real_io_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
+fn real_io_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
     let ticks0 = expand_lane(&cn.channels[0].notes, outer);
     let seq = ticks0.len();
@@ -44,21 +45,24 @@ fn real_io_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
     (Tensor::stack::<3>(lanes, 0), seq) // [16, seq, io]
 }
 
-/// Decode a 16-channel patch (channel 0 = a real parsed lane, the rest silent) through a tiny
-/// AE, returning the reconstruction `[16, seq, io_dim]` that the cleaning stage consumes.
-fn decoded_16ch(outer: &OuterConfig, device: &Device) -> (Tensor<3>, usize) {
+/// Run a real (tiny) model over the 16-lane stream and return its predicted logits
+/// `[16, seq, io_dim]` — the domain the cleaning stage consumes during a free-run.
+fn decoded_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let (x, seq) = real_io_16ch(outer, device);
-
-    let cfg = tiny_ae_config_outer(outer, 4);
+    let cfg = tiny_io_ar_config(outer);
     let model = cfg.init(device);
-    let out = model.forward_with_caches(
-        x.clone(),
-        Some(shift_prev3(x, None)), // teacher-forced prev (zeros at song start)
-        None,
-        encoder_caches(&cfg, 16, device),
-        decoder_caches(&cfg, 16, device),
-    );
-    (out.reconstructed, seq)
+    // the rollout steps one tick at a time; stack the per-tick predictions back up.
+    let mut caches = ar_caches(&cfg, 1, device);
+    let mut index = 0usize;
+    let mut indexes = vec![0usize; cfg.n_layer];
+    let mut ticks: Vec<Tensor<2>> = Vec::with_capacity(seq);
+    for t in 0..seq {
+        let tick = x.clone().narrow(1, t, 1).reshape([1, 16 * outer.io_dim()]);
+        let (y, c) = model.step(tick, None, caches, &mut index, &mut indexes);
+        caches = c;
+        ticks.push(y.reshape([16, outer.io_dim()]));
+    }
+    (Tensor::stack::<3>(ticks, 1), seq) // [16, seq, io]
 }
 
 /// Clean a decoded tensor with the reconstruction-path arguments (mirrors `reconstruct_song`).
@@ -66,7 +70,7 @@ fn clean(
     state: &mut SmfState,
     decoded: Tensor<3>,
     seq: usize,
-    outer: &OuterConfig,
+    outer: &IoConfig,
     rng: &mut ChaCha8Rng,
 ) -> Tensor<3> {
     let _ = seq;
@@ -84,7 +88,7 @@ fn clean(
 #[test]
 fn clean_decoded_latents_preserves_shape_and_stays_finite() {
     let device = Device::default();
-    let outer = outer_tiny();
+    let outer = io_tiny();
     let (decoded, seq) = decoded_16ch(&outer, &device);
 
     let mut state = SmfState::new(1, &NoteSequenceConfig::new());
@@ -109,7 +113,7 @@ fn clean_decoded_latents_preserves_shape_and_stays_finite() {
 #[test]
 fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
     let device = Device::default();
-    let outer = outer_tiny();
+    let outer = io_tiny();
     let (decoded, seq) = decoded_16ch(&outer, &device);
 
     // clean the identical decoded tensor twice with fresh state + equal rng seeds.
@@ -139,7 +143,7 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     // `CleanMode::Generation` (stack-bit timing + Phase-B held-key/stack-bit feedback,
     // no lane frozen) — the mode combination the recon tests above don't touch.
     let device = Device::default();
-    let outer = outer_tiny();
+    let outer = io_tiny();
     let (real, seq) = real_io_16ch(&outer, &device);
     let frozen = vec![false; 16];
 

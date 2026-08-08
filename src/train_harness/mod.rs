@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use tokio::time::Instant;
 
 /// Run-lifecycle knobs shared by the AE and AR `TrainingConfig`s (embedded as a nested
-/// `run: RunConfig` field — idiomatic here, since `outer_io`/`optimizer` already nest, so the
+/// `run: RunConfig` field — idiomatic here, since `io`/`optimizer` already nest, so the
 /// persisted JSON simply gains a `"run": { … }` object). All fields are defaulted, so a parent
 /// can default the whole `run` field and its `new()` positional args are unchanged.
 ///

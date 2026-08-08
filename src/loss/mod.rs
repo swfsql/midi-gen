@@ -232,7 +232,7 @@ pub mod categorical {
 /// Per-finger categorical loss/accuracy for the polyphonic note-on head.
 ///
 /// The note-on segment is laid out as `fingers` consecutive one-hot blocks of
-/// `classes` each (see `auto_encoder::note_sequence::sorted_finger_slots`). Each
+/// `classes` each (see `song::note_sequence::sorted_finger_slots`). Each
 /// finger is an independent categorical, so these just reshape the segment to
 /// `[batch, sequence * fingers, classes]` and reuse [`categorical`].
 pub mod fingers {
@@ -328,7 +328,7 @@ pub mod gate_key {
     /// 129-way per-finger NLL term-for-term.
     ///
     /// `tick_weight` (optional) is a per-**tick** loss weight `[batch, sequence]`
-    /// (e.g. the transition weight, see `OuterConfig::transition_loss_weight`),
+    /// (e.g. the transition weight, see `IoConfig::transition_loss_weight`),
     /// broadcast over each tick's fingers and folded into both weighted means (gate
     /// weight and key active-mask), so the normalization keeps the loss scale and only
     /// the per-tick shares shift. `None` is the plain unweighted path.

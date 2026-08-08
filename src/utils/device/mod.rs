@@ -50,7 +50,7 @@ pub fn configure_dtype(device: &mut Device) {
 /// tensor is already off the autodiff backend, so the caller passes the topology it computed
 /// **once** (e.g. `let is_ad = reconstructed.device().is_autodiff();`) rather than this
 /// re-querying per tensor. Use at the single dual-topology boundary
-/// ([`crate::auto_encoder::auto_encoder`]'s `regression_loss`, shared by autodiff training and
+/// ([`crate::auto_regressive::model::regression`]'s `regression_loss`, shared by autodiff training and
 /// the plain-backend lane sweep). At statically-autodiff sites (the training loops) call
 /// `.inner()` directly. This — together with direct `.inner()` — is what keeps all
 /// gradient-free work (metrics, logged scalars, sanity checks) off the autodiff device; the

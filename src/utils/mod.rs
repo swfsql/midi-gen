@@ -1,10 +1,8 @@
-pub mod auto_encode;
 pub mod cache;
 pub mod device;
 pub mod finger_bands;
 pub mod finger_count;
 pub mod frame_analysis;
-pub mod note_sequence;
 pub mod quantization;
 pub mod sanity;
 pub mod stack_dump;

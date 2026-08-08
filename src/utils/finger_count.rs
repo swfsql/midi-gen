@@ -3,20 +3,20 @@
 //! Scans every MIDI file in [`crate::MIDI_FILES_PATTERN`], builds the quantized
 //! note sequence for the given configs, and counts the simultaneous note-on keys per
 //! quantized tick (per lane). It then reports the maximum and a coverage table so you
-//! can pick `OuterConfig::note_on_fingers` that captures (almost) all ticks without
+//! can pick `IoConfig::note_on_fingers` that captures (almost) all ticks without
 //! over-provisioning — analogous to the quantization sanity check. (The restrike head
 //! reuses the same `note_on_fingers`, so it needs no separate sizing.) No model, no
 //! tensors, read-only.
 
-use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, notes_sequence};
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::{NoteSequenceConfig, notes_sequence};
 use midly::Smf;
 
 /// Count, per tick per lane across the whole corpus, the simultaneous note-on and
 /// note-off keys, then report how many fingers are needed. See the module docs.
 pub async fn finger_count(
     note_sequence_config: &NoteSequenceConfig,
-    io_config: &OuterConfig,
+    io_config: &IoConfig,
 ) -> crate::Result<()> {
     // hist[k] = number of ticks (over all lanes and songs) with exactly `k`
     // simultaneous note-on keys.

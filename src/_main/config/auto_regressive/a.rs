@@ -1,25 +1,30 @@
-//! Default auto-regressive configs. Split into a model config
-//! (`model_config.json`) and a training config (`training_config.json`). The
-//! data layout (note-sequence + outer io) must match the auto-encoder it is
-//! trained against (loaded from `--ae-artifacts-path`).
+//! Default configs for the io autoregressor. Split into a model config
+//! (`ar-model_config.json`) and a training config (`ar-training_config.json`), matching the
+//! burn-mamba-style CLI load-or-init flow.
+//!
+//! The **io layout lives in the training config** ([`io`]) and the model config's layout
+//! fields are sourced from it at launch (`ar_launch`), so the two can never drift.
 
-use crate::_main::config::auto_encoder::a::N_SONGS;
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::prelude::*;
 use burn_mamba::utils::{CosineAnnealingLr, Lr};
-use midi_gen::auto_encoder::data::OuterConfig;
-use midi_gen::auto_encoder::note_sequence::NoteSequenceConfig;
-use midi_gen::auto_regressive::{AutoRegressiveConfig, data::InnerConfig, train::TrainingConfig};
+use midi_gen::auto_regressive::model::IoArConfig;
+use midi_gen::auto_regressive::train::TrainingConfig;
+use midi_gen::song::io::{FingerLayout, IoConfig};
+use midi_gen::song::note_sequence::NoteSequenceConfig;
 use midi_gen::train_harness::RunConfig;
+
+pub const N_SONGS: usize = 415;
 
 pub fn adam_w() -> AdamWConfig {
     AdamWConfig::new()
         .with_cautious_weight_decay(true)
         .with_weight_decay(0.1)
+        // Norm-based clipping: rescales the whole gradient instead of saturating each
+        // component, so direction survives a spike. 1.0 is the conventional setting.
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
-/// With 16 layers, this results in a ~7.7 MB model.
 pub fn block_config() -> Mamba3Config {
     Mamba3Config::new(384) // d_model
         .with_state_rank(224)
@@ -35,54 +40,62 @@ pub fn block_config() -> Mamba3Config {
         .with_dt_limit((0., 10.))
 }
 
-/// Placeholder data layout. **The real layout is the AE's `OuterConfig`**, adopted
-/// at runtime in `ar_launch` from the AE's `training_config.json` (its encoder was
-/// trained under it). Only the AR-free knob `patch_dim` is overridden there. The
-/// values here just make the standalone config valid before that load; `latent_dim`
-/// is re-derived into `InnerConfig::latents_per_channel` from the AE at runtime.
-pub fn outer() -> OuterConfig {
-    OuterConfig::new().with_latent_dim(64).with_patch_dim(1)
+/// The io layout + per-head loss weights — the data-side source of truth.
+pub fn io() -> IoConfig {
+    IoConfig::new()
+        // Gate×key note head. The gate (active-finger detection) carries the
+        // silence-suppression strength; the key head (which-note) trains undiluted at 1.
+        .with_note_gate_pos_weight(8.)
+        .with_note_key_loss_weight(1.)
+        // Restrike: up-weight the rare re-strike positives so the head doesn't collapse to
+        // all-zero (which would merge repeated notes / drum rolls). Watch `restrike_recall`.
+        .with_restrike_pos_weight(6.0)
+        .with_restrike_loss_weight(1.0)
+        // Stack bit: the same collapse guard for the serialization flag (positives are only
+        // the continuation ticks of a multi-change step). Watch `stack_recall`.
+        .with_stack_pos_weight(6.0)
+        .with_stack_loss_weight(1.0)
+        .with_finger_layout(FingerLayout::MovingHand)
+        // Transition-weighted loss: most ticks are holds, which the structural rim copy
+        // reproduces for free, so a uniform per-tick mean would spend the gradient on
+        // already-solved ticks. 4× re-concentrates it on onsets / releases / restrikes /
+        // stack sub-changes / instrument changes. Folded into every head's weighted mean, so
+        // the total loss scale is preserved — only the per-tick shares shift.
+        .with_transition_loss_weight(4.0)
 }
 
-/// The default auto-regressive model config.
-pub fn model_config() -> AutoRegressiveConfig {
-    let outer = outer();
-    AutoRegressiveConfig::new(
-        // `latents_per_channel` (input) and `codebook_size` (output vocab) are both
-        // re-sourced from the trained AE at runtime in `ar_launch`; these are placeholders.
-        InnerConfig::new().with_latents_per_channel(outer.latent_dim),
-        12, // layers
-        block_config(),
-    )
-    // Lane-shared code alphabet (the AR analogue of the AE's `key_factor_dim`): the
-    // readout scores 16 per-channel queries against ONE shared alphabet, tied to the
-    // AE codebook itself (frozen weight, trainable per-code bias). `code_factor_dim`
-    // is re-sourced from the AE latent width at runtime in `ar_launch`; the value here
-    // only keeps the standalone config valid (tie requires d_c == latents_per_channel).
-    .with_code_factor_dim(Some(outer.latent_dim))
-    .with_tie_code_unembed(true)
-    // Two-gate output rim (the AE decoder's rim-copy analogue): the copy path re-emits
-    // the input tick's own code assignment (`β·ẑ_in·E'`, β sourced from the AE tau), so
-    // freezes/holds are structurally free and the temporal path owes only the
-    // transition deltas — it no longer has to learn to output zero on freezes.
-    .with_prev_copy(true)
-    // Input-rim analogue: one shared bias-free embed reads every channel slot's `z`
-    // (all slots are convex combos of the SAME codebook). When `Some`, the width is
-    // re-sourced to the AE's actual latent width at runtime in `ar_launch` (pure
-    // sharing, no bottleneck); the value here only keeps the standalone config valid.
-    .with_latent_factor_dim(Some(32))
-    // The AR has its own independent positional-clock knob: fed to the
-    // AR input, separate from the AE clock. `{AE on, AR off}` / `{AE off, AR on}` are both
-    // valid; the AR always passes the tick index to the AE regardless.
-    .with_clock(midi_gen::auto_encoder::clock::ClockConfig::new().with_enabled(true))
+/// The default model config.
+pub fn model_config() -> IoArConfig {
+    IoArConfig::new(12, block_config())
+        // the layout is re-sourced from `io()` at launch; this keeps the standalone config
+        // valid before that.
+        .with_io_layout(&io())
+        // One key alphabet shared across all fingers AND all 16 lanes: pitch structure is
+        // learned once from every strike in the corpus instead of `16 × 8` times.
+        .with_key_factor_dim(Some(64))
+        // One io alphabet shared across the 16 lane slots on both rims; lane identity stays
+        // in `in_proj` / `early_out_proj`'s per-lane columns. `None` = dense (safer, ~4× the
+        // rim parameters) if the bottleneck under-fits.
+        .with_lane_factor_dim(Some(256))
+        .with_lane_out_dim(Some(256))
+        // The structural rim copy: "the next tick repeats this one" is a fixed affine map of
+        // the input, so holds and freezes are correct from step 0 and the temporal path owes
+        // only the transition deltas. Load-bearing — see the model docs.
+        .with_prev_copy(true)
+        .with_copy_scale_init(6.0)
+        .with_copy_combiner(false)
+        // Memoryless per-finger veto read from the input tick (the analogue of the AE
+        // decoder's `z`-driven silence gate).
+        .with_silence_gate(true)
+        .with_prev_to_out(false)
+        .with_clock(midi_gen::song::clock::ClockConfig::new().with_enabled(true))
 }
 
-/// The default auto-regressive training config.
+/// The default training config.
 pub fn training_config() -> TrainingConfig {
     let warmup = 50;
-    // Learning-rate schedule: linear warmup → cosine decay (see the AE config for
-    // the rationale). `total_steps` is in optimizer steps (one per patch), a
-    // tunable decay horizon rather than an exact run length.
+    // Learning-rate schedule: linear warmup → cosine decay. `total_steps` is in optimizer
+    // steps (one per window), a tunable decay horizon rather than an exact run length.
     let lr = Lr::CosineAnnealing(
         CosineAnnealingLr::new(400_000)
             .with_max_lr(2e-4)
@@ -90,13 +103,11 @@ pub fn training_config() -> TrainingConfig {
             .with_warmup_steps(warmup),
     );
 
-    TrainingConfig::new(NoteSequenceConfig::new(), outer(), adam_w())
-        // Shared run-lifecycle knobs (see `RunConfig`). `checkpoint_secs` is pinned
-        // explicitly to 300 (the AR's historical value) — the shared `RunConfig` default
-        // is the AE's 600, so it MUST be set here to preserve behavior through the merge.
-        // RAM-leak mitigation: `max_runtime_secs` finalizes gracefully every 2h (right
-        // after a checkpoint) so an outer `while` loop relaunches a fresh process; state
-        // resumes from the latest checkpoint. checkpoint_secs < this. Mirrors the AE config.
+    TrainingConfig::new(NoteSequenceConfig::new(), io(), adam_w())
+        // Shared run-lifecycle knobs (see `RunConfig`). RAM-leak mitigation:
+        // `max_runtime_secs` finalizes gracefully every 2h (right after a checkpoint) so an
+        // outer `while` loop relaunches a fresh process; state resumes from the latest
+        // checkpoint. `checkpoint_secs` must stay below it.
         .with_run(
             RunConfig::new()
                 .with_num_epochs(N_SONGS * 10 * 8 * 3) // 99600
@@ -107,10 +118,22 @@ pub fn training_config() -> TrainingConfig {
                 .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
-        .with_max_consecutive_inner_patches(60)
-        .with_inner_patch_dim(128 + 64) // the sequence-len at the forward call
+        .with_window_ticks(128 + 64) // aligned ticks per forward
+        .with_max_consecutive_windows(60)
+        .with_frontier_gate(0.95)
+        // Up-weight note-carrying channel-ticks against the abundant silence (which is still
+        // trained, just not dominant).
         .with_active_channel_loss_weight(10.)
-        .with_transition_loss_weight(2.)
-        .with_sample_seed_ticks(32) // initial ticks from original song
-        .with_sample_max_steps(64) // how many ticks (after seed) to generate during sampling
+        .with_sample_seed_ticks(32) // real leading ticks before the sample free-runs
+        .with_sample_max_steps(64) // ticks generated after the seed
+        .with_sample_teacher_forced(true)
+        // The synthetic instrument set-phase keeps the 122-way readout alive across the
+        // classes the streamed song does not use.
+        .with_set_phase(true)
+        .with_set_phase_batch(8) // 8 × 16 lanes ≥ 122 classes per iteration
+        .with_set_phase_hold_ticks(2)
+        .with_set_phase_max_iters(64)
+        .with_set_phase_acc_target(0.99)
+        .with_set_phase_warmup_steps(N_SONGS)
+        .with_phase_skip_max_epochs(8)
 }

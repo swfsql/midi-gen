@@ -13,13 +13,13 @@
 
 use super::*;
 
-fn cfg() -> OuterConfig {
-    OuterConfig::new()
+fn cfg() -> IoConfig {
+    IoConfig::new()
 }
 
 /// A musical step: an instrument plus a set of sounding keys (finger slots left `None`
 /// so `expand_lane` derives them via the pitch sort).
-fn step(c: &OuterConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
+fn step(c: &IoConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
     let mut t = SingleTickNotes::new(c);
     t.set_instrument(instr.map(InstrumentIndex));
     for &k in keys {
@@ -458,7 +458,7 @@ mod merge {
             tracks,
         }
     }
-    fn ticks(e: &crate::auto_encoder::note_sequence::TickedEvent) -> u32 {
+    fn ticks(e: &crate::song::note_sequence::TickedEvent) -> u32 {
         e.abs_tick_after_delta.as_int()
     }
 

@@ -1,6 +1,6 @@
-use crate::auto_encoder::data::{FingerLayout, OuterConfig};
-use crate::auto_encoder::instruments::InstrumentIndex;
 use crate::auto_regressive::generation::SmfState;
+use crate::song::instruments::InstrumentIndex;
+use crate::song::io::{FingerLayout, IoConfig};
 use burn::config::Config;
 use burn::prelude::*;
 use midly::num::*;
@@ -25,7 +25,7 @@ pub struct ChannelsNotes {
 pub struct SingleTickNotes {
     /// Either 0. or 1.
     ///
-    /// Shape: [ [`OuterConfig::note_on_bins`] ].
+    /// Shape: [ [`IoConfig::note_on_bins`] ].
     pub note_on: Vec<f32>,
 
     /// Either 0. or 1.
@@ -35,7 +35,7 @@ pub struct SingleTickNotes {
     /// then the `note_off_after` closes a previously opened `note_on` (from time=T-1 and earlier),
     /// and the current `note_on` opens a new note.
     ///
-    /// Shape: [ [`OuterConfig::note_on_bins`] ] (shares the note-on 129-key space).
+    /// Shape: [ [`IoConfig::note_on_bins`] ] (shares the note-on 129-key space).
     /// No longer an IO head — the restrike bit ([`Self::to_tensor`]) is derived from it.
     pub note_off_after: Vec<f32>,
 
@@ -45,11 +45,11 @@ pub struct SingleTickNotes {
     /// This is similar to [`InstrumentIndex`], but in here the first index,
     /// when set, is reserved to represent a "no-instrument" class.
     ///
-    /// Shape: [ [`OuterConfig::instrument_bins`] ].
+    /// Shape: [ [`IoConfig::instrument_bins`] ].
     pub instrument: Vec<f32>,
 
     /// Precomputed **sticky** per-finger assignment for the note-on head: class
-    /// indices (`0` = rest), length [`OuterConfig::note_on_fingers`]. `Some` once the
+    /// indices (`0` = rest), length [`IoConfig::note_on_fingers`]. `Some` once the
     /// lane was passed through [`assign_sticky_fingers`]; then [`Self::to_tensor`]
     /// writes these slots (and derives the restrike bits off them) instead of the
     /// per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the parse path)
@@ -58,7 +58,7 @@ pub struct SingleTickNotes {
 
     /// **Phase-B held keys** for the note-on head's *input* encoding: per finger, the
     /// finger's last-struck key class (`1..=128`, `0` = never struck yet / no held key),
-    /// length [`OuterConfig::note_on_fingers`]. Set by the stack-expansion pass
+    /// length [`IoConfig::note_on_fingers`]. Set by the stack-expansion pass
     /// ([`expand_lane`]); `Some` only on expanded (AE-lane) ticks. When `Some`,
     /// [`Self::to_tensor`] overlays the held key onto a **rest** finger's key channel
     /// (gate stays `rest`, key carries the held position) — the input-only held-key
@@ -69,8 +69,8 @@ pub struct SingleTickNotes {
     /// **Stack bit** (look-ahead): `1` iff **more stack ticks follow** this one (this is
     /// NOT the settled/last tick of a serialized `c≥2` multi-finger change — a "stack");
     /// `false` on the **last** stacked tick and on normal single ticks. An input feature
-    /// *and* a reconstructed output head (see [`OuterConfig::stack_width`]). Drives the
-    /// positional clock ([`crate::auto_encoder::clock::ClockCursor::positions_ticks`]): the
+    /// *and* a reconstructed output head (see [`IoConfig::stack_width`]). Drives the
+    /// positional clock ([`crate::song::clock::ClockCursor::positions_ticks`]): the
     /// clock advances at a tick iff the PREVIOUS tick's stack bit was `0` (so a stack is
     /// known at its first tick — no circularity — and a lane's `0` marks it settled ⇒
     /// freezable at generation). Set by the stack-expansion pass; `false` on
@@ -432,7 +432,7 @@ fn step_sticky_fingers(
 /// over the whole contiguous lane, so a note held across a patch boundary keeps its
 /// finger. A key re-struck every tick (max-frequency spam) stays continuous in the
 /// note-on head and keeps its finger; the re-strike shows up as the restrike bit.
-pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &OuterConfig) {
+pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     let mut prev_on = vec![0usize; config.note_on_fingers];
     for tick in notes.iter_mut() {
         tick.assign_sticky_fingers_streaming(&mut prev_on, config);
@@ -572,7 +572,7 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
 
 /// Assigns the **moving-hand** note-on finger slots across a lane's ticks, in place (the
 /// movement-minimising, full-lookahead counterpart of [`assign_sticky_fingers`]; selected
-/// per [`crate::auto_encoder::data::FingerLayout`]). Three steps: Phase-1 overflow drop
+/// per [`crate::song::io::FingerLayout`]). Three steps: Phase-1 overflow drop
 /// ([`moving_hand_kept_keys`]) → interval extraction ([`moving_hand_intervals`]) → greedy
 /// min-movement assignment over an 8-finger pool ([`moving_hand_assign`]) → a one-shot
 /// **register relabel** (finger index ordered by the median played pitch) so each finger's
@@ -580,7 +580,7 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
 /// saturation ticks. Offline / non-causal (needs the whole lane), which is fine: this only
 /// computes training-target encodings — generation reads fingers from the decoder and
 /// collapses them, so the slot identity is never reproduced causally.
-pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &OuterConfig) {
+pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     let fingers = config.note_on_fingers;
     if notes.is_empty() {
         return;
@@ -648,7 +648,7 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &OuterC
 /// The per-tick [`SingleTickNotes::stack_bit`] is `true` on the frozen continuation ticks
 /// (`j ≥ 2`) and `false` on first-of-stack / normal ticks, so the clock advances once per
 /// musical step then holds across the stack (see
-/// [`crate::auto_encoder::clock::ClockCursor::positions_ticks`]). Each tick also carries
+/// [`crate::song::clock::ClockCursor::positions_ticks`]). Each tick also carries
 /// its Phase-B held keys ([`SingleTickNotes::note_on_finger_held`], the per-finger
 /// last-struck key carried across rests/sustains).
 ///
@@ -657,7 +657,7 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &OuterC
 /// ticks) later; the AE never sees those. A synthetic all-rest / no-instrument state
 /// seeds `prev`, so the song-start instrument establishment is itself the first change
 /// (a leading instrument-set / no-note tick = the generation seed).
-pub fn expand_lane(lane: &[SingleTickNotes], config: &OuterConfig) -> Vec<SingleTickNotes> {
+pub fn expand_lane(lane: &[SingleTickNotes], config: &IoConfig) -> Vec<SingleTickNotes> {
     let fingers = config.note_on_fingers;
     let bins = config.note_on_bins;
     // previous SETTLED step (a musical step is its own settled tick); synthetic all-rest /
@@ -781,7 +781,7 @@ impl SingleTickNotes {
     ///
     /// - No notes are on nor off.
     /// - Instrument is set to none.
-    pub fn new(config: &OuterConfig) -> Self {
+    pub fn new(config: &IoConfig) -> Self {
         let mut _self = Self {
             note_on: vec![0.; config.note_on_bins],
             // note-off shares the note-on 129-key space (rest sentinel + key0..127).
@@ -940,23 +940,36 @@ impl SingleTickNotes {
     }
 
     /// Asserts the instance matches the config.
-    pub fn check_config(&self, config: &OuterConfig) {
+    pub fn check_config(&self, config: &IoConfig) {
         assert_eq!(self.note_on.len(), config.note_on_bins);
         assert_eq!(self.note_off_after.len(), config.note_on_bins);
         assert_eq!(self.instrument.len(), config.instrument_bins);
     }
 
-    /// Returns a [ [`OuterConfig::io_dim`] ] representation of this single tick note.
+    /// Returns a [ [`IoConfig::io_dim`] ] representation of this single tick note.
     ///
     /// The note-on multi-hot is re-encoded into per-finger one-hot blocks (see
-    /// [`OuterConfig::note_on_fingers`]); the **restrike** segment is one sigmoid bit
+    /// [`IoConfig::note_on_fingers`]); the **restrike** segment is one sigmoid bit
     /// per note-on finger, set iff that finger's key has a note-off-after this tick (a
     /// re-strike: an off coincident with the on); the instrument stays a single
     /// one-hot. Genuine note-ends carry no IO bit — they are recovered at render from
     /// the note-on falling edge.
-    pub fn to_tensor(&self, device: &Device, config: &OuterConfig) -> Tensor<1> {
-        self.check_config(config);
+    pub fn to_tensor(&self, device: &Device, config: &IoConfig) -> Tensor<1> {
         let mut tensor = vec![0.; config.io_dim()];
+        self.write_io_row(&mut tensor, config);
+        Tensor::from_floats(tensor.as_slice(), device)
+    }
+
+    /// [`Self::to_tensor`]'s body, writing straight into a **host** row of exactly
+    /// [`IoConfig::io_dim`] floats (assumed all-zero on entry).
+    ///
+    /// The AR builds a whole training window — `ticks × 16 lanes × io_dim` — as one host
+    /// buffer and uploads it once, instead of allocating a device tensor per lane-tick
+    /// (`192 × 16` tiny transfers per window). Same layout, same values; `to_tensor` is
+    /// this plus the upload.
+    pub fn write_io_row(&self, tensor: &mut [f32], config: &IoConfig) {
+        self.check_config(config);
+        assert_eq!(config.io_dim(), tensor.len());
         let mut skip = 0;
         // per-finger note-on key assignment: sticky slots (precomputed per lane) if
         // present, else the per-tick pitch sort (ad-hoc null/seed ticks built off the
@@ -1014,11 +1027,10 @@ impl SingleTickNotes {
         tensor[skip..skip + config.instrument_bins].copy_from_slice(&self.instrument);
         skip += config.instrument_bins;
         // stack bit: 1.0 iff this tick freezes the previous clock value (a stack
-        // continuation). A single sigmoid feature/head (see `OuterConfig::stack_width`).
+        // continuation). A single sigmoid feature/head (see `IoConfig::stack_width`).
         tensor[skip] = if self.stack_bit { 1. } else { 0. };
         skip += config.stack_width();
         assert_eq!(skip, config.io_dim());
-        Tensor::from_floats(tensor.as_slice(), device)
     }
 
     /// Streaming (one-tick-at-a-time) **sticky** note-on finger assignment: computes
@@ -1029,11 +1041,7 @@ impl SingleTickNotes {
     /// (`SmfState::clean_decoded_latents`) uses it directly, since there ticks arrive
     /// one at a time and the channel's finger state must carry across calls. The
     /// restrike bits are derived from these slots + `note_off_after` in [`Self::to_tensor`].
-    pub fn assign_sticky_fingers_streaming(
-        &mut self,
-        prev_on: &mut Vec<usize>,
-        config: &OuterConfig,
-    ) {
+    pub fn assign_sticky_fingers_streaming(&mut self, prev_on: &mut Vec<usize>, config: &IoConfig) {
         let active_on = active_keys(&self.note_on);
         let slots_on = step_sticky_fingers(&active_on, prev_on, config.note_on_fingers);
         prev_on.clone_from(&slots_on);
@@ -1070,7 +1078,7 @@ impl NoteSequenceConfig {
 pub fn notes_sequence<'a>(
     smf: Smf<'a>,
     sequence_config: &NoteSequenceConfig,
-    io_config: &OuterConfig,
+    io_config: &IoConfig,
 ) -> ChannelsNotes {
     let normalized_tempo = 60_000_000f64 / sequence_config.tempo_bpm;
     let normalized_us_per_tick: f64 = normalized_tempo / sequence_config.metrical_timing as f64;
@@ -1281,7 +1289,7 @@ pub fn notes_sequence<'a>(
     // Per-lane, sequential finger assignment — do it here, where each channel's ticks
     // are whole and contiguous, so a held note keeps its finger across the whole lane
     // (and thus across later patch boundaries). The layout is selected by
-    // `OuterConfig::finger_layout`; both produce the per-tick `note_on_finger_slots` the
+    // `IoConfig::finger_layout`; both produce the per-tick `note_on_finger_slots` the
     // restrike bit derives from.
     for ch in 0..16 {
         match io_config.finger_layout {

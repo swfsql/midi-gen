@@ -122,8 +122,8 @@
 //! separate representation for them). Works on RAW musical-step note-on content (no
 //! finger assignment, no stack expansion — V3 replaces that machinery).
 
-use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, notes_sequence};
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::{NoteSequenceConfig, notes_sequence};
 use crate::utils::finger_bands::quant_delta;
 use midly::Smf;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -156,7 +156,7 @@ const TR_MOVE: usize = 2;
 
 /// One analyzer configuration (a report is emitted per configuration).
 struct FrameParams {
-    /// Frame capacity = `OuterConfig::note_on_fingers` (positions a hand can cover).
+    /// Frame capacity = `IoConfig::note_on_fingers` (positions a hand can cover).
     fingers: usize,
     /// Move-rebuild lookahead in musical steps (the bounded non-causality).
     lookahead: usize,
@@ -299,7 +299,7 @@ struct CollectionTrace {
 /// (slide × alteration-hatch × lookahead) configuration. See the module docs.
 pub async fn frame_analysis(
     note_sequence_config: &NoteSequenceConfig,
-    io_config: &OuterConfig,
+    io_config: &IoConfig,
 ) -> crate::Result<()> {
     let fingers = io_config.note_on_fingers;
     assert!(fingers <= 16, "press bitmask is u16");

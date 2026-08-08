@@ -11,8 +11,6 @@ use burn::module::Param;
 
 #[test]
 fn stage_parse_accepts_aliases_and_rejects_junk() {
-    assert_eq!(Ok(Stage::Ae), Stage::parse("ae"));
-    assert_eq!(Ok(Stage::Ae), Stage::parse("auto-encoder"));
     assert_eq!(Ok(Stage::Ar), Stage::parse("ar"));
     assert_eq!(Ok(Stage::Ar), Stage::parse("auto-regressive"));
     assert_eq!(Ok(Stage::Sanity), Stage::parse("sanity"));
@@ -29,17 +27,16 @@ fn parse_ckpt_reads_epoch_and_step() {
     assert_eq!(None, parse_ckpt("ex-ity"));
 }
 
-/// A minimal [`AppArgs`] pointed at `dir`, stage AE (prefix `ae-`).
+/// A minimal [`AppArgs`] pointed at `dir`, at the model stage (prefix `ar-`).
 fn args_in(dir: &std::path::Path) -> AppArgs {
     AppArgs {
-        stage: Stage::Ae,
+        stage: Stage::Ar,
         training: false,
         inference: false,
         remove_artifacts: false,
         training_config: None,
         model_config: None,
         artifacts_path: dir.to_path_buf(),
-        ae_artifacts_path: dir.to_path_buf(),
         extra_args: vec![],
     }
 }
@@ -47,10 +44,7 @@ fn args_in(dir: &std::path::Path) -> AppArgs {
 #[test]
 fn prefix_tracks_the_stage() {
     let d = std::path::Path::new(".");
-    assert_eq!("ae-", args_in(d).prefix());
-    let mut ar = args_in(d);
-    ar.stage = Stage::Ar;
-    assert_eq!("ar-", ar.prefix());
+    assert_eq!("ar-", args_in(d).prefix());
     let mut sanity = args_in(d);
     sanity.stage = Stage::Sanity;
     assert_eq!("", sanity.prefix());
@@ -71,11 +65,11 @@ impl Drop for TmpDir {
     }
 }
 
-/// Touch a history checkpoint pair `ae-model-{ckpt}.bpk` / `ae-optim-{ckpt}.bpk` with the
+/// Touch a history checkpoint pair `ar-model-{ckpt}.bpk` / `ar-optim-{ckpt}.bpk` with the
 /// given modified time (so mtime ordering is deterministic).
 fn write_ckpt(dir: &std::path::Path, ckpt: &str, mtime: std::time::SystemTime) {
     for base in [MODEL_NAME, OPTIM_NAME] {
-        let p = dir.join(format!("ae-{base}-{ckpt}.{RECORD_EXT}"));
+        let p = dir.join(format!("ar-{base}-{ckpt}.{RECORD_EXT}"));
         std::fs::write(&p, b"x").unwrap();
         std::fs::File::open(&p)
             .unwrap()
@@ -91,7 +85,7 @@ fn latest_checkpoint_finds_the_highest_step() {
     write_ckpt(&d.0, "e1-it250", std::time::UNIX_EPOCH);
     write_ckpt(&d.0, "e1-it90", std::time::UNIX_EPOCH);
     // a canonical (non-history) file must be ignored (no `-` step suffix).
-    std::fs::write(d.0.join(format!("ae-{MODEL_NAME}.{RECORD_EXT}")), b"x").unwrap();
+    std::fs::write(d.0.join(format!("ar-{MODEL_NAME}.{RECORD_EXT}")), b"x").unwrap();
 
     assert_eq!(Some((1, 250)), args_in(&d.0).latest_checkpoint());
 }
@@ -115,10 +109,10 @@ fn prune_checkpoints_keeps_the_newest_limit_by_mtime() {
     args_in(&d.0).prune_checkpoints(2);
 
     let exists = |ckpt: &str| {
-        d.0.join(format!("ae-{MODEL_NAME}-{ckpt}.{RECORD_EXT}"))
+        d.0.join(format!("ar-{MODEL_NAME}-{ckpt}.{RECORD_EXT}"))
             .exists()
             && d.0
-                .join(format!("ae-{OPTIM_NAME}-{ckpt}.{RECORD_EXT}"))
+                .join(format!("ar-{OPTIM_NAME}-{ckpt}.{RECORD_EXT}"))
                 .exists()
     };
     assert!(!exists("e0-it10"), "oldest pair should be pruned");
@@ -174,7 +168,7 @@ fn step_once(model: TinyModel, optim: &mut ModuleOptimizer) -> TinyModel {
 /// Read the optim record file back and return `(tensor param_ids, momentum time)` —
 /// the on-disk facts the growth bug corrupted.
 fn optim_file_facts(dir: &std::path::Path) -> (Vec<Option<u64>>, u64) {
-    let path = dir.join(format!("ae-{OPTIM_NAME}.{RECORD_EXT}"));
+    let path = dir.join(format!("ar-{OPTIM_NAME}.{RECORD_EXT}"));
     let reader = burn_pack::Reader::from_file(&path).unwrap();
     let time = reader
         .scalars()

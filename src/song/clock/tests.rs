@@ -9,18 +9,18 @@
 //! its mod-before-divide (no float drift over long songs).
 
 use super::*;
-use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::SingleTickNotes;
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::SingleTickNotes;
 
 /// A single tick carrying just the look-ahead stack bit (the only field the clock reads).
-fn tick(config: &OuterConfig, stack_bit: bool) -> SingleTickNotes {
+fn tick(config: &IoConfig, stack_bit: bool) -> SingleTickNotes {
     let mut t = SingleTickNotes::new(config);
     t.stack_bit = stack_bit;
     t
 }
 
 /// `bits[i] == true` means "more stack ticks follow tick i". Builds that tick stream.
-fn ticks(config: &OuterConfig, bits: &[bool]) -> Vec<SingleTickNotes> {
+fn ticks(config: &IoConfig, bits: &[bool]) -> Vec<SingleTickNotes> {
     bits.iter().map(|&b| tick(config, b)).collect()
 }
 
@@ -38,7 +38,7 @@ fn config_dim_is_zero_when_disabled_else_two_per_period() {
 
 #[test]
 fn normal_ticks_advance_every_step() {
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
     let mut cur = ClockCursor::default();
     // No stacks anywhere ⇒ plain piano-roll: one clock value per tick.
     let pos = cur.positions_ticks(&ticks(&c, &[false, false, false, false]));
@@ -47,7 +47,7 @@ fn normal_ticks_advance_every_step() {
 
 #[test]
 fn a_stack_shares_one_clock_value_with_its_settled_tick() {
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
     let mut cur = ClockCursor::default();
     // step A (normal) | step B (stack of 3: two "more coming" then settled) | step C.
     // Look-ahead bits: [false, true, true, false, false].
@@ -61,7 +61,7 @@ fn a_stack_shares_one_clock_value_with_its_settled_tick() {
 
 #[test]
 fn stack_split_across_patches_stays_consistent() {
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
     let bits = [false, true, true, false, false];
 
     // Single call (reference).
@@ -99,7 +99,7 @@ fn clock_signals_use_integer_phase_and_wrap_without_drift() {
 }
 
 /// Build a `[16, 1, io]` generation input from 16 per-channel ticks.
-fn channels_input(c: &OuterConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
+fn channels_input(c: &IoConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
     let device = Device::default();
     let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(&device, c)).collect();
     Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(1) // [16, io] → [16, 1, io]
@@ -169,9 +169,9 @@ fn advance_skips_null_and_the_transparent_instrument_tick() {
 
 #[test]
 fn all_channels_null_detects_the_empty_marker_tick() {
-    use crate::auto_encoder::instruments::InstrumentIndex;
+    use crate::song::instruments::InstrumentIndex;
     use midly::num::u7;
-    let c = OuterConfig::new();
+    let c = IoConfig::new();
 
     // all 16 channels rest + no-instrument ⇒ the null marker.
     let nulls: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();

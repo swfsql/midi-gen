@@ -1,0 +1,94 @@
+//! **Teacher-forced render** diagnostics — the successor of the auto-encoder era's
+//! `reconstruct_song` / `emit_quantized_song`.
+//!
+//! A free-run sample answers "what does the model invent?", which conflates two failures:
+//! a bad next-tick distribution, and drift compounding over a rollout. These two renders
+//! separate them, and both go through the *same* [`super::rollout`] loop as generation, so
+//! they cannot disagree with it on timing, cleaning or freeze semantics:
+//!
+//! - [`render_teacher_forced`] feeds the song's REAL aligned grid at every tick and renders
+//!   the model's own next-tick predictions. No drift is possible, so what you hear is purely
+//!   the per-tick distribution. Play it against the reference below.
+//! - [`emit_quantized_song`] renders the real grid itself — the exact input the model is
+//!   trained on, after quantization / finger assignment / stack expansion. Emitted once per
+//!   run as the thing every other render is compared to.
+
+use super::{GenerationConfig, Rollout, build_aligned_seed_patches, rollout};
+use crate::auto_regressive::model::IoAr;
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::ChannelsNotes;
+use burn::prelude::*;
+use rand_chacha::ChaCha8Rng;
+
+/// Render the model's next-tick predictions while it is fed the song's REAL grid at every
+/// tick — the drift-free quality readout. Written as `teacher-forced-0-0.mid`.
+///
+/// `ticks` caps how much of the song is rendered (the same budget the free-run sample uses,
+/// so the two are comparable side by side).
+pub fn render_teacher_forced(
+    model: &IoAr,
+    config: &GenerationConfig,
+    song: &ChannelsNotes,
+    ticks: usize,
+    device: &Device,
+    out_dir: &std::path::Path,
+    rng: &mut ChaCha8Rng,
+) {
+    let real = build_aligned_seed_patches(song, &config.io, ticks, device);
+    let n = real.len();
+    rollout(
+        Some(model),
+        config,
+        device,
+        Rollout {
+            real_ticks: &real,
+            feed_real: n, // the model always sees the truth …
+            emit_real: 0, // … and we always hear its own answer
+            total: n,
+            file_stem: "teacher-forced",
+        },
+        out_dir,
+        rng,
+    );
+}
+
+/// Write the **ground-truth** quantized song — the actual model input, before any
+/// prediction — as `quantized-song-0-0.mid`, so every render can be compared against what
+/// the model is trying to reproduce. Emitted once (at the first checkpoint).
+pub fn emit_quantized_song(
+    config: &GenerationConfig,
+    song: &ChannelsNotes,
+    ticks: usize,
+    device: &Device,
+    out_dir: &std::path::Path,
+    rng: &mut ChaCha8Rng,
+) {
+    let real = build_aligned_seed_patches(song, &config.io, ticks, device);
+    let n = real.len();
+    rollout(
+        None, // every tick is real: no prediction is consulted, so no model is stepped
+        config,
+        device,
+        Rollout {
+            real_ticks: &real,
+            feed_real: n,
+            emit_real: n,
+            total: n,
+            file_stem: "quantized-song",
+        },
+        out_dir,
+        rng,
+    );
+}
+
+/// The io layout a render was produced under — kept next to the renders so a `.mid` can be
+/// traced back to the grid that produced it.
+pub fn render_summary(io: &IoConfig, ticks: usize) -> String {
+    format!(
+        "render: {ticks} aligned ticks; io_dim {} ({} fingers × {} classes, {} instruments)",
+        io.io_dim(),
+        io.note_on_fingers,
+        io.note_on_bins,
+        io.instrument_bins,
+    )
+}

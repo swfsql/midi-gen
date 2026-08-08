@@ -14,7 +14,7 @@
 //! `{AE off, AR on}` are both valid). The integer `t mod p` is reduced *before* the
 //! float divide, so the phase never accumulates error over long songs / many patches.
 
-use super::data::OuterConfig;
+use super::io::IoConfig;
 use super::note_sequence::SingleTickNotes;
 use burn::config::Config;
 use burn::prelude::*;
@@ -164,13 +164,13 @@ impl ClockCursor {
 /// tick `[batch*16, 1, io_dim]`. A channel is null when it has no note-on beyond the
 /// rest sentinel and the no-instrument class is selected; the marker is all 16
 /// channels null (matches [`SingleTickNotes::is_empty`] / generation's `is_null`).
-pub fn all_channels_null(input: Tensor<3>, batch_size: usize, outer_io: &OuterConfig) -> Vec<bool> {
+pub fn all_channels_null(input: Tensor<3>, batch_size: usize, io: &IoConfig) -> Vec<bool> {
     let [b16, one, _io] = input.dims();
     assert_eq!(one, 1);
     assert_eq!(b16, batch_size * 16);
-    let [notes_on, _restrike, instruments, _stack] = outer_io.split(input);
-    let f = outer_io.note_on_fingers;
-    let bins = outer_io.note_on_bins;
+    let [notes_on, _restrike, instruments, _stack] = io.split(input);
+    let f = io.note_on_fingers;
+    let bins = io.note_on_bins;
     // non-rest note-on mass per row (sum over the non-sentinel key bins of every finger).
     let nonrest_mass = notes_on
         .reshape([b16, f, bins])
@@ -181,7 +181,7 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, outer_io: &OuterCo
         .reshape([b16]);
     // mass on the no-instrument sentinel (≈1 when the channel carries no instrument).
     let no_instr = instruments
-        .reshape([b16, outer_io.instrument_bins])
+        .reshape([b16, io.instrument_bins])
         .narrow(1, 0, 1)
         .reshape([b16]);
     let nonrest = nonrest_mass.into_data().to_vec::<f32>().unwrap();

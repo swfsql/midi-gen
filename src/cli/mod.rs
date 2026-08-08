@@ -23,16 +23,8 @@ pub trait ModelConfigExt: Config {
     fn init(&self, device: &Device) -> Self::Model;
 }
 
-impl ModelConfigExt for crate::auto_encoder::SoftVqVaeConfig {
-    type Model = crate::auto_encoder::SoftVqVaeModel;
-    fn init(&self, device: &Device) -> Self::Model {
-        // inherent `init` wins over the trait method, so this delegates.
-        self.init(device)
-    }
-}
-
-impl ModelConfigExt for crate::auto_regressive::AutoRegressiveConfig {
-    type Model = crate::auto_regressive::AutoRegressive;
+impl ModelConfigExt for crate::auto_regressive::model::IoArConfig {
+    type Model = crate::auto_regressive::model::IoAr;
     fn init(&self, device: &Device) -> Self::Model {
         self.init(device)
     }
@@ -41,23 +33,18 @@ impl ModelConfigExt for crate::auto_regressive::AutoRegressiveConfig {
 /// Which stage/task the binary runs (single binary, several tasks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// VQ-VAE auto-encoder. `--training` trains it; `--inference` reconstructs
-    /// songs to `.mid`.
-    Ae,
-    /// Autoregressive Mamba-3. `--training` trains it; `--inference` generates
-    /// `.mid` (needs a trained auto-encoder; see `--ae-artifacts-path`).
+    /// The io autoregressor. `--training` trains it; `--inference` generates `.mid`.
     Ar,
-    /// Sanity dumps (quantization / note-sequence) — no training.
+    /// Sanity dumps (corpus diagnostics) — no training.
     Sanity,
 }
 
 impl Stage {
     fn parse(s: &str) -> Result<Self, &'static str> {
         match s {
-            "ae" | "auto-encoder" => Ok(Stage::Ae),
             "ar" | "auto-regressive" => Ok(Stage::Ar),
             "sanity" => Ok(Stage::Sanity),
-            _ => Err("--stage must be one of: ae, ar, sanity"),
+            _ => Err("--stage must be one of: ar, sanity"),
         }
     }
 }
@@ -66,9 +53,9 @@ impl Stage {
 pub const HELP: &str = "\
 midi-gen
 
-Generate MIDI songs with a two-stage Mamba-3 model (VQ-VAE auto-encoder + an
-autoregressive latent model). Models, optimizers, and configurations are
-persisted in an artifacts directory.
+Generate MIDI songs with a Mamba-3 autoregressor over a stacked note
+representation. Models, optimizers, and configurations are persisted in an
+artifacts directory.
 
 USAGE:
     midi-gen [OPTIONS] [-- <EXTRA_ARGS>...]
@@ -80,10 +67,10 @@ FLAGS:
     -h, --help                  Show this help message and exit
 
 OPTIONS:
-    -s, --stage <STAGE>         Which stage to run: ae | ar | sanity (default: ae)
+    -s, --stage <STAGE>         Which stage to run: ar | sanity (default: ar)
     -t, --training              Run training (creates or updates model / optimizer)
-    -i, --inference             Run inference (AE: reconstruct; AR: generate) after
-                                training (if both flags) or immediately
+    -i, --inference             Run inference (generate .mid) after training (if both
+                                flags) or immediately
     -r, --remove-artifacts      Delete existing model and optimizer files from the
                                 artifacts directory before training
     -c, --training-config <PATH>
@@ -96,10 +83,6 @@ OPTIONS:
                                 optimizer state are saved and loaded. Created if
                                 missing. Defaults to a fresh temporary directory
                                 (path will be printed).
-        --ae-artifacts-path <PATH>
-                                For --stage ar: the auto-encoder artifacts directory
-                                to load the trained VQ-VAE (model + model_config)
-                                from. Defaults to --artifacts-path.
 
 ARGS:
     -- <EXTRA_ARGS>             All arguments after -- are forwarded verbatim.
@@ -122,9 +105,6 @@ pub struct AppArgs {
     pub model_config: Option<PathBuf>,
     /// Directory for configs, model weights, and optimizer state.
     pub artifacts_path: PathBuf,
-    /// For `--stage ar`: auto-encoder artifacts directory (defaults to
-    /// [`Self::artifacts_path`]).
-    pub ae_artifacts_path: PathBuf,
     /// Arguments after `--`, forwarded verbatim to downstream processing.
     pub extra_args: Vec<OsString>,
 }
@@ -153,7 +133,7 @@ impl AppArgs {
 
         let stage = pargs
             .opt_value_from_fn(["-s", "--stage"], |s: &str| Stage::parse(s))?
-            .unwrap_or(Stage::Ae);
+            .unwrap_or(Stage::Ar);
 
         let artifacts_path = pargs
             .opt_value_from_os_str(["-a", "--artifacts-path"], parse_path)?
@@ -166,17 +146,12 @@ impl AppArgs {
                 println!("new artifacts directory: {path:?}");
                 path.into()
             });
-        let ae_artifacts_path = pargs
-            .opt_value_from_os_str("--ae-artifacts-path", parse_path)?
-            .unwrap_or_else(|| artifacts_path.clone());
-
         let args = AppArgs {
             stage,
             training_config: pargs
                 .opt_value_from_os_str(["-c", "--training-config"], parse_path)?,
             model_config: pargs.opt_value_from_os_str(["-m", "--model-config"], parse_path)?,
             artifacts_path,
-            ae_artifacts_path,
             // must parse flags after values
             training: pargs.contains(["-t", "--training"]),
             inference: pargs.contains(["-i", "--inference"]),
@@ -192,15 +167,11 @@ impl AppArgs {
         Ok(args)
     }
 
-    /// Filename prefix namespacing this run's artifacts so an AE and an AR run can
-    /// share one artifacts directory without clobbering each other: `ae-` for the
-    /// auto-encoder stage, `ar-` for the auto-regressive stage. Applied to every
-    /// persisted model/config/optim/state file and every created sub-directory
-    /// (`{prefix}sample-…`, `{prefix}quantized-song`). The AE-artifacts loaders
-    /// (`load_ae_*`) always use the `ae-` prefix regardless of the current stage.
+    /// Filename prefix for this stage's artifacts, so a run and the sanity dumps can share
+    /// one artifacts directory without clobbering each other. Applied to every persisted
+    /// model/config/optim/state file and every created sub-directory (`{prefix}sample-…`).
     pub fn prefix(&self) -> &'static str {
         match self.stage {
-            Stage::Ae => "ae-",
             Stage::Ar => "ar-",
             Stage::Sanity => "",
         }
@@ -257,27 +228,6 @@ impl AppArgs {
             })
     }
 
-    /// Load the auto-encoder model config from the AE artifacts directory.
-    pub fn load_ae_model_config<C: ModelConfigExt>(&self) -> Option<C> {
-        let path = self
-            .ae_artifacts_path
-            .join(format!("ae-{MODEL_CONFIG_FILE}"));
-        load_config::<C>(&path, "ae model config")
-    }
-
-    /// Load the auto-encoder **training** config from the AE artifacts directory.
-    ///
-    /// This is the source of truth for the data-layout [`OuterConfig`] the AE was
-    /// trained under (latent dim, fingers/bins, sticky assignment, …); the AR side
-    /// must drive its data pipeline with the *same* layout so the loaded encoder
-    /// sees in-distribution inputs.
-    pub fn load_ae_training_config<C: Config>(&self) -> Option<C> {
-        let path = self
-            .ae_artifacts_path
-            .join(format!("ae-{TRAINING_CONFIG_FILE}"));
-        load_config::<C>(&path, "ae training config")
-    }
-
     /// Save the model weights into the artifacts directory.
     pub fn save_model(&self, model: &impl Module) {
         save_model(
@@ -313,20 +263,6 @@ impl AppArgs {
             self.save_model(&model_init);
             model_init
         })
-    }
-
-    /// Load the trained auto-encoder model from the AE artifacts directory.
-    pub fn load_ae_model<C: ModelConfigExt>(
-        &self,
-        model_config: &C,
-        device: &Device,
-    ) -> Option<C::Model> {
-        load_model(
-            &self.ae_artifacts_path,
-            &format!("ae-{MODEL_NAME}"),
-            model_config,
-            device,
-        )
     }
 
     /// Save the optimizer state into the artifacts directory.

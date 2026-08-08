@@ -1,5 +1,6 @@
-use crate::auto_encoder::note_sequence::ChannelsNotes;
-use crate::auto_encoder::train::{TrainingConfig, midi_reader_worker};
+use crate::auto_regressive::train::TrainingConfig;
+use crate::song::corpus::midi_reader_worker;
+use crate::song::note_sequence::ChannelsNotes;
 use burn::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -41,7 +42,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
     ) = async_channel::bounded::<ChannelsNotes>(1);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
         config.note_sequence_config.clone(),
-        config.outer_io.clone(),
+        config.io.clone(),
         rng.clone(),
         false,
         false,

@@ -1,7 +1,9 @@
-mod auto_regressive;
-pub mod data;
-pub mod generation;
-pub mod regression_output2;
-pub mod train;
+//! The **io autoregressor** — the whole model.
+//!
+//! - [`model`]: the Mamba-3 stack over the 16-lane stacked io, plus its head stack.
+//! - [`train`]: the aligned-grid data pipeline and the training loop.
+//! - [`generation`]: the free-run rollout, the teacher-forced renders, and MIDI emission.
 
-pub use auto_regressive::*;
+pub mod generation;
+pub mod model;
+pub mod train;

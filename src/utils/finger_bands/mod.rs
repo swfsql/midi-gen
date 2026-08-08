@@ -28,8 +28,8 @@
 //! transitions away), so a forward `code_attribution` pass is the confirmation step.
 //! No model, no tensors, read-only.
 
-use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::{
     NoteSequenceConfig, SingleTickNotes, assign_moving_hand_fingers, assign_sticky_fingers,
     notes_sequence,
 };
@@ -51,7 +51,7 @@ struct Stats {
     /// `[finger]` count of readable ticks where the finger is at rest (slot == rest).
     /// Together with `active` this gives the per-finger active fraction — and the corpus
     /// `rest/active` ratio is the gate pos-weight that *equalises* the active-vs-rest
-    /// contribution of the gate×key gate BCE (`OuterConfig::note_gate_pos_weight`; the gate
+    /// contribution of the gate×key gate BCE (`IoConfig::note_gate_pos_weight`; the gate
     /// is the per-finger active-vs-rest decision this balance measures). The *aggregate*
     /// ratio is layout-INVARIANT (the note count is fixed; redistributing the same notes
     /// across fingers can't change total active vs total rest), so both layouts report the
@@ -95,7 +95,7 @@ impl Stats {
 /// + tick-to-tick movement statistics for each. See the module docs.
 pub async fn finger_bands(
     note_sequence_config: &NoteSequenceConfig,
-    io_config: &OuterConfig,
+    io_config: &IoConfig,
 ) -> crate::Result<()> {
     let fingers = io_config.note_on_fingers;
     let nbins = io_config.note_on_bins; // 129: index 0 = rest, 1..=128 = key.

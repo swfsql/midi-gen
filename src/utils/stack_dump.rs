@@ -8,9 +8,9 @@
 //! line separates musical steps (a run sharing one clock value), so multi-finger stacks
 //! are visible as `stack_bit` runs under a held clock. No model, no tensors.
 
-use crate::auto_encoder::clock::ClockCursor;
-use crate::auto_encoder::data::OuterConfig;
-use crate::auto_encoder::note_sequence::{NoteSequenceConfig, expand_lane, notes_sequence};
+use crate::song::clock::ClockCursor;
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::{NoteSequenceConfig, expand_lane, notes_sequence};
 use midly::Smf;
 
 const MAX_TICKS: usize = 80;
@@ -18,7 +18,7 @@ const MAX_TICKS: usize = 80;
 /// Dump the stacked grammar of the first note-bearing lane of the first corpus song.
 pub async fn stack_dump(
     note_sequence_config: &NoteSequenceConfig,
-    io_config: &OuterConfig,
+    io_config: &IoConfig,
 ) -> crate::Result<()> {
     tokio::task::block_in_place(|| -> crate::Result<()> {
         let entry = glob::glob(crate::MIDI_FILES_PATTERN)?
