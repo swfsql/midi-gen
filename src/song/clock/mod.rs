@@ -168,20 +168,23 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, io: &IoConfig) -> 
     let [b16, one, _io] = input.dims();
     assert_eq!(one, 1);
     assert_eq!(b16, batch_size * 16);
-    let [notes_on, _restrike, instruments, _stack] = io.split(input);
+    let [notes_on, _restrike, groups, _member, _stack] = io.split(input);
     let f = io.note_on_fingers;
-    let bins = io.note_on_bins;
-    // non-rest note-on mass per row (sum over the non-sentinel key bins of every finger).
+    let width = io.note_on_finger_width();
+    // non-rest note-on mass per row: everything past the gate column of every finger —
+    // pitch class + octave on a melodic lane, the drum-key slot on lane 9. A resting
+    // finger leaves all of them zero (or carries only a Phase-B held key, which the
+    // callers' null ticks never set), so one sum covers both lane kinds.
     let nonrest_mass = notes_on
-        .reshape([b16, f, bins])
-        .narrow(2, 1, bins - 1)
+        .reshape([b16, f, width])
+        .narrow(2, 1, width - 1)
         .abs()
         .sum_dim(2)
         .sum_dim(1)
         .reshape([b16]);
-    // mass on the no-instrument sentinel (≈1 when the channel carries no instrument).
-    let no_instr = instruments
-        .reshape([b16, io.instrument_bins])
+    // mass on the no-instrument group (≈1 when the channel carries no instrument).
+    let no_instr = groups
+        .reshape([b16, io.instrument_group_bins])
         .narrow(1, 0, 1)
         .reshape([b16]);
     let nonrest = nonrest_mass.into_data().to_vec::<f32>().unwrap();

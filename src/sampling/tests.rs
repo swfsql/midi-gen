@@ -14,6 +14,19 @@ fn rng() -> ChaCha8Rng {
     ChaCha8Rng::seed_from_u64(0)
 }
 
+/// A toy io layout for the finger decode: each block is
+/// `[gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5, over a 3-class space
+/// (rest + 2 keys). The single-class octave means the melodic key is just its pitch class,
+/// which keeps every expected value below hand-derivable.
+fn toy_io(fingers: usize) -> crate::song::io::IoConfig {
+    crate::song::io::IoConfig::new()
+        .with_note_on_bins(3)
+        .with_note_on_fingers(fingers)
+        .with_key_pc_bins(2)
+        .with_key_octave_bins(1)
+        .with_drum_key_bins(1)
+}
+
 #[test]
 fn multinomial_pick_host_greedy_is_row_argmax() {
     // row-major [batch=2, classes=2]: row0 argmax=1, row1 argmax=0.
@@ -84,19 +97,19 @@ fn binary_class_batch_is_deterministic_at_probability_extremes() {
 
 #[test]
 fn collapse_greedy_gates_keys_and_restrike() {
-    // channels=1, fingers=2, classes=3 (keys=2). finger0 on (gate>0), key argmax=0 ⇒
-    // class 1, restrike on; finger1 off ⇒ emits nothing.
+    // channels=1, fingers=2. finger0 on (gate>0), pitch-class argmax=0 ⇒ class 1,
+    // restrike on; finger1 off ⇒ emits nothing.
     let on_logits = [
-        1.0f32, 5.0, 0.0, // finger0: gate 1, keys [5,0] → key0 → class 1
-        -1.0, 0.0, 5.0, // finger1: gate -1 (off)
+        1.0f32, 5.0, 0.0, 0.0, 0.0, // finger0: gate 1, pcs [5,0] → pc0 → class 1
+        -1.0, 0.0, 5.0, 0.0, 0.0, // finger1: gate -1 (off)
     ];
     let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
+        None,
         1,
-        2,
-        3,
+        &toy_io(2),
         DecodeSource::Greedy,
         &mut rng(),
     );
@@ -107,15 +120,15 @@ fn collapse_greedy_gates_keys_and_restrike() {
 
 #[test]
 fn collapse_greedy_key_tie_breaks_to_first_key() {
-    // equal key logits ⇒ lowest key wins (key0 → class 1), same first-index contract.
-    let on_logits = [1.0f32, 5.0, 5.0]; // gate on, keys [5,5]
+    // equal pitch-class logits ⇒ lowest wins (pc0 → class 1), same first-index contract.
+    let on_logits = [1.0f32, 5.0, 5.0, 0.0, 0.0]; // gate on, pcs [5,5]
     let restrike_logits = [-5.0f32];
     let (on, _restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
+        None,
         1,
-        1,
-        3,
+        &toy_io(1),
         DecodeSource::Greedy,
         &mut rng(),
     );
@@ -124,14 +137,14 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
 
 #[test]
 fn collapse_off_finger_emits_nothing() {
-    let on_logits = [-3.0f32, 5.0, 0.0]; // single finger, gate off
+    let on_logits = [-3.0f32, 5.0, 0.0, 0.0, 0.0]; // single finger, gate off
     let restrike_logits = [5.0f32];
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
+        None,
         1,
-        1,
-        3,
+        &toy_io(1),
         DecodeSource::Greedy,
         &mut rng(),
     );
@@ -143,16 +156,16 @@ fn collapse_off_finger_emits_nothing() {
 fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
     // both fingers land on key0 (class 1); finger0 restrikes, finger1 doesn't → OR = strike.
     let on_logits = [
-        1.0f32, 5.0, 0.0, // finger0 → class 1
-        1.0, 5.0, 0.0, // finger1 → class 1
+        1.0f32, 5.0, 0.0, 0.0, 0.0, // finger0 → class 1
+        1.0, 5.0, 0.0, 0.0, 0.0, // finger1 → class 1
     ];
     let restrike_logits = [3.0f32, -3.0];
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
+        None,
         1,
-        2,
-        3,
+        &toy_io(2),
         DecodeSource::Greedy,
         &mut rng(),
     );
@@ -164,24 +177,24 @@ fn collapse_two_fingers_on_same_key_merge_and_or_their_restrike() {
 fn collapse_reports_the_per_finger_slots_the_flat_key_collapse_hides() {
     // The generation cleaning re-encodes the tick in the model's OWN finger layout, so
     // the decode must report WHICH finger picked each key — `on` alone cannot say.
-    // channels=2, fingers=2, classes=3. ch0: finger0 rests, finger1 → class 2.
+    // channels=2, fingers=2. ch0: finger0 rests, finger1 → class 2.
     // ch1: both fingers pick class 1 — the note-on multi-hot merges them into the one
     // sounding note, but BOTH slots keep the pick: two fingers on one key is a legal
     // transient mid-stack state, so resolving it belongs to the cleaning (which knows
     // the tick's stack bit), not here.
     let on_logits = [
-        -1.0f32, 5.0, 0.0, // ch0 finger0: gate off → rest slot
-        1.0, 0.0, 5.0, // ch0 finger1: → class 2
-        1.0, 5.0, 0.0, // ch1 finger0: → class 1
-        1.0, 5.0, 0.0, // ch1 finger1: → class 1 (merged away)
+        -1.0f32, 5.0, 0.0, 0.0, 0.0, // ch0 finger0: gate off → rest slot
+        1.0, 0.0, 5.0, 0.0, 0.0, // ch0 finger1: → class 2
+        1.0, 5.0, 0.0, 0.0, 0.0, // ch1 finger0: → class 1
+        1.0, 5.0, 0.0, 0.0, 0.0, // ch1 finger1: → class 1 (merged away)
     ];
     let restrike_logits = [-1.0f32, -1.0, -1.0, -1.0];
     let (on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
         &restrike_logits,
+        None,
         2,
-        2,
-        3,
+        &toy_io(2),
         DecodeSource::Greedy,
         &mut rng(),
     );
@@ -197,19 +210,19 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
     // (1 = resting, 0 = active) — the INVERSE of the decoder's on-gate logit. Reading
     // it as an on-gate fired every resting finger (its all-zero unknown-key block
     // argmax'd to key 0) and dropped every active one — the "continuous C0 at the
-    // start" artifact. channels=1, fingers=3, classes=3:
+    // start" artifact. channels=1, fingers=3:
     let on = [
-        0.0f32, 0.0, 1.0, // finger0: ACTIVE (sentinel 0), key one-hot [0,1] → class 2
-        1.0, 1.0, 0.0, // finger1: REST + Phase-B held-key one-hot — must NOT fire
-        1.0, 0.0, 0.0, // finger2: REST + all-zero unknown keys — must NOT fire (no C0)
+        0.0f32, 0.0, 1.0, 1.0, 0.0, // finger0: ACTIVE (sentinel 0), pc1 + octave0 → class 2
+        1.0, 1.0, 0.0, 1.0, 0.0, // finger1: REST + Phase-B held key — must NOT fire
+        1.0, 0.0, 0.0, 0.0, 0.0, // finger2: REST + all-zero unknown key — must NOT fire (no C0)
     ];
     let restrike = [0.0f32, 0.0, 0.0]; // real-io zeros: no restrikes
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on,
         &restrike,
+        None,
         1,
-        3,
-        3,
+        &toy_io(3),
         DecodeSource::RealIo,
         &mut rng(),
     );
@@ -220,17 +233,157 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
 #[test]
 fn collapse_real_io_active_finger_with_restrike_fires_it() {
     // real-io restrike bit 1 must decode as a strike (strict `> 0` is exact on 0/1).
-    let on = [0.0f32, 1.0, 0.0]; // active, key one-hot [1,0] → class 1
+    let on = [0.0f32, 1.0, 0.0, 1.0, 0.0]; // active, pc0 + octave0 → class 1
     let restrike = [1.0f32];
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on,
         &restrike,
+        None,
         1,
-        1,
-        3,
+        &toy_io(1),
         DecodeSource::RealIo,
         &mut rng(),
     );
     assert_eq!(vec![false, true, false], on);
     assert_eq!(vec![false, true, false], restrike);
+}
+
+#[test]
+fn the_octave_draw_reads_the_row_its_pitch_class_selected() {
+    // The chained decode, pinned: the pitch class is drawn first, and the octave is drawn
+    // from logits CORRECTED by that pitch class. Two fingers with identical octave logits
+    // but different pitch classes must therefore land on different octaves — which is
+    // precisely what an independent product could never do.
+    let io = crate::song::io::IoConfig::new()
+        .with_note_on_bins(5) // rest + the 4 keys a 2 × 2 grid addresses
+        .with_note_on_fingers(2)
+        .with_key_pc_bins(2)
+        .with_key_octave_bins(2)
+        .with_drum_key_bins(1);
+    // block = [gate | pc0 pc1 | oct0 oct1 | drum0], width 6. Both fingers have FLAT octave
+    // logits, so the octave is decided entirely by the correction.
+    let on_logits = [
+        1.0f32, 9.0, 0.0, 0.0, 0.0, 0.0, // finger0: gate on, pitch class 0
+        1.0, 0.0, 9.0, 0.0, 0.0, 0.0, // finger1: gate on, pitch class 1
+    ];
+    let restrike_logits = [-9.0f32, -9.0];
+    // [finger, pitch class, octave]: pitch class 0 → octave 1, pitch class 1 → octave 0.
+    let mut cond = vec![0.0f32; 2 * io.key_pc_bins * io.key_octave_bins];
+    for finger in 0..2 {
+        let base = finger * io.key_pc_bins * io.key_octave_bins;
+        cond[base + 1] = 5.0; // pc0 → octave 1
+        cond[base + io.key_octave_bins] = 5.0; // pc1 → octave 0
+    }
+    let (_on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        Some(&cond),
+        1,
+        &io,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
+    // key = octave · pc_bins + pitch class ⇒ finger0 = 1·2 + 0 = 2 (class 3),
+    // finger1 = 0·2 + 1 = 1 (class 2).
+    assert_eq!(vec![3, 2], slots);
+
+    // Without the correction both fall back to octave 0 (the flat logits' first index), so
+    // the two fingers would collapse onto the same octave.
+    let (_on, _restrike, flat) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike_logits,
+        None,
+        1,
+        &io,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
+    assert_eq!(vec![1, 2], flat);
+}
+
+#[test]
+fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
+    // pitch class × octave spans more cells than there are MIDI keys, so the last few name
+    // nothing. A sampled stray must vanish, not alias onto a neighbour.
+    let io = crate::song::io::IoConfig::new()
+        .with_note_on_bins(4) // rest + 3 keys, but the 2 × 2 grid addresses 4
+        .with_note_on_fingers(1)
+        .with_key_pc_bins(2)
+        .with_key_octave_bins(2)
+        .with_drum_key_bins(1);
+    // gate on, pitch class 1, octave 1 ⇒ key = 1·2 + 1 = 3, which is past the 3 real keys.
+    let on_logits = [1.0f32, 0.0, 9.0, 0.0, 9.0, 0.0];
+    let (on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &[-9.0f32],
+        None,
+        1,
+        &io,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
+    assert_eq!(vec![0], slots, "the finger emits nothing");
+    assert_eq!(vec![false; 4], on);
+}
+
+#[test]
+fn the_drum_lane_decodes_its_vocabulary_slot_back_to_a_midi_key() {
+    // Lane 9 reads the flat drum block; its slot maps through DRUM_KEYS, so the emitted
+    // class is the real percussion note number + 1 rather than a pitch-class product.
+    use crate::song::instruments::{DRUM_KEYS, DRUM_LANE};
+    let io = crate::song::io::IoConfig::new().with_note_on_fingers(1);
+    let width = io.note_on_finger_width();
+    let mut on_logits = vec![0.0f32; (DRUM_LANE + 1) * width];
+    // every lane below 9 rests; lane 9's finger sounds and picks vocabulary slot 4.
+    for lane in 0..DRUM_LANE {
+        on_logits[lane * width] = -9.0;
+    }
+    on_logits[DRUM_LANE * width] = 9.0;
+    on_logits[DRUM_LANE * width + io.drum_key_offset() + 4] = 9.0;
+    let restrike = vec![-9.0f32; DRUM_LANE + 1];
+    let (on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
+        &on_logits,
+        &restrike,
+        None,
+        DRUM_LANE + 1,
+        &io,
+        DecodeSource::Greedy,
+        &mut rng(),
+    );
+    let expected_class = DRUM_KEYS[4] as usize + 1;
+    assert_eq!(expected_class, slots[DRUM_LANE]);
+    assert!(on[DRUM_LANE * io.note_on_bins + expected_class]);
+}
+
+#[test]
+fn an_impossible_group_member_cell_decodes_as_no_selection() {
+    // 15 of the 18 × 8 cells have no program behind them. The conditional head learns to
+    // leave them empty, but a sampled stray must decode as "nothing selected" so the cleaner
+    // holds whatever the channel already had — never as some arbitrary neighbouring program.
+    use crate::song::instruments::{GROUP_NONE, InstrumentIndex, group_members};
+    let io = crate::song::io::IoConfig::new();
+    let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+    let pick = |group: usize, member: usize| -> usize {
+        let mut g = vec![0.0f32; groups];
+        let mut m = vec![0.0f32; members];
+        g[group] = 9.0;
+        m[member] = 9.0;
+        instrument::collapse_group_member_host(
+            &g,
+            &m,
+            None,
+            1,
+            &io,
+            DecodeSource::Greedy,
+            &mut rng(),
+        )[0]
+    };
+    // Synth Lead (group 11) has 5 members, so slot 5 names no program.
+    assert_eq!(5, group_members(11));
+    assert_eq!(0, pick(11, 5), "an impossible cell selects nothing");
+    // ... while its last real member round-trips to its class.
+    let expected = InstrumentIndex::from_non_drum_program(midly::num::u7::new(87)); // Lead 8
+    assert_eq!(expected.0 + 1, pick(11, 4));
+    // group 0 is no-instrument whatever the member says.
+    assert_eq!(0, pick(GROUP_NONE, 3));
 }

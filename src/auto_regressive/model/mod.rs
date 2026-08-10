@@ -9,20 +9,29 @@
 //! chord distribution.
 //!
 //! ```text
-//! P_t[ch] = E_key(io_t[ch])                                  # shared key alphabet   → f_io
-//! u_t[ch] = lane_in(P_t[ch])                                 # shared lane alphabet  → d_l
+//! u_t[ch] = lane_in(io_t[ch])                                # shared lane alphabet  → d_l
 //! x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
-//! q_t[ch] = lane_out(early_out_proj(x)[ch])                                          → f_io
+//! q_t[ch] = early_out_proj(x)[ch]                            # the chain's context   → d_q
+//! y_t[ch] = lane_out(q_t[ch])                                                        → io
 //! g_tmp, g_copy = σ(path_gate_proj(x))                       # 2 × 16 × (fingers+2), init-open
-//! g_sil[ch]     = σ(sil_proj(P_t[ch]))                       # memoryless per-finger veto
-//! copy_t[ch]    = β ⊙ logit_view(io_t[ch])  [+ expand_nobias(combiner(P_t[ch]))]
-//! y_t[ch] = g_sil ⊙ ( g_tmp ⊙ expand(q_t[ch]) + g_copy ⊙ copy_t[ch] )  [+ prev_to_out(P_t[ch])]
+//! g_sil[ch]     = σ(sil_proj(io_t[ch]))                      # memoryless per-finger veto
+//! copy_t[ch]    = β ⊙ logit_view(io_t[ch])  [+ combiner(io_t[ch])]
+//! y_t[ch] = g_sil ⊙ ( g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] )  [+ prev_to_out(io_t[ch])]
+//! y_t[ch][octave | member] += g_tmp ⊙ ChainCond(q_t[ch], first factor)   # see `ChainCond`
 //! ```
 //!
-//! **Three alphabets are shared, so nothing is learned 16× or 8× over.** The key
-//! embedding/readout is shared across fingers *and* lanes (pitch structure learned once);
-//! `lane_in`/`lane_out` are shared across the 16 lanes (a lane-invariant io alphabet), with
-//! lane identity carried by `in_proj`/`early_out_proj`'s per-lane columns.
+//! **One alphabet is shared, so nothing is learned 16× over**: `lane_in`/`lane_out` speak a
+//! lane-invariant io language, with lane identity carried by `in_proj`/`early_out_proj`'s
+//! per-lane columns. The keys need no sharing machinery — 12 pitch classes and 11 octaves
+//! are learned from every strike in the corpus by construction.
+//!
+//! **The heads are chained, not independent** ([`ChainCond`]). A key is
+//! `P(pitch class) · P(octave | pitch class)` and an instrument `P(group) · P(member |
+//! group)`. Two *independent* softmaxes would be a rank-1 table: a model torn between C2 and
+//! D4 puts equal mass on the phantoms C4 and D2. The chain rule is an identity, so the pair
+//! represents exactly what one wide softmax does. Lane 9 is exempt from the key split — a GM
+//! drum number names a sound, not a pitch — and keeps a flat softmax over
+//! [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS).
 //!
 //! **The rim copy is load-bearing, not an optimization.** One `d_model` vector must serve
 //! all 16 lanes; it can only do so because holds and freezes cost nothing. The io tick is a
@@ -33,7 +42,7 @@
 //! all-tick rate (see `regression::JointMetrics`).
 
 use crate::song::clock::{ClockConfig, cat_clock3};
-use crate::song::instruments::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
+use crate::song::instruments::{DRUM_KEYS, INSTRUMENT_GROUP_BINS, INSTRUMENT_MEMBER_BINS};
 use crate::song::io::IoConfig;
 use crate::utils::sanity::sanity as san;
 use burn::module::{Initializer, Module, Param};
@@ -61,10 +70,16 @@ pub struct IoArConfig {
     // ---- per-lane io layout (mirrors `IoConfig`; set via [`Self::with_io_layout`]) ----
     #[config(default = 8)]
     pub note_on_fingers: usize,
-    #[config(default = 129)]
-    pub note_on_bins: usize,
-    #[config(default = "1 + NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()")]
-    pub instrument_bins: usize,
+    #[config(default = 12)]
+    pub key_pc_bins: usize,
+    #[config(default = 11)]
+    pub key_octave_bins: usize,
+    #[config(default = "DRUM_KEYS.len()")]
+    pub drum_key_bins: usize,
+    #[config(default = "INSTRUMENT_GROUP_BINS")]
+    pub instrument_group_bins: usize,
+    #[config(default = "INSTRUMENT_MEMBER_BINS")]
+    pub instrument_member_bins: usize,
     #[config(default = 1)]
     pub stack_bins: usize,
 
@@ -74,14 +89,21 @@ pub struct IoArConfig {
     #[config(default = "ClockConfig::new()")]
     pub clock: ClockConfig,
 
-    /// **Shared key alphabet** across fingers *and* lanes. With `Some(d_k)`, each finger's
-    /// 128 key channels are compressed through one bias-free `Linear(keys → d_k)` on the
-    /// input and read back through one `Linear(d_k → keys)` (per-key bias) on the output,
-    /// so "key k" is learned once from every finger of every lane instead of `16 × fingers`
-    /// times. The per-finger rest bin and the restrike/instrument/stack tails stay dense.
-    /// `None` = dense projections. NOT record-compatible across the switch.
-    #[config(default = "None")]
-    pub key_factor_dim: Option<usize>,
+    /// Interaction capacity of the **octave** head's chaining on the pitch class — see
+    /// [`ChainCond`]. `Some(0)` is a static bias table (context-free); `Some(r)` an
+    /// `r`-dimensional learned basis of correction patterns; `None` the full map, which at
+    /// `12 × 11` is only rank 132 anyway.
+    ///
+    /// Not an io-layout decision — the row is byte-identical at every setting, so this is
+    /// the ablation dial for "how much does the joint need to depart from independence".
+    #[config(default = "Some(16)")]
+    pub octave_cond_rank: Option<usize>,
+
+    /// The same dial for the instrument **member** head's chaining on the group. Full is
+    /// rank 144 (`18 × 8`); the corpus changes instrument about once per lane per song, so
+    /// there is far less signal here than for octaves.
+    #[config(default = "Some(8)")]
+    pub member_cond_rank: Option<usize>,
 
     /// **Shared lane alphabet** on the input rim: with `Some(d_l)`, one bias-free
     /// `Linear(factored_io_dim → d_l)` embeds *every* lane's tick before `in_proj`. All 16
@@ -145,72 +167,189 @@ impl IoArConfig {
     /// truth. Called at launch so the two configs can never drift.
     pub fn with_io_layout(self, io: &IoConfig) -> Self {
         self.with_note_on_fingers(io.note_on_fingers)
-            .with_note_on_bins(io.note_on_bins)
-            .with_instrument_bins(io.instrument_bins)
+            .with_key_pc_bins(io.key_pc_bins)
+            .with_key_octave_bins(io.key_octave_bins)
+            .with_drum_key_bins(io.drum_key_bins)
+            .with_instrument_group_bins(io.instrument_group_bins)
+            .with_instrument_member_bins(io.instrument_member_bins)
             .with_stack_bins(io.stack_width())
     }
 
-    /// Keys per finger (the note-on classes minus the rest sentinel), canonically 128.
-    pub const fn keys(&self) -> usize {
-        self.note_on_bins - 1
+    /// One note-on finger's block: `[rest/gate | pitch class | octave | drum key]`. Must
+    /// equal [`IoConfig::note_on_finger_width`].
+    pub const fn note_on_finger_width(&self) -> usize {
+        1 + self.key_pc_bins + self.key_octave_bins + self.drum_key_bins
     }
 
-    /// One lane's io width: `[note_on (fingers·bins) | restrike (fingers) | instrument |
-    /// stack]`. Must equal [`IoConfig::io_dim`].
+    /// One lane's io width: `[note_on (fingers·block) | restrike (fingers) |
+    /// instrument group | instrument member | stack]`. Must equal [`IoConfig::io_dim`].
     pub const fn io_dim(&self) -> usize {
-        self.note_on_fingers * self.note_on_bins
+        self.note_on_fingers * self.note_on_finger_width()
             + self.note_on_fingers
-            + self.instrument_bins
+            + self.instrument_group_bins
+            + self.instrument_member_bins
             + self.stack_bins
-    }
-
-    /// The tail after the note-on segment: `restrike | instrument | stack`, which the key
-    /// factorization passes through untouched.
-    pub const fn tail_dim(&self) -> usize {
-        self.note_on_fingers + self.instrument_bins + self.stack_bins
-    }
-
-    /// One lane's width in the **factored** view: per finger `1 (rest) + d_k` instead of
-    /// `1 + keys` when the key alphabet is on; identity otherwise.
-    pub fn factored_io_dim(&self) -> usize {
-        match self.key_factor_dim {
-            Some(d_k) => {
-                assert!(
-                    d_k >= 1 && d_k < self.keys(),
-                    "key_factor_dim must compress the key alphabet (1 ≤ d_k < keys = {})",
-                    self.keys(),
-                );
-                self.note_on_fingers * (1 + d_k) + self.tail_dim()
-            }
-            None => self.io_dim(),
-        }
     }
 
     /// Per-lane width `in_proj` reads (before the clock columns).
     pub fn lane_in_dim(&self) -> usize {
-        self.lane_factor_dim
-            .unwrap_or_else(|| self.factored_io_dim())
+        self.lane_factor_dim.unwrap_or_else(|| self.io_dim())
     }
 
-    /// Per-lane query width `early_out_proj` emits.
+    /// Per-lane query width `early_out_proj` emits — also the context width the chained
+    /// conditioning heads read (see [`ChainCond`]).
     pub fn lane_query_dim(&self) -> usize {
-        self.lane_out_dim.unwrap_or_else(|| self.factored_io_dim())
+        self.lane_out_dim.unwrap_or_else(|| self.io_dim())
     }
 
-    /// How many gate slots one lane needs: one per finger (broadcast over its key bins and
-    /// its restrike bit) + one for the instrument tail + one for the stack bit.
+    /// How many gate slots one lane needs: one per finger (broadcast over its key block and
+    /// its restrike bit) + one for the instrument (both axes together — they move as one
+    /// event) + one for the stack bit.
     pub const fn gate_slots(&self) -> usize {
         self.note_on_fingers + 2
     }
 }
 
+/// A **chained** head's conditioning: the correction the first factor's outcome applies to
+/// the second factor's logits.
+///
+/// `P(a, b) = P(a) · P(b | a)` is the chain rule — an identity, not an approximation — so a
+/// pair of narrow softmaxes represents exactly what one wide softmax over the `G × M` joint
+/// does, provided the second factor can actually see the first. That is this module: the
+/// `M` logits the rim emits are corrected by
+///
+/// ```text
+/// Δ[g, m] = (code(q) · U)[g, m] + A[g, m]        code(q) = V·q  (rank r)  or  q  (full)
+/// ```
+///
+/// where `A` is a static table and `U` a learned basis of correction *patterns* scaled by
+/// context. Both are **zero-init**, so training starts at the plain independent product —
+/// maximal sharing between the two factors — and pays weight decay for every interaction it
+/// introduces. "Independent unless the data earns otherwise": a phantom costs NLL directly
+/// (mass on C4/D2 is mass not on C2/D4), so the loss pulls interaction in exactly where it
+/// belongs.
+///
+/// `r` caps how many independent correction patterns the head can keep. Full is
+/// `min(d_q, G·M)` — 132 for octaves, 144 for members — and past that extra rank buys
+/// nothing, since the correction has nowhere else to live. Below that, `G` of the
+/// directions are invisible anyway (a constant added to a row survives no softmax) and `M`
+/// are already covered by the base logits, leaving `G·M − G − M + 1` genuinely new.
+///
+/// **Not per-finger.** The octave head shares one `[12, 11]` table across the 8 fingers; a
+/// finger's own register preference already lives in `lane_out`'s per-finger columns, which
+/// produce the base octave logits.
+#[derive(Module, Debug)]
+pub struct ChainCond {
+    /// Context projection `V: Linear(d_q → r)`, bias-free. `None` at full rank (the query
+    /// *is* the code) and at rank 0 (there is no code).
+    pub proj: Option<Linear>,
+    /// Interaction basis `U [code, groups, members]`, zero-init. `None` at rank 0, which
+    /// leaves the head a static bias table.
+    pub basis: Option<Param<Tensor<3>>>,
+    /// Static correction `A [groups, members]`, zero-init.
+    pub bias: Param<Tensor<2>>,
+}
+
+impl ChainCond {
+    /// `rank`: `Some(0)` bias-only, `Some(r)` rank-`r`, `None` full (a direct `d_q`-wide
+    /// basis, which is *cheaper* than the factored form once `r` passes
+    /// `d_q · G · M / (d_q + G · M)` — about 87 for the octave head).
+    fn init(rank: Option<usize>, d_q: usize, groups: usize, members: usize, device: &Device) -> Self {
+        let code = match rank {
+            Some(0) => None,
+            Some(r) => Some(r),
+            None => Some(d_q),
+        };
+        let proj = match rank {
+            Some(r) if r > 0 => Some(LinearConfig::new(d_q, r).with_bias(false).init(device)),
+            _ => None,
+        };
+        let basis = code.map(|c| Param::from_tensor(Tensor::<3>::zeros([c, groups, members], device)));
+        Self {
+            proj,
+            basis,
+            bias: Param::from_tensor(Tensor::<2>::zeros([groups, members], device)),
+        }
+    }
+
+    /// The per-row context code `[rows, code]`, or `None` for a bias-only head.
+    fn code(&self, q: Tensor<2>) -> Option<Tensor<2>> {
+        self.basis.as_ref()?;
+        Some(match &self.proj {
+            Some(v) => v.forward(q),
+            None => q,
+        })
+    }
+
+    /// The correction table `[rows, groups, members]` for every possible first-factor
+    /// outcome. Materialized whole only at generation (one tick, ~17k floats); the training
+    /// path gathers instead — see [`Self::gather`].
+    fn table(&self, code: Option<Tensor<2>>, rows: usize, device: &Device) -> Tensor<3> {
+        let [groups, members] = self.bias.dims();
+        let bias = self.bias.val().unsqueeze_dim::<3>(0);
+        match (&self.basis, code) {
+            (Some(u), Some(c)) => {
+                let [k, _g, _m] = u.dims();
+                let cu = c
+                    .matmul(u.val().reshape([k, groups * members]))
+                    .reshape([rows, groups, members]);
+                cu + bias
+            }
+            _ => bias.expand([rows, groups, members]).to_device(device),
+        }
+    }
+
+    /// The correction for the outcomes actually selected: `sel [rows, slots, groups]`
+    /// one-hots (one "slot" per finger for octaves, a single slot for members) against the
+    /// table, giving `[rows, slots, members]`.
+    ///
+    /// Gathers rather than materializing the table per slot, so a training window costs one
+    /// `[rows, G, M]` intermediate instead of `rows · slots · G · M`.
+    fn gather(&self, code: Option<Tensor<2>>, sel: Tensor<3>) -> Tensor<3> {
+        let [rows, slots, groups] = sel.dims();
+        let [_g, members] = self.bias.dims();
+        // static part: `sel · A`, one shared table for every row and slot.
+        let mut out = sel
+            .clone()
+            .reshape([rows * slots, groups])
+            .matmul(self.bias.val())
+            .reshape([rows, slots, members]);
+        // context part: `sel · (c · U)`, a per-ROW table batched over the slots.
+        if let (Some(u), Some(c)) = (&self.basis, code) {
+            let [k, _g, _m] = u.dims();
+            let cu = c
+                .matmul(u.val().reshape([k, groups * members]))
+                .reshape([rows, groups, members]);
+            out = out + sel.matmul(cu);
+        }
+        out
+    }
+}
+
+/// What the chained heads need to finish a logits row once their first factors are known —
+/// produced by the forward, consumed by [`IoAr::condition_logits`] (training / metrics) or
+/// [`IoAr::cond_tables`] (generation).
+///
+/// Rows are `batch · sequence · lanes`, in the io row's own order.
+#[derive(Clone, Debug)]
+pub struct ChainInputs {
+    /// Context code for the octave head, `[rows, r]`. `None` for a bias-only head or under
+    /// [`IoArConfig::bypass`].
+    pub octave: Option<Tensor<2>>,
+    /// Context code for the instrument member head, `[rows, r]`.
+    pub member: Option<Tensor<2>>,
+    /// The temporal path's per-slot gate `[rows, fingers + 2]`. A correction is temporal
+    /// content, so it rides this gate and vanishes wherever the rim defers to the structural
+    /// copy. `None` when the rim copy is off (the temporal path is then the whole output).
+    pub temporal_gate: Option<Tensor<2>>,
+}
+
 #[derive(Module, Debug)]
 pub struct IoAr {
-    /// Shared key embedding `E: Linear(keys → d_k)` (bias-free), applied to every finger of
-    /// every lane. `None` under the dense layout.
-    pub key_embed: Option<Linear>,
-    /// Shared key readout `E': Linear(d_k → keys)` (per-key bias). Untied from `key_embed`.
-    pub key_unembed: Option<Linear>,
+    /// Chains the **octave** logits on the pitch class (see [`ChainCond`]).
+    pub octave_cond: ChainCond,
+    /// Chains the instrument **member** logits on the group.
+    pub member_cond: ChainCond,
     /// Shared per-lane input embedding (see [`IoArConfig::lane_factor_dim`]).
     pub lane_in: Option<Linear>,
     /// Shared per-lane output map (see [`IoArConfig::lane_out_dim`]).
@@ -234,8 +373,13 @@ pub struct IoAr {
     pub prev_out: Option<Linear>,
     // io layout, carried so the forward can slice/broadcast without the config.
     pub fingers: usize,
-    pub bins: usize,
-    pub instrument_bins: usize,
+    /// One finger's block width, `1 + pc + octave + drum key`.
+    pub finger_width: usize,
+    pub key_pc_bins: usize,
+    pub key_octave_bins: usize,
+    pub drum_key_bins: usize,
+    pub instrument_group_bins: usize,
+    pub instrument_member_bins: usize,
     pub stack_bins: usize,
     pub bypass: bool,
 }
@@ -243,18 +387,11 @@ pub struct IoAr {
 impl IoArConfig {
     pub fn init(&self, device: &Device) -> IoAr {
         let d_model = self.mamba_block.d_model;
-        let keys = self.keys();
-        let f_io = self.factored_io_dim();
+        let f_io = self.io_dim();
         let d_l = self.lane_in_dim();
         let d_q = self.lane_query_dim();
         let slots = self.gate_slots();
 
-        let key_embed = self
-            .key_factor_dim
-            .map(|d_k| LinearConfig::new(keys, d_k).with_bias(false).init(device));
-        let key_unembed = self
-            .key_factor_dim
-            .map(|d_k| LinearConfig::new(d_k, keys).with_bias(true).init(device));
         let lane_in = self
             .lane_factor_dim
             .map(|d_l| LinearConfig::new(f_io, d_l).with_bias(false).init(device));
@@ -306,8 +443,20 @@ impl IoArConfig {
         );
 
         IoAr {
-            key_embed,
-            key_unembed,
+            octave_cond: ChainCond::init(
+                self.octave_cond_rank,
+                d_q,
+                self.key_pc_bins,
+                self.key_octave_bins,
+                device,
+            ),
+            member_cond: ChainCond::init(
+                self.member_cond_rank,
+                d_q,
+                self.instrument_group_bins,
+                self.instrument_member_bins,
+                device,
+            ),
             lane_in,
             lane_out,
             in_proj: LinearConfig::new(LANES * d_l + self.clock.dim(), d_model)
@@ -325,8 +474,12 @@ impl IoArConfig {
             sil_proj,
             prev_out,
             fingers: self.note_on_fingers,
-            bins: self.note_on_bins,
-            instrument_bins: self.instrument_bins,
+            finger_width: self.note_on_finger_width(),
+            key_pc_bins: self.key_pc_bins,
+            key_octave_bins: self.key_octave_bins,
+            drum_key_bins: self.drum_key_bins,
+            instrument_group_bins: self.instrument_group_bins,
+            instrument_member_bins: self.instrument_member_bins,
             stack_bins: self.stack_bins,
             bypass: self.bypass,
         }
@@ -369,78 +522,20 @@ fn unflatten_rows(x: Tensor<2>, b: usize, seq: usize, lanes: usize) -> Tensor<3>
     x.reshape([b, seq, lanes * width])
 }
 
-/// Compress each finger's key block through the shared key embedding `E` (identity when
-/// `embed` is `None`): `[rows, fingers·bins | tail] → [rows, fingers·(1+d_k) | tail]`. The
-/// per-finger rest bin and the restrike/instrument/stack tail pass through untouched.
-fn embed_keys_rows(embed: Option<&Linear>, fingers: usize, bins: usize, x: Tensor<2>) -> Tensor<2> {
-    let Some(embed) = embed else {
-        return x;
-    };
-    let [rows, width] = x.dims();
-    let keys = bins - 1;
-    let [_keys, d_k] = embed.weight.dims();
-    let head = x.clone().narrow(1, 0, fingers * bins);
-    let tail = x.narrow(1, fingers * bins, width - fingers * bins);
-    let head = head.reshape([rows * fingers, bins]);
-    let rest = head.clone().narrow(1, 0, 1); // per-finger rest bin, kept dense
-    // shared alphabet: the same E embeds every finger of every lane (onset one-hot,
-    // Phase-B held key, or all-zeros before the finger's first strike).
-    let emb = embed.forward(head.narrow(1, 1, keys));
-    let head = Tensor::cat(vec![rest, emb], 1).reshape([rows, fingers * (1 + d_k)]);
-    Tensor::cat(vec![head, tail], 1)
-}
-
-/// Expand the factored per-lane output back to full io logits through the shared key
-/// readout (identity when `unembed` is `None`): per finger `[rest | query(d_k)] → [rest |
-/// keys]` with `logits[f, k] = q_f · E'_k (+ b_k)`. `bias = false` drops `b_k` — the
-/// temporal path adds it once, the copy delta is additive on top.
-fn expand_keys_rows(
-    unembed: Option<&Linear>,
-    fingers: usize,
-    bins: usize,
-    y: Tensor<2>,
-    bias: bool,
-) -> Tensor<2> {
-    let Some(unembed) = unembed else {
-        return y;
-    };
-    let [rows, width] = y.dims();
-    let [d_k, keys] = unembed.weight.dims();
-    let head_w = fingers * (1 + d_k);
-    let head = y
-        .clone()
-        .narrow(1, 0, head_w)
-        .reshape([rows * fingers, 1 + d_k]);
-    let tail = y.narrow(1, head_w, width - head_w);
-    let rest = head.clone().narrow(1, 0, 1); // per-finger rest/gate logit, kept dense
-    let q = head.narrow(1, 1, d_k);
-    let k = if bias {
-        unembed.forward(q)
-    } else {
-        q.matmul(unembed.weight.val())
-    };
-    assert_eq!([rows * fingers, keys], k.dims());
-    let note_on = Tensor::cat(vec![rest, k], 1).reshape([rows, fingers * bins]);
-    Tensor::cat(vec![note_on, tail], 1)
-}
-
 impl IoAr {
-    /// One lane's io width (full, expanded).
+    /// One lane's io width.
     fn io_dim(&self) -> usize {
-        self.fingers * self.bins + self.fingers + self.instrument_bins + self.stack_bins
-    }
-
-    fn embed_keys_rows(&self, x: Tensor<2>) -> Tensor<2> {
-        embed_keys_rows(self.key_embed.as_ref(), self.fingers, self.bins, x)
-    }
-
-    fn expand_keys_rows(&self, y: Tensor<2>, bias: bool) -> Tensor<2> {
-        expand_keys_rows(self.key_unembed.as_ref(), self.fingers, self.bins, y, bias)
+        self.fingers * self.finger_width
+            + self.fingers
+            + self.instrument_group_bins
+            + self.instrument_member_bins
+            + self.stack_bins
     }
 
     /// Broadcast one lane's `[rows, gate_slots]` gate vector to its full io width: each
-    /// finger's scalar over its key bins **and** its restrike bit, then one scalar over the
-    /// instrument tail and one over the stack bit — the io layout order.
+    /// finger's scalar over its key block **and** its restrike bit, then one scalar over
+    /// **both** instrument axes (group and member name one event, so they share a gate) and
+    /// one over the stack bit — the io layout order.
     fn gate_slice_rows(&self, g: Tensor<2>) -> Tensor<2> {
         let [rows, slots] = g.dims();
         let f = self.fingers;
@@ -449,12 +544,12 @@ impl IoAr {
         let note_on = gf
             .clone()
             .reshape([rows, f, 1])
-            .expand([rows, f, self.bins])
-            .reshape([rows, f * self.bins]);
+            .expand([rows, f, self.finger_width])
+            .reshape([rows, f * self.finger_width]);
         let instr = g
             .clone()
             .narrow(1, f, 1)
-            .expand([rows, self.instrument_bins]);
+            .expand([rows, self.instrument_group_bins + self.instrument_member_bins]);
         let stack = g.narrow(1, f + 1, 1).expand([rows, self.stack_bins]);
         Tensor::cat(vec![note_on, gf, instr, stack], 1)
     }
@@ -471,9 +566,12 @@ impl IoAr {
         let note_on = g
             .clone()
             .reshape([rows, self.fingers, 1])
-            .expand([rows, self.fingers, self.bins])
-            .reshape([rows, self.fingers * self.bins]);
-        let instr = Tensor::<2>::ones([rows, self.instrument_bins], &device);
+            .expand([rows, self.fingers, self.finger_width])
+            .reshape([rows, self.fingers * self.finger_width]);
+        let instr = Tensor::<2>::ones(
+            [rows, self.instrument_group_bins + self.instrument_member_bins],
+            &device,
+        );
         let stack = Tensor::<2>::ones([rows, self.stack_bins], &device);
         Some(Tensor::cat(vec![note_on, g, instr, stack], 1))
     }
@@ -485,49 +583,195 @@ impl IoAr {
             .copy_scale
             .as_ref()
             .expect("the copy path requires copy_scale (prev_copy)");
-        let view = logit_view(
-            io,
-            self.fingers,
-            self.bins,
-            self.instrument_bins,
-            self.stack_bins,
-        );
+        let view = logit_view(io, self.fingers, self.finger_width, self.stack_bins);
         let beta = self.gate_slice_rows(scale.val().unsqueeze_dim::<2>(0)); // [1, io]
         view * beta
     }
 
+    /// Slice the **pitch-class** one-hots out of a raw io row's note-on segment:
+    /// `[rows, io] → [rows, fingers, pc]`. The first factor of the chained key head, and
+    /// what [`ChainCond::gather`] selects the octave correction with.
+    fn pc_selector_rows(&self, io_rows: Tensor<2>) -> Tensor<2> {
+        let [rows, _] = io_rows.dims();
+        io_rows
+            .narrow(1, 0, self.fingers * self.finger_width)
+            .reshape([rows * self.fingers, self.finger_width])
+            .narrow(1, 1, self.key_pc_bins)
+            .reshape([rows, self.fingers * self.key_pc_bins])
+    }
+
+    /// Slice the instrument **group** one-hot out of a raw io row: `[rows, io] → [rows,
+    /// groups]`. The first factor of the chained instrument head.
+    fn group_selector_rows(&self, io_rows: Tensor<2>) -> Tensor<2> {
+        let off = self.fingers * self.finger_width + self.fingers;
+        io_rows.narrow(1, off, self.instrument_group_bins)
+    }
+
+    /// Add the chained corrections to a logits row, selecting each second factor's
+    /// correction with the **given** first-factor one-hots.
+    ///
+    /// Callers supply the selection from whichever side they have: the loss and every
+    /// metric pass the **target** row, generation passes what it just **sampled**. For
+    /// joint correctness the two agree exactly — when the first factor's argmax is right
+    /// both conditionings are the same table row, and when it is wrong the tick is already
+    /// scored incorrect — so the training path never needs a second pass.
+    ///
+    /// `sel_io` is a raw 0/1 io row (`[rows, io]`); `code` the conditioning basis from
+    /// [`Self::cond_code`]. Rows whose selector is all-zero (a resting finger, or the
+    /// no-instrument group's absent member) get a zero correction, which is exactly right:
+    /// there is nothing to condition on and their loss is masked anyway.
+    fn apply_chain_cond(&self, y: Tensor<2>, sel_io: Tensor<2>, chain: &ChainInputs) -> Tensor<2> {
+        let [rows, io_dim] = y.dims();
+        let f = self.fingers;
+        let (pc, oct) = (self.key_pc_bins, self.key_octave_bins);
+        let (groups, members) = (self.instrument_group_bins, self.instrument_member_bins);
+
+        // ---- octave | pitch class, per finger ----
+        let sel_pc = self
+            .pc_selector_rows(sel_io.clone())
+            .reshape([rows, f, pc]);
+        let mut d_oct = self.octave_cond.gather(chain.octave.clone(), sel_pc);
+        if let Some(g) = &chain.temporal_gate {
+            // The correction is temporal CONTENT, so it rides `g_tmp`: where the rim hands
+            // the tick to the structural copy the correction switches off with it, and the
+            // copy stays an exact hold predictor no matter what the interaction learns.
+            d_oct = d_oct * g.clone().narrow(1, 0, f).reshape([rows, f, 1]);
+        }
+        let d_oct = d_oct.reshape([rows * f, oct]);
+        // scatter back into each finger's octave sub-segment, leaving gate / pitch class /
+        // drum key untouched.
+        let note_on = y.clone().narrow(1, 0, f * self.finger_width);
+        let tail = y.narrow(
+            1,
+            f * self.finger_width,
+            io_dim - f * self.finger_width,
+        );
+        let blocks = note_on.reshape([rows * f, self.finger_width]);
+        let before = blocks.clone().narrow(1, 0, 1 + pc);
+        let octaves = blocks.clone().narrow(1, 1 + pc, oct) + d_oct;
+        let after = blocks.narrow(1, 1 + pc + oct, self.drum_key_bins);
+        let note_on = Tensor::cat(vec![before, octaves, after], 1)
+            .reshape([rows, f * self.finger_width]);
+
+        // ---- member | group ----
+        let sel_group = self
+            .group_selector_rows(sel_io)
+            .reshape([rows, 1, groups]);
+        let mut d_member = self.member_cond.gather(chain.member.clone(), sel_group);
+        if let Some(g) = &chain.temporal_gate {
+            d_member = d_member * g.clone().narrow(1, f, 1).reshape([rows, 1, 1]);
+        }
+        let d_member = d_member.reshape([rows, members]);
+        let tail_len = tail.dims()[1];
+        let pre = tail.clone().narrow(1, 0, f + groups); // restrike | group
+        let member = tail.clone().narrow(1, f + groups, members) + d_member;
+        let post = tail.narrow(
+            1,
+            f + groups + members,
+            tail_len - f - groups - members,
+        ); // stack
+        Tensor::cat(vec![note_on, pre, member, post], 1)
+    }
+
+    /// Finish a logits row: add the octave and member corrections chosen by `selector_io`'s
+    /// first factors. See [`Self::apply_chain_cond`] for why passing the **target** row here
+    /// is exact for the loss and for every argmax metric.
+    ///
+    /// # Shapes
+    ///   - logits / selector_io `[batch_size, sequence, 16 · io_dim]`
+    ///   - output: same as logits
+    pub fn condition_logits(
+        &self,
+        logits: Tensor<3>,
+        selector_io: Tensor<3>,
+        chain: &ChainInputs,
+    ) -> Tensor<3> {
+        let [b, seq, width] = logits.dims();
+        assert_eq!([b, seq, width], selector_io.dims());
+        let io_dim = self.io_dim();
+        let y = self.apply_chain_cond(
+            flatten_rows(logits, io_dim),
+            flatten_rows(selector_io, io_dim),
+            chain,
+        );
+        unflatten_rows(y, b, seq, LANES)
+    }
+
+    /// The chained corrections for **every** possible first-factor outcome, for a single
+    /// tick — what the host-side sampler reads after drawing a pitch class / group.
+    ///
+    /// `rows` is `batch · lanes` for the tick being decoded. Returns
+    /// `(octave [rows, fingers, pc, octave], member [rows, groups, members])`, both already
+    /// scaled by the temporal gate. Materializing the whole table is what keeps generation at
+    /// ONE device sync per tick: at 16 lanes that is ~17k + 2.3k floats, so the two-stage
+    /// draw costs a slice lookup rather than a second forward.
+    ///
+    /// Every [`ChainInputs`] field can legitimately be `None` — a bias-only head under
+    /// `Some(0)`, with the rim copy off — which is why the row count is passed in rather
+    /// than recovered from whichever tensor happens to be present.
+    pub fn cond_tables(&self, chain: &ChainInputs, rows: usize) -> (Tensor<4>, Tensor<3>) {
+        let (f, pc, oct) = (self.fingers, self.key_pc_bins, self.key_octave_bins);
+        let device = self.octave_cond.bias.device();
+        let octave = self
+            .octave_cond
+            .table(chain.octave.clone(), rows, &device)
+            .reshape([rows, 1, pc, oct])
+            .expand([rows, f, pc, oct]);
+        let member = self
+            .member_cond
+            .table(chain.member.clone(), rows, &device);
+        match &chain.temporal_gate {
+            Some(g) => (
+                octave * g.clone().narrow(1, 0, f).reshape([rows, f, 1, 1]),
+                member * g.clone().narrow(1, f, 1).reshape([rows, 1, 1]),
+            ),
+            None => (octave, member),
+        }
+    }
+
     /// The full output rim for one flattened batch of lane-ticks.
     ///
-    /// `x` is the last Mamba layer's (normed) output `[b, seq, d_model]`; `p_rows` the
-    /// input tick's factored embedding `[b·seq·lanes, f_io]`; `io_rows` the RAW input io
-    /// `[b·seq·lanes, io]`. Returns the io logits `[b, seq, lanes·io]` and the diagnostic
-    /// `[2]` gate means (`[mean g_tmp, mean g_copy]`, inner backend, over the pre-broadcast
-    /// slot scalars) when the rim is on.
+    /// `x` is the last Mamba layer's (normed) output `[b, seq, d_model]`; `io_rows` the RAW
+    /// input io `[b·seq·lanes, io]`. Returns the io logits `[b, seq, lanes·io]`, the
+    /// [`ChainInputs`] the chained heads need once their first factors are known, and the
+    /// diagnostic `[2]` gate means (`[mean g_tmp, mean g_copy]`, inner backend, over the
+    /// pre-broadcast slot scalars) when the rim is on.
+    ///
+    /// The logits are **unconditioned**: the octave and member segments still need
+    /// [`Self::condition_logits`], because their correction depends on an outcome this
+    /// forward does not have (the target during training, a draw during generation).
     fn output_logits(
         &self,
         x: Tensor<3>,
-        p_rows: Tensor<2>,
         io_rows: Tensor<2>,
-    ) -> (Tensor<3>, Option<Tensor<1>>) {
+    ) -> (Tensor<3>, ChainInputs, Option<Tensor<1>>) {
         let [b, seq, _d_model] = x.dims();
         let io_dim = self.io_dim();
         let slots = self.fingers + 2;
+        let p_rows = io_rows.clone();
 
-        // temporal content: per-lane query → shared lane map → shared key expansion.
-        let mut y = if self.bypass {
+        // temporal content: per-lane query → shared lane map. The pre-`lane_out` query is
+        // also the context the chained heads condition on.
+        let (mut y, chain_code) = if self.bypass {
             // Diagnostic: no temporal content at all, the memoryless rim is the model.
-            Tensor::<2>::zeros([b * seq * LANES, io_dim], &x.device()).cast(x.dtype())
+            let zeros = Tensor::<2>::zeros([b * seq * LANES, io_dim], &x.device()).cast(x.dtype());
+            (zeros, (None, None))
         } else {
             let q = self.early_out_proj.forward(x.clone());
             let d_q = q.dims()[2] / LANES;
-            let q = flatten_rows(q, d_q);
-            let q = match &self.lane_out {
-                Some(lin) => lin.forward(q),
-                None => q,
+            let q_lane = flatten_rows(q, d_q);
+            let code = (
+                self.octave_cond.code(q_lane.clone()),
+                self.member_cond.code(q_lane.clone()),
+            );
+            let y = match &self.lane_out {
+                Some(lin) => lin.forward(q_lane),
+                None => q_lane,
             };
-            self.expand_keys_rows(q, true)
+            (y, code)
         };
 
+        let mut temporal_gate = None;
         let mut gate_means = None;
         if let Some(gate_proj) = &self.path_gate_proj {
             // halves: `[b, seq, 2, lanes, slots]` — first half temporal, second copy.
@@ -546,11 +790,13 @@ impl IoAr {
                     .narrow(1, half, 1)
                     .reshape([b * seq * LANES, slots])
             };
-            let g_tmp = self.gate_slice_rows(take(0));
+            let g_tmp_slots = take(0);
+            temporal_gate = Some(g_tmp_slots.clone());
+            let g_tmp = self.gate_slice_rows(g_tmp_slots);
             let g_copy = self.gate_slice_rows(take(1));
             let mut copy = self.copy_rows(io_rows);
             if let Some(combiner) = &self.combiner {
-                copy = copy + self.expand_keys_rows(combiner.forward(p_rows.clone()), false);
+                copy = copy + combiner.forward(p_rows.clone());
             }
             y = y * g_tmp + copy * g_copy;
         }
@@ -561,30 +807,30 @@ impl IoAr {
             y = y + skip.forward(p_rows);
         }
         assert_eq!([b * seq * LANES, io_dim], y.dims());
-        (unflatten_rows(y, b, seq, LANES), gate_means)
+        let chain = ChainInputs {
+            octave: chain_code.0,
+            member: chain_code.1,
+            temporal_gate,
+        };
+        (unflatten_rows(y, b, seq, LANES), chain, gate_means)
     }
 
-    /// Shared input rim: raw io → per-lane factored embedding → the model width.
-    /// Returns `(in_proj input [b, seq, d_model], p_rows, io_rows)`.
-    fn input_rim(
-        &self,
-        io: Tensor<3>,
-        clock: &Option<Tensor<3>>,
-    ) -> (Tensor<3>, Tensor<2>, Tensor<2>) {
+    /// Shared input rim: raw io → the shared per-lane embedding → the model width.
+    /// Returns `(in_proj input [b, seq, d_model], io_rows)`.
+    fn input_rim(&self, io: Tensor<3>, clock: &Option<Tensor<3>>) -> (Tensor<3>, Tensor<2>) {
         let [b, seq, width] = io.dims();
         let io_dim = self.io_dim();
         assert_eq!(LANES * io_dim, width, "the AR reads all 16 lanes per tick");
         san(&io);
         let io_rows = flatten_rows(io, io_dim);
-        let p_rows = self.embed_keys_rows(io_rows.clone());
         let u = match &self.lane_in {
-            Some(lin) => lin.forward(p_rows.clone()),
-            None => p_rows.clone(),
+            Some(lin) => lin.forward(io_rows.clone()),
+            None => io_rows.clone(),
         };
         let x = cat_clock3(unflatten_rows(u, b, seq, LANES), clock);
         // A clock-enabled model widened `in_proj` by the clock columns at init, so a caller
         // that forgets to supply one would otherwise fail as an opaque matmul dim mismatch
-        // deep inside burn (the synthetic phases are the easy place to get this wrong).
+        // deep inside burn.
         assert_eq!(
             self.in_proj.weight.dims()[0],
             x.dims()[2],
@@ -593,7 +839,7 @@ impl IoAr {
             self.in_proj.weight.dims()[0],
             x.dims()[2],
         );
-        (self.in_proj.forward(x), p_rows, io_rows)
+        (self.in_proj.forward(x), io_rows)
     }
 }
 
@@ -602,42 +848,45 @@ impl IoAr {
 /// The io row and the logits row have the same layout, but two segments read inverted:
 /// - per finger, column 0 is the **rest sentinel** in io (`1` = resting) and the **ON-gate**
 ///   in the logits, so it maps `x ↦ 1 − 2x` (rest → −1, active → +1);
-/// - the 128 key columns and the instrument one-hot feed *softmaxes*, which are
-///   shift-invariant, so the one-hot passes through unchanged (`x ↦ x`);
+/// - every categorical segment — the finger's pitch class, octave and drum key, and the
+///   instrument's group and member — feeds a *softmax*, which is shift-invariant, so a
+///   one-hot passes through unchanged (`x ↦ x`);
 /// - restrike and stack are sigmoid bits, so they map `x ↦ 2x − 1`.
 ///
 /// Scaled by `β` this is an exact "hold" predictor, which is why the temporal path never
 /// has to learn identity. Pure elementwise arithmetic on the input — no parameters.
 ///
+/// The chained corrections never touch it: they are temporal content gated by `g_tmp` (see
+/// [`IoAr::apply_chain_cond`]), so no interaction the octave or member head learns can
+/// erode the copy.
+///
 /// # Shapes
-///   - io `[rows, fingers·bins + fingers + instrument_bins + stack_bins]`
+///   - io `[rows, fingers·finger_width + fingers + groups + members + stack_bins]`
 ///   - output: same
-pub fn logit_view(
-    io: Tensor<2>,
-    fingers: usize,
-    bins: usize,
-    instrument_bins: usize,
-    stack_bins: usize,
-) -> Tensor<2> {
+pub fn logit_view(io: Tensor<2>, fingers: usize, finger_width: usize, stack_bins: usize) -> Tensor<2> {
     let [rows, width] = io.dims();
-    let note_on_w = fingers * bins;
-    assert_eq!(
-        note_on_w + fingers + instrument_bins + stack_bins,
-        width,
+    let note_on_w = fingers * finger_width;
+    let instrument_w = width - note_on_w - fingers - stack_bins;
+    assert!(
+        note_on_w + fingers + stack_bins <= width,
         "logit_view: the io layout must tile the row"
     );
-    let mut parts = io.split_with_sizes(vec![note_on_w, fingers, instrument_bins, stack_bins], 1);
+    let mut parts =
+        io.split_with_sizes(vec![note_on_w, fingers, instrument_w, stack_bins], 1);
     let stack = parts.pop().unwrap();
+    // group and member are adjacent softmax segments and both pass through, so the two are
+    // handled as one slice.
     let instrument = parts.pop().unwrap();
     let restrike = parts.pop().unwrap();
-    let note_on = parts.pop().unwrap().reshape([rows * fingers, bins]);
-    // rest sentinel → ON-gate logit sign; keys pass through (softmax is shift-invariant).
+    let note_on = parts.pop().unwrap().reshape([rows * fingers, finger_width]);
+    // rest sentinel → ON-gate logit sign; the key coordinates pass through (each is a
+    // softmax, which is shift-invariant).
     let gate = note_on
         .clone()
         .narrow(1, 0, 1)
         .mul_scalar(-2.0)
         .add_scalar(1.0);
-    let keys = note_on.narrow(1, 1, bins - 1);
+    let keys = note_on.narrow(1, 1, finger_width - 1);
     let note_on = Tensor::cat(vec![gate, keys], 1).reshape([rows, note_on_w]);
     Tensor::cat(
         vec![
@@ -653,18 +902,22 @@ pub fn logit_view(
 impl IoAr {
     /// Chunked/parallel forward over a window of ticks (training + teacher-forced eval).
     ///
+    /// The logits are **unconditioned** on the chained heads' first factors — see
+    /// [`Self::condition_logits`] / [`Self::cond_tables`], which the returned
+    /// [`ChainInputs`] feeds.
+    ///
     /// # Shapes
     ///   - io `[batch_size, sequence, 16 · io_dim]` — the input ticks
     ///   - clock `[batch_size, sequence, 2K]` (optional)
     ///   - Output.0 logits `[batch_size, sequence, 16 · io_dim]` — the NEXT tick per position
-    ///   - Output.2 gate means `[2]` (diagnostic, inner backend)
+    ///   - Output.3 gate means `[2]` (diagnostic, inner backend)
     pub fn forward_with_caches(
         &self,
         io: Tensor<3>,
         clock: Option<Tensor<3>>,
         caches: Mamba3Caches,
-    ) -> (Tensor<3>, Mamba3Caches, Option<Tensor<1>>) {
-        let (x, p_rows, io_rows) = self.input_rim(io, &clock);
+    ) -> (Tensor<3>, Mamba3Caches, ChainInputs, Option<Tensor<1>>) {
+        let (x, io_rows) = self.input_rim(io, &clock);
         san(&x);
         let (x, caches) = if self.bypass {
             // Caches pass through untouched — no state is read or written.
@@ -676,16 +929,17 @@ impl IoAr {
             (self.norm_f.forward(x), caches)
         };
         san(&x);
-        let (y, gate_means) = self.output_logits(x, p_rows, io_rows);
+        let (y, chain, gate_means) = self.output_logits(x, io_rows);
         san(&y);
-        (y, caches, gate_means)
+        (y, caches, chain, gate_means)
     }
 
     /// Single-tick recurrent variant (generation).
     ///
     /// # Shapes
     ///   - io `[batch_size, 16 · io_dim]`; clock `[batch_size, 2K]` (optional)
-    ///   - Output.0 logits `[batch_size, 16 · io_dim]`
+    ///   - Output.0 logits `[batch_size, 16 · io_dim]` (unconditioned — see
+    ///     [`Self::cond_tables`])
     pub fn step(
         &self,
         io: Tensor<2>,
@@ -693,9 +947,9 @@ impl IoAr {
         caches: Mamba3Caches,
         index: &mut usize,
         indexes: &mut Vec<usize>,
-    ) -> (Tensor<2>, Mamba3Caches) {
+    ) -> (Tensor<2>, Mamba3Caches, ChainInputs) {
         let clock3 = clock.map(|c| c.unsqueeze_dim::<3>(1));
-        let (x, p_rows, io_rows) = self.input_rim(io.unsqueeze_dim::<3>(1), &clock3);
+        let (x, io_rows) = self.input_rim(io.unsqueeze_dim::<3>(1), &clock3);
         let (x, caches) = if self.bypass {
             (x, caches)
         } else {
@@ -704,8 +958,8 @@ impl IoAr {
                     .step(x.squeeze_dim(1), Some(caches), Some(index), Some(indexes));
             (self.norm_f.forward(x).unsqueeze_dim::<3>(1), caches)
         };
-        let (y, _gate_means) = self.output_logits(x, p_rows, io_rows);
-        (y.squeeze_dim(1), caches)
+        let (y, chain, _gate_means) = self.output_logits(x, io_rows);
+        (y.squeeze_dim(1), caches, chain)
     }
 
     /// **Teacher-forced next-tick prediction** over one window, with the full head stack.
@@ -736,7 +990,7 @@ impl IoAr {
         caches: Mamba3Caches,
         config: &IoConfig,
     ) -> (regression::RegressionOutputIo, Mamba3Caches) {
-        let [_b, sequence, _w] = io.dims();
+        let [b, sequence, _w] = io.dims();
         assert!(
             sequence > 1,
             "a teacher-forced window needs at least one input tick and one target tick"
@@ -746,8 +1000,26 @@ impl IoAr {
         let targets = io.narrow(1, 1, n);
         let clock = clock.map(|c| c.narrow(1, 1, n));
 
-        let (logits, caches, gate_means) = self.forward_with_caches(inputs, clock, caches);
+        let (logits, caches, chain, gate_means) = self.forward_with_caches(inputs, clock, caches);
+        // Finish the chained heads against the TARGET row. Exact for both jobs: the loss
+        // wants `P(octave | true pitch class)` by definition, and for argmax correctness the
+        // target and predicted conditionings coincide whenever the first factor is right —
+        // and when it is wrong the tick is already counted incorrect.
+        let logits = self.condition_logits(logits, targets.clone().detach(), &chain);
         let io_dim = self.io_dim();
+        // Which folded batch rows are the drum lane. `fold_lanes` lays rows out as
+        // `batch · LANES + lane`, so it is every 16th row. A loss-side constant, created on
+        // the logits' device (never lifted onto it — see CLAUDE.md §Autodiff device
+        // discipline); `regression_loss` strips its own metric copy.
+        let drum_mask = {
+            let rows = b * LANES;
+            let flags: Vec<f32> = (0..rows)
+                .map(|r| f32::from(r % LANES == crate::song::instruments::DRUM_LANE))
+                .collect();
+            Tensor::<1>::from_data(burn::tensor::TensorData::new(flags, [rows]), &logits.device())
+                .reshape([rows, 1])
+                .cast(logits.dtype())
+        };
         let mut output = regression::regression_loss(
             fold_lanes(targets, io_dim),
             fold_lanes(logits, io_dim),
@@ -755,6 +1027,7 @@ impl IoAr {
             valid_mask.map(|w| fold_lanes(w, 1)),
             loss_weight.map(|w| fold_lanes(w, 1)),
             collection.map(|c| fold_lanes(c, 12)),
+            Some(drum_mask),
             config,
         );
         output.path_gate_means = gate_means;

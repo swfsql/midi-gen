@@ -15,7 +15,6 @@
 //! consumes the io directly, so the whole preparation is cheap host work.
 
 pub(crate) mod aligned;
-pub(crate) mod phases;
 mod trainer;
 
 use crate::auto_regressive::model::IoArConfig;
@@ -100,39 +99,6 @@ pub struct TrainingConfig {
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 
-    // ---- synthetic instrument set-phase (see [`phases`]) ----
-    /// Run the synthetic instrument set-phase. It exists because one streamed song exercises
-    /// only a handful of the 122 instrument classes, so the instrument readout would rot on
-    /// the rest between visits.
-    #[config(default = true)]
-    pub set_phase: bool,
-    /// Max iterations per set-phase invocation (it stops early at the accuracy target).
-    #[config(default = 64)]
-    pub set_phase_max_iters: usize,
-    /// Instrument accuracy the set-phase converges to before returning.
-    #[config(default = 0.99)]
-    pub set_phase_acc_target: f32,
-    /// How many synthetic openings (batch elements) per iteration. Each covers 16 instrument
-    /// classes at once (one per lane), so `ceil(122/16) = 8` covers the whole alphabet.
-    #[config(default = 8)]
-    pub set_phase_batch: usize,
-    /// How many HOLD ticks follow the instrument-set tick in the synthetic opening.
-    #[config(default = 2)]
-    pub set_phase_hold_ticks: usize,
-    /// Also supervise the null→instrument transition. **Off by default**: which instrument a
-    /// song opens with is a free choice, not a prediction, so training it against a uniformly
-    /// drawn synthetic instrument teaches a uniform prior the corpus does not have. The hold
-    /// transitions (which ARE determined) are always supervised.
-    #[config(default = false)]
-    pub set_phase_train_select: bool,
-    /// Linear LR warmup over the set-phase's own persistent step counter.
-    #[config(default = 415)]
-    pub set_phase_warmup_steps: usize,
-    /// While the set-phase sits at its target, a cheap forward-only probe confirms health and
-    /// the phase is skipped for a doubling run of epochs (1, 2, 4, … up to this) before the
-    /// next probe. `0` disables skipping (always probe/run).
-    #[config(default = 8)]
-    pub phase_skip_max_epochs: usize,
 }
 
 pub async fn train(

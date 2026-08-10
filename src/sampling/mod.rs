@@ -34,11 +34,6 @@ impl DecodeSource {
         matches!(self, Self::RealIo)
     }
 
-    /// Logits need probabilities for a sampled instrument draw (and the softmax is
-    /// an argmax-preserving no-op when greedy); real io is already a distribution.
-    pub fn applies_instrument_softmax(self) -> bool {
-        !self.is_real_io()
-    }
 }
 
 /// Argmax of a slice, returning the **first** index on ties. `std`'s `Iterator::max_by`
@@ -197,12 +192,103 @@ pub mod categorical {
     }
 }
 
+/// Host-side collapse of the **chained instrument head**, `P(group) · P(member | group)`.
+pub mod instrument {
+    use super::*;
+    use crate::song::instruments::{GROUP_NONE, InstrumentPick, instrument_from_group_member};
+    use crate::song::io::IoConfig;
+
+    /// Draw each channel's instrument class (`0` = none, `n` = [`InstrumentIndex`]`(n − 1)`)
+    /// from the group and member logits.
+    ///
+    /// The group goes first; its outcome then corrects the member logits before they are
+    /// normalized, so the pair is drawn from the true joint rather than from a product of
+    /// marginals. Two outcomes decode to `0`:
+    /// - the group is [`GROUP_NONE`] — no instrument, and the member is not even consulted;
+    /// - the `(group, member)` cell is **impossible** (15 of the 144 have no program behind
+    ///   them — Synth Lead 5..7, Sound Effects 4..7, …). The conditional head learns to
+    ///   leave them empty, so this is a safety net; a stray decodes as "no selection", which
+    ///   the cleaner then resolves by holding whatever the channel already had.
+    ///
+    /// # Shapes
+    ///   - `group_flat` `[channels, io.instrument_group_bins]` raw
+    ///   - `member_flat` `[channels, io.instrument_member_bins]` raw
+    ///   - `member_cond` `[channels, groups, members]` — the chained correction per group
+    ///     ([`IoAr::cond_tables`]); `None` on real io
+    ///   - output `[channels]` class indices
+    ///
+    /// [`InstrumentIndex`]: crate::song::instruments::InstrumentIndex
+    /// [`IoAr::cond_tables`]: crate::auto_regressive::model::IoAr::cond_tables
+    pub fn collapse_group_member_host<R: Rng + ?Sized>(
+        group_flat: &[f32],
+        member_flat: &[f32],
+        member_cond: Option<&[f32]>,
+        channels: usize,
+        io: &IoConfig,
+        source: DecodeSource,
+        rng: &mut R,
+    ) -> Vec<usize> {
+        let greedy = source.is_greedy();
+        let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+        (0..channels)
+            .map(|c| {
+                let group = super::fingers::pick_class(
+                    &group_flat[c * groups..(c + 1) * groups],
+                    greedy,
+                    rng,
+                );
+                if group == GROUP_NONE {
+                    return 0;
+                }
+                let base = &member_flat[c * members..(c + 1) * members];
+                let member = match member_cond {
+                    Some(cond) => {
+                        let at = (c * groups + group) * members;
+                        let corrected: Vec<f32> = base
+                            .iter()
+                            .zip(&cond[at..at + members])
+                            .map(|(l, d)| l + d)
+                            .collect();
+                        super::fingers::pick_class(&corrected, greedy, rng)
+                    }
+                    None => super::fingers::pick_class(base, greedy, rng),
+                };
+                match instrument_from_group_member(group, member) {
+                    InstrumentPick::Instrument(index) => index.0 + 1,
+                    InstrumentPick::NoInstrument | InstrumentPick::Impossible => 0,
+                }
+            })
+            .collect()
+    }
+}
+
 pub mod fingers {
     use super::*;
+    use crate::song::instruments::{DRUM_LANE, drum_key};
+    use crate::song::io::IoConfig;
 
     /// Numerically-plain logistic sigmoid for a single host-side logit.
     fn sigmoid_f32(x: f32) -> f32 {
         1.0 / (1.0 + (-x).exp())
+    }
+
+    /// Pick one class from raw logits: argmax (ties → first index) when greedy, else a
+    /// softmax-weighted draw (shifted by the max for numerical stability). Empty ⇒ `0`.
+    pub(super) fn pick_class<R: Rng + ?Sized>(
+        logits: &[f32],
+        greedy: bool,
+        rng: &mut R,
+    ) -> usize {
+        if greedy {
+            return argmax_first(logits);
+        }
+        let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f64> = logits.iter().map(|&l| ((l - max) as f64).exp()).collect();
+        rand::seq::index::sample_weighted(rng, logits.len(), |i| weights[i], 1)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
     }
 
     /// Host-side collapse of the per-finger note-on head — read as a **gate×key split**
@@ -225,12 +311,14 @@ pub mod fingers {
     ///   — the "continuous C0" artifact) and dropped every active one. Real io is
     ///   always decoded greedily — a mixed "sampled real io" state is unrepresentable.
     ///
-    /// The key pick is greedy = argmax of the 128 key values (exact on one-hots), sampled
-    /// = softmax-weighted draw. The emitted class is `key + 1`, so index 0 stays the
-    /// unused rest slot and the `channels * classes` layout is unchanged. The restrike
-    /// bit applies to the key that finger picked; the strict `> 0` threshold is exact on
-    /// both domains (real-io `0` = no restrike). Rest fingers emit nothing. Two fingers
-    /// landing on the same key collapse to one note, OR-ing their restrike bits.
+    /// The key pick is greedy = argmax (exact on one-hots), sampled = softmax-weighted
+    /// draw — over the **chain** on melodic lanes (pitch class, then the octave logits that
+    /// pitch class corrects) and over the flat drum vocabulary on lane 9. The emitted class
+    /// is `key + 1`, so index 0 stays the unused rest slot and the `channels * note_on_bins`
+    /// layout is unchanged. The restrike bit applies to the key that finger picked; the
+    /// strict `> 0` threshold is exact on both domains (real-io `0` = no restrike). Rest
+    /// fingers emit nothing. Two fingers landing on the same key collapse to one note,
+    /// OR-ing their restrike bits.
     ///
     /// Besides the two key-aligned multi-hots, the **per-finger slot assignment** the
     /// decode itself produced is returned (class index per finger, `0` = rest): the
@@ -244,26 +332,36 @@ pub mod fingers {
     /// stack bit — not this decode's.
     ///
     /// # Shapes
-    ///   - `on_logits_flat` `[channels*fingers, classes]` raw, gate at column 0
+    ///   - `on_logits_flat` `[channels*fingers, io.note_on_finger_width()]` raw, gate at
+    ///     column 0
     ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
-    ///   - output.0 note-on `[channels * classes]`, output.1 restrike `[channels * classes]`,
+    ///   - `octave_cond` `[channels*fingers, pc_bins, octave_bins]` — the chained octave
+    ///     correction for every pitch class ([`IoAr::cond_tables`]). `None` on real io,
+    ///     where the row already names its coordinates.
+    ///   - output.0 note-on `[channels * note_on_bins]`, output.1 restrike likewise,
     ///     output.2 finger slots `[channels * fingers]` (class indices, `0` = rest)
+    ///
+    /// [`IoAr::cond_tables`]: crate::auto_regressive::model::IoAr::cond_tables
     pub fn collapse_on_and_restrike_host<R: Rng + ?Sized>(
         on_logits_flat: &[f32],
         restrike_logits_flat: &[f32],
+        octave_cond: Option<&[f32]>,
         channels: usize,
-        fingers: usize,
-        classes: usize,
+        io: &IoConfig,
         source: DecodeSource,
         rng: &mut R,
     ) -> (Vec<bool>, Vec<bool>, Vec<usize>) {
         let greedy = source.is_greedy();
-        let keys = classes - 1;
+        let fingers = io.note_on_fingers;
+        let classes = io.note_on_bins;
+        let width = io.note_on_finger_width();
+        let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
         let mut on = vec![false; channels * classes];
         let mut restrike = vec![false; channels * classes];
         let mut slots = vec![0usize; channels * fingers];
         for row in 0..channels * fingers {
-            let base = row * classes;
+            let base = row * width;
+            let channel = row / fingers;
             // gate: is this finger on? (domain-dependent read — see the doc above)
             let gate_logit = on_logits_flat[base];
             let gate_on = match source {
@@ -278,26 +376,53 @@ pub mod fingers {
             if !gate_on {
                 continue; // rest finger emits nothing
             }
-            // key: which key (within the 128-key block); emitted class = key + 1.
-            let key_logits = &on_logits_flat[base + 1..base + 1 + keys];
-            let key = if greedy {
-                // argmax of the 128 key logits (ties → first index).
-                argmax_first(key_logits)
+            // which key? The drum lane reads one flat vocabulary slot; every other lane
+            // reads the CHAIN — pitch class first, then the octave whose logits that pitch
+            // class corrects. Drawing the octave from the corrected row is what keeps the
+            // sampled joint faithful: with two independent draws a model split between C2
+            // and D4 would emit C4 and D2 half the time.
+            let key = if channel == DRUM_LANE {
+                let slot = pick_class(
+                    &on_logits_flat[base + io.drum_key_offset()..base + width],
+                    greedy,
+                    rng,
+                );
+                match drum_key(slot) {
+                    Some(key) => key as usize,
+                    // outside the corpus's vocabulary — nothing to sound.
+                    None => continue,
+                }
             } else {
-                // softmax-weighted draw (shift by max for numerical stability).
-                let max = key_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let weights: Vec<f64> = key_logits
-                    .iter()
-                    .map(|&l| ((l - max) as f64).exp())
-                    .collect();
-                rand::seq::index::sample_weighted(rng, keys, |i| weights[i], 1)
-                    .unwrap()
-                    .iter()
-                    .next()
-                    .unwrap()
+                let pc = pick_class(
+                    &on_logits_flat
+                        [base + io.key_pc_offset()..base + io.key_pc_offset() + pc_bins],
+                    greedy,
+                    rng,
+                );
+                let oct_base = &on_logits_flat
+                    [base + io.key_octave_offset()..base + io.key_octave_offset() + oct_bins];
+                let octave = match octave_cond {
+                    Some(cond) => {
+                        let at = (row * pc_bins + pc) * oct_bins;
+                        let corrected: Vec<f32> = oct_base
+                            .iter()
+                            .zip(&cond[at..at + oct_bins])
+                            .map(|(l, d)| l + d)
+                            .collect();
+                        pick_class(&corrected, greedy, rng)
+                    }
+                    None => pick_class(oct_base, greedy, rng),
+                };
+                let key = octave * pc_bins + pc;
+                // The pitch-class × octave grid is wider than the 128 MIDI keys, so its last
+                // few cells name nothing. The conditioned octave head learns to leave them
+                // empty; a sampled stray is dropped rather than folded onto a real key.
+                if key >= classes - 1 {
+                    continue;
+                }
+                key
             };
             let class = key + 1; // 1..=128
-            let channel = row / fingers;
             // the slot is the finger's own pick (collisions preserved); the note-on
             // multi-hot merges them into the single sounding note.
             slots[row] = class;

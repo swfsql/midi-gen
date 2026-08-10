@@ -32,10 +32,15 @@ use burn::prelude::*;
 pub struct NoteOnHead {
     /// Inner-backend copy of the unweighted gate BCE + masked key NLL term.
     pub loss: Tensor<1>,
-    /// `on*`: the **key head's** confidence on the true key, averaged over the *active*
-    /// fingers (`E[softmax₁₂₈(true key)]`) — the melodic accuracy, undiluted by the gate /
-    /// rest slots. See [`loss::gate_key::key_acc_active`].
+    /// `on*`: the which-note heads' confidence on the true key, averaged over the *active*
+    /// fingers — the chained `P(pc) · P(octave | pc)` on melodic lanes and the flat
+    /// `P(drum key)` on the drum lane, undiluted by the gate / rest slots. See
+    /// [`loss::gate_key::key_acc_active`].
     pub active_acc: Tensor<1>,
+    /// The same accuracy split per chain factor: `(pitch class, octave, drum key)`, each with
+    /// its own population count (`0` ⇒ skip logging). A high pitch class against a low octave
+    /// is "right note, wrong register" — see [`loss::gate_key::key_factor_acc`].
+    pub factor_acc: [(Tensor<1>, Tensor<1>); 3],
     /// Number of active fingers the accuracy above was averaged over. `0` means the metric
     /// is undefined for this batch (all-rest) — callers skip logging it rather than read it
     /// as 0%.
@@ -60,7 +65,8 @@ pub struct NoteOnHead {
     pub in_mask_count: Tensor<1>,
 }
 
-/// Cross-head frontier **joint** correctness (note-on fingers AND instrument, per tick),
+/// Cross-head frontier **joint** correctness (note-on fingers AND the chained instrument,
+/// per tick),
 /// split into its note-bearing/silent populations, their settled-tick variants, and the
 /// transition-masked populations. Metric-only and entirely on the inner backend.
 pub struct JointMetrics {
@@ -115,12 +121,19 @@ pub struct BitHead {
     pub specificity_count: Tensor<1>,
 }
 
-/// Instrument (one-hot class) head output.
+/// Chained instrument head output (`P(group) · P(member | group)`).
 pub struct InstrumentHead {
-    /// Inner-backend copy of the instrument NLL term.
+    /// Inner-backend copy of the group NLL + masked member NLL term.
     pub loss: Tensor<1>,
-    /// Instrument argmax accuracy (all ticks).
+    /// **Joint** argmax accuracy: the group is right AND, where the target names one, so is
+    /// the member. A `none` target needs only the group, since no member is emitted there.
     pub acc: Tensor<1>,
+    /// Group-only argmax accuracy (all ticks) — the first link of the chain.
+    pub group_acc: Tensor<1>,
+    /// Member argmax accuracy over the ticks that HAVE a member (target group ≠ none).
+    /// `member_count == 0` ⇒ skip logging.
+    pub member_acc: Tensor<1>,
+    pub member_count: Tensor<1>,
 }
 
 /// Regression output, one nested struct per head. Every field except [`Self::loss`] is
@@ -164,12 +177,26 @@ fn note_on_head(
     // in-mask-mass readout; `None` ⇒ the readout is skipped (count 0).
     collection_m: Option<Tensor<3>>,
     valid_m: Option<Tensor<2>>,
+    // Drum-lane flag per batch row, on each topology: the loss copy and the metric copy.
+    drum_mask: Option<Tensor<2>>,
+    drum_mask_m: Option<Tensor<2>>,
     is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, NoteOnHead) {
     let [batch_size, sequence_len, _] = logits_m.dims();
-    let (active_acc, active_count) =
-        loss::gate_key::key_acc_active(logits_m.clone(), targets_m.clone(), config.note_on_fingers);
+    let layout = key_layout(config);
+    let (active_acc, active_count) = loss::gate_key::key_acc_active(
+        logits_m.clone(),
+        targets_m.clone(),
+        layout,
+        drum_mask_m.clone(),
+    );
+    let factor_acc = loss::gate_key::key_factor_acc(
+        logits_m.clone(),
+        targets_m.clone(),
+        layout,
+        drum_mask_m.clone(),
+    );
     let (rest_acc, rest_count) = loss::gate_key::gate_specificity(
         logits_m.clone(),
         targets_m.clone(),
@@ -180,6 +207,7 @@ fn note_on_head(
         targets_m.clone(),
         collection_m,
         valid_m,
+        drum_mask_m,
         config,
     );
     let (gate_recall, gate_recall_count) =
@@ -187,14 +215,18 @@ fn note_on_head(
     let term = loss::gate_key::loss(
         logits,
         targets,
-        config.note_on_fingers,
+        layout,
         config.note_gate_pos_weight,
-        config.note_key_loss_weight,
+        config.note_pc_loss_weight,
+        config.note_octave_loss_weight,
+        config.note_drum_key_loss_weight,
         tick_weight.map(|w| w.reshape([batch_size, sequence_len])),
+        drum_mask,
     );
     let head = NoteOnHead {
         loss: strip_if(term.clone(), is_ad),
         active_acc,
+        factor_acc,
         active_count,
         rest_acc,
         rest_count,
@@ -206,16 +238,31 @@ fn note_on_head(
     (term, head)
 }
 
+/// The per-finger block layout the note heads slice by, read off the io config.
+fn key_layout(config: &IoConfig) -> loss::gate_key::KeyLayout {
+    loss::gate_key::KeyLayout {
+        fingers: config.note_on_fingers,
+        pc_bins: config.key_pc_bins,
+        octave_bins: config.key_octave_bins,
+        drum_bins: config.drum_key_bins,
+    }
+}
+
 /// **In-mask probability mass** (metric-only, inner backend — see [`NoteOnHead::in_mask_mass`]):
-/// per ACTIVE finger, the 128-key softmax's total mass on keys whose pitch class (`key column
-/// k` = key class `k+1` ⇒ `pc = k % 12`) is set in the tick's settled-collection mask.
-/// Weighted mean over active fingers × mask-carrying ticks (an all-zero mask = "no reference
-/// here", excluded) × the validity mask; empty population ⇒ vacuous `(1.0, 0)`.
+/// per ACTIVE finger of a MELODIC lane, the pitch-class softmax's total mass on the classes
+/// set in the tick's settled-collection mask. Weighted mean over those fingers ×
+/// mask-carrying ticks (an all-zero mask = "no reference here", excluded) × the validity
+/// mask; empty population ⇒ vacuous `(1.0, 0)`.
+///
+/// The factored layout makes this **exact**: the mask's axis and the head's axis are the
+/// same 12 pitch classes, so the readout is a dot product rather than the old sum over the
+/// 128 keys sharing an in-mask class. The drum lane is excluded — it has no pitch classes.
 pub(super) fn in_mask_mass_metric(
     logits_m: Tensor<3>,
     targets_m: Tensor<3>,
     collection_m: Option<Tensor<3>>,
     valid_m: Option<Tensor<2>>,
+    drum_mask_m: Option<Tensor<2>>,
     config: &IoConfig,
 ) -> (Tensor<1>, Tensor<1>) {
     let device = logits_m.device();
@@ -224,37 +271,28 @@ pub(super) fn in_mask_mass_metric(
     };
     let [batch_size, sequence_len, _] = logits_m.dims();
     let fingers = config.note_on_fingers;
-    let bins = config.note_on_bins; // 129 = [gate/rest col | 128 keys]
-    let keys = bins - 1;
-    assert_eq!([batch_size, sequence_len, 12], mask_btp.dims());
-    // key softmax per finger (col 0 is the gate logit — the key head is cols 1..).
-    let logits_btfk = logits_m
-        .reshape([batch_size, sequence_len, fingers, bins])
-        .narrow(3, 1, keys);
-    let probs_btfk = burn::tensor::activation::softmax(logits_btfk, 3);
-    // pc → key indicator: `M[p, k] = 1 iff k % 12 == p`, so `mask · M` marks in-mask keys.
-    let pc_to_key: Vec<f32> = (0..12)
-        .flat_map(|p| (0..keys).map(move |k| if k % 12 == p { 1.0 } else { 0.0 }))
-        .collect();
-    let m_pk = Tensor::<2>::from_data(
-        burn::tensor::TensorData::new(pc_to_key, [12, keys]),
-        &device,
-    );
-    let in_keys_btk = mask_btp
-        .clone()
-        .reshape([batch_size * sequence_len, 12])
-        .matmul(m_pk)
-        .reshape([batch_size, sequence_len, 1, keys]);
-    let mass_btf =
-        (probs_btfk * in_keys_btk)
-            .sum_dim(3)
-            .reshape([batch_size, sequence_len, fingers]);
+    let width = config.note_on_finger_width();
+    let pc_bins = config.key_pc_bins;
+    assert_eq!([batch_size, sequence_len, pc_bins], mask_btp.dims());
+    // pitch-class softmax per finger (the sub-segment right after the gate column).
+    let logits_btfp = logits_m
+        .narrow(2, 0, fingers * width)
+        .reshape([batch_size, sequence_len, fingers, width])
+        .narrow(3, 1, pc_bins);
+    let probs_btfp = burn::tensor::activation::softmax(logits_btfp, 3);
+    let mass_btf = (probs_btfp * mask_btp.clone().reshape([batch_size, sequence_len, 1, pc_bins]))
+        .sum_dim(3)
+        .reshape([batch_size, sequence_len, fingers]);
     // weights: active fingers, on ticks that actually carry a mask, minus padding.
     let rest_btf = targets_m
-        .reshape([batch_size, sequence_len, fingers, bins])
+        .narrow(2, 0, fingers * width)
+        .reshape([batch_size, sequence_len, fingers, width])
         .narrow(3, 0, 1)
         .reshape([batch_size, sequence_len, fingers]);
-    let active_btf = rest_btf.neg() + 1.;
+    let mut active_btf = rest_btf.neg() + 1.;
+    if let Some(d) = &drum_mask_m {
+        active_btf = active_btf * (d.clone().reshape([batch_size, 1, 1]).neg() + 1.);
+    }
     // all-zero mask = no settled collection at this tick (empty lanes / defensive) —
     // excluded. All tensors here are already inner, so comparison → .float() is safe.
     let present_bt1 =
@@ -308,18 +346,19 @@ pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
 pub(super) fn joint_metrics(
     notes_on_m: Tensor<3>,
     tgt_on_m: Tensor<3>,
-    instruments_m: Tensor<3>,
-    tgt_in_m: Tensor<3>,
+    instr_ok: Tensor<2>,
     tgt_stack_m: Tensor<3>,
     // Per-tick changed mask `[b, seq]` ([`changed_tick_mask`] of the full inner io).
     changed_m: Tensor<2>,
     valid_m: Option<Tensor<2>>,
-    fingers: usize,
+    drum_mask_m: Option<Tensor<2>>,
+    layout: loss::gate_key::KeyLayout,
 ) -> JointMetrics {
     let [batch_size, sequence_len, _] = tgt_stack_m.dims();
+    let fingers = layout.fingers;
     let stack = tgt_stack_m.reshape([batch_size, sequence_len]); // target stack bit
-    let fingers_ok = loss::gate_key::all_correct_per_tick(notes_on_m, tgt_on_m.clone(), fingers);
-    let instr_ok = loss::categorical::correct_per_tick(instruments_m, tgt_in_m);
+    let fingers_ok =
+        loss::gate_key::all_correct_per_tick(notes_on_m, tgt_on_m.clone(), layout, drum_mask_m);
     let active = loss::fingers::active_tick_mask(tgt_on_m, fingers); // 1.0 on note-bearing ticks
     let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
     // Drop hold-padded window-tail ticks from BOTH frontier populations (the loss is already
@@ -425,9 +464,9 @@ fn restrike_head(
     // normalization keeps the scale).
     let active_mask = {
         let f = config.note_on_fingers;
-        let bins = config.note_on_bins;
+        let width = config.note_on_finger_width();
         let rest = targets_notes_on
-            .reshape([batch_size, sequence_len, f, bins])
+            .reshape([batch_size, sequence_len, f, width])
             .narrow(3, 0, 1)
             .reshape([batch_size, sequence_len, f]); // 1.0 where finger is rest
         let active = rest.neg() + 1.;
@@ -447,9 +486,9 @@ fn restrike_head(
     let (recall, recall_count, specificity, specificity_count) = {
         let active_mask_m = {
             let f = config.note_on_fingers;
-            let bins = config.note_on_bins;
+            let width = config.note_on_finger_width();
             let rest = tgt_on_m
-                .reshape([batch_size, sequence_len, f, bins])
+                .reshape([batch_size, sequence_len, f, width])
                 .narrow(3, 0, 1)
                 .reshape([batch_size, sequence_len, f]);
             rest.neg() + 1.
@@ -504,34 +543,88 @@ fn stack_head(
     (term, head)
 }
 
-/// Instrument head: one-hot class NLL + argmax accuracy.
+/// Per-tick instrument correctness under the chained argmax decode, `[b, seq]`, plus the
+/// "this tick names a member at all" mask (target group ≠ no-instrument).
+///
+/// A `none` target is correct on the group alone — there is no member to emit under it, and
+/// the io row leaves that segment zero. Shared by [`instrument_head`] and [`joint_metrics`]
+/// so the logged instrument accuracy and the frontier gate can never disagree.
+fn instrument_correct_per_tick(
+    groups_m: Tensor<3>,
+    tgt_group_m: Tensor<3>,
+    members_m: Tensor<3>,
+    tgt_member_m: Tensor<3>,
+) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+    let [batch_size, sequence_len, _] = tgt_group_m.dims();
+    let group_ok = loss::categorical::correct_per_tick(groups_m, tgt_group_m.clone());
+    let member_ok = loss::categorical::correct_per_tick(members_m, tgt_member_m);
+    // group class 0 is no-instrument, so `1 − mass(class 0)` flags a real group.
+    let has_member = (tgt_group_m.narrow(2, 0, 1).neg() + 1.).reshape([batch_size, sequence_len]);
+    let ok = group_ok.clone()
+        * (member_ok.clone() * has_member.clone() + (has_member.clone().neg() + 1.));
+    (ok, group_ok, has_member * member_ok)
+}
+
+/// Chained instrument head: group NLL + member NLL conditioned on the group, and the joint
+/// argmax accuracy.
+///
+/// The member term is **masked to the ticks that have a member**. Not masking it would train
+/// the head to predict member 0 under `none` — and `none` is the single most common state in
+/// the corpus, since a lane that never sounds holds it for the whole song.
+#[allow(clippy::too_many_arguments)]
 fn instrument_head(
-    logits: Tensor<3>,
-    targets: Tensor<3>,
-    logits_m: Tensor<3>,
-    targets_m: Tensor<3>,
+    group_logits: Tensor<3>,
+    group_targets: Tensor<3>,
+    member_logits: Tensor<3>,
+    member_targets: Tensor<3>,
+    groups_m: Tensor<3>,
+    tgt_group_m: Tensor<3>,
+    members_m: Tensor<3>,
+    tgt_member_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
     is_ad: bool,
-) -> (Tensor<1>, InstrumentHead) {
-    let acc = loss::categorical::acc_target(logits_m, targets_m);
-    // The per-tick weight rides the masked variant (mask = the weight broadcast over classes
-    // ⇒ a weighted mean over ticks; identical to `nll_loss` at weight 1.0).
-    let term = match &tick_weight {
-        Some(w) => {
-            let [batch_size, sequence_len, bins] = targets.dims();
-            loss::categorical::nll_loss_masked(
-                logits,
-                targets,
-                w.clone().expand([batch_size, sequence_len, bins]),
-            )
-        }
-        None => loss::categorical::nll_loss(logits, targets),
-    };
+    config: &IoConfig,
+) -> (Tensor<1>, InstrumentHead, Tensor<2>) {
+    let [batch_size, sequence_len, groups] = group_targets.dims();
+    let members = member_targets.dims()[2];
+    let (ok, group_ok, member_ok_masked) = instrument_correct_per_tick(
+        groups_m.clone(),
+        tgt_group_m.clone(),
+        members_m,
+        tgt_member_m,
+    );
+    let acc = ok.clone().mean();
+    let group_acc = group_ok.mean();
+    let member_count = (tgt_group_m.narrow(2, 0, 1).neg() + 1.).sum();
+    let member_acc = member_ok_masked.sum() / member_count.clone().clamp_min(1.);
+
+    // group NLL over every tick; the per-tick weight rides the masked variant (mask = the
+    // weight broadcast over classes ⇒ a weighted mean over ticks, identical to `nll_loss`
+    // at weight 1.0).
+    let tick_w = tick_weight.unwrap_or_else(|| {
+        Tensor::<3>::ones([batch_size, sequence_len, 1], &group_logits.device())
+    });
+    let group_term = loss::categorical::nll_loss_masked(
+        group_logits,
+        group_targets.clone(),
+        tick_w.clone().expand([batch_size, sequence_len, groups]),
+    );
+    // member NLL only where a member exists, folded into the same per-tick weight.
+    let member_w = (group_targets.narrow(2, 0, 1).neg() + 1.) * tick_w;
+    let member_term = loss::categorical::nll_loss_masked(
+        member_logits,
+        member_targets,
+        member_w.expand([batch_size, sequence_len, members]),
+    );
+    let term = group_term + member_term * config.instrument_member_loss_weight;
     let head = InstrumentHead {
         loss: strip_if(term.clone(), is_ad),
         acc,
+        group_acc,
+        member_acc,
+        member_count,
     };
-    (term, head)
+    (term, head, ok)
 }
 
 /// Loss + metrics for one batch of **lane-ticks**, `[batch, sequence, io_dim]` — call it on
@@ -552,6 +645,7 @@ fn instrument_head(
 /// - `collection_m` `[b, seq, 12]`: settled-collection pc masks for the in-mask readout,
 ///   already on the INNER backend (metric-only by the V3 io principle: never conditions the
 ///   model, never enters the loss).
+#[allow(clippy::too_many_arguments)]
 pub fn regression_loss(
     targets_io: Tensor<3>,
     logits: Tensor<3>,
@@ -559,6 +653,7 @@ pub fn regression_loss(
     valid_mask: Option<Tensor<3>>,
     loss_weight: Option<Tensor<3>>,
     collection_m: Option<Tensor<3>>,
+    drum_mask: Option<Tensor<2>>,
     config: &IoConfig,
 ) -> RegressionOutputIo {
     let [batch_size, sequence_len, input_dim] = targets_io.dims();
@@ -578,10 +673,12 @@ pub fn regression_loss(
     let [
         targets_notes_on,
         targets_restrike,
-        targets_instruments,
+        targets_groups,
+        targets_members,
         targets_stack,
     ] = config.split(targets_io.clone().detach());
-    let [notes_on, restrike_logits, instruments, stack_logits] = config.split(logits.clone());
+    let [notes_on, restrike_logits, group_logits, member_logits, stack_logits] =
+        config.split(logits.clone());
 
     // Per-tick **transition weight** `[b, seq, 1]`: a tick whose io content differs from the
     // previous tick weighs `transition_loss_weight`, a hold tick weighs 1.0 — most ticks are
@@ -607,14 +704,19 @@ pub fn regression_loss(
     let valid_m: Option<Tensor<2>> =
         valid_mask.map(|v| strip_if(v, is_ad).reshape([batch_size, sequence_len]));
 
+    // The drum-lane flag needs a copy on each topology: the loss terms ride the logits'
+    // device, the metrics the inner one.
+    let drum_mask_m = drum_mask.clone().map(|d| strip_if(d, is_ad));
+
     // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
-    let [notes_on_m, restrike_m, instruments_m, stack_m] = config.split(strip_if(logits, is_ad));
+    let [notes_on_m, restrike_m, groups_m, members_m, stack_m] =
+        config.split(strip_if(logits, is_ad));
     let targets_m = strip_if(targets_io, is_ad);
     // Inner changed mask for the transition-masked joint populations (the same helper as the
     // loss weight, on the metric topology; computed unconditionally — the metric exists even
     // at `transition_loss_weight` 1.0).
     let changed_m = changed_tick_mask(targets_m.clone());
-    let [tgt_on_m, tgt_re_m, tgt_in_m, tgt_stack_m] = config.split(targets_m);
+    let [tgt_on_m, tgt_re_m, tgt_group_m, tgt_member_m, tgt_stack_m] = config.split(targets_m);
 
     let (notes_on_term, note_on) = note_on_head(
         notes_on,
@@ -624,18 +726,35 @@ pub fn regression_loss(
         tick_weight.clone(),
         collection_m,
         valid_m.clone(),
+        drum_mask,
+        drum_mask_m.clone(),
+        is_ad,
+        config,
+    );
+    let (instrument_term, instrument, instr_ok) = instrument_head(
+        group_logits,
+        targets_groups,
+        member_logits,
+        targets_members,
+        groups_m,
+        tgt_group_m.clone(),
+        members_m,
+        tgt_member_m,
+        tick_weight.clone(),
         is_ad,
         config,
     );
     let joint = joint_metrics(
         notes_on_m,
         tgt_on_m.clone(),
-        instruments_m.clone(),
-        tgt_in_m.clone(),
+        // the very tensor the instrument head scored itself with, so the frontier gate and
+        // the `instrument/acc` chart can never disagree.
+        instr_ok,
         tgt_stack_m.clone(),
         changed_m,
         valid_m,
-        config.note_on_fingers,
+        drum_mask_m,
+        key_layout(config),
     );
     let (restrike_term, restrike) = restrike_head(
         restrike_logits,
@@ -653,17 +772,9 @@ pub fn regression_loss(
         targets_stack,
         stack_m,
         tgt_stack_m,
-        tick_weight.clone(),
-        is_ad,
-        config,
-    );
-    let (instrument_term, instrument) = instrument_head(
-        instruments,
-        targets_instruments,
-        instruments_m,
-        tgt_in_m,
         tick_weight,
         is_ad,
+        config,
     );
 
     // total loss: the heads logged their unweighted terms; the weights live here.

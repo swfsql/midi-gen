@@ -305,54 +305,115 @@ pub mod fingers {
 pub mod gate_key {
     use super::*;
 
-    /// Split a finger-major `[b, rows, classes]` tensor into `(gate_logit [b,rows,1],
-    /// key_logits [b,rows,128])` — `classes = 1 + 128`.
-    fn gate_keys(x: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
-        let [_b, _rows, classes] = x.dims();
-        let keys = classes - 1;
-        (x.clone().narrow(2, 0, 1), x.narrow(2, 1, keys))
+    /// One note-on finger's block layout, `[rest/gate | pitch class | octave | drum key]` —
+    /// everything the note heads need to slice a finger-major row. Built from the io config
+    /// by the caller, so this module stays independent of `song::io`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct KeyLayout {
+        pub fingers: usize,
+        pub pc_bins: usize,
+        pub octave_bins: usize,
+        pub drum_bins: usize,
+    }
+
+    impl KeyLayout {
+        pub const fn finger_width(&self) -> usize {
+            1 + self.pc_bins + self.octave_bins + self.drum_bins
+        }
+    }
+
+    /// One finger-major block split into its four sub-segments: `(gate [b,rows,1],
+    /// pitch class, octave, drum key)`.
+    fn key_parts(x: Tensor<3>, layout: KeyLayout) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<3>) {
+        let [_b, _rows, width] = x.dims();
+        assert_eq!(layout.finger_width(), width);
+        (
+            x.clone().narrow(2, 0, 1),
+            x.clone().narrow(2, 1, layout.pc_bins),
+            x.clone().narrow(2, 1 + layout.pc_bins, layout.octave_bins),
+            x.narrow(
+                2,
+                1 + layout.pc_bins + layout.octave_bins,
+                layout.drum_bins,
+            ),
+        )
+    }
+
+    /// A per-batch-row drum flag `[b, 1]` broadcast over the finger-major rows, `[b, rows,
+    /// 1]`. `None` ⇒ every lane is melodic (what a caller with no drum lane passes).
+    fn drum_rows(drum_mask: Option<&Tensor<2>>, b: usize, rows: usize) -> Option<Tensor<3>> {
+        drum_mask.map(|m| {
+            assert_eq!([b, 1], m.dims());
+            m.clone().reshape([b, 1, 1]).expand([b, rows, 1])
+        })
+    }
+
+    /// Masked categorical NLL over one sub-segment — a **weighted mean**, so re-weighting
+    /// shifts which rows dominate rather than the loss scale. Rows outside the mask
+    /// contribute nothing (their targets are all-zero anyway on the axis they do not use).
+    fn masked_nll(logits: Tensor<3>, targets: Tensor<3>, weight: Tensor<3>) -> Tensor<1> {
+        let log_probs = burn::tensor::activation::log_softmax(logits, 2);
+        let nll = -(targets * log_probs).sum_dim(2); // [b, rows, 1]
+        let dtype = weight.dtype();
+        let total = weight.clone().sum();
+        (nll * weight).sum() / (total + div_eps(dtype))
+    }
+
+    /// `P(true class)` per row, `[b, rows, 1]` — the soft confidence the accuracy readouts
+    /// average. Zero on rows whose target is all-zero (an unused axis).
+    fn class_confidence(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<3> {
+        let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
+        (targets * probs).sum_dim(2)
     }
 
     /// Combined per-finger note loss: a positive-weighted **gate BCE** over *all* fingers
-    /// plus a **masked key NLL** over the active fingers, scaled by `key_loss_weight`.
+    /// plus the **chained which-note NLLs** over the active ones.
     ///
     /// - gate BCE: target = active indicator (1 on sounding fingers, 0 on rest); per-finger
     ///   weight `gate_pos_weight` on the rare active positives, `1.0` on rest — fights the
     ///   rest-dominated all-off collapse, exactly like the restrike head's `pos_weight`.
     ///   `gate_pos_weight == 1.0` is a plain gate BCE.
-    /// - key NLL: per-finger categorical NLL over the 128 key logits, normalized over the
-    ///   active fingers only (rest fingers contribute nothing). `key_loss_weight == 1.0`
-    ///   weights it equally with the gate.
-    ///
-    /// At `gate_pos_weight == key_loss_weight == 1.0` the sum equals the (unit-weight)
-    /// 129-way per-finger NLL term-for-term.
+    /// - pitch class + octave NLL (melodic lanes): the chain `P(pc) · P(octave | pc)`, whose
+    ///   two `−log` terms simply add. Normalized over the active fingers only.
+    /// - drum-key NLL (the drum lane): one flat categorical over the corpus's percussion
+    ///   vocabulary, since a GM drum number names a sound rather than a pitch.
     ///
     /// `tick_weight` (optional) is a per-**tick** loss weight `[batch, sequence]`
     /// (e.g. the transition weight, see `IoConfig::transition_loss_weight`),
-    /// broadcast over each tick's fingers and folded into both weighted means (gate
-    /// weight and key active-mask), so the normalization keeps the loss scale and only
-    /// the per-tick shares shift. `None` is the plain unweighted path.
+    /// broadcast over each tick's fingers and folded into every weighted mean, so the
+    /// normalization keeps the loss scale and only the per-tick shares shift. `None` is the
+    /// plain unweighted path.
+    ///
+    /// `drum_mask` `[batch, 1]` flags the batch rows that are the **drum lane** (the lane
+    /// axis is folded into the batch, so a row is one lane of one song). Its fingers train
+    /// the flat drum-key head; every other row trains pitch class and octave. The two
+    /// populations are disjoint by construction and each sub-segment's target is all-zero on
+    /// the lanes that do not use it.
     ///
     /// # Shapes
-    ///   - logits `[batch_size, sequence, fingers * classes]`
-    ///   - targets `[batch_size, sequence, fingers * classes]`
-    ///   - tick_weight `[batch_size, sequence]`
+    ///   - logits `[batch_size, sequence, fingers * finger_width]`
+    ///   - targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - tick_weight `[batch_size, sequence]`; drum_mask `[batch_size, 1]`
     ///   - output `[1]`
+    #[allow(clippy::too_many_arguments)]
     pub fn loss(
         logits: Tensor<3>,
         targets: Tensor<3>,
-        fingers: usize,
+        layout: KeyLayout,
         gate_pos_weight: f32,
-        key_loss_weight: f32,
+        pc_loss_weight: f32,
+        octave_loss_weight: f32,
+        drum_loss_weight: f32,
         tick_weight: Option<Tensor<2>>,
+        drum_mask: Option<Tensor<2>>,
     ) -> Tensor<1> {
-        let logits = fingers::split_fingers(logits, fingers); // [b, rows, classes]
+        let fingers = layout.fingers;
+        let logits = fingers::split_fingers(logits, fingers); // [b, rows, finger_width]
         let targets = fingers::split_fingers(targets, fingers);
-        let [b, rows, _classes] = logits.dims();
-        let (gate_logit, key_logits) = gate_keys(logits);
-        let rest = targets.clone().narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
+        let [b, rows, _width] = logits.dims();
+        let (gate_logit, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
+        let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
         let active = rest.neg() + 1.; // 1.0 on active fingers
-        let (_, key_target) = gate_keys(targets); // [b, rows, 128], zero on rest rows
 
         // per-tick weight broadcast over the tick's fingers → [b, rows, 1] (finger-major
         // rows are `sequence * fingers`, so expand per tick then flatten).
@@ -373,48 +434,122 @@ pub mod gate_key {
             gate_weight = gate_weight * w.clone();
         }
         let dtype = gate_weight.dtype();
+        let device = gate_weight.device();
         let gate_loss = (bce * gate_weight.clone()).sum() / (gate_weight.sum() + div_eps(dtype));
 
-        // masked key NLL over active fingers (key_target is zero on rest rows, so only the
-        // normalization by the active count differs from a sum). The tick weight folds
-        // into the active mask (numerator AND normalizer — a weighted mean).
-        let key_log_probs = burn::tensor::activation::log_softmax(key_logits, 2);
-        let key_nll_row = -(key_target * key_log_probs).sum_dim(2); // [b, rows, 1]
+        // Which-note terms, each a weighted mean over its own population of ACTIVE fingers.
         let active_w = match &tick_weight_rows {
             Some(w) => active * w.clone(),
             None => active,
         };
-        let active_count = active_w.clone().sum();
-        let key_loss = (key_nll_row * active_w).sum() / (active_count + div_eps(dtype));
+        let (melodic_w, drum_w) = match drum_rows(drum_mask.as_ref(), b, rows) {
+            Some(d) => (
+                active_w.clone() * (d.clone().neg() + 1.),
+                active_w * d,
+            ),
+            None => (active_w, Tensor::<3>::zeros([b, rows, 1], &device)),
+        };
+        // The octave logits arrive already corrected by the TARGET pitch class (the chain's
+        // conditioning, applied in `IoAr::condition_logits`), so this really is
+        // `−log P(octave | true pitch class)` and the two terms compose into the exact joint
+        // NLL — not a product of independent marginals.
+        let pc_loss = masked_nll(pc_logits, pc_target, melodic_w.clone());
+        let oct_loss = masked_nll(oct_logits, oct_target, melodic_w);
+        let drum_loss = masked_nll(drum_logits, drum_target, drum_w);
 
-        let total = gate_loss + key_loss * key_loss_weight;
+        let total = gate_loss
+            + pc_loss * pc_loss_weight
+            + oct_loss * octave_loss_weight
+            + drum_loss * drum_loss_weight;
         assert_eq!([1], total.dims());
         total
     }
 
-    /// `on*`: the **key head's** confidence on the true key, averaged over the **active**
-    /// fingers — `E[softmax₁₂₈(true key)]`. Undiluted by the gate / rest slots (the whole
-    /// point of the split). Returns `(acc, active_count)`; `count == 0` ⇒ skip logging.
+    /// `on*`: the which-note heads' confidence on the true key, averaged over the **active**
+    /// fingers. Undiluted by the gate / rest slots (the whole point of the split).
+    ///
+    /// The chained joint, `P(pc) · P(octave | true pc)`, on melodic lanes and the flat
+    /// `P(drum key)` on the drum lane — the probability the model puts on emitting exactly
+    /// the right sound, comparable across the two lane kinds. Returns
+    /// `(acc, active_count)`; `count == 0` ⇒ skip logging.
     ///
     /// # Shapes
-    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - drum_mask `[batch_size, 1]`
     pub fn key_acc_active(
         logits: Tensor<3>,
         targets: Tensor<3>,
-        fingers: usize,
+        layout: KeyLayout,
+        drum_mask: Option<Tensor<2>>,
     ) -> (Tensor<1>, Tensor<1>) {
-        let logits = fingers::split_fingers(logits, fingers);
-        let targets = fingers::split_fingers(targets, fingers);
-        let (_, key_logits) = gate_keys(logits);
-        let rest = targets.clone().narrow(2, 0, 1);
+        let logits = fingers::split_fingers(logits, layout.fingers);
+        let targets = fingers::split_fingers(targets, layout.fingers);
+        let [b, rows, _w] = logits.dims();
+        let (_, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
+        let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
         let active = rest.neg() + 1.; // [b, rows, 1]
-        let (_, key_target) = gate_keys(targets);
-        let probs = burn::tensor::activation::log_softmax(key_logits, 2).exp();
-        let row_acc = (key_target * probs).sum_dim(2); // [b, rows, 1], 0 on rest rows
+        // melodic: the chain multiplies; drum: one flat categorical.
+        let melodic = class_confidence(pc_logits, pc_target)
+            * class_confidence(oct_logits, oct_target);
+        let drum = class_confidence(drum_logits, drum_target);
+        let row_acc = match drum_rows(drum_mask.as_ref(), b, rows) {
+            Some(d) => melodic * (d.clone().neg() + 1.) + drum * d,
+            None => melodic,
+        };
         let count = active.clone().sum();
         let dtype = active.dtype();
         let acc = (row_acc * active).sum() / (count.clone() + div_eps(dtype));
         (acc, count)
+    }
+
+    /// The per-factor breakdown behind [`key_acc_active`]: each axis's confidence on its own
+    /// true class, over the active fingers of the lanes that use it. Returns
+    /// `[(pitch class, count), (octave, count), (drum key, count)]`; a `count` of 0 means
+    /// the population was empty (e.g. no drum lane in the batch) ⇒ skip logging.
+    ///
+    /// Reading them apart is how you tell *which* half of the chain is lagging: a high pitch
+    /// class with a low octave is the model naming the right note in the wrong register,
+    /// which is exactly the failure the chaining exists to let it fix.
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - drum_mask `[batch_size, 1]`
+    pub fn key_factor_acc(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        layout: KeyLayout,
+        drum_mask: Option<Tensor<2>>,
+    ) -> [(Tensor<1>, Tensor<1>); 3] {
+        let logits = fingers::split_fingers(logits, layout.fingers);
+        let targets = fingers::split_fingers(targets, layout.fingers);
+        let [b, rows, _w] = logits.dims();
+        let (_, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
+        let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
+        let active = rest.neg() + 1.;
+        let dtype = active.dtype();
+        let (melodic_w, drum_w) = match drum_rows(drum_mask.as_ref(), b, rows) {
+            Some(d) => (
+                active.clone() * (d.clone().neg() + 1.),
+                active * d,
+            ),
+            None => {
+                let device = active.device();
+                (active, Tensor::<3>::zeros([b, rows, 1], &device))
+            }
+        };
+        let mean = |conf: Tensor<3>, w: Tensor<3>| -> (Tensor<1>, Tensor<1>) {
+            let count = w.clone().sum();
+            let acc = (conf * w).sum() / (count.clone() + div_eps(dtype));
+            (acc, count)
+        };
+        [
+            mean(
+                class_confidence(pc_logits, pc_target),
+                melodic_w.clone(),
+            ),
+            mean(class_confidence(oct_logits, oct_target), melodic_w),
+            mean(class_confidence(drum_logits, drum_target), drum_w),
+        ]
     }
 
     /// Gate **recall**: `E[σ(gate)]` over the **active** fingers (did the gate fire for the
@@ -431,7 +566,7 @@ pub mod gate_key {
     ) -> (Tensor<1>, Tensor<1>) {
         let logits = fingers::split_fingers(logits, fingers);
         let targets = fingers::split_fingers(targets, fingers);
-        let (gate_logit, _) = gate_keys(logits);
+        let gate_logit = logits.narrow(2, 0, 1);
         let rest = targets.narrow(2, 0, 1);
         let active = rest.neg() + 1.; // [b, rows, 1]
         let p = burn::tensor::activation::sigmoid(gate_logit);
@@ -455,7 +590,7 @@ pub mod gate_key {
     ) -> (Tensor<1>, Tensor<1>) {
         let logits = fingers::split_fingers(logits, fingers);
         let targets = fingers::split_fingers(targets, fingers);
-        let (gate_logit, _) = gate_keys(logits);
+        let gate_logit = logits.narrow(2, 0, 1);
         let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
         let p = burn::tensor::activation::sigmoid(gate_logit);
         let count = rest.clone().sum();
@@ -464,39 +599,57 @@ pub mod gate_key {
         (spec, count)
     }
 
-    /// Per-tick **joint** (all-fingers) hard correctness under the **gate+key argmax
-    /// decode** — the analog of the old `fingers::all_correct_per_tick`, recomputed for the
-    /// split. Per finger the greedy decode emits `rest` when `σ(gate) < 0.5` (i.e.
-    /// `gate ≤ 0`) else `key = argmax(key_logits)`; a finger is correct iff that symbol
-    /// matches the target (both rest, or both on with the same key). `1.0` at a (batch,
-    /// tick) only when *every* finger is correct. Compose with
-    /// [`categorical::correct_per_tick`] on the instrument for the frontier gate metric.
+    /// Per-tick **joint** (all-fingers) hard correctness under the chained argmax decode.
+    ///
+    /// Per finger the greedy decode emits `rest` when `σ(gate) < 0.5` (i.e. `gate ≤ 0`),
+    /// else the key its coordinates name: on a melodic lane
+    /// `argmax(pitch class)` together with `argmax(octave)`, on the drum lane
+    /// `argmax(drum key)`. A finger is correct iff that symbol matches the target (both
+    /// rest, or both on with the same key). `1.0` at a (batch, tick) only when *every*
+    /// finger is correct. Compose with [`categorical::correct_per_tick`] on the instrument
+    /// for the frontier gate metric.
+    ///
+    /// **Conditioning is exact here.** The octave logits arrive corrected by the *target*
+    /// pitch class rather than the predicted one, which changes nothing: where the pitch
+    /// class argmax is right the two corrections are the same table row, and where it is
+    /// wrong the finger already fails on the pitch class.
     ///
     /// # Shapes
-    ///   - logits / targets `[batch_size, sequence, fingers * classes]`
+    ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - drum_mask `[batch_size, 1]`
     ///   - output `[batch_size, sequence]`
     pub fn all_correct_per_tick(
         logits: Tensor<3>,
         targets: Tensor<3>,
-        fingers: usize,
+        layout: KeyLayout,
+        drum_mask: Option<Tensor<2>>,
     ) -> Tensor<2> {
-        let logits = fingers::split_fingers(logits, fingers); // [b, rows, classes]
+        let fingers = layout.fingers;
+        let logits = fingers::split_fingers(logits, fingers); // [b, rows, finger_width]
         let targets = fingers::split_fingers(targets, fingers);
-        let [batch_size, rows, _classes] = logits.dims();
+        let [batch_size, rows, _width] = logits.dims();
         let sequence = rows / fingers;
-        let (gate_logit, key_logits) = gate_keys(logits);
-        // Encode each finger's decoded SYMBOL as one number: `0` = rest, else `key + 1`
-        // (1..=128). Predicted on iff σ(gate) ≥ 0.5 ⇔ gate ≥ 0; predicted key = argmax over
-        // the 128 keys. Computing each side's symbol keeps every op within one source's
-        // backend (no cross-backend mix), and a single per-finger `.equal()` then folds gate
-        // + key + rest into one comparison.
+        let (gate_logit, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
+        let (tgt_rest, tgt_pc, tgt_oct, tgt_drum) = key_parts(targets, layout);
+        // Encode each finger's decoded SYMBOL as one number: `0` = rest, else `key + 1`.
+        // Melodic keys number `octave · pc_bins + pc`, drum keys their vocabulary slot; a
+        // lane is entirely one kind or the other, so the two encodings never meet within a
+        // row. Computing each side's symbol keeps every op within one source's backend (no
+        // cross-backend mix), and a single per-finger `.equal()` then folds gate + key +
+        // rest into one comparison.
+        let pc_bins = layout.pc_bins as f32;
+        let key_symbol = |pc: Tensor<3>, oct: Tensor<3>, drum: Tensor<3>| -> Tensor<3> {
+            let melodic = oct.argmax(2).float() * pc_bins + pc.argmax(2).float();
+            match drum_rows(drum_mask.as_ref(), batch_size, rows) {
+                Some(d) => melodic * (d.clone().neg() + 1.) + drum.argmax(2).float() * d,
+                None => melodic,
+            }
+        };
         let pred_on = gate_logit.greater_equal_elem(0.0).float(); // [b, rows, 1]
-        let pred_key = key_logits.argmax(2).float(); // [b, rows, 1], 0..127
-        let pred_symbol = pred_on * (pred_key + 1.); // on→key+1, off→0
-        let (tgt_rest, tgt_keys) = gate_keys(targets);
+        let pred_symbol = pred_on * (key_symbol(pc_logits, oct_logits, drum_logits) + 1.);
         let tgt_active = tgt_rest.neg() + 1.; // 1.0 on active
-        let tgt_key = tgt_keys.argmax(2).float(); // [b, rows, 1], 0..127 (junk on rest rows)
-        let tgt_symbol = tgt_active * (tgt_key + 1.); // active→key+1, rest→0
+        // junk on rest rows, masked out by `tgt_active`
+        let tgt_symbol = tgt_active * (key_symbol(tgt_pc, tgt_oct, tgt_drum) + 1.);
         // Callers pass inner-backend tensors (this is a gradient-free metric), so both symbols
         // share the (non-autodiff) backend and the strict float `.equal()` is safe — no device
         // normalization. Symbols are exact small integers in f32 (0..=128), so it is exact.

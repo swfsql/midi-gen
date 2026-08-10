@@ -362,14 +362,42 @@ fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Writes a precomputed per-finger slot assignment (class indices, `0` = rest) as
-/// consecutive one-hot blocks of `classes` into `out` (`slots.len() * classes`
-/// long) — the sticky counterpart of [`sorted_finger_slots`]'s output.
-fn write_finger_slots(slots: &[usize], classes: usize, out: &mut [f32]) {
-    debug_assert_eq!(out.len(), slots.len() * classes);
-    for (f, &class) in slots.iter().enumerate() {
-        debug_assert!(class < classes);
-        out[f * classes + class] = 1.;
+/// Write one note-on finger's key coordinates into its io block.
+///
+/// `class` is the note class (`0` = rest, `1..=128` = MIDI key `class - 1`); `block` is
+/// that finger's `[rest/gate | pitch class | octave | drum key]` slice. Returns whether a
+/// sounding key was written — the caller sets the rest sentinel and may overlay a Phase-B
+/// held key when it did not.
+///
+/// The two lane kinds use disjoint sub-segments of the same block:
+/// - **melodic** — `pitch class = key % key_pc_bins`, `octave = key / key_pc_bins`, the
+///   chained split. The pitch-class axis size *is* the modulus, so a toy config stays
+///   self-consistent.
+/// - **drum** — one flat [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. A key the
+///   corpus never plays has no slot, and the finger degrades to **rest**: dropping the hit
+///   is honest, whereas aliasing it onto a neighbouring vocabulary entry would emit a
+///   different percussion sound.
+fn write_finger_key(block: &mut [f32], class: usize, config: &IoConfig, drum_lane: bool) -> bool {
+    debug_assert_eq!(block.len(), config.note_on_finger_width());
+    if class == 0 {
+        return false;
+    }
+    let key = class - 1;
+    if drum_lane {
+        match crate::song::instruments::drum_key_index(key as u8) {
+            Some(slot) => {
+                debug_assert!(slot < config.drum_key_bins);
+                block[config.drum_key_offset() + slot] = 1.;
+                true
+            }
+            None => false,
+        }
+    } else {
+        let (pc, octave) = (key % config.key_pc_bins, key / config.key_pc_bins);
+        debug_assert!(octave < config.key_octave_bins);
+        block[config.key_pc_offset() + pc] = 1.;
+        block[config.key_octave_offset() + octave] = 1.;
+        true
     }
 }
 
@@ -954,9 +982,9 @@ impl SingleTickNotes {
     /// re-strike: an off coincident with the on); the instrument stays a single
     /// one-hot. Genuine note-ends carry no IO bit — they are recovered at render from
     /// the note-on falling edge.
-    pub fn to_tensor(&self, device: &Device, config: &IoConfig) -> Tensor<1> {
+    pub fn to_tensor(&self, device: &Device, config: &IoConfig, drum_lane: bool) -> Tensor<1> {
         let mut tensor = vec![0.; config.io_dim()];
-        self.write_io_row(&mut tensor, config);
+        self.write_io_row(&mut tensor, config, drum_lane);
         Tensor::from_floats(tensor.as_slice(), device)
     }
 
@@ -967,13 +995,17 @@ impl SingleTickNotes {
     /// buffer and uploads it once, instead of allocating a device tensor per lane-tick
     /// (`192 × 16` tiny transfers per window). Same layout, same values; `to_tensor` is
     /// this plus the upload.
-    pub fn write_io_row(&self, tensor: &mut [f32], config: &IoConfig) {
+    /// `drum_lane` selects which key coordinates a finger's block carries: `false` writes
+    /// the melodic `pitch class × octave` pair, `true` writes one flat
+    /// [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. It is the lane's identity
+    /// (channel 9), which is also the only thing the parse path uses to decide drum-ness.
+    pub fn write_io_row(&self, tensor: &mut [f32], config: &IoConfig, drum_lane: bool) {
         self.check_config(config);
         assert_eq!(config.io_dim(), tensor.len());
         let mut skip = 0;
         // per-finger note-on key assignment: sticky slots (precomputed per lane) if
         // present, else the per-tick pitch sort (ad-hoc null/seed ticks built off the
-        // parse path). Both the note-on one-hots and the restrike bits read from it, so
+        // parse path). Both the note-on blocks and the restrike bits read from it, so
         // they stay finger-aligned.
         let slots: Vec<usize> = match &self.note_on_finger_slots {
             Some(slots) => {
@@ -982,33 +1014,35 @@ impl SingleTickNotes {
             }
             None => sorted_finger_slots(&self.note_on, config.note_on_fingers),
         };
-        // note-on head: one-hot per finger.
-        write_finger_slots(
-            &slots,
-            config.note_on_bins,
-            &mut tensor[skip..skip + config.note_on_width()],
-        );
-        // Phase-B held keys (input-only): for each REST finger that has a known
-        // last-struck key, overlay that key bin onto its block while leaving the rest
-        // sentinel (`class0 = 1`) set. The gate then reads `rest` (class0) while the key
-        // head reads the held position — a flat, low-churn positional signal across rests
-        // and sustains. Only present on expanded AE-lane ticks (`note_on_finger_held` is
-        // `Some`); the key-head loss stays rest-masked, so this is supervision-free.
-        if let Some(held) = &self.note_on_finger_held {
+        // note-on head: one block per finger, `[rest/gate | pitch class | octave | drum
+        // key]`. A finger either sounds (its coordinates are set, gate column left at 0)
+        // or rests (gate column set) — `sounding` records which, since a drum key outside
+        // the vocabulary degrades to rest and must not keep a restrike bit either.
+        let width = config.note_on_finger_width();
+        let held = self.note_on_finger_held.as_ref();
+        if let Some(held) = held {
             assert_eq!(held.len(), config.note_on_fingers);
-            let bins = config.note_on_bins;
-            for (f, &k) in held.iter().enumerate() {
-                // only resting fingers carry a held key (active fingers write their slot
-                // one-hot above). When the finger's last-struck key is known, concentrate
-                // the key channel on it; before the finger's first strike (`k == 0`) leave
-                // the key bins at ALL-ZEROES ("position unknown" as no signal, not uniform
-                // max entropy — uniform note bins perturb the encoder during the silence /
-                // instrument-set phase and drag instrument accuracy down). The gate
-                // sentinel (`class0 = 1`) stays set either way.
-                if slots[f] == 0 && k != 0 {
-                    debug_assert!(k < bins);
-                    tensor[skip + f * bins + k] = 1.;
-                }
+        }
+        let mut sounding = vec![false; config.note_on_fingers];
+        for (f, &class) in slots.iter().enumerate() {
+            let block = &mut tensor[skip + f * width..skip + (f + 1) * width];
+            sounding[f] = write_finger_key(block, class, config, drum_lane);
+            if sounding[f] {
+                continue;
+            }
+            block[0] = 1.; // rest sentinel
+            // Phase-B held keys (input-only): a REST finger with a known last-struck key
+            // overlays that key's coordinates while the rest sentinel stays set. The gate
+            // then reads `rest` while the key heads read the held position — a flat,
+            // low-churn positional signal across rests and sustains. Before the finger's
+            // first strike (`k == 0`) the coordinates stay ALL-ZEROES ("position unknown"
+            // as no signal, not uniform max entropy — uniform key bins perturb the model
+            // during silence and drag instrument accuracy down). Only present on expanded
+            // lane ticks; the key losses stay rest-masked, so this is supervision-free.
+            if let Some(&k) = held.map(|h| &h[f])
+                && k != 0
+            {
+                write_finger_key(block, k, config, drum_lane);
             }
         }
         skip += config.note_on_width();
@@ -1018,14 +1052,30 @@ impl SingleTickNotes {
         {
             let restrike = &mut tensor[skip..skip + config.restrike_width()];
             for (f, &k) in slots.iter().enumerate() {
-                if k != 0 && self.note_off_after[k] != 0. {
+                if sounding[f] && self.note_off_after[k] != 0. {
                     restrike[f] = 1.;
                 }
             }
         }
         skip += config.restrike_width();
-        tensor[skip..skip + config.instrument_bins].copy_from_slice(&self.instrument);
-        skip += config.instrument_bins;
+        // instrument: the class-space one-hot mapped onto the io's group × member axes.
+        // `none` writes group 0 and leaves the member segment ALL-ZERO — there is no
+        // member to name, and the member loss is masked there (see `IoConfig`).
+        let instrument = self
+            .instrument
+            .iter()
+            .position(|v| *v != 0.)
+            .and_then(|class| (class > 0).then(|| InstrumentIndex(class - 1)));
+        let group = instrument.map_or(crate::song::instruments::GROUP_NONE, |i| i.group());
+        debug_assert!(group < config.instrument_group_bins);
+        tensor[skip + group] = 1.;
+        skip += config.instrument_group_bins;
+        if let Some(instrument) = instrument {
+            let member = instrument.member();
+            debug_assert!(member < config.instrument_member_bins);
+            tensor[skip + member] = 1.;
+        }
+        skip += config.instrument_member_bins;
         // stack bit: 1.0 iff this tick freezes the previous clock value (a stack
         // continuation). A single sigmoid feature/head (see `IoConfig::stack_width`).
         tensor[skip] = if self.stack_bit { 1. } else { 0. };

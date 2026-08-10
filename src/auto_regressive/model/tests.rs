@@ -1,13 +1,18 @@
 use super::*;
 use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig;
 
-/// A toy io layout: 2 fingers × 5 classes (rest + 4 keys), 3 instruments, 1 stack bit
-/// ⇒ `io_dim = 16`. Small enough to hand-derive every expected value.
+/// A toy io layout: 2 fingers, each `[gate | 3 pitch classes | 2 octaves | 2 drum keys]`
+/// ⇒ a block of 8 and a 6-key melodic space; 3 instrument groups × 2 members; 1 stack bit
+/// ⇒ `io_dim = 2·8 + 2 + 3 + 2 + 1 = 24`. Small enough to hand-derive every expected value.
 fn tiny_io() -> IoConfig {
     IoConfig::new()
-        .with_note_on_bins(5)
+        .with_note_on_bins(7) // rest + the 6 keys the pc × octave grid addresses
         .with_note_on_fingers(2)
-        .with_instrument_bins(3)
+        .with_key_pc_bins(3)
+        .with_key_octave_bins(2)
+        .with_drum_key_bins(2)
+        .with_instrument_group_bins(3)
+        .with_instrument_member_bins(2)
 }
 
 /// The smallest valid Mamba-3 block (Complex2D, one head of width 1).
@@ -32,25 +37,50 @@ fn caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
         .into()
 }
 
-/// One VALID io row: per finger a class in `0..bins` (`0` = the rest sentinel, else a key),
-/// the per-finger restrike bits, an instrument one-hot and the stack bit — the exact layout
-/// `SingleTickNotes::to_tensor` writes.
+/// One VALID io row: per finger a class in `0..note_on_bins` (`0` = the rest sentinel, else
+/// key `class − 1`), the per-finger restrike bits, the instrument group/member one-hots and
+/// the stack bit — the exact layout `SingleTickNotes::write_io_row` produces.
+///
+/// `drum_lane` picks the key encoding, exactly as the row writer does: a melodic lane names
+/// a pitch class + octave, the drum lane one flat vocabulary slot (wrapped into the toy
+/// vocabulary's width). Feeding a melodic row to lane 9 would be an io state the writer
+/// cannot produce — a sounding finger naming no drum slot — and the drum head would then be
+/// scored against an all-zero target.
 fn io_row(
     io: &IoConfig,
+    drum_lane: bool,
     fingers: &[usize],
     restrike: &[f32],
-    instrument: usize,
+    group: usize,
+    member: Option<usize>,
     stack: f32,
 ) -> Vec<f32> {
+    let width = io.note_on_finger_width();
     let mut row = vec![0.0; io.io_dim()];
     for (f, &class) in fingers.iter().enumerate() {
-        row[f * io.note_on_bins + class] = 1.0;
+        let block = f * width;
+        match (class, drum_lane) {
+            (0, _) => row[block] = 1.0, // rest sentinel
+            (class, true) => {
+                row[block + io.drum_key_offset() + (class - 1) % io.drum_key_bins] = 1.0;
+            }
+            (class, false) => {
+                let key = class - 1;
+                row[block + io.key_pc_offset() + key % io.key_pc_bins] = 1.0;
+                row[block + io.key_octave_offset() + key / io.key_pc_bins] = 1.0;
+            }
+        }
     }
     let mut at = io.note_on_width();
     row[at..at + io.note_on_fingers].copy_from_slice(restrike);
     at += io.note_on_fingers;
-    row[at + instrument] = 1.0;
-    at += io.instrument_bins;
+    row[at + group] = 1.0;
+    at += io.instrument_group_bins;
+    // no-instrument leaves the member segment all-zero, as the row writer does.
+    if let Some(member) = member {
+        row[at + member] = 1.0;
+    }
+    at += io.instrument_member_bins;
     row[at] = stack;
     row
 }
@@ -69,28 +99,32 @@ fn all_finite(t: &Tensor<3>) -> bool {
 fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
     let device = Device::default();
     let io = tiny_io();
-    // finger 0 rests, finger 1 holds key class 2; restrike [0, 1]; instrument 1; stack 1.
-    let row = io_row(&io, &[0, 2], &[0.0, 1.0], 1, 1.0);
+    // finger 0 rests, finger 1 holds key class 2 (= key 1 ⇒ pitch class 1, octave 0);
+    // restrike [0, 1]; instrument group 1 member 0; stack 1.
+    let row = io_row(&io, false, &[0, 2], &[0.0, 1.0], 1, Some(0), 1.0);
     let view = logit_view(
         rows_tensor(vec![row], io.io_dim(), &device),
         io.note_on_fingers,
-        io.note_on_bins,
-        io.instrument_bins,
+        io.note_on_finger_width(),
         io.stack_width(),
     );
     let v: Vec<f32> = view.into_data().iter::<f32>().collect();
-    // finger 0: rest sentinel 1 → gate −1; its key columns stay 0.
+    // finger 0: rest sentinel 1 → gate −1; its coordinate columns stay 0.
     assert_eq!(-1.0, v[0]);
-    assert_eq!(&[0.0, 0.0, 0.0, 0.0], &v[1..5]);
-    // finger 1: not resting → gate +1; the held key column passes through as 1.
-    assert_eq!(1.0, v[5]);
-    assert_eq!(&[0.0, 1.0, 0.0, 0.0], &v[6..10]);
+    assert_eq!(&[0.0; 7], &v[1..8]);
+    // finger 1: not resting → gate +1; pitch class and octave feed softmaxes, so their
+    // one-hots pass through unchanged, and the unused drum columns stay 0.
+    assert_eq!(1.0, v[8]);
+    assert_eq!(&[0.0, 1.0, 0.0], &v[9..12], "pitch class 1");
+    assert_eq!(&[1.0, 0.0], &v[12..14], "octave 0");
+    assert_eq!(&[0.0, 0.0], &v[14..16], "drum segment unused on a melodic lane");
     // restrike bits are sigmoid logits: 0 → −1, 1 → +1.
-    assert_eq!(&[-1.0, 1.0], &v[10..12]);
-    // the instrument one-hot feeds a softmax, so it passes through unchanged.
-    assert_eq!(&[0.0, 1.0, 0.0], &v[12..15]);
+    assert_eq!(&[-1.0, 1.0], &v[16..18]);
+    // both instrument axes feed softmaxes, so their one-hots pass through unchanged.
+    assert_eq!(&[0.0, 1.0, 0.0], &v[18..21], "group");
+    assert_eq!(&[1.0, 0.0], &v[21..23], "member");
     // stack bit 1 → +1.
-    assert_eq!(1.0, v[15]);
+    assert_eq!(1.0, v[23]);
 }
 
 #[test]
@@ -104,19 +138,29 @@ fn structural_copy_decodes_back_to_its_own_input_tick() {
     let model = cfg.init(&device);
 
     let rows = vec![
-        io_row(&io, &[0, 0], &[0.0, 0.0], 0, 0.0), // fully silent
-        io_row(&io, &[3, 1], &[1.0, 0.0], 2, 1.0), // both fingers sounding
-        io_row(&io, &[0, 4], &[0.0, 1.0], 1, 0.0), // one finger resting
+        io_row(&io, false, &[0, 0], &[0.0, 0.0], 0, None, 0.0), // fully silent
+        io_row(&io, false, &[3, 1], &[1.0, 0.0], 2, Some(1), 1.0), // both sounding
+        io_row(&io, false, &[0, 4], &[0.0, 1.0], 1, Some(0), 0.0), // one finger resting
     ];
     let x = rows_tensor(rows, io.io_dim(), &device);
     let copy = model.copy_rows(x.clone());
 
     let logits = copy.clone().unsqueeze_dim::<3>(0);
     let targets = x.unsqueeze_dim::<3>(0);
-    let [on_l, _re_l, in_l, _st_l] = io.split(logits);
-    let [on_t, _re_t, in_t, _st_t] = io.split(targets);
-    let fingers_ok = crate::loss::gate_key::all_correct_per_tick(on_l, on_t, io.note_on_fingers);
-    let instr_ok = crate::loss::categorical::correct_per_tick(in_l, in_t);
+    let [on_l, _re_l, g_l, m_l, _st_l] = io.split(logits);
+    let [on_t, _re_t, g_t, m_t, _st_t] = io.split(targets);
+    let layout = crate::loss::gate_key::KeyLayout {
+        fingers: io.note_on_fingers,
+        pc_bins: io.key_pc_bins,
+        octave_bins: io.key_octave_bins,
+        drum_bins: io.drum_key_bins,
+    };
+    let fingers_ok = crate::loss::gate_key::all_correct_per_tick(on_l, on_t, layout, None);
+    let group_ok = crate::loss::categorical::correct_per_tick(g_l, g_t.clone());
+    let member_ok = crate::loss::categorical::correct_per_tick(m_l, m_t);
+    // a `none` group names no member, so it is correct on the group alone.
+    let has_member = (g_t.narrow(2, 0, 1).neg() + 1.).reshape([1, 3]);
+    let instr_ok = group_ok * (member_ok * has_member.clone() + (has_member.neg() + 1.));
     let ok: Vec<f32> = (fingers_ok * instr_ok).into_data().iter::<f32>().collect();
     assert_eq!(
         vec![1.0, 1.0, 1.0],
@@ -153,9 +197,12 @@ fn fold_lanes_keeps_each_lane_contiguous() {
 fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
     let device = Device::default();
     let io = tiny_io();
-    for key_factor in [None, Some(2)] {
+    // the conditioning rank is a pure model knob — every setting must produce the same
+    // shapes, since the io row is byte-identical across them.
+    for cond_rank in [Some(0), Some(2), None] {
         let cfg = tiny_config(&io)
-            .with_key_factor_dim(key_factor)
+            .with_octave_cond_rank(cond_rank)
+            .with_member_cond_rank(cond_rank)
             .with_lane_factor_dim(Some(3))
             .with_lane_out_dim(Some(3));
         let model = cfg.init(&device);
@@ -164,15 +211,17 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
             .map(|i| {
                 io_row(
                     &io,
-                    &[i % 5, (i + 2) % 5],
+                    i % LANES == crate::song::instruments::DRUM_LANE,
+                    &[i % 7, (i + 2) % 7],
                     &[0.0, 1.0],
                     i % 3,
+                    Some(i % 2),
                     (i % 2) as f32,
                 )
             })
             .collect();
         let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
-        let (y, _caches, gate_means) = model.forward_with_caches(x, None, caches(&cfg, 1, &device));
+        let (y, _caches, _chain, gate_means) = model.forward_with_caches(x, None, caches(&cfg, 1, &device));
         assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
         assert!(all_finite(&y));
         // the rim gates are on by default, so the diagnostic means come back in [0, 1].
@@ -188,22 +237,22 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
     // function — a wiring regression in either shows up as a mismatch here.
     let device = Device::default();
     let io = tiny_io();
-    let cfg = tiny_config(&io).with_key_factor_dim(Some(2));
+    let cfg = tiny_config(&io).with_octave_cond_rank(Some(2));
     let model = cfg.init(&device);
     let seq = 3;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, &[i % 5, (i + 1) % 5], &[1.0, 0.0], i % 3, 0.0))
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 1) % 7], &[1.0, 0.0], i % 3, Some(i % 2), 0.0))
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
-    let (chunked, _c, _g) = model.forward_with_caches(x.clone(), None, caches(&cfg, 1, &device));
+    let (chunked, _c, _chain, _g) = model.forward_with_caches(x.clone(), None, caches(&cfg, 1, &device));
 
     let mut cache = caches(&cfg, 1, &device);
     let mut index = 0usize;
     let mut indexes = vec![0usize; cfg.n_layer];
     for t in 0..seq {
         let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-        let (y, c) = model.step(tick, None, cache, &mut index, &mut indexes);
+        let (y, c, _chain) = model.step(tick, None, cache, &mut index, &mut indexes);
         cache = c;
         let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
         let diff = (y - want).abs().max().into_scalar::<f32>();
@@ -215,11 +264,11 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
 fn forward_regression_scores_every_lane_and_backpropagates() {
     let device = Device::default().autodiff();
     let io = tiny_io();
-    let cfg = tiny_config(&io).with_key_factor_dim(Some(2));
+    let cfg = tiny_config(&io).with_octave_cond_rank(Some(2));
     let model = cfg.init(&device);
     let seq = 4;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, &[i % 5, (i + 3) % 5], &[0.0, 0.0], i % 3, 0.0))
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 3) % 7], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
@@ -261,8 +310,21 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
         .with_copy_scale_init(12.0);
     let model = cfg.init(&device);
     let seq = 5;
-    let row = io_row(&io, &[0, 3], &[0.0, 0.0], 2, 0.0);
-    let rows: Vec<Vec<f32>> = (0..seq * LANES).map(|_| row.clone()).collect();
+    // one row per lane KIND: the drum lane names a vocabulary slot, the rest a pitch class
+    // and octave. Every tick then repeats its lane's row, which is the pure hold.
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[0, 3],
+                &[0.0, 0.0],
+                2,
+                Some(1),
+                0.0,
+            )
+        })
+        .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
     let (out, _caches) = model.forward_regression(
@@ -281,7 +343,7 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
 
 /// A clock-enabled model widens `in_proj` by the clock columns at init, so every call site
 /// must pass one. Forgetting used to surface as an opaque matmul dim mismatch deep inside
-/// burn — the synthetic set-phase shipped with exactly that bug.
+/// burn.
 #[test]
 fn a_clock_enabled_model_consumes_its_clock() {
     let device = Device::default();
@@ -291,13 +353,13 @@ fn a_clock_enabled_model_consumes_its_clock() {
     let model = cfg.init(&device);
     let seq = 3;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, &[i % 5, 0], &[0.0, 0.0], i % 3, 0.0))
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, 0], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
     let positions: Vec<usize> = (0..seq).collect();
     let clock = crate::song::clock::clock_signals(&clock_cfg.periods, &positions, &device);
-    let (y, _c, _g) = model.forward_with_caches(x, Some(clock), caches(&cfg, 1, &device));
+    let (y, _c, _chain, _g) = model.forward_with_caches(x, Some(clock), caches(&cfg, 1, &device));
     assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
     assert!(all_finite(&y));
 }
@@ -311,8 +373,136 @@ fn a_clock_enabled_model_rejects_a_missing_clock() {
         tiny_config(&io).with_clock(crate::song::clock::ClockConfig::new().with_enabled(true));
     let model = cfg.init(&device);
     let rows: Vec<Vec<f32>> = (0..LANES)
-        .map(|_| io_row(&io, &[0, 0], &[0.0, 0.0], 0, 0.0))
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[0, 0], &[0.0, 0.0], 0, None, 0.0))
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
     let _ = model.forward_with_caches(x, None, caches(&cfg, 1, &device));
+}
+
+#[test]
+fn the_chained_octave_correction_is_a_no_op_at_init() {
+    // Zero-init is the whole "independent unless the data earns otherwise" story: a fresh
+    // model must be EXACTLY the plain product of the two softmaxes, so the interaction can
+    // only ever move it off that by a gradient.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io);
+    let model = cfg.init(&device);
+    let rows: Vec<Vec<f32>> = (0..LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[1, 3],
+                &[0.0, 0.0],
+                1,
+                Some(0),
+                0.0,
+            )
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
+    let (y, _c, chain, _g) = model.forward_with_caches(x.clone(), None, caches(&cfg, 1, &device));
+    let conditioned = model.condition_logits(y.clone(), x, &chain);
+    let diff = (conditioned - y).abs().max().into_scalar::<f32>();
+    assert_eq!(0.0, diff, "a zero-init interaction must be an exact no-op");
+}
+
+#[test]
+fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
+    // The mechanism, pinned exactly: a learned `[pitch class, octave]` table must reach the
+    // octave sub-segment of the finger that named that pitch class — and nothing else. With
+    // the rim copy off there is no `g_tmp` scaling, so the numbers are the table's own.
+    let device = Device::default();
+    let io = tiny_io();
+    let model = tiny_config(&io).with_prev_copy(false).init(&device);
+    let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
+    let width = io.note_on_finger_width();
+
+    // pitch class 0 prefers octave 1 by +7; pitch class 2 prefers octave 0 by −3.
+    let mut table = vec![0.0f32; pc_bins * oct_bins];
+    table[1] = 7.0; // [pc 0, octave 1]
+    table[2 * oct_bins] = -3.0; // [pc 2, octave 0]
+    let mut model = model;
+    model.octave_cond.bias = Param::from_tensor(
+        Tensor::<1>::from_floats(table.as_slice(), &device).reshape([pc_bins, oct_bins]),
+    );
+    // bias-only: no context code, and no rim gate to scale the result.
+    let chain = ChainInputs {
+        octave: None,
+        member: None,
+        temporal_gate: None,
+    };
+
+    // finger0 names pitch class 0 (key class 1), finger1 pitch class 2 (key class 3);
+    // lane 9 is a drum row, which names no pitch class at all.
+    let rows: Vec<Vec<f32>> = (0..LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[1, 3],
+                &[0.0, 0.0],
+                1,
+                Some(0),
+                0.0,
+            )
+        })
+        .collect();
+    let sel = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
+    let zeros = Tensor::<3>::zeros([1, 1, LANES * io.io_dim()], &device);
+    let out: Vec<f32> = model
+        .condition_logits(zeros, sel, &chain)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+
+    let octaves = |lane: usize, finger: usize| -> Vec<f32> {
+        let at = lane * io.io_dim() + finger * width + io.key_octave_offset();
+        out[at..at + oct_bins].to_vec()
+    };
+    // a melodic lane: each finger gets its OWN pitch class's row of the table.
+    assert_eq!(vec![0.0, 7.0], octaves(0, 0), "finger naming pitch class 0");
+    assert_eq!(vec![-3.0, 0.0], octaves(0, 1), "finger naming pitch class 2");
+    // the drum lane names no pitch class, so its selector is all-zero ⇒ no correction.
+    assert_eq!(
+        vec![0.0; oct_bins],
+        octaves(crate::song::instruments::DRUM_LANE, 0)
+    );
+    // and nothing outside the octave sub-segments moved.
+    let gate_and_pc = &out[0..1 + pc_bins];
+    assert_eq!(vec![0.0; 1 + pc_bins], gate_and_pc.to_vec());
+    let tail_at = LANES * io.io_dim() - 1;
+    assert_eq!(0.0, out[tail_at], "the stack bit is untouched");
+}
+
+#[test]
+fn the_generation_tables_are_total_even_for_a_bias_only_head() {
+    // `Some(0)` is a legitimate setting — a static correction table, no context code — and
+    // with the rim copy off there is no temporal gate either, so EVERY `ChainInputs` field
+    // is `None`. The generation path must still get its tables.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io)
+        .with_octave_cond_rank(Some(0))
+        .with_member_cond_rank(Some(0))
+        .with_prev_copy(false);
+    let model = cfg.init(&device);
+    let chain = ChainInputs {
+        octave: None,
+        member: None,
+        temporal_gate: None,
+    };
+    let (octave, member) = model.cond_tables(&chain, LANES);
+    assert_eq!(
+        [LANES, io.note_on_fingers, io.key_pc_bins, io.key_octave_bins],
+        octave.dims()
+    );
+    assert_eq!(
+        [LANES, io.instrument_group_bins, io.instrument_member_bins],
+        member.dims()
+    );
+    // zero-init ⇒ the tables are all-zero, i.e. the plain independent product.
+    assert_eq!(0.0, octave.abs().max().into_scalar::<f32>());
+    assert_eq!(0.0, member.abs().max().into_scalar::<f32>());
 }

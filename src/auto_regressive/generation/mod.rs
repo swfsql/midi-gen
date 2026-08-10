@@ -286,18 +286,19 @@ struct TickHeads {
 ///
 /// Samples each note-on finger to a key and its restrike bit together, collapsing both
 /// to flat per-channel multi-hots (`16 * note_on_bins`) that stay key-aligned, so the
-/// MIDI-emission logic stays key-indexed. All heads of the tick are decoded in ONE
-/// device sync: the raw note-on + restrike reads, the (conditionally softmaxed)
-/// instrument read and the sigmoided stack head are batched into a single
-/// [`burn::tensor::Transaction`], then each runs its host-side collapse/pick. The
-/// note-on (gate×key split) and restrike heads are decoded from RAW logits inside
-/// [`collapse_on_and_restrike_host`](crate::sampling::fingers::collapse_on_and_restrike_host)
-/// (gate σ-threshold/Bernoulli + key argmax/softmax-draw, restrike
-/// σ-threshold/Bernoulli), so they pass through un-activated regardless of `source`.
-/// Only the instrument head is softmaxed here (its sampled draw needs probabilities;
-/// skipped on real io — see [`DecodeSource::applies_instrument_softmax`]).
+/// MIDI-emission logic stays key-indexed.
+///
+/// Every head is decoded in ONE device sync: the raw note-on, restrike, instrument group
+/// and member reads, the sigmoided stack head, and — when the tick is a prediction — the
+/// chained heads' correction tables all ride a single [`burn::tensor::Transaction`], then
+/// each runs its host-side collapse/pick. Nothing is softmaxed on the device, because the
+/// **chained draws have to happen in order**: the octave logits are only meaningful once
+/// the pitch class is drawn and its correction added, and likewise the member logits once
+/// the group is drawn. Materializing the correction tables is what keeps that two-stage
+/// draw at one sync instead of a second forward pass.
 fn decode_tick_heads(
     single_batch_decoded_tick: Tensor<3>,
+    cond: Option<&CondTables>,
     io: &IoConfig,
     source: DecodeSource,
     rng: &mut ChaCha8Rng,
@@ -305,21 +306,22 @@ fn decode_tick_heads(
     let [
         channels_notes_on,
         channels_restrike,
-        channels_instruments,
+        channels_groups,
+        channels_members,
         channels_stack,
     ] = io.split(single_batch_decoded_tick);
     assert_eq!([16, 1, io.note_on_width()], channels_notes_on.dims());
     assert_eq!([16, 1, io.restrike_width()], channels_restrike.dims());
-    assert_eq!([16, 1, io.instrument_bins], channels_instruments.dims());
+    assert_eq!([16, 1, io.instrument_group_bins], channels_groups.dims());
+    assert_eq!([16, 1, io.instrument_member_bins], channels_members.dims());
 
-    let on_p = channels_notes_on.reshape([16 * io.note_on_fingers, io.note_on_bins]);
+    let on_p =
+        channels_notes_on.reshape([16 * io.note_on_fingers, io.note_on_finger_width()]);
     let restrike_p = channels_restrike.reshape([16 * io.note_on_fingers]);
-    let instr_p = channels_instruments.reshape([16, io.instrument_bins]);
-    let instr_p = if source.applies_instrument_softmax() {
-        burn::tensor::activation::softmax(instr_p, 1)
-    } else {
-        instr_p
-    };
+    // Both instrument axes stay RAW here: the member draw needs the group's correction
+    // added before it is normalized, which happens host-side once the group is known.
+    let group_p = channels_groups.reshape([16, io.instrument_group_bins]);
+    let member_p = channels_members.reshape([16, io.instrument_member_bins]);
     // per-channel stack bit (sigmoid of the 1-wide head); only meaningful in the
     // generation path (drives timing + the re-encoded feedback feature).
     let stack_p = burn::tensor::activation::sigmoid(channels_stack.reshape([16]));
@@ -327,18 +329,32 @@ fn decode_tick_heads(
         !on_p.device().is_autodiff(),
         "uses into_data, autodiff device is not allowed"
     );
-    let [d_on, d_restrike, d_instr, d_stack]: [burn::tensor::TensorData; 4] =
-        burn::tensor::Transaction::default()
-            .register(on_p)
-            .register(restrike_p)
-            .register(instr_p)
-            .register(stack_p)
-            .execute()
-            .try_into()
-            .expect("transaction returned the wrong number of tensors");
-    let on_flat = d_on.to_vec::<f32>().unwrap();
-    let restrike_flat = d_restrike.to_vec::<f32>().unwrap();
-    let instr_flat = d_instr.to_vec::<f32>().unwrap();
+    // ONE sync for the whole tick, chained corrections included — that is the point of
+    // materializing the correction TABLES rather than re-running the head per draw.
+    let mut tx = burn::tensor::Transaction::default()
+        .register(on_p)
+        .register(restrike_p)
+        .register(group_p)
+        .register(member_p)
+        .register(stack_p);
+    if let Some(cond) = cond {
+        tx = tx.register(cond.octave.clone()).register(cond.member.clone());
+    }
+    let data = tx.execute();
+    let mut it = data.into_iter();
+    let mut next = || it.next().expect("transaction returned too few tensors");
+    let on_flat = next().to_vec::<f32>().unwrap();
+    let restrike_flat = next().to_vec::<f32>().unwrap();
+    let group_flat = next().to_vec::<f32>().unwrap();
+    let member_flat = next().to_vec::<f32>().unwrap();
+    let d_stack = next();
+    let (octave_cond, member_cond) = match cond {
+        Some(_) => (
+            Some(next().to_vec::<f32>().unwrap()),
+            Some(next().to_vec::<f32>().unwrap()),
+        ),
+        None => (None, None),
+    };
     // per-channel stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1
     // io, where a settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode
     // as "settled" (a `≥` froze the clock for the whole seed — no time advance, all
@@ -352,17 +368,19 @@ fn decode_tick_heads(
     let (notes_on, restrike, slots) = crate::sampling::fingers::collapse_on_and_restrike_host(
         &on_flat,
         &restrike_flat,
+        octave_cond.as_deref(),
         16,
-        io.note_on_fingers,
-        io.note_on_bins,
+        io,
         source,
         rng,
     );
-    let instr = crate::sampling::categorical::multinomial_pick_host(
-        &instr_flat,
+    let instr = crate::sampling::instrument::collapse_group_member_host(
+        &group_flat,
+        &member_flat,
+        member_cond.as_deref(),
         16,
-        io.instrument_bins,
-        source.is_greedy(),
+        io,
+        source,
         rng,
     );
     TickHeads {
@@ -371,6 +389,28 @@ fn decode_tick_heads(
         instr,
         stack_bits,
         slots,
+    }
+}
+
+/// The chained heads' correction tables for one tick, already pulled off the model's
+/// [`ChainInputs`] — see [`IoAr::cond_tables`]. `None` wherever the decode reads **real io**
+/// instead of logits: a hard 0/1 row already names its own coordinates, and adding a
+/// correction to a one-hot would only corrupt it.
+pub struct CondTables {
+    /// `[batch · 16, fingers, pitch class, octave]`.
+    pub octave: Tensor<4>,
+    /// `[batch · 16, groups, members]`.
+    pub member: Tensor<3>,
+}
+
+impl CondTables {
+    /// This batch element's 16 lanes. Rows are `batch · 16 + lane`, the same order the
+    /// decoded io tensor uses.
+    fn narrow_batch(&self, ibatch: usize) -> Self {
+        Self {
+            octave: self.octave.clone().narrow(0, ibatch * 16, 16),
+            member: self.member.clone().narrow(0, ibatch * 16, 16),
+        }
     }
 }
 
@@ -701,9 +741,11 @@ impl<'a> SmfState<'a> {
     ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
     ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn clean_decoded_latents(
         &mut self,
         decoded_latents: Tensor<3>,
+        cond: Option<&CondTables>,
         source: DecodeSource,
         mode: CleanMode<'_>,
         batch_size: usize,
@@ -711,10 +753,16 @@ impl<'a> SmfState<'a> {
         quantization: usize,
         rng: &mut ChaCha8Rng,
     ) -> Tensor<3> {
-        // sequence length is read from the tensor: `patch_dim` for AE
-        // reconstruction, `1` for the per-tick generation rollout.
+        // sequence length is read from the tensor: `patch_dim` for a multi-tick decode,
+        // `1` for the per-tick generation rollout.
         let [_, seq, _io] = decoded_latents.dims();
         assert_eq!([batch_size * 16, seq, io.io_dim()], decoded_latents.dims());
+        // The chained corrections come from a single `step`, so they only exist for a
+        // single tick; their rows are `batch · 16 + lane`, matching this tensor's rows.
+        assert!(
+            cond.is_none() || seq == 1,
+            "chained conditioning tables are per-tick (seq must be 1, got {seq})"
+        );
         let device = decoded_latents.device();
 
         // decoded_clean represents what is actually emitted as MIDI events.
@@ -751,7 +799,14 @@ impl<'a> SmfState<'a> {
                     instr: channels_instr,
                     stack_bits: channels_stack_bit,
                     slots: channels_slots,
-                } = decode_tick_heads(single_batch_decoded_tick, io, source, rng);
+                } = decode_tick_heads(
+                    single_batch_decoded_tick,
+                    // this batch element's 16 lanes out of the tick-wide tables
+                    cond.map(|c| c.narrow_batch(ibatch)).as_ref(),
+                    io,
+                    source,
+                    rng,
+                );
 
                 // Per-channel "null" = no note-on and no instrument: the building block
                 // of the transparent instrument-(re)set protocol and of the robustness
@@ -915,7 +970,11 @@ impl<'a> SmfState<'a> {
             for (ichannel, ticks) in channels.iter().enumerate() {
                 for (itick, tick) in ticks.iter().enumerate() {
                     let at = ((ibatch * 16 + ichannel) * seq + itick) * io_dim;
-                    tick.write_io_row(&mut host[at..at + io_dim], io);
+                    tick.write_io_row(
+                        &mut host[at..at + io_dim],
+                        io,
+                        ichannel == crate::song::instruments::DRUM_LANE,
+                    );
                 }
             }
         }
@@ -1088,8 +1147,11 @@ pub(crate) fn rollout(
         let io_dim = config.io.io_dim();
         let stack_idx = io_dim - config.io.stack_width();
         let clock_cfg = config.model.clock.clone();
+        // The null tick sounds nothing and holds no instrument, so every finger writes only
+        // its rest sentinel and neither key sub-segment is touched — the row is identical
+        // for the drum lane and the melodic ones, and one row can be expanded across all 16.
         let null_io: Tensor<3> = SingleTickNotes::new(&config.io)
-            .to_tensor(device, &config.io)
+            .to_tensor(device, &config.io, false)
             .reshape([1, 1, io_dim])
             .expand([LANES, 1, io_dim]);
 
@@ -1148,12 +1210,16 @@ pub(crate) fn rollout(
                 device,
             );
 
-            // ---- model predict (t≥1) + this tick's io ----
-            let io: Tensor<3> = if t == 0 {
-                mode.real_ticks
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| null_io.clone())
+            // ---- model predict (t≥1) + this tick's io, with the chained heads' correction
+            // tables when the tick is a prediction rather than real io ----
+            let (io, cond): (Tensor<3>, Option<CondTables>) = if t == 0 {
+                (
+                    mode.real_ticks
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| null_io.clone()),
+                    None,
+                )
             } else {
                 // Training pairs each input tick with its TARGET tick's clock position, so
                 // the clock here is tick `t`'s musical-step index (after this tick's
@@ -1172,18 +1238,25 @@ pub(crate) fn rollout(
                 match model {
                     Some(model) => {
                         let ar_in = prev.reshape([config.batch_size, LANES * io_dim]);
-                        let (logits, caches_) =
+                        let (logits, caches_, chain) =
                             model.step(ar_in, clock, caches, &mut index, &mut indexes);
                         caches = caches_;
                         if t < mode.emit_real {
                             // emitted as truth; the prediction is discarded, but the step
                             // still had to run so the state keeps advancing.
-                            mode.real_ticks[t].clone()
+                            (mode.real_ticks[t].clone(), None)
                         } else {
-                            logits.reshape([LANES, 1, io_dim])
+                            // The chained heads finish host-side, once each first factor is
+                            // drawn; these tables carry every outcome's correction.
+                            let (octave, member) =
+                                model.cond_tables(&chain, config.batch_size * LANES);
+                            (
+                                logits.reshape([LANES, 1, io_dim]),
+                                Some(CondTables { octave, member }),
+                            )
                         }
                     }
-                    None => mode.real_ticks[t].clone(),
+                    None => (mode.real_ticks[t].clone(), None),
                 }
             };
 
@@ -1207,6 +1280,8 @@ pub(crate) fn rollout(
             };
             let clean_info = smfs.clean_decoded_latents(
                 io,
+                // real io names its own coordinates; only a logits decode needs the chain
+                cond.as_ref().filter(|_| !source.is_real_io()),
                 source,
                 CleanMode::Generation { frozen: &frozen },
                 config.batch_size,

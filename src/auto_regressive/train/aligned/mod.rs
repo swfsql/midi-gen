@@ -206,8 +206,11 @@ impl AlignedSong {
         for t in 0..len {
             for c in 0..LANES {
                 let at = (t * LANES + c) * io_dim;
-                self.tick_at(start + t, c)
-                    .write_io_row(&mut out[at..at + io_dim], io);
+                self.tick_at(start + t, c).write_io_row(
+                    &mut out[at..at + io_dim],
+                    io,
+                    c == crate::song::instruments::DRUM_LANE,
+                );
             }
         }
         out

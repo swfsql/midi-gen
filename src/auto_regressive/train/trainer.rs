@@ -1,5 +1,5 @@
 //! The training loop: an immutable [`Env`] (configs, devices, config-constant derivations)
-//! and a mutable [`TrainerState`] (optimizer, counters, writers, phase gates), with the
+//! and a mutable [`TrainerState`] (optimizer, counters, writers), with the
 //! model threaded **by value** (`optim.step` consumes and returns it) through
 //! `run_training` → [`Env::run_epoch`] → [`Env::train_window`] → [`Env::run_checkpoint`].
 //! The per-epoch SSM `caches` and the curriculum's live window cap are loop-carried values
@@ -11,7 +11,6 @@
 //! being dropped.
 
 use super::aligned::AlignedSong;
-use super::phases::{self, PhaseGate};
 use super::{PreparedSong, TrainingConfig};
 use crate::auto_regressive::generation::{self, GenerationConfig};
 use crate::auto_regressive::model::regression::RegressionOutputIo;
@@ -41,7 +40,7 @@ pub(super) struct Env<'a> {
     app_args: &'a AppArgs,
     /// Autodiff device (the training steps).
     train_device: Device,
-    /// Inner, non-autodiff device (metrics, samples, the forward-only phase probes).
+    /// Inner, non-autodiff device (metrics, samples).
     inference_device: Device,
     clock_enabled: bool,
 }
@@ -66,13 +65,6 @@ pub(super) struct TrainerState {
     /// first streamed song (stable across checkpoints either way).
     sample_song: Option<ChannelsNotes>,
     songs_rx: async_channel::Receiver<PreparedSong>,
-    /// Set-phase scheduling: its probe/skip gate and its own persistent step counter (the
-    /// warmup is paid once across all invocations).
-    set_gate: PhaseGate,
-    set_phase_step: usize,
-    /// Instrument rotation cursor, so successive set-phase iterations cover the whole
-    /// alphabet instead of redrawing the same classes.
-    instr_cursor: usize,
     /// Whether the ground-truth reference `.mid` has been emitted (once per run).
     emitted_reference: bool,
 }
@@ -92,6 +84,10 @@ struct StepMetrics {
     gate_specificity: (f32, f32),
     gate_recall: (f32, f32),
     in_mask: (f32, f32),
+    /// The chained key head's per-factor confidence: pitch class, octave, drum key.
+    key_pc: (f32, f32),
+    key_octave: (f32, f32),
+    key_drum: (f32, f32),
     joint_active: (f32, f32),
     joint_silent: (f32, f32),
     joint_active_settled: (f32, f32),
@@ -104,6 +100,9 @@ struct StepMetrics {
     stack_recall: (f32, f32),
     stack_specificity: (f32, f32),
     instrument_acc: f32,
+    /// The chained instrument head's two links, read apart from their joint.
+    instrument_group_acc: f32,
+    instrument_member: (f32, f32),
     /// `[mean g_tmp, mean g_copy]` — the rim-gate engagement diagnostic.
     gates: Option<(f32, f32)>,
 }
@@ -125,6 +124,12 @@ impl StepMetrics {
             .register(output.note_on.gate_recall_count.clone())
             .register(output.note_on.in_mask_mass.clone())
             .register(output.note_on.in_mask_count.clone())
+            .register(output.note_on.factor_acc[0].0.clone())
+            .register(output.note_on.factor_acc[0].1.clone())
+            .register(output.note_on.factor_acc[1].0.clone())
+            .register(output.note_on.factor_acc[1].1.clone())
+            .register(output.note_on.factor_acc[2].0.clone())
+            .register(output.note_on.factor_acc[2].1.clone())
             .register(output.joint.active_acc.clone())
             .register(output.joint.active_count.clone())
             .register(output.joint.silent_acc.clone())
@@ -147,7 +152,10 @@ impl StepMetrics {
             .register(output.stack.recall_count.clone())
             .register(output.stack.specificity.clone())
             .register(output.stack.specificity_count.clone())
-            .register(output.instrument.acc.clone());
+            .register(output.instrument.acc.clone())
+            .register(output.instrument.group_acc.clone())
+            .register(output.instrument.member_acc.clone())
+            .register(output.instrument.member_count.clone());
         if let Some(g) = &output.path_gate_means {
             tx = tx.register(g.clone());
         }
@@ -170,6 +178,9 @@ impl StepMetrics {
         let gate_specificity = pair();
         let gate_recall = pair();
         let in_mask = pair();
+        let key_pc = pair();
+        let key_octave = pair();
+        let key_drum = pair();
         let joint_active = pair();
         let joint_silent = pair();
         let joint_active_settled = pair();
@@ -181,8 +192,11 @@ impl StepMetrics {
         let restrike_specificity = pair();
         let stack_recall = pair();
         let stack_specificity = pair();
-        let instrument_acc = next();
-        // `next`/`pair` are dead from here on, so their borrow of `it` ends and the tail
+        // read as a pair purely so every `next()` stays inside `pair`'s borrow of the
+        // iterator; the transaction order is acc, group_acc, then the member pair.
+        let (instrument_acc, instrument_group_acc) = pair();
+        let instrument_member = pair();
+        // `pair` is dead from here on, so their borrow of `it` ends and the tail
         // below can read the iterator directly.
         let gates = output.path_gate_means.as_ref().map(|_| {
             let g: Vec<f32> = it
@@ -202,6 +216,9 @@ impl StepMetrics {
             gate_specificity,
             gate_recall,
             in_mask,
+            key_pc,
+            key_octave,
+            key_drum,
             joint_active,
             joint_silent,
             joint_active_settled,
@@ -214,6 +231,8 @@ impl StepMetrics {
             stack_recall,
             stack_specificity,
             instrument_acc,
+            instrument_group_acc,
+            instrument_member,
             gates,
         }
     }
@@ -291,7 +310,18 @@ impl StepMetrics {
                 ]),
             ),
             // key-softmax mass on the true key: floor 1/128 ≈ 0.8%.
-            ("note_on/key", counted(&[("true_key", self.note_on_active)])),
+            // the chained key head: the joint confidence and the factors it multiplies.
+            // A high pitch class against a low octave is "right note, wrong register" — the
+            // failure the chaining exists to let the model fix.
+            (
+                "note_on/key",
+                counted(&[
+                    ("true_key", self.note_on_active),
+                    ("pitch_class", self.key_pc),
+                    ("octave", self.key_octave),
+                    ("drum_key", self.key_drum),
+                ]),
+            ),
             // key-softmax mass inside the settled collection: floor is the mask's coverage
             // (~55–75%), a completely different baseline from the true-key mass above.
             ("note_on/in_mask", counted(&[("mass", self.in_mask)])),
@@ -311,9 +341,16 @@ impl StepMetrics {
                     ("specificity", self.stack_specificity),
                 ]),
             ),
+            // the chained instrument head: the joint and its two links. `member` is counted
+            // (a window of silent lanes names no member at all).
             (
                 "instrument/acc",
-                plane(&[("argmax", self.instrument_acc * 100.)]),
+                {
+                    let mut series = counted(&[("member", self.instrument_member)]);
+                    series.insert("argmax".into(), self.instrument_acc * 100.);
+                    series.insert("group".into(), self.instrument_group_acc * 100.);
+                    series
+                },
             ),
             // the curriculum's decision variable: the PRODUCT of the two transition-masked
             // rates (an empty population counts as 1.0, so this is not read off the
@@ -466,15 +503,12 @@ impl<'a> Env<'a> {
             metric_meta,
             sample_song,
             songs_rx,
-            set_gate: PhaseGate::new(self.config.phase_skip_max_epochs),
-            set_phase_step: 0,
-            instr_cursor: 0,
             emitted_reference: false,
         }
     }
 
-    /// One epoch = one song: the synthetic set-phase, then the window loop over its aligned
-    /// grid. Returns the model with the epoch's [`EpochOutcome`].
+    /// One epoch = one song: the window loop over its aligned grid. Returns the model with
+    /// the epoch's [`EpochOutcome`].
     pub(super) fn run_epoch(
         &self,
         st: &mut TrainerState,
@@ -494,10 +528,6 @@ impl<'a> Env<'a> {
             train_harness::write_sentinel(self.app_args);
             return (model, EpochOutcome::Completed);
         }
-
-        // Synthetic instrument set-phase (probe-gated): keeps the 122-way instrument readout
-        // alive across the classes this song does not use.
-        model = phases::run_set_phase(model, st, self);
 
         let aligned = &item.aligned;
         if aligned.t_global() < 2 {
@@ -815,38 +845,8 @@ impl<'a> Env<'a> {
         (model, false)
     }
 
-    // --- accessors the phases module reads ---
-    pub(super) fn config(&self) -> &TrainingConfig {
-        self.config
-    }
-    pub(super) fn model_config(&self) -> &IoArConfig {
-        self.model_config
-    }
-    pub(super) fn train_device(&self) -> &Device {
-        &self.train_device
-    }
-    pub(super) fn inference_device(&self) -> &Device {
-        &self.inference_device
-    }
 }
 
-impl TrainerState {
-    pub(super) fn optim(&mut self) -> &mut ModuleOptimizer {
-        &mut self.optim
-    }
-    pub(super) fn epoch(&self) -> usize {
-        self.epoch
-    }
-    pub(super) fn set_gate(&mut self) -> &mut PhaseGate {
-        &mut self.set_gate
-    }
-    pub(super) fn set_phase_step(&mut self) -> &mut usize {
-        &mut self.set_phase_step
-    }
-    pub(super) fn instr_cursor(&mut self) -> &mut usize {
-        &mut self.instr_cursor
-    }
-}
 
 /// The blocking training driver (runs inside `block_in_place`): build the [`Env`], load the
 /// model, init the [`TrainerState`], then drive one [`Env::run_epoch`] per streamed song

@@ -1,4 +1,6 @@
-use super::instruments::{DRUM_PROGRAMS, NON_DRUM_PROGRAMS};
+use super::instruments::{
+    DRUM_KEYS, DRUM_PROGRAMS, INSTRUMENT_GROUP_BINS, INSTRUMENT_MEMBER_BINS, NON_DRUM_PROGRAMS,
+};
 use burn::config::Config;
 use burn::prelude::*;
 
@@ -34,23 +36,61 @@ pub enum FingerLayout {
 // - map location (classification, per tick)
 /// The **io layout** of one lane's tick — the widths every head, sampler and cleaner
 /// reads — plus the per-head loss weights. One `.mid` channel's tick serializes as
-/// `[note_on (fingers·bins) | restrike (fingers) | instrument | stack (1)]`; see
-/// [`Self::io_lengths`] / [`Self::split`].
+/// `[note_on (fingers·`[`Self::note_on_finger_width`]`) | restrike (fingers) |
+/// instrument_group | instrument_member | stack (1)]`; see [`Self::io_lengths`] /
+/// [`Self::split`].
+///
+/// **Two alphabets, deliberately kept apart.** [`Self::note_on_bins`] (129) and
+/// [`Self::instrument_bins`] (122) are the *class* spaces — what
+/// [`crate::song::note_sequence::SingleTickNotes`] stores internally and what the
+/// key-aligned generation decode emits. The io row does **not** use them: a key is carried
+/// as `pitch class × octave` (or, on the drum lane, one flat
+/// [`crate::song::instruments::DRUM_KEYS`] slot) and an instrument as `group × member`.
+/// The io axes are what the model reads and writes; the class spaces are what the rest of
+/// the codebase speaks.
+///
+/// **Why factored.** A key's two coordinates are each learned from every note that shares
+/// them, instead of 128 unrelated readout columns — and the row shrinks from 1163 to 747
+/// floats per lane-tick. The heads are **chained**, not independent
+/// (`P(pc) · P(oct | pc)`, `P(group) · P(member | group)`, see
+/// `auto_regressive::model`): a product of two independent softmaxes is a rank-1 table, so
+/// a model torn between C2 and D4 would put equal mass on the phantoms C4 and D2. The
+/// chain rule is an identity, so the pair represents exactly what one wide softmax does,
+/// with the interaction zero-init — "independent unless the data earns otherwise".
 #[derive(Config, Debug, PartialEq)]
 pub struct IoConfig {
-    /// Number of classes **per note-on finger**: a categorical over
-    /// `{rest, key0..key127}`.
+    /// Size of the note **class** space, `{rest, key0..key127}` — the alphabet of
+    /// [`crate::song::note_sequence::SingleTickNotes::note_on`] / `note_off_after` and of
+    /// the key-aligned multi-hots the MIDI-emitting decode consumes (class `k + 1` = key
+    /// `k`, class `0` = rest).
     ///
-    /// Ordering:
-    /// - 1 No-note (rest sentinel).
-    /// - 128 notes-on.
-    ///
-    /// Notes are encoded as a small set of polyphonic "fingers" (see
-    /// [`Self::note_on_fingers`]) — each finger is a softmax over these classes —
-    /// instead of a 129-way multi-hot. This focuses the loss on the few sounding
-    /// keys rather than the overwhelmingly-off bins.
+    /// **Not an io width.** The io row carries a key as
+    /// [`Self::key_pc_bins`] × [`Self::key_octave_bins`] (melodic lanes) or one
+    /// [`Self::drum_key_bins`] slot (the drum lane); see [`Self::note_on_finger_width`].
     #[config(default = 129)]
     pub note_on_bins: usize,
+
+    /// io axis: **pitch class** of a melodic key, `key % 12`. Half of the chained key
+    /// split, and the factor the `note_on/in_mask` readout reads directly (its mass on the
+    /// running collection's pitch classes is now an exact marginal).
+    #[config(default = 12)]
+    pub key_pc_bins: usize,
+
+    /// io axis: **octave** of a melodic key, `key / 12` — 11 of them across the 128-key
+    /// range. Chained on the pitch class: the head emits 11 logits and a zero-init
+    /// interaction corrects them per pitch class.
+    #[config(default = 11)]
+    pub key_octave_bins: usize,
+
+    /// io axis: the **drum lane's flat key vocabulary** ([`DRUM_KEYS`]).
+    ///
+    /// Channel 9 is excluded from the pitch-class × octave split on purpose. A GM
+    /// percussion note number selects a *sound*, not a pitch, so neither coordinate
+    /// carries structure there — factoring would pay the phantom cost for no structural
+    /// gain (kick 36 and crash 49 would leak onto side stick 37 and hi-mid tom 48). Lane 9
+    /// keeps one flat softmax over this vocabulary; melodic lanes leave the segment zero.
+    #[config(default = "DRUM_KEYS.len()")]
+    pub drum_key_bins: usize,
 
     /// How many simultaneous note-on "fingers" (polyphony slots) are modelled per
     /// tick. Each finger is an independent [`Self::note_on_bins`]-way categorical;
@@ -66,14 +106,33 @@ pub struct IoConfig {
     #[config(default = "crate::song::io::FingerLayout::Sticky")]
     pub finger_layout: FingerLayout,
 
-    /// Single channel instrument classification per outer tick.
+    /// Size of the instrument **class** space — the alphabet of
+    /// [`crate::song::note_sequence::SingleTickNotes::instrument`].
     ///
     /// Ordering:
     /// - 1 No-instrument.
     /// - 114 Non-drum instruments.
     /// - 7 Drum instruments.
+    ///
+    /// **Not an io width** — the io row carries [`Self::instrument_group_bins`] ×
+    /// [`Self::instrument_member_bins`] instead (same reasoning as
+    /// [`Self::note_on_bins`]).
     #[config(default = "1 + NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()")]
     pub instrument_bins: usize,
+
+    /// io axis: the instrument **group** — no-instrument, the 16 GM families, drums (see
+    /// [`crate::song::instruments::INSTRUMENT_GROUP_BINS`]). A program seen a handful of
+    /// times inherits its family's statistics from this axis instead of owning a lone
+    /// readout column that rots.
+    #[config(default = "INSTRUMENT_GROUP_BINS")]
+    pub instrument_group_bins: usize,
+
+    /// io axis: the instrument **member** — dense position within the group's used-program
+    /// list, chained on the group. 15 of the `18 × 8` cells have no program behind them;
+    /// the conditional head learns to leave them empty and
+    /// [`crate::song::instruments::InstrumentPick::Impossible`] catches a sampled stray.
+    #[config(default = "INSTRUMENT_MEMBER_BINS")]
+    pub instrument_member_bins: usize,
 
     /// **Silence↔detection axis** of the gate×key note loss. Positive-weight on the **gate**
     /// head's rare *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`).
@@ -87,14 +146,26 @@ pub struct IoConfig {
     #[config(default = 1.0)]
     pub note_gate_pos_weight: f32,
 
-    /// **Whether-note↔which-note axis** of the gate×key note loss: scale of the **key** head's
-    /// masked 128-way NLL (which key, trained only on active fingers) relative to the gate BCE.
-    /// `1.0` weights pitch equally with detection. Orthogonal to `note_gate_pos_weight` — does
-    /// NOT affect silence, so leave it at `1.0` unless `on*` (`key_acc_active`) specifically
-    /// lags an already-calibrated gate, then raise to give which-note more gradient share.
-    /// See `loss::gate_key::loss`.
+    /// **Which-note axis**, first factor: scale of the **pitch-class** head's masked
+    /// 12-way NLL (trained only on active fingers of melodic lanes) relative to the gate
+    /// BCE. `1.0` weights it equally with detection. Orthogonal to
+    /// `note_gate_pos_weight` — does NOT affect silence. See `loss::gate_key::loss`.
     #[config(default = 1.0)]
-    pub note_key_loss_weight: f32,
+    pub note_pc_loss_weight: f32,
+
+    /// **Which-note axis**, second factor: scale of the **octave** head's masked 11-way
+    /// NLL, evaluated on logits already corrected by the target pitch class (the chain's
+    /// conditioning). Raise this over `note_pc_loss_weight` only if the model lands the
+    /// right note in the wrong register.
+    #[config(default = 1.0)]
+    pub note_octave_loss_weight: f32,
+
+    /// Scale of the **drum lane's** flat [`Self::drum_key_bins`]-way key NLL, the lane-9
+    /// replacement for the pitch-class and octave terms. Its own knob because the two
+    /// populations are disjoint (a lane-tick trains one or the other, never both) and
+    /// drums are ~a third of the corpus's note events.
+    #[config(default = 1.0)]
+    pub note_drum_key_loss_weight: f32,
 
     /// Loss weight on the rare **restrike** positives (a key re-articulated while it
     /// keeps sounding — note-on stays high) inside the masked per-finger restrike BCE.
@@ -124,6 +195,13 @@ pub struct IoConfig {
     /// Scale of the stack-bit BCE term in the total loss, relative to the other heads.
     #[config(default = 1.0)]
     pub stack_loss_weight: f32,
+
+    /// Scale of the instrument **member** NLL relative to the **group** NLL (which carries
+    /// the total's implicit `1.0`). The member term is masked where the target group is
+    /// no-instrument — a very common state, since a lane that never sounds holds it for the
+    /// whole song and there is no member to predict there.
+    #[config(default = 1.0)]
+    pub instrument_member_loss_weight: f32,
 
     /// **Transition-weighted loss**: per-tick loss weight on **transition**
     /// ticks — ticks whose io content differs from the previous tick in the window
@@ -158,10 +236,37 @@ impl IoConfig {
         self.io_lengths().into_iter().sum()
     }
 
-    /// Total width of the note-on segment: `note_on_fingers * note_on_bins`
-    /// (a per-finger one-hot over the key classes, concatenated finger-major).
+    /// Width of **one note-on finger's** block:
+    /// `[rest/gate (1) | pitch class | octave | drum key]`.
+    ///
+    /// All 16 lanes share the width; which sub-segment is live depends on the lane. A
+    /// melodic lane writes the pitch-class and octave one-hots and leaves the drum segment
+    /// zero; the drum lane does the reverse. Both leave the gate column meaning the same
+    /// thing, so silence and restrike stay lane-agnostic.
+    pub fn note_on_finger_width(&self) -> usize {
+        1 + self.key_pc_bins + self.key_octave_bins + self.drum_key_bins
+    }
+
+    /// Offset of the **pitch-class** sub-segment inside a finger's block (right after the
+    /// gate column).
+    pub const fn key_pc_offset(&self) -> usize {
+        1
+    }
+
+    /// Offset of the **octave** sub-segment inside a finger's block.
+    pub const fn key_octave_offset(&self) -> usize {
+        1 + self.key_pc_bins
+    }
+
+    /// Offset of the **drum key** sub-segment inside a finger's block.
+    pub const fn drum_key_offset(&self) -> usize {
+        1 + self.key_pc_bins + self.key_octave_bins
+    }
+
+    /// Total width of the note-on segment: `note_on_fingers * note_on_finger_width`
+    /// (per-finger blocks concatenated finger-major).
     pub fn note_on_width(&self) -> usize {
-        self.note_on_fingers * self.note_on_bins
+        self.note_on_fingers * self.note_on_finger_width()
     }
 
     /// Total width of the **restrike** segment: one sigmoid bit per note-on finger
@@ -184,16 +289,19 @@ impl IoConfig {
 
     /// The input/output ordered lengths.
     ///
-    /// - Note-on, see [`Self::note_on_width`] (per-finger categoricals).
+    /// - Note-on, see [`Self::note_on_width`] (per-finger `gate × pc × octave × drum key`).
     /// - Restrike, see [`Self::restrike_width`] (per-finger sigmoid bits).
-    /// - Instrument, see [`Self::instrument_bins`] (single categorical).
+    /// - Instrument group, see [`Self::instrument_group_bins`] (single categorical).
+    /// - Instrument member, see [`Self::instrument_member_bins`] (single categorical,
+    ///   chained on the group).
     /// - Stack bit, see [`Self::stack_width`] (single sigmoid bit).
     pub fn io_lengths(&self) -> Vec<usize> {
         vec![
-            self.note_on_width(),  // note_on_fingers categoricals
-            self.restrike_width(), // note_on_fingers sigmoid bits
-            self.instrument_bins,  // classification
-            self.stack_width(),    // single sigmoid bit
+            self.note_on_width(),         // note_on_fingers blocks
+            self.restrike_width(),        // note_on_fingers sigmoid bits
+            self.instrument_group_bins,   // classification
+            self.instrument_member_bins,  // classification | group
+            self.stack_width(),           // single sigmoid bit
         ]
     }
 
@@ -201,18 +309,26 @@ impl IoConfig {
     ///   - Input `[batch_size, sequence, `[Self::io_dim]`]`.
     ///   - Output.0 notes_on `[batch_size, sequence, `[Self::note_on_width]`]`.
     ///   - Output.1 restrike `[batch_size, sequence, `[Self::restrike_width]`]`.
-    ///   - Output.2 instruments `[batch_size, sequence, `[Self::instrument_bins]`]`.
-    ///   - Output.3 stack `[batch_size, sequence, `[Self::stack_width]`]`.
+    ///   - Output.2 instrument group `[batch_size, sequence, `[Self::instrument_group_bins]`]`.
+    ///   - Output.3 instrument member `[batch_size, sequence, `[Self::instrument_member_bins]`]`.
+    ///   - Output.4 stack `[batch_size, sequence, `[Self::stack_width]`]`.
     ///
     /// See [`Self::io_lengths`] for more info.
-    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 4] {
+    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 5] {
         let mut targets_split = input.split_with_sizes(self.io_lengths(), 2).into_iter();
         let notes_on = targets_split.next().unwrap();
         let restrike = targets_split.next().unwrap();
-        let instruments = targets_split.next().unwrap();
+        let instrument_group = targets_split.next().unwrap();
+        let instrument_member = targets_split.next().unwrap();
         let stack = targets_split.next().unwrap();
         assert!(targets_split.next().is_none());
-        [notes_on, restrike, instruments, stack]
+        [
+            notes_on,
+            restrike,
+            instrument_group,
+            instrument_member,
+            stack,
+        ]
     }
 }
 

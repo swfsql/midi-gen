@@ -33,9 +33,9 @@ fn real_io_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
             let rows: Vec<Tensor<1>> = (0..seq)
                 .map(|i| {
                     if c == 0 {
-                        ticks0[i].to_tensor(device, outer)
+                        ticks0[i].to_tensor(device, outer, false)
                     } else {
-                        rest.to_tensor(device, outer)
+                        rest.to_tensor(device, outer, false)
                     }
                 })
                 .collect();
@@ -58,7 +58,7 @@ fn decoded_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let mut ticks: Vec<Tensor<2>> = Vec::with_capacity(seq);
     for t in 0..seq {
         let tick = x.clone().narrow(1, t, 1).reshape([1, 16 * outer.io_dim()]);
-        let (y, c) = model.step(tick, None, caches, &mut index, &mut indexes);
+        let (y, c, _chain) = model.step(tick, None, caches, &mut index, &mut indexes);
         caches = c;
         ticks.push(y.reshape([16, outer.io_dim()]));
     }
@@ -76,6 +76,7 @@ fn clean(
     let _ = seq;
     state.clean_decoded_latents(
         decoded,
+        None,
         DecodeSource::Greedy, // logits, deterministic faithfulness decode
         CleanMode::Reconstruction,
         1, // batch_size
@@ -152,6 +153,7 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
         let mut rng = ChaCha8Rng::seed_from_u64(rng_seed);
         state.clean_decoded_latents(
             input,
+            None,
             DecodeSource::RealIo,
             CleanMode::Generation { frozen: &frozen },
             1, // batch_size
@@ -194,6 +196,7 @@ fn a_teacher_forced_seed_tick_re_encodes_in_the_layout_it_arrived_in() {
     let mut rng = ChaCha8Rng::seed_from_u64(0);
     let cleaned = state.clean_decoded_latents(
         real_io.clone(),
+        None, // real io names its own coordinates — no chained correction to apply
         DecodeSource::RealIo, // the seed domain: real 0/1 io, always greedy
         CleanMode::Generation {
             frozen: &[false; 16],

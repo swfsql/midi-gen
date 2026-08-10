@@ -258,8 +258,12 @@ fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
 #[test]
 fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     let c = cfg();
-    let bins = c.note_on_bins; // 129
+    let width = c.note_on_finger_width();
     let device = Device::default();
+    // key `k` writes pitch class `k % 12` and octave `k / 12` inside its finger's block.
+    let pc = |block: usize, key: usize| block * width + c.key_pc_offset() + key % c.key_pc_bins;
+    let oct =
+        |block: usize, key: usize| block * width + c.key_octave_offset() + key / c.key_pc_bins;
 
     let mut t = SingleTickNotes::new(&c);
     t.note_on_finger_slots = Some(vec![61, 0, 0, 0, 0, 0, 0, 0]); // finger0 plays key60
@@ -267,22 +271,33 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     t.note_on_finger_held = Some(vec![61, 71, 0, 0, 0, 0, 0, 0]);
     t.stack_bit = true;
 
-    let v: Vec<f32> = t.to_tensor(&device, &c).into_data().iter::<f32>().collect();
+    let v: Vec<f32> = t
+        .to_tensor(&device, &c, false)
+        .into_data()
+        .iter::<f32>()
+        .collect();
     assert_eq!(c.io_dim(), v.len());
 
-    // finger0 active ⇒ one-hot on its key, rest sentinel off.
-    assert_eq!(1., v[61]);
+    // finger0 active ⇒ its key's two coordinates set, rest sentinel off.
+    assert_eq!(1., v[pc(0, 60)]);
+    assert_eq!(1., v[oct(0, 60)]);
     assert_eq!(0., v[0]);
+    // a melodic lane leaves the drum sub-segment untouched.
+    assert_eq!(0., v[c.drum_key_offset()]);
 
-    // finger1 rests ⇒ sentinel on, held key70 overlaid onto its key channel.
-    assert_eq!(1., v[bins]); // finger1 rest sentinel (index 1*129 + 0)
-    assert_eq!(1., v[bins + 71]); // held key70
+    // finger1 rests ⇒ sentinel on, held key70's coordinates overlaid.
+    assert_eq!(1., v[width]); // finger1 rest sentinel
+    assert_eq!(1., v[pc(1, 70)]);
+    assert_eq!(1., v[oct(1, 70)]);
 
-    // finger2 never struck ⇒ sentinel on + key channel ALL-ZEROES ("position unknown" as
-    // no signal, not uniform — uniform note bins dragged instrument accuracy down).
-    assert_eq!(1., v[2 * bins]);
-    assert_eq!(0., v[2 * bins + 1]);
-    assert_eq!(0., v[2 * bins + 64]);
+    // finger2 never struck ⇒ sentinel on + coordinates ALL-ZEROES ("position unknown" as
+    // no signal, not uniform — uniform key bins dragged instrument accuracy down).
+    assert_eq!(1., v[2 * width]);
+    assert_eq!(
+        vec![0.; width - 1],
+        v[2 * width + 1..3 * width].to_vec(),
+        "an unstruck finger names no coordinates at all"
+    );
 
     // stack bit is the final feature.
     assert_eq!(1., v[c.io_dim() - 1]);
@@ -291,11 +306,106 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     let mut t0 = t.clone();
     t0.stack_bit = false;
     let v0: Vec<f32> = t0
-        .to_tensor(&device, &c)
+        .to_tensor(&device, &c, false)
         .into_data()
         .iter::<f32>()
         .collect();
     assert_eq!(0., v0[c.io_dim() - 1]);
+}
+
+#[test]
+fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
+    // The drum lane is excluded from the pitch-class × octave split: a GM percussion number
+    // names a sound, not a pitch, so lane 9 writes one slot of `DRUM_KEYS` and leaves the
+    // melodic coordinates zero. The same finger, same key, decoded two ways by lane.
+    let c = cfg();
+    let width = c.note_on_finger_width();
+    let device = Device::default();
+    let key = 38usize; // acoustic snare
+    let slot = crate::song::instruments::drum_key_index(key as u8).unwrap();
+
+    let mut t = SingleTickNotes::new(&c);
+    t.note_on_finger_slots = Some(vec![key + 1, 0, 0, 0, 0, 0, 0, 0]);
+
+    let drum: Vec<f32> = t
+        .to_tensor(&device, &c, true)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(0., drum[0], "the finger sounds, so the gate column is clear");
+    assert_eq!(1., drum[c.drum_key_offset() + slot]);
+    assert_eq!(
+        vec![0.; c.key_pc_bins + c.key_octave_bins],
+        drum[c.key_pc_offset()..c.drum_key_offset()].to_vec(),
+        "a drum lane names no pitch class or octave"
+    );
+
+    let melodic: Vec<f32> = t
+        .to_tensor(&device, &c, false)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(1., melodic[c.key_pc_offset() + key % c.key_pc_bins]);
+    assert_eq!(1., melodic[c.key_octave_offset() + key / c.key_pc_bins]);
+    assert_eq!(
+        vec![0.; c.drum_key_bins],
+        melodic[c.drum_key_offset()..width].to_vec(),
+        "a melodic lane names no drum slot"
+    );
+
+    // A key the corpus never plays on ch9 has no slot: the finger degrades to REST rather
+    // than aliasing onto a neighbouring percussion sound.
+    let unplayed = 30usize;
+    assert_eq!(None, crate::song::instruments::drum_key_index(unplayed as u8));
+    let mut t2 = SingleTickNotes::new(&c);
+    t2.note_on_finger_slots = Some(vec![unplayed + 1, 0, 0, 0, 0, 0, 0, 0]);
+    let dropped: Vec<f32> = t2
+        .to_tensor(&device, &c, true)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(1., dropped[0], "unknown drum key ⇒ the finger reads as rest");
+    assert_eq!(vec![0.; width - 1], dropped[1..width].to_vec());
+}
+
+#[test]
+fn to_tensor_writes_the_instrument_as_group_and_member() {
+    use crate::song::instruments::{GROUP_NONE, InstrumentIndex, instrument_from_group_member};
+    let c = cfg();
+    let device = Device::default();
+    let group_at = c.note_on_width() + c.restrike_width();
+    let member_at = group_at + c.instrument_group_bins;
+
+    // A real class writes both axes, and they invert back to it.
+    let mut t = SingleTickNotes::new(&c);
+    let instrument = InstrumentIndex::from_non_drum_program(midly::num::u7::new(56)); // Trumpet
+    t.set_instrument(Some(instrument));
+    let v: Vec<f32> = t
+        .to_tensor(&device, &c, false)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(1., v[group_at + instrument.group()]);
+    assert_eq!(1., v[member_at + instrument.member()]);
+    assert_eq!(
+        instrument_from_group_member(instrument.group(), instrument.member()),
+        crate::song::instruments::InstrumentPick::Instrument(instrument)
+    );
+
+    // No-instrument writes group 0 and leaves the member segment ALL-ZERO — there is no
+    // member to name, and the member loss is masked there.
+    let mut t0 = SingleTickNotes::new(&c);
+    t0.set_instrument(None);
+    let v0: Vec<f32> = t0
+        .to_tensor(&device, &c, false)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(1., v0[group_at + GROUP_NONE]);
+    assert_eq!(
+        vec![0.; c.instrument_member_bins],
+        v0[member_at..member_at + c.instrument_member_bins].to_vec()
+    );
 }
 
 // ---------------------------------------------------------------------------

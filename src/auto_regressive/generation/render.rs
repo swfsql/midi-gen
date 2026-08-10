@@ -85,10 +85,14 @@ pub fn emit_quantized_song(
 /// traced back to the grid that produced it.
 pub fn render_summary(io: &IoConfig, ticks: usize) -> String {
     format!(
-        "render: {ticks} aligned ticks; io_dim {} ({} fingers × {} classes, {} instruments)",
+        "render: {ticks} aligned ticks; io_dim {} ({} fingers × [gate | {} pc | {} octave | \
+         {} drum key], instrument {} groups × {} members)",
         io.io_dim(),
         io.note_on_fingers,
-        io.note_on_bins,
-        io.instrument_bins,
+        io.key_pc_bins,
+        io.key_octave_bins,
+        io.drum_key_bins,
+        io.instrument_group_bins,
+        io.instrument_member_bins,
     )
 }

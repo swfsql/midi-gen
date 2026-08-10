@@ -7,8 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A Rust application that **generates MIDI songs with a Mamba-3 SSM**. **One model**: an
 autoregressor that reads a whole globally-aligned tick of an **event-serialized
 ("stacked") note representation** — all 16 MIDI channels at once — and predicts the
-**next** tick's io, supervised by a factored head stack (gate×key note-on, restrike,
-instrument, stack bit). The SSM core comes from the sibling crate
+**next** tick's io, supervised by a factored head stack (gate + chained pitch class ×
+octave note-on, restrike, chained instrument group × member, stack bit). The SSM core comes
+from the sibling crate
 [`burn-mamba`](../burn-mamba/CLAUDE.md) (path dependency at `../burn-mamba`) on the
 [Burn](https://github.com/tracel-ai/burn/) framework. Test corpus = RuneScape `.mid`
 files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lanes** (a
@@ -16,10 +17,11 @@ files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lan
 
 > **History**: this used to be a two-stage VQ-VAE + latent-AR pipeline. The auto-encoder
 > and its codebook were removed on the `AR-only` branch; everything else it had learned
-> (the shared key alphabet, the prev-tick rim copy, the transition weighting, the joint
-> frontier metrics, the in-mask readout, the instrument set-phase) ported onto the AR.
-> Old memory files and commit messages that talk about `z`, the codebook, the ẑ disk
-> cache or `--stage ae` describe the removed stage.
+> (the prev-tick rim copy, the transition weighting, the joint frontier metrics, the
+> in-mask readout) ported onto the AR. Old memory files and commit messages that talk about
+> `z`, the codebook, the ẑ disk cache or `--stage ae` describe the removed stage; ones that
+> talk about `key_factor_dim`, a 128-key or 122-instrument softmax, or the instrument
+> set-phase describe the io layout this branch replaced.
 
 ## Cargo Commands
 
@@ -77,8 +79,9 @@ src/
 ├─ song/                 # the MIDI data representation (parse → tensor), shared by everything
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane
 │  │                     #   (stack) → to_tensor / write_io_row (the host row writer)
-│  ├─ io.rs              # IoConfig: io layout (4-way split) + per-head loss weights
-│  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum)
+│  ├─ io                 # IoConfig: io layout (5-way split) + per-head loss weights
+│  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum); the io's
+│  │                     #   group × member axes; DRUM_KEYS + DRUM_LANE
 │  ├─ clock              # synthetic positional clock; ClockCursor stack-bit timing
 │  └─ corpus.rs          # glob → parse → ChannelsNotes (midi_reader_worker, song_hash)
 ├─ auto_regressive/
@@ -86,7 +89,6 @@ src/
 │  │                     #   regression = the per-head loss/metric units + regression_loss
 │  ├─ train/             # mod = TrainingConfig + async train entry + prep_worker;
 │  │  │                  #   aligned = ArGridPlan → AlignedGrid → AlignedSong (window views);
-│  │  │                  #   phases = the synthetic instrument set-phase + PhaseGate;
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
 │  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
 │                        #   render = teacher-forced + ground-truth diagnostics
@@ -158,16 +160,23 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
    ──sample + clean──► generated MIDI
 ```
 
-- **The model** (`auto_regressive/model`, `IoAr`): shared key embed → shared lane embed →
-  `in_proj` → `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane readout →
-  shared key readout, arbitrated against the structural copy by two gates. Three levels of
-  parameter sharing (key alphabet across fingers *and* lanes; io alphabet across the 16
-  lane slots; lane identity kept in `in_proj`/`early_out_proj`'s per-lane columns).
+- **The model** (`auto_regressive/model`, `IoAr`): shared lane embed → `in_proj` →
+  `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane readout → the chained heads'
+  corrections, arbitrated against the structural copy by two gates. One io alphabet shared
+  across the 16 lane slots, with lane identity kept in `in_proj`/`early_out_proj`'s per-lane
+  columns. The key alphabet needs no sharing machinery any more: 12 pitch classes and 11
+  octaves are learned from every strike in the corpus by construction, which is what the
+  old `key_factor_dim` bottleneck was approximating.
 - **The loss** (`model/regression.rs`): the 16 lanes are folded into the batch axis
   (`fold_lanes`), so every head is a plain `[batch, sequence, io_dim]` unit — no per-lane
-  loop. Note-on = 8 polyphony "fingers", each a **gate×key split**: sigmoid `gate` ("on?")
-  × 128-key softmax ("which key") — detection and pitch decoupled. **restrike** =
-  per-finger sigmoid bit (re-articulation while note-on stays high). **stack** = per-tick
+  loop. Note-on = 8 polyphony "fingers", each a **gate + which-note split**: sigmoid `gate`
+  ("on?") × the key coordinates, so detection and pitch decouple. The key is **chained**,
+  `P(pitch class) · P(octave | pitch class)` — a product of *independent* softmaxes is a
+  rank-1 table, so a model torn between C2 and D4 would put equal mass on the phantoms C4
+  and D2; the chain rule is an identity and costs nothing. **Lane 9 is exempt**: a GM drum
+  number names a sound, not a pitch, so it keeps one flat softmax over the corpus's 65-key
+  percussion vocabulary. The instrument chains the same way (`group × member`). **restrike**
+  = per-finger sigmoid bit (re-articulation while note-on stays high). **stack** = per-tick
   sigmoid bit (look-ahead, below). The bit heads are pos-weighted against all-zero collapse
   (with logged recall), and everything folds in the per-tick **transition weight**
   (`IoConfig::transition_loss_weight`: changed ticks > holds; `1.0` = off).
@@ -185,34 +194,60 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
 ### Formulas
 
 The canonical math (matches the code; update together). `σ` = sigmoid, `⊙` = elementwise,
-`[a | b]` = concat, `io` = one lane's width (`fingers·129 + fingers + instr + 1` = **1163**
-at the production layout), `f_io` = its factored width (`fingers·(1+d_k) + …` = **651** at
-`d_k = 64`). Every loss is a **weighted mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting
-shifts per-element shares, not the loss scale.
+`[a | b]` = concat. One lane's io width is
+
+```text
+io = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1
+   = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 = 747       # the production layout
+```
+
+**Input and output share this layout exactly** — that is what makes the structural copy a
+fixed map, and what keeps tying the two rims available later. Every loss is a **weighted
+mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not the scale.
 
 **Forward** (`model/mod.rs`; all rims shared across the 16 lanes):
 
 ```text
-P_t[ch] = E_key(io_t[ch])                      # per finger [rest | keys·E] ⧺ tails    → f_io
-u_t[ch] = lane_in(P_t[ch])                     # shared Linear(f_io → d_l)             → d_l
+u_t[ch] = lane_in(io_t[ch])                    # shared Linear(io → d_l)               → d_l
 x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
-q_t[ch] = lane_out(early_out_proj(x)[ch])      # d_model → 16·d_q, then Linear(d_q → f_io)
+q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
+y_t[ch] = lane_out(q_t[ch])                    # shared Linear(d_q → io)
 g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, init-open
-g_sil[ch]     = σ(sil_proj(P_t[ch]))           # memoryless per-finger veto, init-open
+g_sil[ch]     = σ(sil_proj(io_t[ch]))          # memoryless per-finger veto, init-open
 copy_t[ch]    = β ⊙ logit_view(io_t[ch])       # STRUCTURAL copy — see below
-              [+ expand_nobias(combiner(P_t[ch]))]        # optional zero-init delta
-y_t[ch] = g_sil ⊙ ( g_tmp ⊙ expand_keys(q_t[ch]) + g_copy ⊙ copy_t[ch] )
-        [+ prev_to_out(P_t[ch])]                          # optional always-on skip
+              [+ combiner(io_t[ch])]                      # optional zero-init delta
+y_t[ch] = g_sil ⊙ ( g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] )
+        [+ prev_to_out(io_t[ch])]                         # optional always-on skip
 ```
+
+**Chained heads** (`ChainCond`) — each split's second factor is finished only once the first
+is known, which is what lets two narrow softmaxes lose nothing to one wide one:
+
+```text
+Δoct[f] = (code(q)·U_oct)[pc_f] + A_oct[pc_f]     code(q) = V·q (rank r) or q (full)
+Δmem    = (code(q)·U_mem)[group] + A_mem[group]
+y[finger f's octave sub-segment] += g_tmp[f] · Δoct[f]    # temporal CONTENT, rides g_tmp
+y[member segment]                += g_tmp[instr] · Δmem   #  ⇒ the copy stays an exact hold
+```
+
+`U`/`A` are **zero-init**, so training starts at the plain independent product `P(a)·P(b)`
+and pays weight decay for every interaction it introduces — "independent unless the data
+earns otherwise". A phantom costs NLL directly (mass on C4/D2 is mass not on C2/D4), so the
+loss pulls the interaction in exactly where it belongs. The **selector** is the target row in
+training and the drawn outcome at generation; for argmax metrics the two coincide (when the
+first factor is right the correction is the same table row, when it is wrong the tick already
+fails), so training never needs a second pass. `r` caps how many correction patterns a head
+keeps — full is `min(d_q, G·M)` = 132 / 144, of which `G + M − 1` directions are invisible
+under the softmax or already covered by the base logits.
 
 **`logit_view`** — the io tick reinterpreted as the logits that re-emit it. The io row and
 the logits row share a layout, but two segments read inverted, so the map is fixed:
 
 ```text
-per-finger col 0 :  x ↦ 1 − 2x     # io REST sentinel → ON-gate logit (rest → −1, active → +1)
-128 key columns  :  x ↦ x          # feeds a softmax, which is shift-invariant
-instrument one-hot: x ↦ x          # ditto
-restrike, stack  :  x ↦ 2x − 1     # sigmoid bits, centered
+per-finger col 0  : x ↦ 1 − 2x     # io REST sentinel → ON-gate logit (rest → −1, active → +1)
+pc | octave | drum: x ↦ x          # each feeds a softmax, which is shift-invariant
+group | member    : x ↦ x          # ditto
+restrike, stack   : x ↦ 2x − 1     # sigmoid bits, centered
 ```
 
 Scaled by the learnable per-slot `β` this is an **exact hold predictor**, which is why the
@@ -223,32 +258,43 @@ predict targets `io[1..T]`; the clock is **output-aligned** (input tick `i` is p
 `clock[i+1]`, the position of the tick being predicted):
 
 ```text
-tick_w      = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
-gate BCE    = wmean[(active ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
-key NLL     = wmean[active·tick_w]( −log softmax₁₂₈(true key) )        # rest fingers excluded
-restrike    = wmean[(bit ? restrike_pos_w : 1)·active·tick_w]( bce(ℓ, bit) )
-stack       = wmean[(bit ? stack_pos_w : 1)·tick_w]( bce(ℓ, bit) )     # every tick
-instr NLL   = wmean[tick_w]( −log softmax(true class) )
-loss        = note_loss_scale·(gate + key_w·key) + restrike_w·restrike + instr + stack_w·stack
+tick_w     = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
+mel / drum = active·tick_w on a melodic lane / on lane 9      # disjoint by construction
+gate BCE   = wmean[(active ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
+pc NLL     = wmean[mel]( −log softmax₁₂(true pitch class) )   # rest fingers excluded
+octave NLL = wmean[mel]( −log softmax₁₁(true octave | true pitch class) )
+drum NLL   = wmean[drum]( −log softmax₆₅(true drum key) )
+restrike   = wmean[(bit ? restrike_pos_w : 1)·active·tick_w]( bce(ℓ, bit) )
+stack      = wmean[(bit ? stack_pos_w : 1)·tick_w]( bce(ℓ, bit) )     # every tick
+group NLL  = wmean[tick_w]( −log softmax₁₈(true group) )
+member NLL = wmean[(group ≠ none)·tick_w]( −log softmax₈(true member | true group) )
+note       = gate + pc_w·pc + oct_w·octave + drum_w·drum
+loss       = note_loss_scale·note + restrike_w·restrike
+           + (group + member_w·member) + stack_w·stack
 ```
 
-`valid` = 0 on hold-padded window-tail ticks; `extra_weight` = the trainer's
-`active_channel_loss_weight` (per lane-tick). `note_loss_scale = 0` is how the set-phase
-trains the instrument head alone.
+`pc NLL + octave NLL` **is** the joint key NLL — the chain rule, an identity, not an
+approximation — and likewise for group/member. `valid` = 0 on hold-padded window-tail ticks;
+`extra_weight` = the trainer's `active_channel_loss_weight` (per lane-tick). The member term
+is masked where the group is no-instrument: that is the corpus's most common state (a lane
+that never sounds holds it all song) and it names no member to predict.
 
 **Frontier metrics** (metric-only): a tick is **joint**-correct iff ALL fingers are
-gate+key argmax-correct AND the instrument is argmax-correct. Populations:
+gate+key argmax-correct AND the instrument is (group, member) argmax-correct — a `none`
+group needing only the group right. Populations:
 note-bearing/silent, their **settled** variants (next tick's target stack bit is 0 = one
 musical step, the only tick that renders), and the **changed** population (target ≠ previous
 tick) split `stacked` (own OR prev stack bit set — the dense-rapid-change hard case) vs
 `isolated`. An empty population reads a vacuous 1.0 with count 0 ⇒ callers skip it.
 **The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`** and never
 on the hold-inflated rates. Plus the **in-mask probability mass** readout
-(`note_on/in_mask`): key-softmax mass on pitch classes inside the lane's settled running
-collection (`utils/frame_analysis::settled_step_masks`) — "did the model DISCOVER the scale
-by itself?"; the reference masks feed metrics ONLY, never io and never the loss (the
-standing V3 io principle: io carries codec-minimal MIDI-derivable content, no analyzer
-annotations).
+(`note_on/in_mask`): the pitch-class softmax's mass on the classes inside the lane's settled
+running collection (`utils/frame_analysis::settled_step_masks`) — "did the model DISCOVER
+the scale by itself?". Under the factored layout this is **exact**: the mask's axis and the
+head's axis are the same 12 pitch classes, so it is a dot product rather than a sum over the
+128 keys sharing an in-mask class. Melodic lanes only (drums have no pitch classes). The
+reference masks feed metrics ONLY, never io and never the loss (the standing V3 io
+principle: io carries codec-minimal MIDI-derivable content, no analyzer annotations).
 
 **Clock** (`song/clock`): per period `p`, the pair `sin/cos(TAU · (t mod p) / p)`; `t`
 advances once per musical step — `ClockCursor` advances iff the *previous* tick's stack bit
@@ -285,12 +331,26 @@ spans ≥1 ticks; the settled (last) tick is the full step and the only one that
 frozen **clock** and, at generation, the per-lane freeze (a lane is settled once it emits
 `0`).
 
-`to_tensor` / `write_io_row` lay out `io_dim` as `[note_on (fingers·129) | restrike
-(fingers) | instrument | stack (1)]` (`IoConfig::io_lengths`/`split`). **Phase-B held
-keys**: a *resting* finger's key channel carries its **last-struck key** (input only — key
-loss stays rest-masked), all-zeros before its first strike. The instrument is a **sustained
-per-tick attribute**; its *change* is a stack event, and the leading instrument-set/no-note
-tick doubles as the generation seed.
+`to_tensor` / `write_io_row` lay out `io_dim` as `[note_on (fingers·89) | restrike (fingers)
+| instrument_group (18) | instrument_member (8) | stack (1)]`
+(`IoConfig::io_lengths`/`split`), each finger's block being
+`[rest/gate | pitch class (12) | octave (11) | drum key (65)]`. **Which key sub-segment is
+live depends on the lane**: melodic lanes write pitch class + octave and leave the drum
+segment zero, lane 9 does the reverse (`write_io_row` takes the drum-lane flag; drum-ness is
+`channel == 9` and nothing else — the parser reads no bank select). A ch9 key outside
+`DRUM_KEYS` has no slot and the finger degrades to **rest**, dropping the hit rather than
+aliasing it onto a neighbouring percussion sound.
+
+**Two alphabets, deliberately apart**: `note_on_bins` (129) and `instrument_bins` (122) stay
+the *class* spaces `SingleTickNotes` and the key-aligned decode multi-hots speak; the io row
+uses neither, carrying coordinates instead. **Phase-B held keys**: a *resting* finger's key
+coordinates carry its **last-struck key** (input only — the key losses stay rest-masked),
+all-zeros before its first strike. The instrument is a **sustained per-tick attribute**; its
+*change* is a stack event, and the leading instrument-set/no-note tick doubles as the
+generation seed. `none` writes group 0 with an **all-zero member segment** (nothing to name,
+and the member loss is masked there); of the `18 × 8` cells 15 have no program behind them,
+all at a group's tail, so `member ≥ group_members(group)` is the whole validity test and a
+sampled stray decodes as "no selection".
 
 `--stage sanity` currently runs the V3 hand-frame feasibility analyzer
 (`utils/frame_analysis`); the earlier dumps are commented in `main.rs::sanity` — uncomment
@@ -315,7 +375,12 @@ Series share a chart only when they share a **unit and a range** — `loss/{tota
 `joint/{changed,unmasked}`, `note_on/{gate,key,in_mask}`, `bit/{restrike,stack}`,
 `instrument/acc`, `rim_gate/mean`, `curriculum/{frontier,window_cap}`, `optim/lr`. Everything
 in `[0, 1]` is logged as a percentage, so no two planes disagree on scale; a new head's
-metrics get their own chart rather than joining an unrelated one. `curriculum/frontier` plots
+metrics get their own chart rather than joining an unrelated one. The chained heads report
+their **factors alongside their joint** on one chart — `note_on/key` carries
+`{true_key, pitch_class, octave, drum_key}` and `instrument/acc` carries
+`{argmax, group, member}` — because that is how you tell *which* link is lagging: a high
+pitch class against a low octave is "right note, wrong register", the failure the chaining
+exists to let the model fix. `curriculum/frontier` plots
 the gate's decision variable (the *product*, so it is not readable off `joint/changed`)
 against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap against both
 ceilings (`max_consecutive_windows` and the song's own window count).
@@ -327,20 +392,19 @@ with the padded targets zero-weighted out of every head, so song endings train. 
 curriculum grows from 1 toward `max_consecutive_windows` as the transition-masked joint
 rates clear `frontier_gate`.
 
-**Windows, not whole songs.** The io is `16 × 1163` floats per tick, so a whole ~11.5k-tick
-curriculum prefix would be ~850 MB host-side. `AlignedSong::window_io` materializes one
-window (~14 MB at 192 ticks) as a single host buffer for one upload; the alignment itself
+**Windows, not whole songs.** The io is `16 × 747` floats per tick, so a whole ~11.5k-tick
+curriculum prefix would be ~550 MB host-side. `AlignedSong::window_io` materializes one
+window (~9 MB at 192 ticks) as a single host buffer for one upload; the alignment itself
 is resolved once into `AlignedGrid::locals` and every per-tick view (io, active, collection,
 clock) is a gather off that one array, so they cannot drift apart.
 
-**The set-phase** (`train/phases.rs`): one streamed song exercises a handful of the 122
-instrument classes, so the rest of the readout would rot. Each synthetic batch element is a
-song opening — all 16 lanes set a distinct instrument, then hold it — so 8 elements cover
-the whole alphabet per iteration (lane 9 draws drums, matching the corpus convention).
-Only the **hold** transitions are supervised: which instrument a song opens with is a free
-choice, not a prediction, so training the select transition would teach a uniform prior the
-corpus does not have. A `PhaseGate` probes and then skips the phase for a doubling run of
-epochs while it stays healthy.
+**No instrument set-phase.** A synthetic phase used to drill all 122 classes uniformly,
+because one streamed song exercises a handful and the rest of the readout would rot between
+visits. It is **deleted**: in AR-only the training distribution *is* the generated
+distribution, so a uniform drill is a distributional commitment, not free robustness. The
+`group × member` parameterization is the on-marginal replacement — a program seen a handful
+of times inherits its family's statistics from the group axis instead of owning a lone
+readout column with nothing to train it.
 
 **Diagnostics per checkpoint** (`generation/render.rs`), all through the *same* rollout
 loop so they cannot disagree on timing/cleaning/freeze: the free-run sample
@@ -430,6 +494,15 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
   `Smf`, so tests build songs directly. Keep that boundary: push any new file/CUDA effect
   out of the core.
 - A toy io layout must keep `note_on_bins = 129` if the test uses real MIDI key numbers
-  (`set_on`); shrink `note_on_fingers`/`instrument_bins` instead.
+  (`set_on`); shrink `note_on_fingers` / the io axes (`key_pc_bins`, `key_octave_bins`,
+  `drum_key_bins`, `instrument_group_bins`, `instrument_member_bins`) instead. Keep
+  `key_pc_bins · key_octave_bins ≥ note_on_bins − 1` so the grid still addresses every key,
+  and remember a toy `key_pc_bins` is also the **modulus** the row writer splits keys by.
+  A single-class octave axis is a handy trick: its softmax is always 1, so the chain reduces
+  to the pitch class and every expected value stays hand-derivable.
+- Build a toy row for the lane it is **fed to**: lane 9 names a drum slot, everything else a
+  pitch class + octave. A melodic row in lane 9 is a state the row writer cannot produce (a
+  sounding finger naming no drum slot), and the drum head is then scored against an all-zero
+  target — which is exactly how it fails, at 15/16 lanes correct.
 - Prefer **deterministic** assertions: greedy/argmax decode, one-hot weights, or seeded
   `ChaCha8Rng`. Making an internal item `pub(crate)` to test it is fine.

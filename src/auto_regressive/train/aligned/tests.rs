@@ -131,7 +131,7 @@ fn window_io_matches_a_tick_by_tick_to_tensor_reference() {
         for c in 0..LANES {
             let local = aligned.grid.locals[(start + t) * LANES + c] as usize;
             let want: Vec<f32> = aligned.plan.expanded[c][local]
-                .to_tensor(&device, &io)
+                .to_tensor(&device, &io, false)
                 .into_data()
                 .iter::<f32>()
                 .collect();
@@ -164,7 +164,9 @@ fn window_sidecars_line_up_with_the_io_they_accompany() {
     for t in 0..len {
         for c in 0..LANES {
             let at = (t * LANES + c) * io_dim;
-            let sounding = (0..io.note_on_fingers).any(|f| host[at + f * io.note_on_bins] == 0.0); // col 0 = rest sentinel
+            // column 0 of each finger's BLOCK is the rest sentinel
+            let sounding = (0..io.note_on_fingers)
+                .any(|f| host[at + f * io.note_on_finger_width()] == 0.0);
             assert_eq!(
                 sounding,
                 active[t * LANES + c] == 1.0,

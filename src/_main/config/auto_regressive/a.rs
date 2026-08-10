@@ -43,10 +43,19 @@ pub fn block_config() -> Mamba3Config {
 /// The io layout + per-head loss weights — the data-side source of truth.
 pub fn io() -> IoConfig {
     IoConfig::new()
-        // Gate×key note head. The gate (active-finger detection) carries the
-        // silence-suppression strength; the key head (which-note) trains undiluted at 1.
+        // Gate + chained which-note head. The gate (active-finger detection) carries the
+        // silence-suppression strength; the which-note factors train undiluted at 1.
         .with_note_gate_pos_weight(8.)
-        .with_note_key_loss_weight(1.)
+        // `P(pitch class) · P(octave | pitch class)` on melodic lanes — the two `−log` terms
+        // add up to the joint key NLL, so equal weights keep that sum honest.
+        .with_note_pc_loss_weight(1.)
+        .with_note_octave_loss_weight(1.)
+        // The drum lane's flat vocabulary instead of those two. A third of the corpus's note
+        // events land here, and its keys name sounds rather than pitches, so it gets its own
+        // knob.
+        .with_note_drum_key_loss_weight(1.)
+        // `P(group) · P(member | group)`, masked where the group is no-instrument.
+        .with_instrument_member_loss_weight(1.)
         // Restrike: up-weight the rare re-strike positives so the head doesn't collapse to
         // all-zero (which would merge repeated notes / drum rolls). Watch `restrike_recall`.
         .with_restrike_pos_weight(6.0)
@@ -70,9 +79,13 @@ pub fn model_config() -> IoArConfig {
         // the layout is re-sourced from `io()` at launch; this keeps the standalone config
         // valid before that.
         .with_io_layout(&io())
-        // One key alphabet shared across all fingers AND all 16 lanes: pitch structure is
-        // learned once from every strike in the corpus instead of `16 × 8` times.
-        .with_key_factor_dim(Some(64))
+        // Interaction capacity of the two chained heads. Zero-init, so training starts at
+        // the plain independent product and pays weight decay for every departure from it;
+        // the rank caps how many correction patterns each head can keep. Full would be 132
+        // for octaves and 144 for members, so these are real caps — and pure model knobs,
+        // since the io row is byte-identical at every setting.
+        .with_octave_cond_rank(Some(16))
+        .with_member_cond_rank(Some(8))
         // One io alphabet shared across the 16 lane slots on both rims; lane identity stays
         // in `in_proj` / `early_out_proj`'s per-lane columns. `None` = dense (safer, ~4× the
         // rim parameters) if the bottleneck under-fits.
@@ -127,13 +140,4 @@ pub fn training_config() -> TrainingConfig {
         .with_sample_seed_ticks(32) // real leading ticks before the sample free-runs
         .with_sample_max_steps(64) // ticks generated after the seed
         .with_sample_teacher_forced(true)
-        // The synthetic instrument set-phase keeps the 122-way readout alive across the
-        // classes the streamed song does not use.
-        .with_set_phase(true)
-        .with_set_phase_batch(8) // 8 × 16 lanes ≥ 122 classes per iteration
-        .with_set_phase_hold_ticks(2)
-        .with_set_phase_max_iters(64)
-        .with_set_phase_acc_target(0.99)
-        .with_set_phase_warmup_steps(N_SONGS)
-        .with_phase_skip_max_epochs(8)
 }

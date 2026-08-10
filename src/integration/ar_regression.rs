@@ -42,11 +42,21 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
     };
     has_grad("in_proj", &model.in_proj.weight);
     has_grad("early_out_proj", &model.early_out_proj.weight);
-    // the alphabets shared across fingers AND lanes — the whole point of factoring them.
-    has_grad("key_embed", &model.key_embed.as_ref().unwrap().weight);
-    has_grad("key_unembed", &model.key_unembed.as_ref().unwrap().weight);
+    // the io alphabet shared across the 16 lane slots — the whole point of factoring it.
     has_grad("lane_in", &model.lane_in.as_ref().unwrap().weight);
     has_grad("lane_out", &model.lane_out.as_ref().unwrap().weight);
+    // the chained heads' interaction: zero-init, so it only ever moves off the independent
+    // product because a gradient pushed it there.
+    has_grad(
+        "octave_cond.proj",
+        &model.octave_cond.proj.as_ref().unwrap().weight,
+    );
+    has_grad("octave_cond.bias", &model.octave_cond.bias);
+    has_grad(
+        "member_cond.proj",
+        &model.member_cond.proj.as_ref().unwrap().weight,
+    );
+    has_grad("member_cond.bias", &model.member_cond.bias);
     // the copy path's scale is trainable too (the gates decide *when* it applies).
     let beta = model.copy_scale.as_ref().unwrap();
     assert!(

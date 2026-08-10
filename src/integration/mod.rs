@@ -42,13 +42,15 @@ pub(super) fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 }
 
 /// A tiny model at the given io layout: 1 Mamba layer, `d_model = 2`, both lane rims
-/// factored, the structural copy on. The clock stays default-disabled.
+/// factored, the structural copy on, and both chained heads at a small interaction rank.
+/// The clock stays default-disabled.
 pub(super) fn tiny_io_ar_config(io: &IoConfig) -> IoArConfig {
     IoArConfig::new(1, tiny_mamba3(2))
         .with_io_layout(io)
-        .with_key_factor_dim(Some(4))
         .with_lane_factor_dim(Some(3))
         .with_lane_out_dim(Some(3))
+        .with_octave_cond_rank(Some(2))
+        .with_member_cond_rank(Some(2))
 }
 
 pub(super) fn ar_caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
@@ -160,6 +162,6 @@ pub(super) fn aligned_window(aligned: &AlignedSong, io: &IoConfig, device: &Devi
 
 /// Stack a lane's expanded ticks into a `[1, seq, io_dim]` single-lane tensor.
 pub(super) fn lane_tensor(ticks: &[SingleTickNotes], io: &IoConfig, device: &Device) -> Tensor<3> {
-    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(device, io)).collect();
+    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(device, io, false)).collect();
     Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(0)
 }
