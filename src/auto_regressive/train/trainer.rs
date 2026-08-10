@@ -89,7 +89,7 @@ struct StepMetrics {
     /// `(value, count)` pairs — a `count` of 0 means the population was empty this window and
     /// the value is a vacuous 1.0, so it is not logged.
     note_on_active: (f32, f32),
-    note_on_rest: (f32, f32),
+    gate_specificity: (f32, f32),
     gate_recall: (f32, f32),
     in_mask: (f32, f32),
     joint_active: (f32, f32),
@@ -167,7 +167,7 @@ impl StepMetrics {
         let loss_instrument = next();
         let mut pair = || (next(), next());
         let note_on_active = pair();
-        let note_on_rest = pair();
+        let gate_specificity = pair();
         let gate_recall = pair();
         let in_mask = pair();
         let joint_active = pair();
@@ -198,7 +198,7 @@ impl StepMetrics {
             loss_stack,
             loss_instrument,
             note_on_active,
-            note_on_rest,
+            gate_specificity,
             gate_recall,
             in_mask,
             joint_active,
@@ -226,41 +226,159 @@ impl StepMetrics {
         rate(self.joint_changed_stacked) * rate(self.joint_changed_isolated)
     }
 
-    /// TensorBoard scalars, skipping every count-gated readout whose population was empty.
-    fn scalars(&self) -> HashMap<String, f32> {
-        let mut w: HashMap<String, f32> = HashMap::new();
-        w.insert("loss".into(), self.loss);
-        w.insert("loss_note_on".into(), self.loss_note_on);
-        w.insert("loss_restrike".into(), self.loss_restrike);
-        w.insert("loss_stack".into(), self.loss_stack);
-        w.insert("loss_instrument".into(), self.loss_instrument);
-        w.insert("acc_instrument".into(), self.instrument_acc * 100.);
-        let mut counted = |name: &str, (acc, count): (f32, f32)| {
-            if count >= 0.5 {
-                w.insert(name.into(), acc * 100.);
-            }
-        };
-        counted("acc_note_on_active", self.note_on_active);
-        counted("acc_note_on_silence", self.note_on_rest);
-        counted("gate_recall", self.gate_recall);
-        counted("acc_note_on_in_mask", self.in_mask);
-        counted("acc_joint_active", self.joint_active);
-        counted("acc_joint_silent", self.joint_silent);
-        counted("acc_joint_active_settled", self.joint_active_settled);
-        counted("acc_joint_silent_settled", self.joint_silent_settled);
-        counted("acc_joint_changed", self.joint_changed);
-        counted("acc_joint_changed_stacked", self.joint_changed_stacked);
-        counted("acc_joint_changed_isolated", self.joint_changed_isolated);
-        counted("restrike_recall", self.restrike_recall);
-        counted("restrike_specificity", self.restrike_specificity);
-        counted("stack_recall", self.stack_recall);
-        counted("stack_specificity", self.stack_specificity);
+    /// The TensorBoard **planes**: one `(chart tag, series)` group per `add_scalars` call.
+    ///
+    /// `add_scalars(chart, series)` writes each series into its own `<logdir>/<chart>/<name>`
+    /// directory under the summary tag `chart`, so **one group = one chart** (its series
+    /// overlaid) and separate groups = separate charts; TensorBoard then sections the
+    /// dashboard by the tag prefix before the first `/`.
+    ///
+    /// Grouping rule: series share a chart only when they share a **unit and a range** —
+    /// nats vs percent, chance floor, hold-inflated vs transition-masked — and only when
+    /// reading them against each other means something (a head's recall/specificity pair,
+    /// the frontier's three transition splits). Everything in `[0, 1]` is logged as a
+    /// percentage, so no two planes disagree on scale.
+    fn scalar_planes(
+        &self,
+        lr: f64,
+        curriculum: CurriculumStep,
+    ) -> Vec<(&'static str, HashMap<String, f32>)> {
+        let mut planes = vec![
+            // the optimized objective: a weighted sum, so its scale is its own.
+            ("loss/total", plane(&[("total", self.loss)])),
+            // large-alphabet log-likelihood (chance ≈ ln 128 / ln 122 ≈ 4.8 nats).
+            (
+                "loss/nll",
+                plane(&[
+                    ("note_on", self.loss_note_on),
+                    ("instrument", self.loss_instrument),
+                ]),
+            ),
+            // per-bit BCE (chance ≈ ln 2 ≈ 0.69 nats) — an order below the NLLs.
+            (
+                "loss/bit",
+                plane(&[("restrike", self.loss_restrike), ("stack", self.loss_stack)]),
+            ),
+            // THE honest joint rates: holds are free under the structural copy, so only
+            // the transition-masked populations measure work. The curriculum gates here.
+            (
+                "joint/changed",
+                counted(&[
+                    ("all", self.joint_changed),
+                    ("stacked", self.joint_changed_stacked),
+                    ("isolated", self.joint_changed_isolated),
+                ]),
+            ),
+            // the hold-inflated populations — near-ceiling by construction, kept off the
+            // chart above so they cannot flatten it.
+            (
+                "joint/unmasked",
+                counted(&[
+                    ("active", self.joint_active),
+                    ("silent", self.joint_silent),
+                    ("active_settled", self.joint_active_settled),
+                    ("silent_settled", self.joint_silent_settled),
+                ]),
+            ),
+            // the note-on gate's two sides (recall on active fingers vs specificity on rest
+            // fingers) — one trades against the other, so they belong together.
+            (
+                "note_on/gate",
+                counted(&[
+                    ("recall", self.gate_recall),
+                    ("specificity", self.gate_specificity),
+                ]),
+            ),
+            // key-softmax mass on the true key: floor 1/128 ≈ 0.8%.
+            ("note_on/key", counted(&[("true_key", self.note_on_active)])),
+            // key-softmax mass inside the settled collection: floor is the mask's coverage
+            // (~55–75%), a completely different baseline from the true-key mass above.
+            ("note_on/in_mask", counted(&[("mass", self.in_mask)])),
+            // the sigmoid bit heads, one chart each: recall is the all-zero-collapse guard,
+            // specificity its complement.
+            (
+                "bit/restrike",
+                counted(&[
+                    ("recall", self.restrike_recall),
+                    ("specificity", self.restrike_specificity),
+                ]),
+            ),
+            (
+                "bit/stack",
+                counted(&[
+                    ("recall", self.stack_recall),
+                    ("specificity", self.stack_specificity),
+                ]),
+            ),
+            (
+                "instrument/acc",
+                plane(&[("argmax", self.instrument_acc * 100.)]),
+            ),
+            // the curriculum's decision variable: the PRODUCT of the two transition-masked
+            // rates (an empty population counts as 1.0, so this is not read off the
+            // `joint/changed` chart), against the threshold it has to clear.
+            (
+                "curriculum/frontier",
+                plane(&[
+                    ("value", self.frontier() * 100.),
+                    ("gate", curriculum.gate * 100.),
+                ]),
+            ),
+            // window counts: how deep into the song this epoch is allowed to go, and the two
+            // ceilings that can bind it (the config's, and the song's own length).
+            (
+                "curriculum/window_cap",
+                plane(&[
+                    ("cap", curriculum.cap as f32),
+                    ("limit", curriculum.limit as f32),
+                    ("song_windows", curriculum.song_windows as f32),
+                ]),
+            ),
+            ("optim/lr", plane(&[("lr", lr as f32)])),
+        ];
+        // rim-gate engagement: both halves start at the init-open bias, and divergence is
+        // learned path arbitration. Means of sigmoids, so percent like every other rate.
         if let Some((tmp, copy)) = self.gates {
-            w.insert("gate_tmp".into(), tmp);
-            w.insert("gate_copy".into(), copy);
+            planes.push((
+                "rim_gate/mean",
+                plane(&[("temporal", tmp * 100.), ("copy", copy * 100.)]),
+            ));
         }
-        w
+        // a chart whose every population was empty this window has nothing to write.
+        planes.retain(|(_, series)| !series.is_empty());
+        planes
     }
+}
+
+/// The window curriculum's per-window readouts. They live on the trainer's loop rather than
+/// on the head stack, so they reach [`StepMetrics::scalar_planes`] as an argument.
+#[derive(Clone, Copy)]
+struct CurriculumStep {
+    /// The live per-epoch window cap, read AFTER this window's gate check — i.e. the cap that
+    /// decides whether window `i + 1` runs. Resets to 1 each epoch.
+    cap: usize,
+    /// `max_consecutive_windows`: the config's hard ceiling on the cap.
+    limit: usize,
+    /// How many windows this song's grid offers at all — the other thing that can bind the
+    /// depth, and the reason a low `cap` is not always the curriculum's doing.
+    song_windows: usize,
+    /// `frontier_gate`, the threshold the frontier product must clear to grow the cap.
+    gate: f32,
+}
+
+/// One chart's series, values already in their logged units.
+fn plane(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
+    pairs.iter().map(|(k, v)| ((*k).into(), *v)).collect()
+}
+
+/// One chart's series as percentages, dropping every count-gated readout whose population
+/// was empty this window (`count == 0` reads a vacuous 1.0, not a real 100%).
+fn counted(pairs: &[(&str, (f32, f32))]) -> HashMap<String, f32> {
+    pairs
+        .iter()
+        .filter(|(_, (_, count))| *count >= 0.5)
+        .map(|(k, (acc, _))| ((*k).into(), acc * 100.))
+        .collect()
 }
 
 impl<'a> Env<'a> {
@@ -541,11 +659,17 @@ impl<'a> Env<'a> {
         // per-step learning rate from the schedule (warmup + cosine decay).
         let lr = self.config.run.lr.get_lr(st.total_batch_iterations);
 
-        {
-            let mut scalars = m.scalars();
-            scalars.insert("lr".into(), lr as f32);
+        let curriculum = CurriculumStep {
+            cap: *max_window_index,
+            limit: self.config.max_consecutive_windows,
+            // the epoch loop consumes window `i` while `i · window_ticks + 2 ≤ t_global`
+            // (a window needs ≥ 2 real ticks to hold one real target tick).
+            song_windows: aligned.t_global().saturating_sub(2) / t + 1,
+            gate: self.config.frontier_gate,
+        };
+        for (chart, series) in m.scalar_planes(lr, curriculum) {
             st.log_writer
-                .add_scalars("metrics", &scalars, st.total_batch_iterations);
+                .add_scalars(chart, &series, st.total_batch_iterations);
             // note: tensorboard flush may be delayed
         }
 

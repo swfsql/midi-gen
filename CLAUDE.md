@@ -141,9 +141,9 @@ the model's job per tick is small.
   introduces). The **structural rim copy** predicts those exactly, with no parameters and
   no state (see §Formulas), so the temporal path only ever owes the *deltas*. This is why
   one `d_model` vector can serve all 16 lanes.
-- **Therefore: never read the hold-inflated metrics.** `acc_joint_active` /
-  `acc_joint_silent` are ~free under the copy. The honest numbers are the
-  **transition-masked** ones (`acc_joint_changed`, split `_stacked` / `_isolated`), and the
+- **Therefore: never read the hold-inflated metrics.** The `joint/unmasked` chart
+  (`active` / `silent`) is ~free under the copy. The honest numbers are the
+  **transition-masked** `joint/changed` chart (`all`, split `stacked` / `isolated`), and the
   curriculum gates on those alone.
 - **One change per tick is also what makes the factored heads samplable.** The output is a
   product of independent per-finger/instrument/stack distributions; that is only faithful
@@ -244,7 +244,7 @@ tick) split `stacked` (own OR prev stack bit set — the dense-rapid-change hard
 `isolated`. An empty population reads a vacuous 1.0 with count 0 ⇒ callers skip it.
 **The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`** and never
 on the hold-inflated rates. Plus the **in-mask probability mass** readout
-(`acc_note_on_in_mask`): key-softmax mass on pitch classes inside the lane's settled running
+(`note_on/in_mask`): key-softmax mass on pitch classes inside the lane's settled running
 collection (`utils/frame_analysis::settled_step_masks`) — "did the model DISCOVER the scale
 by itself?"; the reference masks feed metrics ONLY, never io and never the loss (the
 standing V3 io principle: io carries codec-minimal MIDI-derivable content, no analyzer
@@ -307,6 +307,18 @@ burnpack `.bpk` records via the `cli` helpers. The run lifecycle lives in `train
 (the nested `RunConfig` + `resume` / `checkpoint_due` / `save_checkpoint` /
 `clear`+`write_sentinel` / `runtime_capped`), so the `COMPLETE`-sentinel +
 `max_runtime_secs`-restart protocol is in one place.
+
+**TensorBoard planes** (`StepMetrics::scalar_planes`): `add_scalars(chart, series)` puts every
+series of one call on **one chart** (each becomes a run dir `<chart>/<name>`), so charts are
+the unit of separation and the tag prefix before the first `/` is the dashboard section.
+Series share a chart only when they share a **unit and a range** — `loss/{total,nll,bit}`,
+`joint/{changed,unmasked}`, `note_on/{gate,key,in_mask}`, `bit/{restrike,stack}`,
+`instrument/acc`, `rim_gate/mean`, `curriculum/{frontier,window_cap}`, `optim/lr`. Everything
+in `[0, 1]` is logged as a percentage, so no two planes disagree on scale; a new head's
+metrics get their own chart rather than joining an unrelated one. `curriculum/frontier` plots
+the gate's decision variable (the *product*, so it is not readable off `joint/changed`)
+against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap against both
+ceilings (`max_consecutive_windows` and the song's own window count).
 
 **One epoch = one song.** Its aligned grid is sliced into `window_ticks`-long windows that
 carry the SSM caches forward (truncated BPTT); the **final partial window is kept** —
