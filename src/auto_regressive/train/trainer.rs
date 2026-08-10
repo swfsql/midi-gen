@@ -705,6 +705,7 @@ impl<'a> Env<'a> {
             self.config.run.num_epochs,
             self.config.run.checkpoint_secs,
             &st.checkpoint_timing,
+            i == 0,
         ) {
             let (model_, capped_) = self.run_checkpoint(st, model);
             model = model_;

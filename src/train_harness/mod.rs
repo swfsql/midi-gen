@@ -155,19 +155,26 @@ pub fn write_sentinel(app_args: &AppArgs) {
     let _ = std::fs::write(complete_path(app_args), b"done\n");
 }
 
-/// Whether a checkpoint is due this epoch: the periodic interval elapsed, OR it is THIS
-/// process's first epoch (`initial_epoch + 1` — always checkpoint the resumed/fresh state),
-/// OR the final epoch. Identical to the condition both trainers used inline.
+/// Whether a checkpoint is due: the periodic interval elapsed, OR one of the two
+/// **epoch-level** forcings — it is THIS process's first epoch (`initial_epoch + 1`, so the
+/// resumed/fresh state is always captured) or the final epoch.
+///
+/// The caller checks this **per window**, not per epoch, so the two epoch clauses are gated on
+/// `first_window_of_epoch`: they hold for the whole epoch, and without the gate every window of
+/// that epoch would save a checkpoint pair and re-render the samples. Under the window
+/// curriculum an epoch runs up to `max_consecutive_windows` windows, so the ungated form turned
+/// each process restart into a burst of that many checkpoints (which also flushed the whole
+/// `checkpoint_history_limit` history to one minute of the run).
 pub fn checkpoint_due(
     epoch: usize,
     initial_epoch: usize,
     num_epochs: usize,
     checkpoint_secs: u64,
     since: &Instant,
+    first_window_of_epoch: bool,
 ) -> bool {
     since.elapsed() > std::time::Duration::from_secs(checkpoint_secs)
-        || epoch == initial_epoch + 1
-        || epoch == num_epochs
+        || (first_window_of_epoch && (epoch == initial_epoch + 1 || epoch == num_epochs))
 }
 
 /// The shared 5-call checkpoint save sequence: a fresh per-step history pair
