@@ -79,6 +79,14 @@ pub fn model_config() -> IoArConfig {
         // the layout is re-sourced from `io()` at launch; this keeps the standalone config
         // valid before that.
         .with_io_layout(&io())
+        // One coordinate alphabet shared across all 8 fingers AND all 16 lanes: pitch
+        // class / octave / drum-key structure is learned once from every strike in the
+        // corpus instead of 8× over. Without it the factored split still leaves 12 pitch
+        // classes and 11 octaves PER FINGER, and MovingHand's register bands mean finger 0
+        // never sees a high octave and finger 7 never a low one — those cells stay near
+        // init. 48 of the 88 coordinate columns; the compression IS the sharing, so it must
+        // stay strictly below 88.
+        .with_finger_factor_dim(Some(48))
         // Interaction capacity of the two chained heads. Zero-init, so training starts at
         // the plain independent product and pays weight decay for every departure from it;
         // the rank caps how many correction patterns each head can keep. Full would be 132

@@ -197,12 +197,13 @@ fn fold_lanes_keeps_each_lane_contiguous() {
 fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
     let device = Device::default();
     let io = tiny_io();
-    // the conditioning rank is a pure model knob — every setting must produce the same
-    // shapes, since the io row is byte-identical across them.
-    for cond_rank in [Some(0), Some(2), None] {
+    // the conditioning rank and the finger alphabet are pure model knobs — every setting
+    // must produce the same shapes, since the io row is byte-identical across them.
+    for (cond_rank, finger_factor) in [(Some(0), None), (Some(2), Some(4)), (None, Some(2))] {
         let cfg = tiny_config(&io)
             .with_octave_cond_rank(cond_rank)
             .with_member_cond_rank(cond_rank)
+            .with_finger_factor_dim(finger_factor)
             .with_lane_factor_dim(Some(3))
             .with_lane_out_dim(Some(3));
         let model = cfg.init(&device);
@@ -237,7 +238,9 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
     // function — a wiring regression in either shows up as a mismatch here.
     let device = Device::default();
     let io = tiny_io();
-    let cfg = tiny_config(&io).with_octave_cond_rank(Some(2));
+    let cfg = tiny_config(&io)
+        .with_octave_cond_rank(Some(2))
+        .with_finger_factor_dim(Some(4));
     let model = cfg.init(&device);
     let seq = 3;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
@@ -505,4 +508,70 @@ fn the_generation_tables_are_total_even_for_a_bias_only_head() {
     // zero-init ⇒ the tables are all-zero, i.e. the plain independent product.
     assert_eq!(0.0, octave.abs().max().into_scalar::<f32>());
     assert_eq!(0.0, member.abs().max().into_scalar::<f32>());
+}
+
+#[test]
+fn the_shared_finger_alphabet_treats_every_finger_the_same() {
+    // The sharing property, stated directly: a coordinate is ONE direction in and ONE
+    // direction out, whatever finger carries it. Without this the split still leaves 12
+    // pitch-class columns *per finger*, and MovingHand's register bands starve most
+    // (finger, octave) cells — the exact problem `key_factor_dim` used to solve for keys.
+    let device = Device::default();
+    let io = tiny_io();
+    let d_f = 4;
+    let cfg = tiny_config(&io).with_finger_factor_dim(Some(d_f));
+    let model = cfg.init(&device);
+    let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
+    let coords = width - 1;
+    assert_eq!(2, fingers);
+
+    // ---- input rim: the same coordinates on different fingers embed identically ----
+    // finger0 rests holding key class 3, finger1 sounds key class 3 — different gates, same
+    // coordinates.
+    let mut raw = vec![0.0f32; io.io_dim()];
+    raw[0] = 1.0; // finger0 gate (rest sentinel)
+    for f in 0..fingers {
+        let block = f * width;
+        raw[block + io.key_pc_offset() + 2 % io.key_pc_bins] = 1.0;
+        raw[block + io.key_octave_offset() + 2 / io.key_pc_bins] = 1.0;
+    }
+    let p: Vec<f32> = model
+        .embed_fingers_rows(rows_tensor(vec![raw], io.io_dim(), &device))
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    // factored block is [gate | d_f]; the gate column differs, the embedding must not.
+    assert_ne!(p[0], p[1 + d_f], "the gate column stays dense");
+    assert_eq!(
+        p[1..1 + d_f].to_vec(),
+        p[2 + d_f..2 + 2 * d_f].to_vec(),
+        "the same coordinates must embed to the same point on any finger"
+    );
+
+    // ---- output rim: the same query on different fingers reads out identically ----
+    let f_io = cfg.factored_io_dim();
+    let mut q = vec![0.0f32; f_io];
+    for f in 0..fingers {
+        let block = f * (1 + d_f);
+        q[block] = f as f32; // distinct gate logits, so the fingers are not trivially equal
+        for i in 0..d_f {
+            q[block + 1 + i] = 0.25 * (i as f32 + 1.0);
+        }
+    }
+    let y: Vec<f32> = model
+        .expand_fingers_rows(rows_tensor(vec![q], f_io, &device), true)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    assert_eq!(0.0, y[0]);
+    assert_eq!(1.0, y[width], "the gate logit passes through per finger");
+    assert_eq!(
+        y[1..1 + coords].to_vec(),
+        y[width + 1..width + 1 + coords].to_vec(),
+        "the same query must produce the same coordinate logits on any finger"
+    );
+
+    // ---- and the shared maps are ONE matrix each, not one per finger ----
+    assert_eq!([coords, d_f], model.finger_embed.unwrap().weight.dims());
+    assert_eq!([d_f, coords], model.finger_unembed.unwrap().weight.dims());
 }

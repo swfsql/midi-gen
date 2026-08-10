@@ -47,6 +47,7 @@ pub(super) fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 pub(super) fn tiny_io_ar_config(io: &IoConfig) -> IoArConfig {
     IoArConfig::new(1, tiny_mamba3(2))
         .with_io_layout(io)
+        .with_finger_factor_dim(Some(4))
         .with_lane_factor_dim(Some(3))
         .with_lane_out_dim(Some(3))
         .with_octave_cond_rank(Some(2))

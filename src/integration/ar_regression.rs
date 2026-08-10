@@ -45,6 +45,16 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
     // the io alphabet shared across the 16 lane slots — the whole point of factoring it.
     has_grad("lane_in", &model.lane_in.as_ref().unwrap().weight);
     has_grad("lane_out", &model.lane_out.as_ref().unwrap().weight);
+    // the coordinate alphabet shared across fingers AND lanes: one gradient here is every
+    // finger of every lane contributing to the same pitch-class / octave / drum directions.
+    has_grad(
+        "finger_embed",
+        &model.finger_embed.as_ref().unwrap().weight,
+    );
+    has_grad(
+        "finger_unembed",
+        &model.finger_unembed.as_ref().unwrap().weight,
+    );
     // the chained heads' interaction: zero-init, so it only ever moves off the independent
     // product because a gradient pushed it there.
     has_grad(

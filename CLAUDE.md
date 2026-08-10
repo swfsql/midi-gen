@@ -20,8 +20,10 @@ files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lan
 > (the prev-tick rim copy, the transition weighting, the joint frontier metrics, the
 > in-mask readout) ported onto the AR. Old memory files and commit messages that talk about
 > `z`, the codebook, the ẑ disk cache or `--stage ae` describe the removed stage; ones that
-> talk about `key_factor_dim`, a 128-key or 122-instrument softmax, or the instrument
-> set-phase describe the io layout this branch replaced.
+> talk about a 128-key or 122-instrument softmax, or the instrument set-phase, describe the
+> io layout this branch replaced. `key_factor_dim` became `finger_factor_dim`: same
+> mechanism (a shared alphabet across fingers and lanes), now spanning a finger's whole
+> coordinate block rather than just its 128 key columns.
 
 ## Cargo Commands
 
@@ -160,13 +162,15 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
    ──sample + clean──► generated MIDI
 ```
 
-- **The model** (`auto_regressive/model`, `IoAr`): shared lane embed → `in_proj` →
-  `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane readout → the chained heads'
-  corrections, arbitrated against the structural copy by two gates. One io alphabet shared
-  across the 16 lane slots, with lane identity kept in `in_proj`/`early_out_proj`'s per-lane
-  columns. The key alphabet needs no sharing machinery any more: 12 pitch classes and 11
-  octaves are learned from every strike in the corpus by construction, which is what the
-  old `key_factor_dim` bottleneck was approximating.
+- **The model** (`auto_regressive/model`, `IoAr`): shared finger embed → shared lane embed →
+  `in_proj` → `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane readout → shared
+  finger readout → the chained heads' corrections, arbitrated against the structural copy by
+  two gates. Three levels of parameter sharing (coordinate alphabet across fingers *and*
+  lanes; io alphabet across the 16 lane slots; identity kept in the per-lane columns of
+  `in_proj`/`early_out_proj` and the per-finger position in the row). **Factoring the key
+  did not remove the need for the finger alphabet** — it made a pitch class 12 columns
+  instead of 128, but still 12 columns *per finger*, and `MovingHand`'s register bands
+  starve most `(finger, octave)` cells by construction.
 - **The loss** (`model/regression.rs`): the 16 lanes are folded into the batch axis
   (`fold_lanes`), so every head is a plain `[batch, sequence, io_dim]` unit — no per-lane
   loop. Note-on = 8 polyphony "fingers", each a **gate + which-note split**: sigmoid `gate`
@@ -197,28 +201,39 @@ The canonical math (matches the code; update together). `σ` = sigmoid, `⊙` = 
 `[a | b]` = concat. One lane's io width is
 
 ```text
-io = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1
-   = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 = 747       # the production layout
+io    = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1
+      = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 = 747       # the production layout
+f_io  = fingers·(1 + d_f) + tail = 8·(1 + 48) + 35 = 427  # the factored view, d_f = 48
+coords= 1 + pc + octave + drum − 1 = 88                   # what d_f compresses
 ```
 
-**Input and output share this layout exactly** — that is what makes the structural copy a
-fixed map, and what keeps tying the two rims available later. Every loss is a **weighted
+**Input and output share the `io` layout exactly** — that is what makes the structural copy
+a fixed map, and what keeps tying the two rims available later. Every loss is a **weighted
 mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not the scale.
 
 **Forward** (`model/mod.rs`; all rims shared across the 16 lanes):
 
 ```text
-u_t[ch] = lane_in(io_t[ch])                    # shared Linear(io → d_l)               → d_l
+P_t[ch] = E_finger(io_t[ch])                   # per finger [gate | coords·E]          → f_io
+u_t[ch] = lane_in(P_t[ch])                     # shared Linear(f_io → d_l)             → d_l
 x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
 q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
-y_t[ch] = lane_out(q_t[ch])                    # shared Linear(d_q → io)
+y_t[ch] = expand_fingers(lane_out(q_t[ch]))    # Linear(d_q → f_io), then E' per finger → io
 g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, init-open
-g_sil[ch]     = σ(sil_proj(io_t[ch]))          # memoryless per-finger veto, init-open
+g_sil[ch]     = σ(sil_proj(P_t[ch]))           # memoryless per-finger veto, init-open
 copy_t[ch]    = β ⊙ logit_view(io_t[ch])       # STRUCTURAL copy — see below
-              [+ combiner(io_t[ch])]                      # optional zero-init delta
+              [+ expand_nobias(combiner(P_t[ch]))]        # optional zero-init delta
 y_t[ch] = g_sil ⊙ ( g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] )
-        [+ prev_to_out(io_t[ch])]                         # optional always-on skip
+        [+ prev_to_out(P_t[ch])]                          # optional always-on skip
 ```
+
+**`E_finger` / `E'` = the shared coordinate alphabet** (`finger_factor_dim`, `Some(48)`):
+one bias-free `Linear(coords → d_f)` in and one `Linear(d_f → coords)` out, applied to every
+finger of every lane, with the gate column and the tail left dense. `logits[f, c] = q_f · E'_c`
+— so a coordinate is ONE readout direction and the finger only supplies register/context. The
+compression **is** the sharing: at `d_f = coords` the map is invertible and each finger's
+downstream weights undo it, so `d_f < coords` is asserted. The two maps are untied but exact
+transposes in shape, so tying them is a one-line change.
 
 **Chained heads** (`ChainCond`) — each split's second factor is finished only once the first
 is known, which is what lets two narrow softmaxes lose nothing to one wide one:
