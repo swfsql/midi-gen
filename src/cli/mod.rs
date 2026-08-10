@@ -409,10 +409,10 @@ impl AppArgs {
             else {
                 continue;
             };
-            if let Some((epoch, step)) = parse_ckpt(ckpt) {
-                if best.map_or(true, |(_, s)| step > s) {
-                    best = Some((epoch, step));
-                }
+            if let Some((epoch, step)) = parse_ckpt(ckpt)
+                && best.is_none_or(|(_, s)| step > s)
+            {
+                best = Some((epoch, step));
             }
         }
         best

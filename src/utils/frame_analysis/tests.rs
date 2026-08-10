@@ -570,7 +570,7 @@ fn degree_onsets_maps_scale_runs_to_consecutive_degrees() {
     // collection {0,2,4,5,7,9,11} (|C| = 7): ranks 0..4 → degrees 36..40.
     let diatonic: u16 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11);
     let onsets: Vec<Vec<usize>> = vec![vec![61], vec![63], vec![65], vec![66], vec![68]];
-    let (donsets, unmapped) = degree_onsets(&onsets, &vec![diatonic; 5]);
+    let (donsets, unmapped) = degree_onsets(&onsets, &[diatonic; 5]);
     assert_eq!(0, unmapped);
     assert_eq!(
         vec![vec![36usize], vec![37], vec![38], vec![39], vec![40]],
@@ -610,7 +610,7 @@ fn record_occupancy_folds_the_settled_collection_class() {
 fn degree_space_scale_run_is_a_single_frame_of_unit_intervals() {
     let diatonic: u16 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11);
     let onsets: Vec<Vec<usize>> = vec![vec![61], vec![63], vec![65], vec![66], vec![68]];
-    let (donsets, _u) = degree_onsets(&onsets, &vec![diatonic; 5]);
+    let (donsets, _u) = degree_onsets(&onsets, &[diatonic; 5]);
     let mut stats = FrameStats::default();
     analyze_lane(
         &donsets,

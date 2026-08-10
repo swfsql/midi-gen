@@ -64,11 +64,9 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
 
             let smf = song.to_smf(&config.note_sequence_config);
 
-            smf.save(artifact_sub_dir.join(&format!("sanity-quantization-{i}.mid")))
+            smf.save(artifact_sub_dir.join(format!("sanity-quantization-{i}.mid")))
                 .unwrap();
         }
-
-        ()
     });
     let () = midi_reader_handle.await??;
 

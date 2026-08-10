@@ -19,16 +19,11 @@ use burn::prelude::*;
 ///   per-finger bands). Overflow drops the active key with least remaining duration
 ///   (incoming onsets kept), highest pitch as tiebreak. See
 ///   [`crate::song::note_sequence::assign_moving_hand_fingers`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum FingerLayout {
+    #[default]
     Sticky,
     MovingHand,
-}
-
-impl Default for FingerLayout {
-    fn default() -> Self {
-        FingerLayout::Sticky
-    }
 }
 
 // TODO: consider adding:

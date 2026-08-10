@@ -384,7 +384,7 @@ impl<'a> SmfState<'a> {
             midly::Timing::Metrical(u15::new(config.metrical_timing as u16)),
         );
         log::info!("saved header: {smf_header:?}");
-        let tempo = (60_000_000. / config.tempo_bpm as f64).round() as u32;
+        let tempo = (60_000_000. / config.tempo_bpm).round() as u32;
         log::info!("saved tempo: {tempo}");
         // log::warn!("metrical timing: {metrical_timing}");
         // log::warn!("tempo: {tempo}");
@@ -519,6 +519,7 @@ impl<'a> SmfState<'a> {
     /// (`note_on_bins` wide), `decoded_slots` its `note_on_fingers`-wide decoded slot
     /// assignment, `instr` its decoded instrument class, and `note_clean` the cleaned
     /// tick being built for the re-encode.
+    #[allow(clippy::too_many_arguments)]
     fn emit_channel_tick(
         &mut self,
         ibatch: usize,
@@ -576,7 +577,7 @@ impl<'a> SmfState<'a> {
         // placeholder: only allow note-on events for channels that has some instrument
         if instr.is_some() {
             // loop over the note-on keys
-            for (key, note_on) in notes_on.into_iter().skip(1).enumerate() {
+            for (key, note_on) in notes_on.iter().skip(1).enumerate() {
                 let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                 match (self.active_notes.contains(&set_key), *note_on) {
                     (false, false) => {} // keep non note-on
@@ -699,6 +700,7 @@ impl<'a> SmfState<'a> {
     /// # Shapes
     ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
     ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
+    #[allow(clippy::too_many_arguments)]
     pub fn clean_decoded_latents(
         &mut self,
         decoded_latents: Tensor<3>,
@@ -798,16 +800,13 @@ impl<'a> SmfState<'a> {
                             resolve_decoded_instrument(channels_instr[ichannel], ichannel).or(held);
                         note_clean.set_instrument(instr);
                         let previous = self.active_instruments.insert(instr_key, instr).flatten();
-                        if previous != instr {
-                            if let Some(instr) = instr {
-                                let message = MidiMessage::ProgramChange {
-                                    program: instr
-                                        .non_drum_program()
-                                        .or(instr.drum_program())
-                                        .unwrap(),
-                                };
-                                self.push_midi(ibatch, u4::new(ichannel as u8), message);
-                            }
+                        if previous != instr
+                            && let Some(instr) = instr
+                        {
+                            let message = MidiMessage::ProgramChange {
+                                program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
+                            };
+                            self.push_midi(ibatch, u4::new(ichannel as u8), message);
                         }
                     }
                     continue;
@@ -827,7 +826,7 @@ impl<'a> SmfState<'a> {
                 let block_null = !mode.is_generation() && {
                     let mut instrumented = 0usize;
                     let mut dropped = 0usize;
-                    for c in 0..16 {
+                    for (c, &null) in is_null.iter().enumerate() {
                         let key = (ibatch, u4::new(c as u8));
                         if self
                             .active_instruments
@@ -837,7 +836,7 @@ impl<'a> SmfState<'a> {
                             .is_some()
                         {
                             instrumented += 1;
-                            if is_null[c] {
+                            if null {
                                 dropped += 1;
                             }
                         }
@@ -855,7 +854,7 @@ impl<'a> SmfState<'a> {
                     .chunks_exact(io.note_on_bins)
                     .zip(channels_restrike.chunks_exact(io.note_on_bins))
                     .zip(channels_slots.chunks_exact(io.note_on_fingers))
-                    .zip(channels_instr.into_iter())
+                    .zip(channels_instr)
                     .enumerate()
                 {
                     assert_eq!(io.note_on_bins, notes_on.len());
@@ -890,9 +889,9 @@ impl<'a> SmfState<'a> {
             // The V2 `CleanMode::Generation` path already advanced the clock BEFORE
             // emitting (per the stack bit), so it is excluded here.
             if !mode.is_generation() {
-                for ibatch in 0..batch_size {
+                for (ibatch, &is_transparent) in transparent.iter().enumerate() {
                     // transparent block ticks (null / instrument) add no duration.
-                    if !transparent[ibatch] {
+                    if !is_transparent {
                         let () = self.inc_delta(ibatch, quantization as f64);
                     }
                 }
@@ -1097,7 +1096,7 @@ pub(crate) fn rollout(
         // The previous CLEANED io tick per lane — the model's input, and the freeze store:
         // a frozen lane keeps its slice pinned at its settled tick.
         let mut last_clean_info: Tensor<3> = Tensor::zeros([LANES, 1, io_dim], device);
-        let mut settled = vec![false; LANES];
+        let mut settled = [false; LANES];
         let mut step_pos = 0usize; // musical-step clock
         // Stack-runaway guard: by data construction a lane's step serializes at most one
         // instrument change + one change per finger, so a step never spans more than
@@ -1254,6 +1253,7 @@ pub(crate) fn rollout(
 
 /// Standalone generation (`--stage ar --inference`): loads the trained model from the
 /// artifacts dir and writes generated songs into `<artifacts>/inference/`.
+#[allow(clippy::too_many_arguments)]
 pub async fn generate(
     model_config: IoArConfig,
     note_sequence_config: NoteSequenceConfig,

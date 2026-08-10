@@ -209,15 +209,14 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
         // that a *different* finger `g` still owns (currently or as a rest-sustained last
         // key) is a replacement, attributed to the taking finger; clearing `owned[g]` keeps
         // the single-owner-per-key invariant so a takeover is counted exactly once.
-        for f in 0..fingers {
-            let cur = slots[f];
+        for (f, &cur) in slots.iter().enumerate() {
             if cur == 0 {
                 continue;
             }
-            for g in 0..fingers {
-                if g != f && owned[g] == cur {
+            for (g, owned_key) in owned.iter_mut().enumerate() {
+                if g != f && *owned_key == cur {
                     stats.replacements[f] += 1;
-                    owned[g] = 0;
+                    *owned_key = 0;
                 }
             }
         }

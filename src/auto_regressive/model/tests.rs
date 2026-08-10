@@ -245,7 +245,7 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
 
     let grads = out.loss.backward();
     let params = burn::optim::GradientsParams::from_grads(grads, &model);
-    assert!(params.len() > 0, "no parameter received a gradient");
+    assert!(!params.is_empty(), "no parameter received a gradient");
 }
 
 #[test]

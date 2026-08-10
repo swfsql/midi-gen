@@ -113,8 +113,8 @@
 //! eager earliest-first fill ≡ lazy extend accretion). Slides break that invariant by
 //! design (memberships diverge once evictions happen). Iteration-2 run: crawling
 //! confirmed (runs p50 ~20 ≫ segment p50 ~4; relocations ~1.3% of onset-steps), hatch
-//! 81–84% in-core ⇒ alteration must be first-class io, and the LAZY inversion (small k
-//! + incremental commands beats eager prefill ⇒ near-causal analyzer). Iteration-3 run:
+//! 81–84% in-core ⇒ alteration must be first-class io, and the LAZY inversion (small k +
+//! incremental commands beats eager prefill ⇒ near-causal analyzer). Iteration-3 run:
 //! frame-command budget 0.7–1.9 b/onset-step vs press ~4.9 b; set-class/prime vocab
 //! saturates at 324/203 across all variants (a corpus constant); interval binning free.
 //!
@@ -666,21 +666,21 @@ fn analyze_lane(
                 // p ≥ 1 (the rest sentinel is never an onset), so p−1 can't underflow;
                 // p−1 preferred over p+1 — deterministic tie-break.
                 for q in [p - 1, p + 1] {
-                    if let Ok(i) = frame.binary_search(&q) {
-                        if !used[i] {
-                            used[i] = true;
-                            stats.alterations += 1;
-                            if core_pcs & (1 << ((p - 1) % 12)) != 0 {
-                                stats.alt_in_core += 1;
-                            }
-                            if collection[t] & (1 << ((p - 1) % 12)) != 0 {
-                                stats.alt_in_coll += 1;
-                            }
-                            if song_mask & (1 << ((p - 1) % 12)) != 0 {
-                                stats.alt_in_song += 1;
-                            }
-                            return false;
+                    if let Ok(i) = frame.binary_search(&q)
+                        && !used[i]
+                    {
+                        used[i] = true;
+                        stats.alterations += 1;
+                        if core_pcs & (1 << ((p - 1) % 12)) != 0 {
+                            stats.alt_in_core += 1;
                         }
+                        if collection[t] & (1 << ((p - 1) % 12)) != 0 {
+                            stats.alt_in_coll += 1;
+                        }
+                        if song_mask & (1 << ((p - 1) % 12)) != 0 {
+                            stats.alt_in_song += 1;
+                        }
+                        return false;
                     }
                 }
                 true
@@ -816,12 +816,12 @@ fn analyze_lane(
             for &p in onset {
                 if frame.binary_search(&p).is_err() {
                     for q in [p - 1, p + 1] {
-                        if let Ok(i) = frame.binary_search(&q) {
-                            if !taken[i] {
-                                taken[i] = true;
-                                mask |= 1 << i;
-                                break;
-                            }
+                        if let Ok(i) = frame.binary_search(&q)
+                            && !taken[i]
+                        {
+                            taken[i] = true;
+                            mask |= 1 << i;
+                            break;
                         }
                     }
                 }

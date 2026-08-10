@@ -182,7 +182,8 @@ impl StepMetrics {
         let stack_recall = pair();
         let stack_specificity = pair();
         let instrument_acc = next();
-        drop(next);
+        // `next`/`pair` are dead from here on, so their borrow of `it` ends and the tail
+        // below can read the iterator directly.
         let gates = output.path_gate_means.as_ref().map(|_| {
             let g: Vec<f32> = it
                 .next()
@@ -425,7 +426,7 @@ impl<'a> Env<'a> {
         sample_song: Option<ChannelsNotes>,
         songs_rx: async_channel::Receiver<PreparedSong>,
     ) -> TrainerState {
-        let log_writer = SummaryWriter::new(&log_dir.to_string_lossy().to_string());
+        let log_writer = SummaryWriter::new(log_dir.to_string_lossy().to_string());
         let optim = self.app_args.load_or_save_optim(&self.config.optimizer);
 
         let metric_meta = MetricMetadata {
@@ -589,9 +590,7 @@ impl<'a> Env<'a> {
         // weighted means and the frontier populations entirely.
         let valid: Tensor<3> = {
             let data: Vec<f32> = (0..targets)
-                .flat_map(|j| {
-                    core::iter::repeat(if j < real_targets { 1.0 } else { 0.0 }).take(LANES)
-                })
+                .flat_map(|j| std::iter::repeat_n(if j < real_targets { 1.0 } else { 0.0 }, LANES))
                 .collect();
             Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(data, [1, targets, LANES]),
@@ -851,6 +850,7 @@ impl TrainerState {
 /// The blocking training driver (runs inside `block_in_place`): build the [`Env`], load the
 /// model, init the [`TrainerState`], then drive one [`Env::run_epoch`] per streamed song
 /// until completion / runtime cap / channel end.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_training(
     config: &TrainingConfig,
     model_config: &IoArConfig,

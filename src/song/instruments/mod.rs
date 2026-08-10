@@ -21,6 +21,8 @@ use std::sync::LazyLock;
 /// - Ethnic: 104..=111
 /// - Percursive: 112..=119
 /// - Sound Effects: 120..=127
+// the zero padding keeps the program numbers column-aligned per group row
+#[allow(clippy::zero_prefixed_literal)]
 pub const NON_DRUM_PROGRAMS: [u8; 114] = [
     000u8, 001, 002, 004, 005, 006, 007, // Piano
     008, 009, 010, 011, 012, 013, 014, 015, // Chromatic Percussion
@@ -42,7 +44,10 @@ pub const NON_DRUM_PROGRAMS: [u8; 114] = [
 /// Only 7 programs are used.
 pub const DRUM_PROGRAMS: [u8; 7] = [0, 8, 24, 25, 32, 40, 48];
 /// From 0~127 ([`NON_DRUM_PROGRAMS`]) to 0..=113.
-pub const NON_DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> =
+///
+/// `static`, not `const`: a `const` `LazyLock` is materialized fresh at every use site,
+/// so every lookup would rebuild the map.
+pub static NON_DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> =
     LazyLock::new(|| {
         NON_DRUM_PROGRAMS
             .into_iter()
@@ -51,7 +56,9 @@ pub const NON_DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> =
             .collect()
     });
 /// From 0~48 ([`DRUM_PROGRAMS`]) to 114..=120.
-pub const DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> = LazyLock::new(|| {
+///
+/// `static` for the same reason as [`NON_DRUM_PROGRAMS_TO_INSTRUMENT_INDEX`].
+pub static DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> = LazyLock::new(|| {
     DRUM_PROGRAMS
         .into_iter()
         .enumerate()

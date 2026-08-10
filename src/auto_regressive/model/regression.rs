@@ -153,6 +153,7 @@ pub struct RegressionOutputIo {
 /// softmax ("which key", supervised only on active fingers). Finger *i* is supervised
 /// against target finger *i* (the moving-hand layout keeps that pairing stable across
 /// ticks).
+#[allow(clippy::too_many_arguments)]
 fn note_on_head(
     logits: Tensor<3>,
     targets: Tensor<3>,
@@ -303,6 +304,7 @@ pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
 /// abundant, so a model that nails silence but MISSES every (rare) note reads ~98% even
 /// though `on*` ≈ 0. An empty population is vacuously 1.0 (nothing to get wrong), so a
 /// pure-silence window is gated by `silent` alone and never stalls on `active`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn joint_metrics(
     notes_on_m: Tensor<3>,
     tgt_on_m: Tensor<3>,
@@ -405,6 +407,7 @@ pub(super) fn joint_metrics(
 /// fingers only — the restrike bit is meaningless on rest fingers. The active mask is the
 /// one-hot note-on target's non-rest mass per finger; `restrike_pos_weight` fights the
 /// all-zero collapse, and the masked positive recall is the honest guard.
+#[allow(clippy::too_many_arguments)]
 fn restrike_head(
     logits: Tensor<3>,
     targets: Tensor<3>,

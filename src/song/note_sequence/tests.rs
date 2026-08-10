@@ -8,6 +8,7 @@
 //!   - the settled tick reconstructs the step's note content,
 //!   - a cold chord serializes instrument-first then fingers ascending,
 //!   - Phase-B held keys persist across rests.
+//!
 //! We also pin [`sorted_finger_slots`], the [`SingleTickNotes::to_tensor`] io layout
 //! (stack bit + Phase-B overlay), and the tick predicates.
 

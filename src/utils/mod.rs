@@ -34,8 +34,8 @@ pub fn create_artifact_sub_dir(artifact_sub_dir: &Path) {
         "cleaning/creating artifact directory {}/*",
         artifact_sub_dir.to_string_lossy()
     );
-    std::fs::remove_dir_all(&artifact_sub_dir).ok();
-    std::fs::create_dir_all(&artifact_sub_dir).ok();
+    std::fs::remove_dir_all(artifact_sub_dir).ok();
+    std::fs::create_dir_all(artifact_sub_dir).ok();
 }
 
 // pub fn div_eps() -> B::FloatElem {

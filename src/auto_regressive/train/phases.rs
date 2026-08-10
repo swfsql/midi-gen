@@ -162,9 +162,9 @@ fn build_openings(
             })
             .collect();
         for t in 0..ticks {
-            for l in 0..LANES {
+            for (l, lane_set) in set.iter().enumerate() {
                 let at = ((b * ticks + t) * LANES + l) * io_dim;
-                let tick = if t < lead { &null } else { &set[l] };
+                let tick = if t < lead { &null } else { lane_set };
                 tick.write_io_row(&mut host[at..at + io_dim], io);
             }
         }

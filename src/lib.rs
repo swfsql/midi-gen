@@ -24,7 +24,7 @@ pub const PRECISION_D_TYPE: DType = DType::F32;
 
 pub type Result<E> = core::result::Result<E, Error>;
 
-pub const MIDI_FILES_PATTERN: &'static str = "/shared/data/runescape/*.mid";
+pub const MIDI_FILES_PATTERN: &str = "/shared/data/runescape/*.mid";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

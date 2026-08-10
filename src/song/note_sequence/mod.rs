@@ -226,10 +226,7 @@ impl ChannelsNotes {
                     (Some(false), false) => {} // ok (non-drum on non-ch 9)
                     (None, _) => {}            // ok (no-instrument on any channel)
                 };
-                let previous = state
-                    .active_instruments
-                    .insert(instr_key, instr.clone())
-                    .flatten();
+                let previous = state.active_instruments.insert(instr_key, instr).flatten();
                 if previous != instr {
                     // instrument has changed
                     if let Some(instr) = instr {
@@ -359,12 +356,10 @@ fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
         .map(|(i, _v)| i)
         .collect();
     active.sort_unstable();
-    let mut slots = vec![0usize; fingers];
-    for f in 0..fingers {
-        // unused fingers fall back to the rest class (index 0).
-        slots[f] = active.get(f).copied().unwrap_or(0);
-    }
-    slots
+    // unused fingers fall back to the rest class (index 0).
+    (0..fingers)
+        .map(|f| active.get(f).copied().unwrap_or(0))
+        .collect()
 }
 
 /// Writes a precomputed per-finger slot assignment (class indices, `0` = rest) as
@@ -481,7 +476,7 @@ fn moving_hand_kept_keys(notes: &[SingleTickNotes], fingers: usize) -> Vec<Vec<u
         // a key is an onset at `t` iff it was not physically sounding at `t-1` (raw active,
         // ignoring any earlier drop). Onsets are protected from being dropped.
         let prev = if t > 0 { Some(&active[t - 1]) } else { None };
-        let onset = |k: usize| prev.map_or(true, |p| !p.contains(&k));
+        let onset = |k: usize| prev.is_none_or(|p| !p.contains(&k));
         let mut cand: Vec<usize> = active[t].iter().copied().collect();
         // ascending by keep-priority so the worst-to-keep come first: sustains before
         // onsets (false < true), then least remaining duration, then highest pitch.
@@ -559,7 +554,7 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
                 let ret = if last_pitch[f] == iv.key { 0 } else { 1 };
                 (cost, ret, 1u8, f)
             };
-            if best.map_or(true, |b| cand < b) {
+            if best.is_none_or(|b| cand < b) {
                 best = Some(cand);
             }
         }
@@ -858,7 +853,7 @@ impl SingleTickNotes {
             );
             self.instrument[instrument.0 + 1] = 1.;
         } else {
-            assert!(self.instrument.len() > 0);
+            assert!(!self.instrument.is_empty());
             self.instrument[0] = 1.;
         }
     }
@@ -1060,7 +1055,7 @@ impl NoteSequenceConfig {
         // ticks per quarter note
         self.metrical_timing as f64
             // quarter notes per minute
-            * self.tempo_bpm as f64
+            * self.tempo_bpm
             // quantization
             / self.quantization as f64
     }
@@ -1133,8 +1128,8 @@ pub fn notes_sequence<'a>(
     let mut active_instruments: [Option<InstrumentIndex>; 16] = [None; 16]; // starts each as "no instrument"
     // let mut last_quantized_abs_tick = u28::new(0);
     for event in merged_events.iter_mut() {
-        match event.inner.kind {
-            midly::TrackEventKind::Midi { channel, message } => match message {
+        if let midly::TrackEventKind::Midi { channel, message } = event.inner.kind {
+            match message {
                 midly::MidiMessage::NoteOff { key, vel: _vel } => {
                     if let Some(note_on) = active_notes.remove(&(channel, key)) {
                         let duration = note_messages[note_on].duration;
@@ -1218,8 +1213,7 @@ pub fn notes_sequence<'a>(
                     active_instruments[channel_idx] = Some(instrument);
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
     for ((ch, _k), _e) in active_notes {
@@ -1296,12 +1290,10 @@ pub fn notes_sequence<'a>(
     // (and thus across later patch boundaries). The layout is selected by
     // `IoConfig::finger_layout`; both produce the per-tick `note_on_finger_slots` the
     // restrike bit derives from.
-    for ch in 0..16 {
+    for lane in channels_notes.iter_mut() {
         match io_config.finger_layout {
-            FingerLayout::Sticky => assign_sticky_fingers(&mut channels_notes[ch], io_config),
-            FingerLayout::MovingHand => {
-                assign_moving_hand_fingers(&mut channels_notes[ch], io_config)
-            }
+            FingerLayout::Sticky => assign_sticky_fingers(lane, io_config),
+            FingerLayout::MovingHand => assign_moving_hand_fingers(lane, io_config),
         }
     }
 
@@ -1332,7 +1324,7 @@ pub struct TickedEvent<'a> {
 }
 
 fn next_event<'a>(
-    track_indexes: &mut Vec<usize>,
+    track_indexes: &mut [usize],
     smf: &mut Smf<'a>,
 ) -> Option<(usize, TrackEvent<'a>)> {
     // get all tracks' next event
@@ -1345,7 +1337,7 @@ fn next_event<'a>(
         .collect();
 
     // sort by delta, where the earliest track is first
-    next_events.sort_by(|a, b| a.1.delta.cmp(&b.1.delta));
+    next_events.sort_by_key(|a| a.1.delta);
     let next = next_events.first().map(|(a, b)| (*a, **b));
     drop(next_events);
 
@@ -1361,7 +1353,7 @@ fn next_event<'a>(
             return next;
         }
 
-        for jtrack in 0..track_indexes.len() {
+        for (jtrack, &jindex) in track_indexes.iter().enumerate() {
             // the itrack doesn't need any changes
             if jtrack == itrack {
                 continue;
@@ -1371,7 +1363,7 @@ fn next_event<'a>(
                 .tracks
                 .get_mut(jtrack)
                 .unwrap()
-                .get_mut(track_indexes[jtrack])
+                .get_mut(jindex)
                 .map(|e| &mut e.delta);
             if let Some(jdelta) = jdelta {
                 // for the delta of the first event of all other tracks,
@@ -1418,17 +1410,13 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<TickedEvent<'a>> {
         //     );
         // }
 
-        match event.kind {
-            midly::TrackEventKind::Meta(meta_message) => match meta_message {
-                midly::MetaMessage::Tempo(tempo) => {
-                    current_tempo = tempo;
-                    current_us_per_tick = current_tempo.as_int() as f64 / metrical_timing;
-                    // log::warn!("changed tempo to {current_tempo}");
-                    // log::info!("current_us_per_tick: {current_us_per_tick}");
-                }
-                _ => {}
-            },
-            _ => {}
+        if let midly::TrackEventKind::Meta(meta_message) = event.kind
+            && let midly::MetaMessage::Tempo(tempo) = meta_message
+        {
+            current_tempo = tempo;
+            current_us_per_tick = current_tempo.as_int() as f64 / metrical_timing;
+            // log::warn!("changed tempo to {current_tempo}");
+            // log::info!("current_us_per_tick: {current_us_per_tick}");
         };
 
         match event.kind {

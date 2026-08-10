@@ -92,8 +92,8 @@ fn report(name: &str, hist: &[u64], current_fingers: usize) {
     let suggest = |pct: f64| -> usize {
         let target = (active as f64 * pct / 100.).ceil() as u64;
         let mut cum: u64 = 0;
-        for f in 1..=max {
-            cum += hist[f];
+        for (f, count) in hist.iter().enumerate().take(max + 1).skip(1) {
+            cum += count;
             if cum >= target {
                 return f;
             }

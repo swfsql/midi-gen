@@ -98,7 +98,7 @@ pub fn blend_caches(new: Mamba3Caches, old: Mamba3Caches, keep_old: Tensor<1>) -
     match (new, old) {
         (Mamba3Caches::SingleSsd(new), Mamba3Caches::SingleSsd(old)) => {
             let mut out = Vec::with_capacity(new.caches.len());
-            for (n, o) in new.caches.into_iter().zip(old.caches.into_iter()) {
+            for (n, o) in new.caches.into_iter().zip(old.caches) {
                 out.push(cache::Mamba3SingleSsdCache {
                     ssm_bhpr: blend(n.ssm_bhpr, o.ssm_bhpr, &keep_old),
                     k_state_bmhr: blend(n.k_state_bmhr, o.k_state_bmhr, &keep_old),

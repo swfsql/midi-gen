@@ -175,8 +175,7 @@ fn window_sidecars_line_up_with_the_io_they_accompany() {
     // masks are bit-unpacked, so every entry is 0 or 1.
     assert!(collection.iter().all(|v| *v == 0.0 || *v == 1.0));
     // a sounding lane must have at least one pitch class in its running collection.
-    let any_mask =
-        (0..len * LANES).any(|i| collection[i * 12..(i + 1) * 12].iter().any(|v| *v == 1.0));
+    let any_mask = (0..len * LANES).any(|i| collection[i * 12..(i + 1) * 12].contains(&1.0));
     assert!(any_mask, "no collection reference was tracked at all");
 }
 

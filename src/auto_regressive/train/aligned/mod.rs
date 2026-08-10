@@ -84,12 +84,8 @@ impl ArGridPlan {
             .collect();
         let steps: Vec<Vec<(usize, usize)>> = expanded.iter().map(|e| segment_steps(e)).collect();
         let n_steps = steps[0].len();
-        for c in 1..LANES {
-            assert_eq!(
-                n_steps,
-                steps[c].len(),
-                "lanes disagree on musical-step count"
-            );
+        for lane in &steps[1..] {
+            assert_eq!(n_steps, lane.len(), "lanes disagree on musical-step count");
         }
         Self {
             expanded,

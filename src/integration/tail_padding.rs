@@ -14,7 +14,7 @@ use crate::auto_regressive::model::LANES;
 /// `[1, targets, 16]` validity: `1.0` on the leading `real` target ticks, `0.0` on padding.
 fn valid_mask(targets: usize, real: usize, device: &Device) -> Tensor<3> {
     let data: Vec<f32> = (0..targets)
-        .flat_map(|j| core::iter::repeat(if j < real { 1.0 } else { 0.0 }).take(LANES))
+        .flat_map(|j| std::iter::repeat_n(if j < real { 1.0 } else { 0.0 }, LANES))
         .collect();
     Tensor::<3>::from_data(
         burn::tensor::TensorData::new(data, [1, targets, LANES]),
