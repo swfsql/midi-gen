@@ -21,20 +21,21 @@
 //! drift out of lockstep.
 //!
 //! **The opening lead-in** ([`IoConfig::opening_lead_in`]) rides that same freeze. It is one
-//! synthetic musical step ahead of the song, `D(0) = LANES + 1` ticks wide, in which lane `c`
-//! holds null until tick `c + 1`, establishes its instrument there, and freezes for the rest:
+//! synthetic musical step ahead of the song, `D(0) = LANES` ticks wide, in which lane `c`
+//! holds null until tick `c`, establishes its instrument there, and freezes for the rest:
 //!
 //! ```text
-//! lead-in:       |<------------- D(0) = 17 ------------->|
-//! lane 0:         null   instr(settled) ─freeze──────────
-//! lane 1:         null   null   instr(settled) ─freeze───
-//! lane 15:        null   null   null   …   instr(settled)
+//! lead-in:       |<--------- D(0) = 16 --------->|
+//! lane 0:         instr(settled) ─freeze─────────
+//! lane 1:         null   instr(settled) ─freeze──
+//! lane 15:        null   null   …   instr(settled)
 //! ```
 //!
-//! So global tick 0 is all-null across every lane — exactly what a seedless free-run feeds —
-//! and the 16 instrument choices become an autoregressive chain instead of 16 marginals drawn
-//! independently from zero state. Without it the grid's first tick is an input that is never a
-//! target, and how a song opens is never supervised at all.
+//! So the 16 instrument choices become an autoregressive chain instead of 16 marginals drawn
+//! independently from zero state. Global tick 0 is a *target* like every other tick — the
+//! model's start latents predict it (see
+//! [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents)),
+//! so no synthetic opening tick is spent and how a song opens is supervised.
 //!
 //! **Windows, not whole songs.** The io is `16 × io_dim` wide (~18.6k floats per tick at the
 //! production layout), so a whole ~11.5k-tick curriculum prefix would be ~850 MB host-side.
@@ -86,7 +87,7 @@ impl ArGridPlan {
     /// are the same song's timeline).
     pub(crate) fn new(song: &ChannelsNotes, io: &IoConfig) -> Self {
         // `Some(c)` gives lane `c` its slice of the opening lead-in, which the alignment
-        // below turns into "lane `c` establishes its instrument at global tick `c + 1`".
+        // below turns into "lane `c` establishes its instrument at global tick `c`".
         let expanded: Vec<Vec<SingleTickNotes>> = (0..LANES)
             .map(|c| expand_lane(&song.channels[c].notes, io, io.opening_lead_in.then_some(c)))
             .collect();

@@ -43,8 +43,12 @@ fn parse_expand_tensorize_feeds_the_model_end_to_end() {
     let window = aligned_window(&a, &io, &device);
     let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
-    let (y, _caches, _chain, _gates) = model.forward_with_caches(window, None, ar_caches(&cfg, 1, &device));
-    assert_eq!([1, a.t_global(), LANES * io.io_dim()], y.dims());
+    let mut cursors = ar_cursors(a.t_global());
+    // the start latents add one leading prediction (the opening tick's) to the window's own.
+    let primed = model.primed_rows(&cursors);
+    let (y, _caches, _chain, _gates) =
+        model.forward_with_caches(window, None, ar_caches(&cfg, 1, &device), &mut cursors);
+    assert_eq!([1, a.t_global() + primed, LANES * io.io_dim()], y.dims());
     assert!(all_finite(&y));
 }
 

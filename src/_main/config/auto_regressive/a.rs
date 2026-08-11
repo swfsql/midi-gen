@@ -66,10 +66,10 @@ pub fn io() -> IoConfig {
         .with_stack_pos_weight(6.0)
         .with_stack_loss_weight(1.0)
         .with_finger_layout(FingerLayout::MovingHand)
-        // Opening lead-in: a null tick, then the 16 instrument establishments serialized one
-        // lane per tick. Without it the grid's first tick is an input that is never a target,
-        // so the model gets no supervision at all for how a song opens and a seedless
-        // free-run starts out of distribution. `false` is the A/B control.
+        // Opening lead-in: the 16 instrument establishments serialized one lane per tick, so
+        // the opening arrangement is an autoregressive chain rather than 16 marginals drawn
+        // from one state. Costs `LANES` ticks per song. What supervises the opening TICK is
+        // the model's start latents (`start_latents`), not this. `false` is the A/B control.
         .with_opening_lead_in(true)
         // Transition-weighted loss: most ticks are holds, which the structural rim copy
         // reproduces for free, so a uniform per-tick mean would spend the gradient on
@@ -115,6 +115,11 @@ pub fn model_config() -> IoArConfig {
         // decoder's `z`-driven silence gate).
         .with_silence_gate(true)
         .with_prev_to_out(false)
+        // The seedless bootstrap: 2 learnable `d_model` rows opening every sequence, below
+        // `in_proj`. The last one's output predicts grid tick 0, so the song's opening is a
+        // supervised target instead of a handed-over null tick, and a free-run starts from
+        // exactly what training's first window starts from. `0` is the A/B control.
+        .with_start_latents(2)
         .with_clock(midi_gen::song::clock::ClockConfig::new().with_enabled(true))
 }
 

@@ -27,8 +27,18 @@ fn tiny_mamba3(d_model: usize) -> Mamba3Config {
         .with_rotation(RotationKind::Complex2D)
 }
 
+/// The toy model. **No start latents** by default: they add one leading prediction (see
+/// [`IoAr::primed_rows`]) which would shift every hand-derived count below; the tests that are
+/// about the bootstrap opt back in with `with_start_latents`.
 fn tiny_config(io: &IoConfig) -> IoArConfig {
-    IoArConfig::new(1, tiny_mamba3(2)).with_io_layout(io)
+    IoArConfig::new(1, tiny_mamba3(2))
+        .with_io_layout(io)
+        .with_start_latents(0)
+}
+
+/// Cursors at the start of a `ticks`-long sequence — where the start latents are still due.
+fn cursors_at_start(ticks: usize) -> ClassCursors {
+    ClassCursors::new(ticks)
 }
 
 fn caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
@@ -222,7 +232,12 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
             })
             .collect();
         let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
-        let (y, _caches, _chain, gate_means) = model.forward_with_caches(x, None, caches(&cfg, 1, &device));
+        let (y, _caches, _chain, gate_means) = model.forward_with_caches(
+            x,
+            None,
+            caches(&cfg, 1, &device),
+            &mut cursors_at_start(seq),
+        );
         assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
         assert!(all_finite(&y));
         // the rim gates are on by default, so the diagnostic means come back in [0, 1].
@@ -248,19 +263,96 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
-    let (chunked, _c, _chain, _g) = model.forward_with_caches(x.clone(), None, caches(&cfg, 1, &device));
+    let (chunked, _c, _chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(seq),
+    );
 
     let mut cache = caches(&cfg, 1, &device);
-    let mut index = 0usize;
-    let mut indexes = vec![0usize; cfg.n_layer];
+    let mut cursors = cursors_at_start(seq);
     for t in 0..seq {
         let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-        let (y, c, _chain) = model.step(tick, None, cache, &mut index, &mut indexes);
+        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
         cache = c;
         let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
         let diff = (y - want).abs().max().into_scalar::<f32>();
         assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
     }
+}
+
+#[test]
+fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
+    // The bootstrap's parity contract. `forward` splices the start latents into the chunk and
+    // emits ONE extra leading prediction (the first tick's); the rollout gets that same
+    // prediction out of `prime` and then steps. The two must agree row for row, or a sample
+    // would open on a distribution training never scored.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io)
+        .with_start_latents(3)
+        .with_finger_factor_dim(Some(4));
+    let model = cfg.init(&device);
+    let seq = 3;
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, (i + 1) % 7],
+                &[1.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+
+    let mut chunk_cursors = cursors_at_start(seq);
+    assert_eq!(1, model.primed_rows(&chunk_cursors));
+    let (chunked, _c, _chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut chunk_cursors,
+    );
+    // one row per tick, plus the primed one; the whole latent run is behind the cursor now.
+    assert_eq!([1, seq + 1, LANES * io.io_dim()], chunked.dims());
+    assert_eq!(3 + seq, chunk_cursors.stack);
+    assert_eq!(0, model.primed_rows(&chunk_cursors));
+
+    let mut cursors = cursors_at_start(seq);
+    let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+    let (primed, _chain) = primed.expect("start latents were still due");
+    // `prime` consumed the latents and no user token, so the steps below resume in lockstep.
+    assert_eq!(3, cursors.stack);
+    let row = |t: usize| chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+    let diff = (primed - row(0)).abs().max().into_scalar::<f32>();
+    assert!(diff < 1e-4, "prime and forward disagree by {diff}");
+    for t in 0..seq {
+        let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
+        cache = c;
+        let diff = (y - row(t + 1)).abs().max().into_scalar::<f32>();
+        assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
+    }
+}
+
+#[test]
+fn priming_a_model_without_start_latents_yields_nothing() {
+    // `start_latents = 0` is the pre-bootstrap control: there is nothing to emit, so a rollout
+    // must fall back to being handed an opening tick, and `forward` predicts one target fewer.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io);
+    let model = cfg.init(&device);
+    let mut cursors = cursors_at_start(4);
+    assert_eq!(0, model.primed_rows(&cursors));
+    let (primed, _caches) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+    assert!(primed.is_none());
+    assert_eq!(0, cursors.stack, "nothing was emitted, so nothing advanced");
 }
 
 #[test]
@@ -283,6 +375,7 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
         None,
         None,
         caches(&cfg, 1, &device),
+        &mut cursors_at_start(seq),
         &io,
     );
     let loss = out.loss.clone().into_scalar::<f32>();
@@ -338,6 +431,7 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
         None,
         None,
         caches(&cfg, 1, &device),
+        &mut cursors_at_start(seq),
         &io,
     );
     let acc = out.joint.active_acc.into_scalar::<f32>();
@@ -362,7 +456,12 @@ fn a_clock_enabled_model_consumes_its_clock() {
 
     let positions: Vec<usize> = (0..seq).collect();
     let clock = crate::song::clock::clock_signals(&clock_cfg.periods, &positions, &device);
-    let (y, _c, _chain, _g) = model.forward_with_caches(x, Some(clock), caches(&cfg, 1, &device));
+    let (y, _c, _chain, _g) = model.forward_with_caches(
+        x,
+        Some(clock),
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(seq),
+    );
     assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
     assert!(all_finite(&y));
 }
@@ -379,7 +478,7 @@ fn a_clock_enabled_model_rejects_a_missing_clock() {
         .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[0, 0], &[0.0, 0.0], 0, None, 0.0))
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
-    let _ = model.forward_with_caches(x, None, caches(&cfg, 1, &device));
+    let _ = model.forward_with_caches(x, None, caches(&cfg, 1, &device), &mut cursors_at_start(1));
 }
 
 #[test]
@@ -405,7 +504,12 @@ fn the_chained_octave_correction_is_a_no_op_at_init() {
         })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
-    let (y, _c, chain, _g) = model.forward_with_caches(x.clone(), None, caches(&cfg, 1, &device));
+    let (y, _c, chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(1),
+    );
     let conditioned = model.condition_logits(y.clone(), x, &chain);
     let diff = (conditioned - y).abs().max().into_scalar::<f32>();
     assert_eq!(0.0, diff, "a zero-init interaction must be an exact no-op");

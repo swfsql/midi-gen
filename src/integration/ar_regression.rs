@@ -4,8 +4,9 @@
 //! tick `t` with target tick `t+1`, the 16 lanes are folded into the batch axis, and every
 //! head (gate×key note-on, restrike, stack bit, instrument) scores the same window. What is
 //! pinned here is the wiring the unit tests cannot see: that the loss backpropagates to both
-//! rims, that the shared alphabets carry gradient from every lane, and that the metric
-//! populations partition the window exactly.
+//! rims, that the shared alphabets carry gradient from every lane, that the metric
+//! populations partition the window exactly, and that a song's consecutive windows carry the
+//! class-latent cursor the way the trainer's loop assumes.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
@@ -26,6 +27,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         None,
         None,
         ar_caches(&cfg, 1, &device),
+        &mut ar_cursors(a.t_global()),
         &io,
     );
     assert!(out.loss.device().is_autodiff());
@@ -83,6 +85,9 @@ fn the_metric_populations_partition_the_window() {
     let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
 
+    let mut cursors = ar_cursors(a.t_global());
+    // the start latents predict the window's opening tick, so it is a target too
+    let primed = model.primed_rows(&cursors);
     let (out, _caches) = model.forward_regression(
         aligned_window(&a, &io, &device),
         None,
@@ -91,11 +96,12 @@ fn the_metric_populations_partition_the_window() {
         None,
         None,
         ar_caches(&cfg, 1, &device),
+        &mut cursors,
         &io,
     );
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
     let j = &out.joint;
-    let targets = (LANES * (a.t_global() - 1)) as f32;
+    let targets = (LANES * (a.t_global() - 1 + primed)) as f32;
     // note-bearing + silent covers every lane-tick exactly once …
     assert_eq!(targets, n(&j.active_count) + n(&j.silent_count));
     // … and so does the changed/stacked/isolated split of the transition population.
@@ -121,7 +127,7 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
     let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
     let window = aligned_window(&a, &io, &device);
-    let targets = a.t_global() - 1;
+    let targets = a.t_global() - 1 + model.primed_rows(&ar_cursors(a.t_global()));
 
     let run = |mask: Option<Tensor<3>>| {
         let (out, _c) = model.forward_regression(
@@ -132,6 +138,7 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
             None,
             None,
             ar_caches(&cfg, 1, &device),
+            &mut ar_cursors(a.t_global()),
             &io,
         );
         let n = |t: Tensor<1>| t.into_scalar::<f32>();
@@ -160,4 +167,61 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
         &device,
     )));
     assert_eq!(count_full - LANES as f32, count_partial);
+}
+
+#[test]
+fn consecutive_windows_prime_only_the_first() {
+    // The trainer carries ONE cursor set across a song's windows and asserts its offset with a
+    // closed form (`start_latents + i · (window_ticks − 1)`). This pins the contract that
+    // formula reads: the start latents fire on window 0 and add its extra leading target, and
+    // every later window is a plain teacher-forced shift resuming where the last one stopped.
+    let device = Device::default();
+    let io = io_tiny();
+    let a = aligned(chord_plus_single_song(), &io);
+    let cfg = tiny_io_ar_config(&io);
+    let model = cfg.init(&device);
+    let latents = model.start_latents();
+    assert!(latents > 0, "the default config carries the bootstrap");
+
+    // two whole windows out of the song's grid, the second starting where the first ended.
+    let t = 3;
+    assert!(a.t_global() >= 2 * t, "need two whole windows");
+    let window = |start: usize| {
+        Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(
+                a.window_io(start, t, &io),
+                [1, t, LANES * io.io_dim()],
+            ),
+            &device,
+        )
+    };
+
+    let mut cursors = ar_cursors(a.t_global());
+    let mut caches = ar_caches(&cfg, 1, &device);
+    for i in 0..2 {
+        let primed = model.primed_rows(&cursors);
+        assert_eq!(usize::from(i == 0), primed, "window {i}");
+        assert_eq!(
+            if i == 0 { 0 } else { latents + i * (t - 1) },
+            cursors.stack,
+            "window {i}: the trainer's closed-form offset"
+        );
+        let (out, caches_) = model.forward_regression(
+            window(i * t),
+            None,
+            1.0,
+            None,
+            None,
+            None,
+            caches,
+            &mut cursors,
+            &io,
+        );
+        caches = caches_;
+        let n = |t: Tensor<1>| t.into_scalar::<f32>();
+        let scored = n(out.joint.active_count) + n(out.joint.silent_count);
+        assert_eq!((LANES * (t - 1 + primed)) as f32, scored, "window {i}");
+    }
+    // the latents were spliced once, and the cursor counts them plus every tick fed since.
+    assert_eq!(latents + 2 * (t - 1), cursors.stack);
 }

@@ -110,17 +110,18 @@ fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment(
     let lane = vec![step(&c, Some(0), &[60, 64, 67])];
     let out = expand_lane(&lane, &c, Some(3));
 
-    // lane 3 holds null for ticks 0..=3, then establishes at tick 4 — the settled tick of
-    // the lead-in step, so the alignment freezes it there while later lanes take their turn.
-    let bits: Vec<bool> = out[..5].iter().map(|t| t.stack_bit).collect();
-    assert_eq!(vec![true, true, true, true, false], bits);
-    assert!(out[..4].iter().all(|t| t.is_empty()));
-    assert_eq!(Some(InstrumentIndex(0)), out[4].get_instrument());
-    assert!(!out[4].has_any_note());
+    // lane 3 holds null for ticks 0..=2 (one per earlier lane), then establishes at tick 3 —
+    // the settled tick of the lead-in step, so the alignment freezes it there while later
+    // lanes take their turn.
+    let bits: Vec<bool> = out[..4].iter().map(|t| t.stack_bit).collect();
+    assert_eq!(vec![true, true, true, false], bits);
+    assert!(out[..3].iter().all(|t| t.is_empty()));
+    assert_eq!(Some(InstrumentIndex(0)), out[3].get_instrument());
+    assert!(!out[3].has_any_note());
 
     // the lead-in CONSUMED the establishment: the song's first step is now the 3 finger
     // strikes alone (one fewer tick than the un-prepended expansion's 4).
-    let song_ticks = &out[5..];
+    let song_ticks = &out[4..];
     assert_eq!(3, song_ticks.len());
     assert_eq!(
         vec![true, true, false],
@@ -138,12 +139,12 @@ fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick()
     // arrangement — so it emits the lead-in shape with `none` as its establishment.
     let lane = vec![step(&c, None, &[]), step(&c, None, &[])];
     let out = expand_lane(&lane, &c, Some(1));
-    // lane 1: 2 null ticks (it waits for lane 0) + its own establishment, then the song's
+    // lane 1: 1 null tick (it waits for lane 0) + its own establishment, then the song's
     // 2 changeless steps.
-    assert_eq!(3 + 2, out.len());
+    assert_eq!(2 + 2, out.len());
     assert!(out.iter().all(|t| t.is_empty()));
     assert_eq!(
-        vec![true, true, false, false, false],
+        vec![true, false, false, false],
         out.iter().map(|t| t.stack_bit).collect::<Vec<_>>()
     );
 }

@@ -690,12 +690,18 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 ///
 /// `lead_in` = `Some(lane_index)` prepends this lane's slice of the **opening lead-in**
 /// (see [`IoConfig::opening_lead_in`]) as one extra synthetic musical step ahead of the
-/// song: `lane_index + 1` all-null continuation ticks, then this lane's instrument-only
+/// song: `lane_index` all-null continuation ticks, then this lane's instrument-only
 /// tick (the first step's instrument, notes cleared) as the step's settled tick. Since
 /// [`crate::auto_regressive::train::aligned`] widens a step to `D = maxᵢ cᵢ` and freezes
 /// each lane after it settles, lane `c` therefore establishes its instrument at **global
-/// tick `c + 1`** and holds still for the rest of the step — the 16 establishments
-/// serialized one per tick, with global tick `0` all-null across every lane.
+/// tick `c`** and holds still for the rest of the step — the 16 establishments serialized
+/// one per tick, the whole step `LANES` ticks wide.
+///
+/// There is deliberately **no leading all-null tick**: the model's own start latents open
+/// the sequence (see
+/// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents))
+/// and their prediction is global tick `0`, so every grid tick is a supervised target and
+/// nothing has to be handed to a seedless rollout.
 ///
 /// `prev` then starts already carrying that instrument, so the song's first step no longer
 /// re-emits the establishment as a change: the lead-in **consumes** it rather than
@@ -720,9 +726,10 @@ pub fn expand_lane(
         let mut null = SingleTickNotes::new(config);
         null.note_on_finger_slots = Some(vec![0usize; fingers]);
         null.note_on_finger_held = Some(vec![0usize; fingers]);
-        // continuation ticks: this lane is still waiting for its turn in the step.
+        // continuation ticks: this lane is still waiting for its turn in the step. Lane 0
+        // waits for nobody and establishes at the very first tick.
         null.stack_bit = true;
-        lead_in_ticks.extend(std::iter::repeat_n(null.clone(), lane_index + 1));
+        lead_in_ticks.extend(std::iter::repeat_n(null.clone(), lane_index));
         // the settled tick: the instrument established, no notes yet.
         let mut instrument_tick = null.clone();
         instrument_tick.stack_bit = false;

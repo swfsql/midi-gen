@@ -79,12 +79,12 @@ pub struct TrainingConfig {
 
     /// How many of the seed song's real leading aligned ticks to **teacher-force** before the
     /// sample free-runs. The opening ticks are the per-lane instrument establishment, so a
-    /// value large enough to cover them primes the model exactly as training does and escapes
-    /// the cold-start silence fixed point — under
+    /// value large enough to cover them hands the model a whole arrangement and escapes the
+    /// cold-start silence fixed point — under
     /// [`IoConfig::opening_lead_in`](crate::song::io::IoConfig::opening_lead_in) that is the
-    /// lead-in's `LANES + 1` ticks. `0` = free-run from a null tick, which is in-distribution
-    /// **only** with the lead-in (it is then exactly training's global tick 0); without it,
-    /// `0` starts the rollout from a state training never showed at `t = 0`.
+    /// lead-in's `LANES` ticks. `0` = free-run from the primed start latents, which is
+    /// in-distribution by construction (it is exactly how training's first window opens) and
+    /// lets the model choose its own arrangement.
     #[config(default = 32)]
     pub sample_seed_ticks: usize,
 

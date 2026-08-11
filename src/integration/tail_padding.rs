@@ -83,6 +83,7 @@ fn a_masked_padded_window_scores_exactly_like_its_unpadded_prefix() {
         )
     };
     let run = |x: Tensor<3>, mask: Option<Tensor<3>>| {
+        let len = x.dims()[1];
         let (out, _c) = model.forward_regression(
             x,
             None,
@@ -91,6 +92,7 @@ fn a_masked_padded_window_scores_exactly_like_its_unpadded_prefix() {
             None,
             None,
             ar_caches(&cfg, 1, &device),
+            &mut ar_cursors(len),
             &io,
         );
         let n = |t: Tensor<1>| t.into_scalar::<f32>();
@@ -100,10 +102,17 @@ fn a_masked_padded_window_scores_exactly_like_its_unpadded_prefix() {
         )
     };
 
+    // both runs start at the sequence start, so both carry the primed target the start
+    // latents add — the shift is the same on either side of the comparison.
+    let primed = model.primed_rows(&ar_cursors(real));
     let (loss_prefix, count_prefix) = run(window(a.window_io(0, real, &io), real), None);
     let (loss_padded, count_padded) = run(
         window(a.window_io_padded(0, real, padded_len, &io), padded_len),
-        Some(valid_mask(padded_len - 1, real - 1, &device)),
+        Some(valid_mask(
+            padded_len - 1 + primed,
+            real - 1 + primed,
+            &device,
+        )),
     );
 
     assert!(
@@ -141,6 +150,7 @@ fn an_unmasked_padded_window_does_move_the_loss() {
             None,
             None,
             ar_caches(&cfg, 1, &device),
+            &mut ar_cursors(len),
             &io,
         );
         out.joint.active_count.into_scalar::<f32>() + out.joint.silent_count.into_scalar::<f32>()

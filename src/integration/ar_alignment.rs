@@ -63,6 +63,8 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
     let window = aligned_window(&a, &io, &device);
     assert_eq!([1, a.t_global(), LANES * io.io_dim()], window.dims());
 
+    let mut cursors = ar_cursors(a.t_global());
+    let primed = model.primed_rows(&cursors);
     let (output, _caches) = model.forward_regression(
         window,
         None,
@@ -71,14 +73,16 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
         None,
         None,
         ar_caches(&cfg, 1, &device),
+        &mut cursors,
         &io,
     );
     let loss = output.loss.into_scalar::<f32>();
     assert!(loss.is_finite() && loss > 0.0, "loss {loss}");
-    // every lane-tick of the window is scored, split between the two frontier populations.
+    // every lane-tick of the window is scored, split between the two frontier populations —
+    // including the opening tick, which the primed start latents predict.
     let count = |t: Tensor<1>| t.into_scalar::<f32>();
     let total = count(output.joint.active_count) + count(output.joint.silent_count);
-    assert_eq!((LANES * (a.t_global() - 1)) as f32, total);
+    assert_eq!((LANES * (a.t_global() - 1 + primed)) as f32, total);
 }
 
 #[test]

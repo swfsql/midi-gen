@@ -8,8 +8,9 @@ A Rust application that **generates MIDI songs with a Mamba-3 SSM**. **One model
 autoregressor that reads a whole globally-aligned tick of an **event-serialized
 ("stacked") note representation** — all 16 MIDI channels at once — and predicts the
 **next** tick's io, supervised by a factored head stack (gate + chained pitch class ×
-octave note-on, restrike, chained instrument group × member, stack bit). The SSM core comes
-from the sibling crate
+octave note-on, restrike, chained instrument group × member, stack bit). The sequence opens
+on **learnable start latents** whose readout predicts the song's first tick, so generation
+bootstraps seedlessly from the model itself. The SSM core comes from the sibling crate
 [`burn-mamba`](../burn-mamba/CLAUDE.md) (path dependency at `../burn-mamba`) on the
 [Burn](https://github.com/tracel-ai/burn/) framework. Test corpus = RuneScape `.mid`
 files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lanes** (a
@@ -190,12 +191,23 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   **freezes** (repeats its settled tick). `batch_size = 1`: one song's grid is its own
   length, so songs cannot be batched. Step 0 is the **opening lead-in** (below), which rides
   that same freeze to serialize the 16 instrument establishments one lane per tick.
-- **Generation** (`generation`): per tick, feed the previous cleaned io tick, sample +
-  clean the predicted next tick (emitting its MIDI), feed it back. No latent, no round
-  trip: the model's input language and its output language are the same hard 0/1 io, so
-  the free-run distribution matches training by construction. A **frozen** lane re-feeds
-  its stored settled tick and emits nothing — purely an io-level operation, since the SSM
-  state is joint over all 16 lanes and a frozen lane is *supposed* to look static to it.
+- **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` rows
+  (burn-mamba `ClassLatent::Start`, which owns their param) open every sequence **below
+  `in_proj`** — they are not io ticks and carry no io semantics, only state. The **last**
+  one's output predicts grid tick 0, so the opening is a supervised target like any other
+  tick and generation needs no handed-over input: `IoAr::prime` emits exactly those rows and
+  reads that same prediction (`prime` then `step` = what a bare `step` would run, so the
+  chunked and recurrent paths agree row for row). The rim, being a function of *the previous
+  tick*, reads the constant **pre-song row** there (`IoAr::null_rim_io`: all-rest,
+  no-instrument, stack bit 1) — never a grid tick, never a target. `0` = the A/B control (the
+  opening tick is then an input only, never supervised).
+- **Generation** (`generation`): tick 0 comes from the prime; thereafter feed the previous
+  cleaned io tick, sample + clean the predicted next tick (emitting its MIDI), feed it back.
+  No latent, no round trip: the model's input language and its output language are the same
+  hard 0/1 io, so the free-run distribution matches training by construction. A **frozen**
+  lane re-feeds its stored settled tick and emits nothing — purely an io-level operation,
+  since the SSM state is joint over all 16 lanes and a frozen lane is *supposed* to look
+  static to it.
 
 ### Formulas
 
@@ -218,7 +230,10 @@ mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares
 ```text
 P_t[ch] = E_finger(io_t[ch])                   # per finger [gate | coords·E]          → f_io
 u_t[ch] = lane_in(P_t[ch])                     # shared Linear(f_io → d_l)             → d_l
-x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
+x       = RmsNorm( mamba([S_0 … S_{k-1} | in_proj([u_t[0] … u_t[15] | clock_t])]) )
+                                               # S_i = start latents, d_model-wide, NO in_proj;
+                                               # spliced once (cursor at 0), S_{k-1}'s row
+                                               # predicting tick 0 against the pre-song rim row
 q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
 y_t[ch] = expand_fingers(lane_out(q_t[ch]))    # Linear(d_q → f_io), then E' per finger → io
 g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, init-open
@@ -271,8 +286,11 @@ Scaled by the learnable per-slot `β` this is an **exact hold predictor**, which
 temporal path never has to learn identity, and why holds/freezes are correct from step 0.
 
 **Loss** (`model/regression.rs`; `bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)`). Inputs `io[0..T-1]`
-predict targets `io[1..T]`; the clock is **output-aligned** (input tick `i` is paired with
-`clock[i+1]`, the position of the tick being predicted):
+predict targets `io[1..T]` — **plus `io[0]` from the start latents on a song's first window**
+(`primed_rows`), which shifts that window's targets to `io[0..T]` and every per-target sidecar
+with them; the clock is **output-aligned** (input tick `i` is paired with `clock[i+1]`, the
+position of the tick being predicted, and the primed row rides no clock — its position is 0
+by construction):
 
 ```text
 tick_w     = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
@@ -321,9 +339,19 @@ was 0, so a whole stacked step shares one position.
 
 `Layers<Mamba3>` (via `LayersBuilder::<Mamba3Config>`) with
 `Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Complex2D`. `forward()` =
-chunked/parallel (training); `step()` = recurrent decode (generation) — the two must agree
-tick for tick (pinned by `model::tests::step_matches_the_chunked_forward_tick_by_tick`).
+chunked/parallel (training); `step()` = recurrent decode (generation); `prime()` = the class
+latents alone, no user token (the bootstrap) — all three must agree tick for tick (pinned by
+`model::tests::step_matches_the_chunked_forward_tick_by_tick` and
+`prime_then_step_matches_the_chunked_forward_under_start_latents`).
 Streaming state lives in `Mamba3Caches`; `utils/cache.rs` detaches caches between windows.
+
+**`ClassCursors` is the caller's to carry.** burn-mamba owns the latents' param and their
+placement; midi-gen owns *one cursor set per sequence* and passes it to every `forward` /
+`step` / `prime` of that sequence, which is what makes the latents fire exactly once at its
+start. The trainer creates them per epoch (= per song, with the song's grid length as the
+`full_len` hint — free to state, inert for `Start`) and asserts the offset window by window;
+a rollout creates a `ClassCursors::stream()` per song. `IoAr::primed_rows(&cursors)` is the
+single source of truth for "does this call carry the extra leading prediction".
 See `../burn-mamba/CLAUDE.md` for SSM internals and `../burn/` for `burn` source.
 
 ### Data representation
@@ -349,19 +377,18 @@ frozen **clock** and, at generation, the per-lane freeze (a lane is settled once
 `0`).
 
 **Opening lead-in** (`IoConfig::opening_lead_in`, on): one synthetic step ahead of the song,
-`D(0) = LANES + 1` ticks wide, in which lane `c` holds null until tick `c + 1`, establishes
-its instrument there, and freezes — so **global tick 0 is all-null across every lane** and
-the 16 establishments are serialized **one lane per tick**. Two things it buys. (1) Without
-it the grid's first tick is an input that is never a target, so **how a song opens is never
-supervised** and a seedless free-run starts from a null tick training never showed at `t=0`.
-(2) The 16 instrument choices become an autoregressive chain instead of a product of
-marginals drawn from zero state — the same serialization the stack applies *within* a lane,
+`D(0) = LANES` ticks wide, in which lane `c` holds null until tick `c`, establishes its
+instrument there, and freezes — the 16 establishments serialized **one lane per tick**. What
+it buys: the 16 instrument choices become an autoregressive chain instead of a product of
+marginals drawn from one state — the same serialization the stack applies *within* a lane,
 applied *across* lanes, and the one place cross-lane independence would hurt most (mid-song
-the SSM state conditions the lanes; at `t=0` there is no state). A lane whose instrument is
+the SSM state conditions the lanes; at the opening there is none). A lane whose instrument is
 `none` still takes its turn: "this lane is unused" is part of the arrangement. The lead-in
-**consumes** the establishment, so the song's first step no longer re-emits it. Note the
-standing asymmetry it does *not* fix: one-change-per-tick is a **per-lane** grammar, and all
-16 lanes are still sampled independently within every tick.
+**consumes** the establishment, so the song's first step no longer re-emits it. There is
+deliberately **no leading all-null tick**: supervising the opening tick is the *model's* job
+(the start latents predict it), so every grid tick is a target. Note the standing asymmetry
+the lead-in does *not* fix: one-change-per-tick is a **per-lane** grammar, and all 16 lanes
+are still sampled independently within every tick.
 
 **Lane order** (`song/corpus::LaneOrder`, `TrainingConfig::lane_order`, `Random` in
 production): which of the 16 lane slots each parsed MIDI channel lands in. **Lane 9 never
@@ -437,11 +464,12 @@ against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap agai
 ceilings (`max_consecutive_windows` and the song's own window count).
 
 **One epoch = one song.** Its aligned grid is sliced into `window_ticks`-long windows that
-carry the SSM caches forward (truncated BPTT); the **final partial window is kept** —
-hold-padded to the exact shape (repeat the last real tick, the same freeze the grid uses)
-with the padded targets zero-weighted out of every head, so song endings train. The window
-curriculum grows from 1 toward `max_consecutive_windows` as the transition-masked joint
-rates clear `frontier_gate`.
+carry the SSM caches forward (truncated BPTT) — **and one `ClassCursors` with them**, so the
+start latents open the first window and only that one (asserted per window against a closed
+form). The **final partial window is kept** — hold-padded to the exact shape (repeat the last
+real tick, the same freeze the grid uses) with the padded targets zero-weighted out of every
+head, so song endings train. The window curriculum grows from 1 toward
+`max_consecutive_windows` as the transition-masked joint rates clear `frontier_gate`.
 
 **Windows, not whole songs.** The io is `16 × 747` floats per tick, so a whole ~11.5k-tick
 curriculum prefix would be ~550 MB host-side. `AlignedSong::window_io` materializes one

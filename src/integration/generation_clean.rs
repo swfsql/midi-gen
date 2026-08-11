@@ -53,12 +53,13 @@ fn decoded_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let model = cfg.init(device);
     // the rollout steps one tick at a time; stack the per-tick predictions back up.
     let mut caches = ar_caches(&cfg, 1, device);
-    let mut index = 0usize;
-    let mut indexes = vec![0usize; cfg.n_layer];
+    // the start latents are still due, so the first step emits them ahead of its tick (state
+    // only — the logits are always the tick's); this is the `prime`-less half of a rollout.
+    let mut cursors = ar_cursors(seq);
     let mut ticks: Vec<Tensor<2>> = Vec::with_capacity(seq);
     for t in 0..seq {
         let tick = x.clone().narrow(1, t, 1).reshape([1, 16 * outer.io_dim()]);
-        let (y, c, _chain) = model.step(tick, None, caches, &mut index, &mut indexes);
+        let (y, c, _chain) = model.step(tick, None, caches, &mut cursors);
         caches = c;
         ticks.push(y.reshape([16, outer.io_dim()]));
     }

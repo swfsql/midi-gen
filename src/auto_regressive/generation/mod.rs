@@ -1,4 +1,4 @@
-use crate::auto_regressive::model::{IoAr, IoArConfig, LANES};
+use crate::auto_regressive::model::{ChainInputs, IoAr, IoArConfig, LANES};
 use crate::auto_regressive::train::aligned::AlignedSong;
 use crate::cli::AppArgs;
 use crate::sampling::DecodeSource;
@@ -8,6 +8,7 @@ use crate::song::note_sequence::{ChannelsNotes, NoteSequenceConfig, SingleTickNo
 use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::ClassCursors;
 use core::time::Duration;
 use midly::num::*;
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
@@ -991,11 +992,11 @@ impl<'a> SmfState<'a> {
 /// sequence, identical to what training feeds.
 ///
 /// The leading ticks are the per-lane instrument establishment plus the song's opening, so
-/// the model is primed exactly as it was trained before it free-runs. Under
-/// [`IoConfig::opening_lead_in`] that establishment is the lead-in's own `LANES + 1` ticks,
-/// and a seedless rollout is then in-distribution too (it starts from the same all-null tick
-/// the lead-in trains from) — this seeds a *particular* song's opening rather than letting
-/// the model choose one.
+/// the model is teacher-forced exactly as it was trained before it free-runs. Under
+/// [`IoConfig::opening_lead_in`] that establishment is the lead-in's own `LANES` ticks. A
+/// seedless rollout is in-distribution too — it opens on the primed start latents, which is
+/// how training's first window opens — so this seeds a *particular* song's opening rather
+/// than letting the model choose one.
 pub fn build_aligned_seed_patches(
     seed_song: &ChannelsNotes,
     io: &IoConfig,
@@ -1032,7 +1033,9 @@ pub fn build_aligned_seed_patches(
 /// previous cleaned io tick, take the predicted next tick's logits, sample + clean them
 /// into a real 0/1 tick (emitting its MIDI), and feed that back. There is no encode/decode
 /// round trip and no latent — the model's input language and its output language are the
-/// same hard io, so the free-run distribution matches training by construction.
+/// same hard io, so the free-run distribution matches training by construction. The opening
+/// tick has no previous tick and is predicted from the **primed start latents** instead
+/// ([`IoAr::prime`]), which is what makes a seedless rollout in-distribution.
 ///
 /// **Per-lane freeze is purely io-level.** A lane that has settled while another still
 /// stacks re-feeds its stored settled tick and emits nothing; the model's own prediction for
@@ -1046,7 +1049,7 @@ pub fn generate_songs(
     config: &GenerationConfig,
     device: &Device,
     // Real-tick prefix to teacher-force at the start of each rollout, as the AR INPUT
-    // sequence (each `[16, 1, io_dim]`). Empty = free-run from a null tick.
+    // sequence (each `[16, 1, io_dim]`). Empty = free-run from the primed start latents.
     seed_patches: &[Tensor<3>],
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
@@ -1079,8 +1082,9 @@ pub fn generate_songs(
 /// | teacher-forced render ([`render::render_teacher_forced`]) | every tick | `0` |
 /// | ground-truth reference ([`render::emit_quantized_song`]) | every tick | every tick |
 ///
-/// Tick 0 has no prediction available (the model has not stepped yet), so it is always
-/// emitted from `real_ticks` (or a null tick when there are none).
+/// Tick 0 consumes no io: it is predicted from the primed start latents, so `emit_real = 0`
+/// renders even the opening tick as the model's own answer. A model without latents has
+/// nothing to predict it from and falls back to `real_ticks` (or a null tick when empty).
 pub(crate) struct Rollout<'a> {
     /// The song's real aligned grid, `[16, 1, io_dim]` per global tick.
     pub(crate) real_ticks: &'a [Tensor<3>],
@@ -1107,9 +1111,6 @@ pub(crate) fn rollout(
 ) {
     std::fs::create_dir_all(out_dir).ok();
 
-    let mut index = 0;
-    let mut indexes = vec![0; config.model.n_layer];
-
     log::info!("starting generation for {} songs", config.items);
     let mut i = 0;
     loop {
@@ -1132,6 +1133,12 @@ pub(crate) fn rollout(
         .init(device)
         .into();
 
+        // Class-latent placement for this rollout (once per song batch): the start latents
+        // are due at the sequence start, `prime` emits them below, and every `step` after
+        // that finds them behind the cursor. An open-ended stream — a rollout announces no
+        // length, and `Start` latents need none.
+        let mut cursors = ClassCursors::stream();
+
         // prepare smfs (once per song batch)
         let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
         // Diagnostic phase markers (MIDI-only): song START here (C3); the teacher→free-run
@@ -1150,12 +1157,14 @@ pub(crate) fn rollout(
         let io_dim = config.io.io_dim();
         let stack_idx = io_dim - config.io.stack_width();
         let clock_cfg = config.model.clock.clone();
-        // The null tick sounds nothing and holds no instrument, so every finger writes only
+        // FALLBACK opening tick, for a model with no start latents to prime (there is then
+        // nothing to predict tick 0 from, so one has to be handed over — the pre-latent
+        // behaviour). It sounds nothing and holds no instrument, so every finger writes only
         // its rest sentinel and neither key sub-segment is touched — the row is identical
         // for the drum lane and the melodic ones, and one row can be expanded across all 16.
-        // Under the opening lead-in it carries stack bit **1**, exactly as training's global
-        // tick 0 does: the lead-in step continues into the per-lane instrument
-        // establishment, so a `0` here would feed an out-of-distribution "already settled".
+        // Under the opening lead-in it carries stack bit **1**: the lead-in step continues
+        // into the per-lane instrument establishment, so a `0` would feed an
+        // out-of-distribution "already settled".
         let null_io: Tensor<3> = {
             let mut null = SingleTickNotes::new(&config.io);
             null.stack_bit = config.io.opening_lead_in;
@@ -1174,15 +1183,15 @@ pub(crate) fn rollout(
         // `1 + note_on_fingers` ticks. A free-run that keeps sampling stack bit 1 would
         // otherwise never settle — nothing renders and the clock stays frozen for the rest
         // of the rollout. At the cap the stack column is forced to "settled" for ALL lanes.
-        // The **opening lead-in** is the one legitimately wider step (`LANES + 1` ticks: the
-        // null tick plus one establishment per lane), and it is exactly the ticks at
-        // `step_pos == 0`, so the cap is widened there and nowhere else.
+        // The **opening lead-in** is the one legitimately wider step (`LANES` ticks: one
+        // instrument establishment per lane), and it is exactly the ticks at `step_pos == 0`,
+        // so the cap is widened there and nowhere else.
         let max_stack_ticks = 1 + config.io.note_on_fingers;
-        let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES + 1);
+        let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES);
         let mut pos_in_step = 0usize;
 
-        // t=0 is the initial input tick (no model step); t≥1 consumes tick t−1. Which ticks
-        // are fed / emitted from the real grid is [`Rollout`]'s two counters.
+        // t=0 is predicted from the primed start latents (no io input); t≥1 consumes tick
+        // t−1. Which ticks are fed / emitted from the real grid is [`Rollout`]'s two counters.
         let total = mode.total;
         for t in 0..total {
             // Teacher→free-run SWITCH marker: emitted between the last teacher-forced tick's
@@ -1223,16 +1232,45 @@ pub(crate) fn rollout(
                 device,
             );
 
-            // ---- model predict (t≥1) + this tick's io, with the chained heads' correction
-            // tables when the tick is a prediction rather than real io ----
+            // ---- model predict + this tick's io, with the chained heads' correction tables
+            // when the tick is a prediction rather than real io ----
+            //
+            // Tick 0 has no previous tick to consume: the model is bootstrapped by PRIMING
+            // the start latents (no io input at all) and their output predicts it, exactly
+            // as training's first window does. Without latents to prime there is nothing to
+            // predict it from, and the tick falls back to the real grid (or a null tick).
+            let primed: Option<(Tensor<2>, ChainInputs)> = if t == 0 {
+                match model {
+                    Some(model) => {
+                        let (out, caches_) = model.prime(config.batch_size, caches, &mut cursors);
+                        caches = caches_;
+                        out
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let (io, cond): (Tensor<3>, Option<CondTables>) = if t == 0 {
-                (
-                    mode.real_ticks
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| null_io.clone()),
-                    None,
-                )
+                match primed.filter(|_| t >= mode.emit_real) {
+                    // the primed prediction is discarded when tick 0 is emitted as truth,
+                    // but priming still had to run so the state opens the same way.
+                    Some((logits, chain)) => {
+                        let model = model.expect("a primed rollout has a model");
+                        let (octave, member) = model.cond_tables(&chain, config.batch_size * LANES);
+                        (
+                            logits.reshape([LANES, 1, io_dim]),
+                            Some(CondTables { octave, member }),
+                        )
+                    }
+                    None => (
+                        mode.real_ticks
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| null_io.clone()),
+                        None,
+                    ),
+                }
             } else {
                 // Training pairs each input tick with its TARGET tick's clock position, so
                 // the clock here is tick `t`'s musical-step index (after this tick's
@@ -1252,7 +1290,7 @@ pub(crate) fn rollout(
                     Some(model) => {
                         let ar_in = prev.reshape([config.batch_size, LANES * io_dim]);
                         let (logits, caches_, chain) =
-                            model.step(ar_in, clock, caches, &mut index, &mut indexes);
+                            model.step(ar_in, clock, caches, &mut cursors);
                         caches = caches_;
                         if t < mode.emit_real {
                             // emitted as truth; the prediction is discarded, but the step
@@ -1288,12 +1326,14 @@ pub(crate) fn rollout(
             };
 
             // ---- clean + emit (frozen lanes skipped) ----
-            // real ticks (and the t=0 null tick of a seedless run) are REAL 0/1 io,
-            // reproduced exactly (greedy); predicted ticks are logits, sampled.
-            let source = if t < mode.emit_real.max(1) {
-                DecodeSource::RealIo
-            } else {
+            // Real ticks are REAL 0/1 io, reproduced exactly (greedy); predicted ticks are
+            // logits, sampled. The chained correction tables come with a prediction and only
+            // with one, so they are the domain marker — including at tick 0, which is a
+            // prediction whenever there were start latents to prime.
+            let source = if cond.is_some() {
                 DecodeSource::Sampled
+            } else {
+                DecodeSource::RealIo
             };
             let clean_info = smfs.clean_decoded_latents(
                 io,
@@ -1373,7 +1413,7 @@ pub async fn generate(
             .with_seed(seed);
 
         let out_dir = app_args.artifacts_path.join("inference");
-        // standalone generation has no source song to seed from → free-run from null.
+        // standalone generation has no source song to seed from → free-run from the prime.
         generate_songs(&model, &gen_config, &device, &[], &out_dir, &mut rng);
     });
 

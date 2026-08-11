@@ -11,6 +11,7 @@
 use burn::prelude::*;
 use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::ClassCursors;
 
 use crate::auto_regressive::model::{IoArConfig, LANES};
 use crate::auto_regressive::train::aligned::AlignedSong;
@@ -58,6 +59,12 @@ pub(super) fn ar_caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamb
     Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
         .init(device)
         .into()
+}
+
+/// Class-latent cursors at the start of a `ticks`-long sequence — what a song's FIRST
+/// training window (or a fresh rollout) is handed, so the start latents fire on the next call.
+pub(super) fn ar_cursors(ticks: usize) -> ClassCursors {
+    ClassCursors::new(ticks)
 }
 
 /// True iff every element of `t` is finite (no NaN/Inf) — the basic health check for a

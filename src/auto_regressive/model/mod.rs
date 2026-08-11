@@ -9,6 +9,7 @@
 //! chord distribution.
 //!
 //! ```text
+//! [start latents]                                           # k learnable d_model rows, below in_proj
 //! P_t[ch] = E_finger(io_t[ch])                               # shared finger alphabet → f_io
 //! u_t[ch] = lane_in(P_t[ch])                                 # shared lane alphabet   → d_l
 //! x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
@@ -37,6 +38,13 @@
 //! drum number names a sound, not a pitch — and keeps a flat softmax over
 //! [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS).
 //!
+//! **The sequence opens on the start latents, not on a null tick.** `k` learnable `d_model`
+//! rows ([`IoArConfig::start_latents`]) are spliced in below `in_proj`, and the **last** one's
+//! output predicts grid tick 0 — so the song's opening is a supervised target like every other
+//! tick, and generation bootstraps by emitting those same rows ([`IoAr::prime`]) instead of
+//! being handed a synthetic input. The rim, being a function of *the previous tick*, reads the
+//! pre-song row there ([`IoAr::null_rim_io`]).
+//!
 //! **The rim copy is load-bearing, not an optimization.** One `d_model` vector must serve
 //! all 16 lanes; it can only do so because holds and freezes cost nothing. The io tick is a
 //! hard 0/1 vector in exactly the logits' layout, so "the next tick repeats this one" is a
@@ -54,6 +62,8 @@ use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
 use burn_mamba::modules::LayersBuilder;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::ClassCursors;
+use burn_mamba::utils::ClassLatent;
 
 pub mod regression;
 
@@ -92,6 +102,32 @@ pub struct IoArConfig {
     /// step — a stack freezes it (see `song::clock::ClockCursor`).
     #[config(default = "ClockConfig::new()")]
     pub clock: ClockConfig,
+
+    /// How many learnable **start latents** ([`ClassLatent::Start`]) open every sequence —
+    /// the seedless bootstrap. They are `d_model`-wide rows spliced in *below* the first
+    /// layer, so they bypass `in_proj` entirely: they are not io ticks and carry no io
+    /// semantics at all, only state.
+    ///
+    /// **This is what makes the song's first tick a target.** Without them the grid's opening
+    /// tick can only be an input (there is nothing before it to predict it from), so how a
+    /// song opens is never supervised and a seedless free-run has to be handed a synthetic
+    /// null tick training never showed. With them the recurrence is wound up by `k` learned
+    /// rows and the **last** one's output predicts grid tick 0 — one extra leading prediction
+    /// per sequence, in training (`forward`) and at generation (`prime`) alike. The earlier
+    /// `k − 1` latents are pure state-shaping: their outputs are never read.
+    ///
+    /// `0` disables the bootstrap and restores the un-supervised opening (the A/B control).
+    /// Incompatible with [`Self::bypass`], which runs no temporal path to splice them into.
+    #[config(default = 2)]
+    pub start_latents: usize,
+
+    /// Adopted from [`IoConfig::opening_lead_in`] (see [`Self::with_io_layout`]) — the only
+    /// data-side fact the model needs, and only for the **pre-song rim row**: the stack bit
+    /// the structural copy reads at the primed position, where there is no previous tick.
+    /// With the lead-in on, grid tick 0 opens a `LANES`-wide step, so "more ticks follow" is
+    /// `1`.
+    #[config(default = true)]
+    pub opening_lead_in: bool,
 
     /// **Shared finger alphabet** across fingers *and* lanes. With `Some(d_f)`, every
     /// finger's coordinate columns — pitch class, octave and drum key, i.e. its whole block
@@ -201,6 +237,7 @@ impl IoArConfig {
             .with_instrument_group_bins(io.instrument_group_bins)
             .with_instrument_member_bins(io.instrument_member_bins)
             .with_stack_bins(io.stack_width())
+            .with_opening_lead_in(io.opening_lead_in)
     }
 
     /// One note-on finger's block: `[rest/gate | pitch class | octave | drum key]`. Must
@@ -450,6 +487,8 @@ pub struct IoAr {
     pub instrument_member_bins: usize,
     pub stack_bins: usize,
     pub bypass: bool,
+    /// Whether the data carries the opening lead-in — read only by [`IoAr::null_rim_io`].
+    pub opening_lead_in: bool,
 }
 
 impl IoArConfig {
@@ -518,6 +557,10 @@ impl IoArConfig {
             !self.bypass || self.prev_to_out,
             "bypass predicts from the memoryless rim alone, so it needs prev_to_out"
         );
+        assert!(
+            !self.bypass || self.start_latents == 0,
+            "bypass runs no temporal path, so there is nothing to splice start latents into"
+        );
 
         IoAr {
             finger_embed,
@@ -542,6 +585,10 @@ impl IoArConfig {
                 .with_bias(true)
                 .init(device),
             layers: LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
+                // The bootstrap: `k` learnable `d_model` rows opening the sequence, below
+                // `in_proj` (see [`IoArConfig::start_latents`]). burn-mamba owns their
+                // embedding param and their placement; midi-gen only carries the cursor.
+                .with_class_latents(vec![ClassLatent::Start; self.start_latents])
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
             early_out_proj: LinearConfig::new(d_model, LANES * d_q)
@@ -561,6 +608,7 @@ impl IoArConfig {
             instrument_member_bins: self.instrument_member_bins,
             stack_bins: self.stack_bins,
             bypass: self.bypass,
+            opening_lead_in: self.opening_lead_in,
         }
     }
 }
@@ -974,26 +1022,82 @@ impl IoAr {
         (unflatten_rows(y, b, seq, LANES), chain, gate_means)
     }
 
-    /// Shared input rim: raw io → the shared finger alphabet → the shared per-lane embedding
-    /// → the model width. Returns `(in_proj input [b, seq, d_model], p_rows, io_rows)`, where
-    /// `p_rows` is the factored embedding (what the memoryless rim reads) and `io_rows` the
-    /// RAW io (what the structural copy and the chain's selectors read).
-    fn input_rim(
+    /// The **pre-song rim row**, `[batch, ticks, LANES · io_dim]`: the canonical empty tick —
+    /// every finger resting, the no-instrument group, no restrike — with the stack bit set
+    /// iff the data carries the opening lead-in (grid tick 0 then opens a `LANES`-wide step,
+    /// so "more ticks follow" is `1`).
+    ///
+    /// The rim is a function of *the previous tick*, and at a primed position there is no
+    /// previous tick — so it reads this. It is a constant, never a grid tick and never a
+    /// target: it costs no tick, is never scored, and only tells the structural copy "hold
+    /// the silence", which is right for every lane the opening has not reached yet.
+    fn null_rim_io(
         &self,
-        io: Tensor<3>,
-        clock: &Option<Tensor<3>>,
-    ) -> (Tensor<3>, Tensor<2>, Tensor<2>) {
-        let [b, seq, width] = io.dims();
+        batch: usize,
+        ticks: usize,
+        device: &Device,
+        dtype: burn::tensor::DType,
+    ) -> Tensor<3> {
+        let io_dim = self.io_dim();
+        let mut row = vec![0.0f32; io_dim];
+        for f in 0..self.fingers {
+            row[f * self.finger_width] = 1.0; // the REST sentinel (col 0 of the block)
+        }
+        // `none` = instrument group 0 with an all-zero member segment, as the row writer
+        // spells it (there is no member to name).
+        row[self.fingers * self.finger_width + self.fingers] = 1.0;
+        if self.stack_bins > 0 && self.opening_lead_in {
+            row[io_dim - self.stack_bins] = 1.0;
+        }
+        let host: Vec<f32> = row
+            .iter()
+            .copied()
+            .cycle()
+            .take(batch * ticks * LANES * io_dim)
+            .collect();
+        Tensor::<1>::from_data(
+            burn::tensor::TensorData::new(host, [batch * ticks * LANES * io_dim]),
+            device,
+        )
+        .reshape([batch, ticks, LANES * io_dim])
+        .cast(dtype)
+    }
+
+    /// The rim's per-(batch, tick, lane) rows: `p_rows` the factored embedding (what the
+    /// memoryless rim paths read) and `io_rows` the RAW io (what the structural copy and the
+    /// chain's selectors read).
+    fn rim_rows(&self, io: Tensor<3>) -> (Tensor<2>, Tensor<2>) {
+        let [_b, _seq, width] = io.dims();
         let io_dim = self.io_dim();
         assert_eq!(LANES * io_dim, width, "the AR reads all 16 lanes per tick");
         san(&io);
         let io_rows = flatten_rows(io, io_dim);
         let p_rows = self.embed_fingers_rows(io_rows.clone());
+        (p_rows, io_rows)
+    }
+
+    /// Shared input rim: raw io → the shared finger alphabet → the shared per-lane embedding
+    /// → the model width. Returns `(in_proj input [b, seq, d_model], p_rows, io_rows)`.
+    ///
+    /// `io` is the rim's sequence, whose leading `primed` ticks are the pre-song rows
+    /// ([`Self::null_rim_io`]) that belong to the class latents. Those latents enter the
+    /// stack *below* `in_proj`, so they are dropped here and the temporal path sees the
+    /// `seq − primed` real ticks alone — which is exactly why the rim sequence is the longer
+    /// of the two.
+    fn input_rim(
+        &self,
+        io: Tensor<3>,
+        clock: &Option<Tensor<3>>,
+        primed: usize,
+    ) -> (Tensor<3>, Tensor<2>, Tensor<2>) {
+        let [b, seq, _width] = io.dims();
+        let (p_rows, io_rows) = self.rim_rows(io);
         let u = match &self.lane_in {
             Some(lin) => lin.forward(p_rows.clone()),
             None => p_rows.clone(),
         };
-        let x = cat_clock3(unflatten_rows(u, b, seq, LANES), clock);
+        let u = unflatten_rows(u, b, seq, LANES).narrow(1, primed, seq - primed);
+        let x = cat_clock3(u, clock);
         // A clock-enabled model widened `in_proj` by the clock columns at init, so a caller
         // that forgets to supply one would otherwise fail as an opaque matmul dim mismatch
         // deep inside burn.
@@ -1066,32 +1170,84 @@ pub fn logit_view(io: Tensor<2>, fingers: usize, finger_width: usize, stack_bins
 }
 
 impl IoAr {
+    /// How many **start latents** open the sequence (see [`IoArConfig::start_latents`]).
+    pub fn start_latents(&self) -> usize {
+        self.layers.class_latents.len()
+    }
+
+    /// How many extra **leading** predictions the next call on `cursors` yields from the
+    /// start latents: `1` while the cursor still sits at the sequence start (they have not
+    /// been emitted yet), `0` for every later call.
+    ///
+    /// The single source of truth for the offset the whole pipeline shifts by: `forward`
+    /// pairs that prediction with the pre-song rim row, the trainer slices one more target
+    /// tick for it, and generation reads it out of [`Self::prime`] instead.
+    pub fn primed_rows(&self, cursors: &ClassCursors) -> usize {
+        usize::from(!self.bypass && self.start_latents() > 0 && cursors.stack == 0)
+    }
+
     /// Chunked/parallel forward over a window of ticks (training + teacher-forced eval).
     ///
     /// The logits are **unconditioned** on the chained heads' first factors — see
     /// [`Self::condition_logits`] / [`Self::cond_tables`], which the returned
     /// [`ChainInputs`] feeds.
     ///
+    /// `cursors` places the start latents and is advanced past this call, so passing the same
+    /// value to a song's consecutive windows splices them exactly once, at the first — see
+    /// [`Self::primed_rows`], which is also how many extra leading predictions come back.
+    ///
     /// # Shapes
     ///   - io `[batch_size, sequence, 16 · io_dim]` — the input ticks
-    ///   - clock `[batch_size, sequence, 2K]` (optional)
-    ///   - Output.0 logits `[batch_size, sequence, 16 · io_dim]` — the NEXT tick per position
+    ///   - clock `[batch_size, sequence, 2K]` (optional) — one per input tick
+    ///   - Output.0 logits `[batch_size, sequence + primed, 16 · io_dim]` — the NEXT tick per
+    ///     position, the leading `primed` of them predicting the FIRST input tick
     ///   - Output.3 gate means `[2]` (diagnostic, inner backend)
     pub fn forward_with_caches(
         &self,
         io: Tensor<3>,
         clock: Option<Tensor<3>>,
         caches: Mamba3Caches,
+        cursors: &mut ClassCursors,
     ) -> (Tensor<3>, Mamba3Caches, ChainInputs, Option<Tensor<1>>) {
-        let (x, p_rows, io_rows) = self.input_rim(io, &clock);
+        let [b, seq, _width] = io.dims();
+        let primed = self.primed_rows(cursors);
+        // The rim runs one tick ahead of the temporal path when the latents fire: its extra
+        // leading row is the pre-song tick the primed prediction is arbitrated against.
+        let io = if primed > 0 {
+            let null = self.null_rim_io(b, primed, &io.device(), io.dtype());
+            Tensor::cat(vec![null, io], 1)
+        } else {
+            io
+        };
+        let (x, p_rows, io_rows) = self.input_rim(io, &clock, primed);
         san(&x);
         let (x, caches) = if self.bypass {
-            // Caches pass through untouched — no state is read or written.
+            // Caches pass through untouched — no state is read or written. Nothing splices
+            // any latents either, so the cursor is walked past this chunk by hand.
+            cursors.stack += seq;
             (x, caches)
         } else {
-            let (x, caches) =
-                self.layers
-                    .forward(x, Some(caches), Mamba3SsdPath::SerialRecalculated(None));
+            let before = cursors.stack;
+            let (x, caches) = self.layers.forward(
+                x,
+                Some(caches),
+                Mamba3SsdPath::SerialRecalculated(None),
+                Some(cursors),
+            );
+            // The cursor counts user tokens AND emitted latents, so the difference is what
+            // this chunk spliced — all of them (`Start`, so they lead the output) or none.
+            let inserted = cursors.stack - before - seq;
+            assert_eq!(
+                if primed > 0 { self.start_latents() } else { 0 },
+                inserted,
+                "the start latents must be spliced exactly once, at the sequence start"
+            );
+            // Keep the LAST latent's output — the one `prime` hands back, so the recurrent
+            // and chunked paths predict tick 0 from the same row — and every tick's own.
+            let x = match inserted {
+                0 => x,
+                k => x.narrow(1, k - primed, seq + primed),
+            };
             (self.norm_f.forward(x), caches)
         };
         san(&x);
@@ -1100,7 +1256,49 @@ impl IoAr {
         (y, caches, chain, gate_means)
     }
 
+    /// **Emit the start latents alone** — no io tick at all — and read the logits they
+    /// predict: the seedless bootstrap, and the recurrent twin of the leading prediction
+    /// [`Self::forward_with_caches`] returns.
+    ///
+    /// `prime` then `step` runs exactly the sequence a bare `step` would (burn-mamba's
+    /// contract), so a rollout that primes once and steps thereafter is tick-for-tick what
+    /// training's chunked window is.
+    ///
+    /// `None` when no latents were waiting — none configured, [`IoArConfig::bypass`], or the
+    /// cursor already past them — and the caches then come back untouched.
+    ///
+    /// # Shapes
+    ///   - Output.0 logits `[batch, 16 · io_dim]` (unconditioned — see [`Self::cond_tables`])
+    pub fn prime(
+        &self,
+        batch: usize,
+        caches: Mamba3Caches,
+        cursors: &mut ClassCursors,
+    ) -> (Option<(Tensor<2>, ChainInputs)>, Mamba3Caches) {
+        if self.bypass {
+            return (None, caches);
+        }
+        let (out, caches) = self.layers.prime(batch, Some(caches), Some(cursors));
+        // Given caches, `prime` always returns them (unchanged when nothing ran).
+        let caches = caches.expect("prime was handed caches, so it hands them back");
+        let Some(out) = out else {
+            return (None, caches);
+        };
+        let x = self.norm_f.forward(out).unsqueeze_dim::<3>(1);
+        san(&x);
+        // No previous tick exists yet, so the rim reads the pre-song row.
+        let null = self.null_rim_io(batch, 1, &x.device(), x.dtype());
+        let (p_rows, io_rows) = self.rim_rows(null);
+        let (y, chain, _gate_means) = self.output_logits(x, p_rows, io_rows);
+        san(&y);
+        (Some((y.squeeze_dim(1), chain)), caches)
+    }
+
     /// Single-tick recurrent variant (generation).
+    ///
+    /// Any latents still waiting on `cursors` are emitted *before* this tick and only shape
+    /// the state — the returned logits are always this tick's. Read them out with
+    /// [`Self::prime`] instead, which is the same emission split off as its own call.
     ///
     /// # Shapes
     ///   - io `[batch_size, 16 · io_dim]`; clock `[batch_size, 2K]` (optional)
@@ -1111,17 +1309,17 @@ impl IoAr {
         io: Tensor<2>,
         clock: Option<Tensor<2>>,
         caches: Mamba3Caches,
-        index: &mut usize,
-        indexes: &mut Vec<usize>,
+        cursors: &mut ClassCursors,
     ) -> (Tensor<2>, Mamba3Caches, ChainInputs) {
         let clock3 = clock.map(|c| c.unsqueeze_dim::<3>(1));
-        let (x, p_rows, io_rows) = self.input_rim(io.unsqueeze_dim::<3>(1), &clock3);
+        let (x, p_rows, io_rows) = self.input_rim(io.unsqueeze_dim::<3>(1), &clock3, 0);
         let (x, caches) = if self.bypass {
+            cursors.stack += 1;
             (x, caches)
         } else {
             let (x, caches) =
                 self.layers
-                    .step(x.squeeze_dim(1), Some(caches), Some(index), Some(indexes));
+                    .step(x.squeeze_dim(1), Some(caches), Some(cursors));
             (self.norm_f.forward(x).unsqueeze_dim::<3>(1), caches)
         };
         let (y, chain, _gate_means) = self.output_logits(x, p_rows, io_rows);
@@ -1136,14 +1334,20 @@ impl IoAr {
     /// its answer sits instead of having to re-derive it by accumulation (generation feeds
     /// the same alignment).
     ///
+    /// **The start latents add one target at the front.** On the call that splices them
+    /// ([`Self::primed_rows`] — a song's first window) tick `0` is a target too, predicted
+    /// from the latents rather than from a tick, so the target range opens at `0` instead of
+    /// `1`. The primed row rides no clock: it enters below `in_proj`, and its position is `0`
+    /// by construction.
+    ///
     /// The 16 lanes are scored by folding the lane axis into the batch axis
     /// ([`fold_lanes`]), so every head sees a plain `[batch, sequence, io_dim]` stream.
     ///
     /// # Shapes
     ///   - io `[batch_size, sequence, 16 · io_dim]` (`sequence > 1`)
     ///   - clock `[batch_size, sequence, 2K]` (optional)
-    ///   - valid_mask / loss_weight `[batch_size, sequence - 1, 16]` (optional)
-    ///   - collection `[batch_size, sequence - 1, 16 · 12]` (optional, inner backend)
+    ///   - valid_mask / loss_weight `[batch_size, sequence - 1 + primed, 16]` (optional)
+    ///   - collection `[batch_size, sequence - 1 + primed, 16 · 12]` (optional, inner backend)
     #[allow(clippy::too_many_arguments)]
     pub fn forward_regression(
         &self,
@@ -1154,6 +1358,7 @@ impl IoAr {
         loss_weight: Option<Tensor<3>>,
         collection: Option<Tensor<3>>,
         caches: Mamba3Caches,
+        cursors: &mut ClassCursors,
         config: &IoConfig,
     ) -> (regression::RegressionOutputIo, Mamba3Caches) {
         let [b, sequence, _w] = io.dims();
@@ -1162,11 +1367,30 @@ impl IoAr {
             "a teacher-forced window needs at least one input tick and one target tick"
         );
         let n = sequence - 1;
+        let primed = self.primed_rows(cursors);
         let inputs = io.clone().narrow(1, 0, n);
-        let targets = io.narrow(1, 1, n);
+        // one target per prediction: the `n` tick outputs, plus the primed one when the
+        // latents fire — then the window's opening tick is supervised too.
+        let targets = io.narrow(1, 1 - primed, n + primed);
         let clock = clock.map(|c| c.narrow(1, 1, n));
+        for (name, side) in [
+            ("valid_mask", &valid_mask),
+            ("loss_weight", &loss_weight),
+            ("collection", &collection),
+        ] {
+            if let Some(side) = side {
+                assert_eq!(
+                    n + primed,
+                    side.dims()[1],
+                    "{name} carries one row per TARGET tick, and the start latents add one \
+                     (see IoAr::primed_rows)"
+                );
+            }
+        }
 
-        let (logits, caches, chain, gate_means) = self.forward_with_caches(inputs, clock, caches);
+        let (logits, caches, chain, gate_means) =
+            self.forward_with_caches(inputs, clock, caches, cursors);
+        assert_eq!(n + primed, logits.dims()[1]);
         // Finish the chained heads against the TARGET row. Exact for both jobs: the loss
         // wants `P(octave | true pitch class)` by definition, and for argmax correctness the
         // target and predicted conditionings coincide whenever the first factor is right —

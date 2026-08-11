@@ -220,23 +220,15 @@ fn the_opening_lead_in_serializes_one_instrument_establishment_per_lane() {
     );
     let aligned = AlignedSong::new(&s, &io, usize::MAX);
 
-    // the lead-in is one musical step exactly `LANES + 1` ticks wide: the null tick plus
-    // one establishment per lane.
-    assert_eq!(LANES + 1, aligned.plan.d_of(0));
+    // the lead-in is one musical step exactly `LANES` ticks wide: one establishment per lane,
+    // and no synthetic all-null tick (the model's start latents predict tick 0 instead).
+    assert_eq!(LANES, aligned.plan.d_of(0));
 
-    // global tick 0 is all-null across every lane — the state a seedless free-run starts in.
-    for c in 0..LANES {
-        assert!(
-            aligned.tick_at(0, c).is_empty(),
-            "lane {c} is not null at the opening tick"
-        );
-    }
-
-    // lane `c` establishes its instrument at global tick `c + 1`, and not before: at every
+    // lane `c` establishes its instrument at global tick `c`, and not before: at every
     // earlier tick of the step it is still holding the null state.
     for c in 0..LANES {
         let want = s.channels[c].notes[0].get_instrument();
-        for t in 0..=c {
+        for t in 0..c {
             assert!(
                 aligned.tick_at(t, c).is_empty(),
                 "lane {c} moved at tick {t}, before its turn"
@@ -244,27 +236,26 @@ fn the_opening_lead_in_serializes_one_instrument_establishment_per_lane() {
         }
         assert_eq!(
             want,
-            aligned.tick_at(c + 1, c).get_instrument(),
-            "lane {c} did not establish its instrument at tick {}",
-            c + 1
+            aligned.tick_at(c, c).get_instrument(),
+            "lane {c} did not establish its instrument at tick {c}",
         );
         // ...and holds it, frozen, for the remainder of the lead-in step.
-        for t in c + 1..=LANES {
+        for t in c..LANES {
             assert_eq!(want, aligned.tick_at(t, c).get_instrument());
             assert!(!aligned.tick_at(t, c).has_any_note());
         }
     }
 
     // the lead-in occupies clock position 0 whole, so the song's first real step starts at
-    // tick `LANES + 1` on position 1 — and does NOT re-establish the instrument (the
-    // lead-in consumed it), so the lane's first sounding tick is already its settled one.
-    assert!((0..=LANES).all(|t| aligned.grid.clock_positions[t] == 0));
-    assert_eq!(1, aligned.grid.clock_positions[LANES + 1]);
+    // tick `LANES` on position 1 — and does NOT re-establish the instrument (the lead-in
+    // consumed it), so the lane's first sounding tick is already its settled one.
+    assert!((0..LANES).all(|t| aligned.grid.clock_positions[t] == 0));
+    assert_eq!(1, aligned.grid.clock_positions[LANES]);
     assert_eq!(
         s.channels[0].notes[0].get_instrument(),
-        aligned.tick_at(LANES + 1, 0).get_instrument()
+        aligned.tick_at(LANES, 0).get_instrument()
     );
-    assert!(aligned.tick_at(LANES + 1, 0).has_any_note());
+    assert!(aligned.tick_at(LANES, 0).has_any_note());
 }
 
 #[test]

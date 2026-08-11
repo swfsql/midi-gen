@@ -106,21 +106,22 @@ pub struct IoConfig {
     #[config(default = "crate::song::io::FingerLayout::Sticky")]
     pub finger_layout: FingerLayout,
 
-    /// Prepend the **opening lead-in**: one all-null tick, then the 16 lanes' instrument
-    /// establishment **serialized one lane per tick** (see
-    /// [`crate::song::note_sequence::expand_lane`]).
+    /// Prepend the **opening lead-in**: the 16 lanes' instrument establishment **serialized
+    /// one lane per tick** (see [`crate::song::note_sequence::expand_lane`]).
     ///
-    /// Without it the grid's first tick is an input that is never a target, so the model
-    /// gets **zero supervision for how a song opens** — which instruments the lanes take is
-    /// always handed to it — and a seedless free-run starts from a null tick that training
-    /// never showed at `t = 0`. With it the opening becomes a supervised, autoregressive
-    /// choice: each lane picks its instrument (or none, which is also the "this lane is
-    /// unused" decision) conditioned on every lane before it, instead of 16 marginals drawn
-    /// independently from zero state — the same serialization the stack expansion already
-    /// applies *within* a lane, applied *across* lanes.
+    /// Without it, which instruments the lanes take is decided in a single tick, so the 16
+    /// choices are 16 marginals drawn independently from one state. With it the opening
+    /// becomes an autoregressive chain: each lane picks its instrument (or none, which is
+    /// also the "this lane is unused" decision) conditioned on every lane before it — the
+    /// same serialization the stack expansion already applies *within* a lane, applied
+    /// *across* lanes, at the one place cross-lane independence hurts most (mid-song the SSM
+    /// state conditions the lanes; at the opening there is no state yet).
     ///
-    /// Costs `LANES + 1` global ticks per song. `false` restores the un-supervised opening
-    /// (the A/B control).
+    /// Costs `LANES` global ticks per song. What supervises the opening *tick* is a model-side
+    /// matter — the start latents predict it (see
+    /// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents))
+    /// — so this flag is purely about serializing the establishments. `false` = the A/B
+    /// control.
     #[config(default = true)]
     pub opening_lead_in: bool,
 

@@ -28,6 +28,7 @@ use burn::{
 };
 use burn_mamba::mamba3::single_ssd::cache;
 use burn_mamba::prelude::*;
+use burn_mamba::utils::ClassCursors;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::Path;
@@ -557,6 +558,13 @@ impl<'a> Env<'a> {
         .init(&self.train_device)
         .into();
 
+        // One cursor set per epoch = per song: the start latents open the song's FIRST window
+        // and are behind the cursor for every later one, which is exactly what a rollout does
+        // with one `prime` followed by `step`s. `full_len` is the song's own grid length —
+        // free to state, and inert for `Start` latents (only `Middle`/`End` resolve against
+        // it), so it is passed for the contract's sake rather than for an effect.
+        let mut cursors = ClassCursors::new(aligned.t_global());
+
         let mut outcome = EpochOutcome::Continue;
         let mut max_window_index = 1;
         for i in 0.. {
@@ -569,8 +577,15 @@ impl<'a> Env<'a> {
             {
                 break;
             }
-            let (model_, caches_, capped) =
-                self.train_window(st, model, caches, aligned, i, &mut max_window_index);
+            let (model_, caches_, capped) = self.train_window(
+                st,
+                model,
+                caches,
+                aligned,
+                i,
+                &mut max_window_index,
+                &mut cursors,
+            );
             model = model_;
             caches = caches_;
             if capped {
@@ -585,6 +600,7 @@ impl<'a> Env<'a> {
     /// One window: slice + upload the grid, teacher-forced forward + the head stack, metrics,
     /// backward + optimizer step, then the periodic checkpoint/sample. Returns `capped = true`
     /// when `run_checkpoint` hit the `max_runtime_secs` finalize.
+    #[allow(clippy::too_many_arguments)]
     fn train_window(
         &self,
         st: &mut TrainerState,
@@ -593,13 +609,32 @@ impl<'a> Env<'a> {
         aligned: &AlignedSong,
         i: usize,
         max_window_index: &mut usize,
+        cursors: &mut ClassCursors,
     ) -> (IoAr, Mamba3Caches, bool) {
         let io_cfg = &self.config.io;
         let t = self.config.window_ticks;
         let start = i * t;
         let real = t.min(aligned.t_global() - start);
-        let targets = t - 1; // one target tick per input tick
-        let real_targets = real - 1;
+        // The class-latent cursor must be at the sequence start on the epoch's first window
+        // and nowhere else — that is what makes the start latents fire exactly once per song.
+        // Every earlier window fed `t - 1` input ticks (only the last one can be partial, and
+        // nothing follows it), so the offset past the first is a closed form: the latents the
+        // first window spliced plus every tick handed over since.
+        assert_eq!(
+            if i == 0 {
+                0
+            } else {
+                model.start_latents() + i * (t - 1)
+            },
+            cursors.stack,
+            "window {i}: the class-latent cursor is out of step with the windows fed so far"
+        );
+        // One extra leading prediction — the window's own opening tick, predicted from the
+        // latents instead of from a tick — so the target range opens one tick earlier.
+        let primed = model.primed_rows(cursors);
+        let targets = t - 1 + primed; // one target tick per prediction
+        let real_targets = real - 1 + primed;
+        let target_start = start + 1 - primed;
 
         // ---- the window's io, hold-padded to the exact shape, as ONE host upload ----
         let host_io = aligned.window_io_padded(start, real, t, io_cfg);
@@ -609,8 +644,8 @@ impl<'a> Env<'a> {
         )
         .cast(crate::PRECISION_D_TYPE);
 
-        // ---- per-target-tick sidecars (the target ticks are `1..t` of the window) ----
-        let active_host = aligned.window_active_padded(start + 1, real_targets, targets);
+        // ---- per-target-tick sidecars (the target ticks are `1 - primed .. t`) ----
+        let active_host = aligned.window_active_padded(target_start, real_targets, targets);
         let active: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(active_host, [1, targets, LANES]),
             &self.train_device,
@@ -632,7 +667,7 @@ impl<'a> Env<'a> {
         let loss_weight: Option<Tensor<3>> = (self.config.active_channel_loss_weight != 1.0)
             .then(|| active.clone() * (self.config.active_channel_loss_weight - 1.0) + 1.0);
         // collection masks — metric-only, so they ride the INNER device.
-        let collection_host = aligned.window_collection_padded(start + 1, real_targets, targets);
+        let collection_host = aligned.window_collection_padded(target_start, real_targets, targets);
         let collection: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(collection_host, [1, targets, LANES * 12]),
             &self.inference_device,
@@ -659,6 +694,7 @@ impl<'a> Env<'a> {
             loss_weight,
             Some(collection),
             caches,
+            cursors,
             io_cfg,
         );
         let caches = unset_grad_and_detach(caches_);
