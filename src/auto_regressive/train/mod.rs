@@ -19,7 +19,7 @@ mod trainer;
 
 use crate::auto_regressive::model::IoArConfig;
 use crate::cli::AppArgs;
-use crate::song::corpus::{midi_reader_worker, smf_to_channels_notes};
+use crate::song::corpus::{LaneOrder, midi_reader_worker, smf_to_channels_notes};
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::{ChannelsNotes, NoteSequenceConfig};
 use crate::train_harness::RunConfig;
@@ -103,6 +103,12 @@ pub struct TrainingConfig {
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 
+    /// Where each parsed MIDI channel lands in the 16 lane slots (see [`LaneOrder`]).
+    /// [`LaneOrder::Random`] redraws the placement of the 15 non-drum lanes on every visit
+    /// to a song, so lane index carries no instrument prior; the fixed sample seed song
+    /// stays [`LaneOrder::Sorted`] regardless, so the periodic renders stay comparable.
+    #[config(default = "LaneOrder::Random")]
+    pub lane_order: LaneOrder,
 }
 
 pub async fn train(
@@ -121,19 +127,29 @@ pub async fn train(
         .join(format!("{}tensorboard", app_args.prefix()));
     std::fs::create_dir_all(&log_dir).ok();
 
-    // Optional fixed seed song for the periodic samples: load the exact file once (sorted
-    // channels, matching the reader) so every sample is seeded from the same song. `None`
-    // falls back to the first streamed song.
+    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
+
+    // Optional fixed seed song for the periodic samples: load the exact file once so every
+    // sample is seeded from the same song. `None` falls back to the first streamed song.
+    //
+    // Its lane placement is `Sorted` whatever the training `lane_order` is: any fixed
+    // permutation is equally in-distribution under `Random`, and this one is reproducible
+    // without the run seed, so the diagnostic renders stay comparable across checkpoints
+    // AND across runs. The throwaway rng clone is never drawn from at this order.
     let sample_song: Option<ChannelsNotes> = config.run.sample_song_path.as_ref().map(|p| {
         let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("sample_song_path {p:?}: {e}"));
         let smf = Smf::parse(&bytes)
             .unwrap_or_else(|e| panic!("sample_song_path {p:?}: parse failed: {e}"))
             .make_static();
         log::info!("using fixed sample seed song: {p}");
-        smf_to_channels_notes(smf, &config.note_sequence_config, &config.io, true)
+        smf_to_channels_notes(
+            smf,
+            &config.note_sequence_config,
+            &config.io,
+            LaneOrder::Sorted,
+            &mut rng.clone(),
+        )
     });
-
-    let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
     let (songs_tx, songs_rx) = async_channel::bounded::<ChannelsNotes>(2);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
@@ -141,7 +157,7 @@ pub async fn train(
         config.io.clone(),
         rng.clone(),
         true,
-        true,
+        config.lane_order,
         songs_tx,
     ));
 

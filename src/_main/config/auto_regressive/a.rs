@@ -10,6 +10,7 @@ use burn_mamba::prelude::*;
 use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_regressive::model::IoArConfig;
 use midi_gen::auto_regressive::train::TrainingConfig;
+use midi_gen::song::corpus::LaneOrder;
 use midi_gen::song::io::{FingerLayout, IoConfig};
 use midi_gen::song::note_sequence::NoteSequenceConfig;
 use midi_gen::train_harness::RunConfig;
@@ -150,6 +151,15 @@ pub fn training_config() -> TrainingConfig {
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
         // trained, just not dominant).
         .with_active_channel_loss_weight(10.)
+        // Redraw which lane slot each MIDI channel takes on every visit to a song (drums
+        // stay pinned to lane 9 — the io layout keys drum-ness off that index alone).
+        // `Sorted`, the previous behavior, ordered lanes by instrument program value, which
+        // is exactly what the opening lead-in establishes per lane: lane index was a
+        // monotone code for the answer the instrument head is supervised on, and silent
+        // lanes clustered at the top. `Random` takes both shortcuts away, so the group /
+        // register must come from the io. Free to run — the corpus is re-parsed each pass
+        // anyway. `Sorted` is the A/B control.
+        .with_lane_order(LaneOrder::Random)
         .with_sample_seed_ticks(32) // real leading ticks before the sample free-runs
         .with_sample_max_steps(64) // ticks generated after the seed
         .with_sample_teacher_forced(true)

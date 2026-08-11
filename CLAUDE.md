@@ -85,7 +85,8 @@ src/
 │  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum); the io's
 │  │                     #   group × member axes; DRUM_KEYS + DRUM_LANE
 │  ├─ clock              # synthetic positional clock; ClockCursor stack-bit timing
-│  └─ corpus.rs          # glob → parse → ChannelsNotes (midi_reader_worker, song_hash)
+│  └─ corpus             # glob → parse → ChannelsNotes (midi_reader_worker, song_hash);
+│                        #   LaneOrder = which lane slot each channel takes
 ├─ auto_regressive/
 │  ├─ model/             # mod = IoAr: the 16-lane io autoregressor (§Formulas);
 │  │                     #   regression = the per-head loss/metric units + regression_loss
@@ -362,6 +363,25 @@ the SSM state conditions the lanes; at `t=0` there is no state). A lane whose in
 standing asymmetry it does *not* fix: one-change-per-tick is a **per-lane** grammar, and all
 16 lanes are still sampled independently within every tick.
 
+**Lane order** (`song/corpus::LaneOrder`, `TrainingConfig::lane_order`, `Random` in
+production): which of the 16 lane slots each parsed MIDI channel lands in. **Lane 9 never
+moves under any variant** — `DRUM_LANE` is not a convention but the *definition* of
+drum-ness, read off the lane index alone by the row writer, the loss's drum mask, the
+sampler and both MIDI emitters, so a permutation that moved it would silently write drum
+note numbers as `key % 12`/`key / 12` and drop melodic keys through the `DRUM_KEYS` lookup.
+Every variant therefore lifts lane 9 out, reorders the other 15, and re-inserts it (a
+*structural* pin — the pre-AR shuffle pinned it afterwards via `find(..).0`, which reads the
+stored original channel, always 9, so its `swap(9, 9)` was a no-op and drums moved freely;
+pinned by `corpus::tests`). `Random` redraws per parse, which costs nothing since the corpus
+is re-parsed every pass. It exists because `Sorted` (the previous behavior — non-drum lanes
+ascending by instrument program) leaks: the parse back-fills a lane's first instrument to
+tick 0, so the sort key **is** what the lead-in establishes for that lane, making the lane
+index a monotone code for the instrument head's own target, and silent lanes cluster at the
+top under the sentinel key. Expect the lead-in's `instrument/{group,member}` to read *worse*
+under `Random` — that entropy is real and was previously being handed over. The fixed sample
+seed song stays `Sorted` (reproducible without the run seed ⇒ renders comparable across
+checkpoints *and* runs); `--stage sanity`'s quantization dump uses `Source`.
+
 `to_tensor` / `write_io_row` lay out `io_dim` as `[note_on (fingers·89) | restrike (fingers)
 | instrument_group (18) | instrument_member (8) | stack (1)]`
 (`IoConfig::io_lengths`/`split`), each finger's block being
@@ -391,7 +411,7 @@ counts → `io_dim()` and the per-head loss weights.
 ### Training pipeline (custom, not Burn's `Learner`)
 
 `train/` runs a hand-written **tokio async pipeline**: `midi_reader_worker` (glob → parse →
-note-sequence, shuffled) → `prep_worker` (expand + segment + align + collection masks, all
+note-sequence; song order shuffled, lane order per `LaneOrder`) → `prep_worker` (expand + segment + align + collection masks, all
 host-side) → the trainer, which is the only stage that touches the device. Manual `AdamW`
 steps over the autodiff backend, metrics to **TensorBoard**, model+optim persisted as
 burnpack `.bpk` records via the `cli` helpers. The run lifecycle lives in `train_harness`

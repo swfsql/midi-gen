@@ -1,5 +1,5 @@
 use crate::auto_regressive::train::TrainingConfig;
-use crate::song::corpus::midi_reader_worker;
+use crate::song::corpus::{LaneOrder, midi_reader_worker};
 use crate::song::note_sequence::ChannelsNotes;
 use burn::prelude::*;
 use rand::prelude::*;
@@ -45,7 +45,9 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
         config.io.clone(),
         rng.clone(),
         false,
-        false,
+        // a quantization dump is about the notes, not the arrangement: keep the `.mid`'s
+        // own channel numbering so the written file lines up with the source.
+        LaneOrder::Source,
         songs_tx,
     ));
 
