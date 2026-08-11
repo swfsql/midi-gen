@@ -34,7 +34,7 @@ pub async fn stack_dump(
             .find(|&c| channels.channels[c].notes.iter().any(|t| t.has_any_note()))
             .unwrap_or(0);
         let lane = &channels.channels[lane_idx].notes;
-        let expanded = expand_lane(lane, io_config);
+        let expanded = expand_lane(lane, io_config, None);
         let positions = ClockCursor::default().positions_ticks(&expanded);
 
         let fingers = io_config.note_on_fingers;

@@ -65,6 +65,11 @@ pub fn io() -> IoConfig {
         .with_stack_pos_weight(6.0)
         .with_stack_loss_weight(1.0)
         .with_finger_layout(FingerLayout::MovingHand)
+        // Opening lead-in: a null tick, then the 16 instrument establishments serialized one
+        // lane per tick. Without it the grid's first tick is an input that is never a target,
+        // so the model gets no supervision at all for how a song opens and a seedless
+        // free-run starts out of distribution. `false` is the A/B control.
+        .with_opening_lead_in(true)
         // Transition-weighted loss: most ticks are holds, which the structural rim copy
         // reproduces for free, so a uniform per-tick mean would spend the gradient on
         // already-solved ticks. 4× re-concentrates it on onsets / releases / restrikes /

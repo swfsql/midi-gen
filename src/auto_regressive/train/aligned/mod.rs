@@ -20,6 +20,22 @@
 //! collection masks, the clock) is then a pure gather off that one array, so they cannot
 //! drift out of lockstep.
 //!
+//! **The opening lead-in** ([`IoConfig::opening_lead_in`]) rides that same freeze. It is one
+//! synthetic musical step ahead of the song, `D(0) = LANES + 1` ticks wide, in which lane `c`
+//! holds null until tick `c + 1`, establishes its instrument there, and freezes for the rest:
+//!
+//! ```text
+//! lead-in:       |<------------- D(0) = 17 ------------->|
+//! lane 0:         null   instr(settled) ─freeze──────────
+//! lane 1:         null   null   instr(settled) ─freeze───
+//! lane 15:        null   null   null   …   instr(settled)
+//! ```
+//!
+//! So global tick 0 is all-null across every lane — exactly what a seedless free-run feeds —
+//! and the 16 instrument choices become an autoregressive chain instead of 16 marginals drawn
+//! independently from zero state. Without it the grid's first tick is an input that is never a
+//! target, and how a song opens is never supervised at all.
+//!
 //! **Windows, not whole songs.** The io is `16 × io_dim` wide (~18.6k floats per tick at the
 //! production layout), so a whole ~11.5k-tick curriculum prefix would be ~850 MB host-side.
 //! [`AlignedSong::window_io`] materializes one training window (~14 MB at 192 ticks) as a
@@ -69,16 +85,23 @@ impl ArGridPlan {
     /// Expand + segment every lane. All 16 lanes must agree on the musical-step count (they
     /// are the same song's timeline).
     pub(crate) fn new(song: &ChannelsNotes, io: &IoConfig) -> Self {
+        // `Some(c)` gives lane `c` its slice of the opening lead-in, which the alignment
+        // below turns into "lane `c` establishes its instrument at global tick `c + 1`".
         let expanded: Vec<Vec<SingleTickNotes>> = (0..LANES)
-            .map(|c| expand_lane(&song.channels[c].notes, io))
+            .map(|c| expand_lane(&song.channels[c].notes, io, io.opening_lead_in.then_some(c)))
             .collect();
         let tick_masks: Vec<Vec<u16>> = (0..LANES)
             .map(|c| {
                 // per-STEP masks are computed on the pre-expansion musical steps, then
                 // mapped onto the expanded ticks (every tick inherits its step's mask).
-                let step_masks = crate::utils::frame_analysis::settled_step_masks(
+                let mut step_masks = crate::utils::frame_analysis::settled_step_masks(
                     song.channels[c].notes.iter().map(|t| t.note_on.as_slice()),
                 );
+                // the lead-in is a synthetic step ahead of the song and sounds nothing, so
+                // it takes a `0` ("no reference") mask and shifts the real steps by one.
+                if io.opening_lead_in {
+                    step_masks.insert(0, 0);
+                }
                 step_masks_to_ticks(&expanded[c], &step_masks)
             })
             .collect();

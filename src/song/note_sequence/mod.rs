@@ -685,17 +685,57 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 /// ticks) later; the AE never sees those. A synthetic all-rest / no-instrument state
 /// seeds `prev`, so the song-start instrument establishment is itself the first change
 /// (a leading instrument-set / no-note tick = the generation seed).
-pub fn expand_lane(lane: &[SingleTickNotes], config: &IoConfig) -> Vec<SingleTickNotes> {
+///
+/// # Opening lead-in
+///
+/// `lead_in` = `Some(lane_index)` prepends this lane's slice of the **opening lead-in**
+/// (see [`IoConfig::opening_lead_in`]) as one extra synthetic musical step ahead of the
+/// song: `lane_index + 1` all-null continuation ticks, then this lane's instrument-only
+/// tick (the first step's instrument, notes cleared) as the step's settled tick. Since
+/// [`crate::auto_regressive::train::aligned`] widens a step to `D = maxᵢ cᵢ` and freezes
+/// each lane after it settles, lane `c` therefore establishes its instrument at **global
+/// tick `c + 1`** and holds still for the rest of the step — the 16 establishments
+/// serialized one per tick, with global tick `0` all-null across every lane.
+///
+/// `prev` then starts already carrying that instrument, so the song's first step no longer
+/// re-emits the establishment as a change: the lead-in **consumes** it rather than
+/// duplicating it. A lane whose first instrument is `none` (never sounds) emits a lead-in
+/// tick identical to the null tick — deliberately, since "this lane is unused" is itself
+/// part of the opening arrangement the model has to choose.
+pub fn expand_lane(
+    lane: &[SingleTickNotes],
+    config: &IoConfig,
+    lead_in: Option<usize>,
+) -> Vec<SingleTickNotes> {
     let fingers = config.note_on_fingers;
     let bins = config.note_on_bins;
     // previous SETTLED step (a musical step is its own settled tick); synthetic all-rest /
     // no-instrument before the song so the first instrument set is a change.
     let mut prev = SingleTickNotes::new(config);
     let mut prev_slots = vec![0usize; fingers];
+    let mut lead_in_ticks: Vec<SingleTickNotes> = Vec::new();
+    // The lead-in step, built before the main loop so `prev` can absorb its instrument.
+    // Skipped on an empty lane (nothing to establish, and the grid has no steps to align).
+    if let Some(lane_index) = lead_in.filter(|_| !lane.is_empty()) {
+        let mut null = SingleTickNotes::new(config);
+        null.note_on_finger_slots = Some(vec![0usize; fingers]);
+        null.note_on_finger_held = Some(vec![0usize; fingers]);
+        // continuation ticks: this lane is still waiting for its turn in the step.
+        null.stack_bit = true;
+        lead_in_ticks.extend(std::iter::repeat_n(null.clone(), lane_index + 1));
+        // the settled tick: the instrument established, no notes yet.
+        let mut instrument_tick = null.clone();
+        instrument_tick.stack_bit = false;
+        instrument_tick.set_instrument(lane[0].get_instrument());
+        lead_in_ticks.push(instrument_tick.clone());
+        // the song's first step now sees the instrument as already set.
+        prev = instrument_tick;
+    }
     // Phase-B held key per finger (last-struck key class, 0 = never struck), carried
     // across the whole expanded lane.
     let mut held = vec![0usize; fingers];
-    let mut out: Vec<SingleTickNotes> = Vec::with_capacity(lane.len());
+    let mut out: Vec<SingleTickNotes> = Vec::with_capacity(lead_in_ticks.len() + lane.len());
+    out.extend(lead_in_ticks);
 
     for cur in lane.iter() {
         let cur_slots: Vec<usize> = match &cur.note_on_finger_slots {

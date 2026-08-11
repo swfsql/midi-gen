@@ -106,6 +106,24 @@ pub struct IoConfig {
     #[config(default = "crate::song::io::FingerLayout::Sticky")]
     pub finger_layout: FingerLayout,
 
+    /// Prepend the **opening lead-in**: one all-null tick, then the 16 lanes' instrument
+    /// establishment **serialized one lane per tick** (see
+    /// [`crate::song::note_sequence::expand_lane`]).
+    ///
+    /// Without it the grid's first tick is an input that is never a target, so the model
+    /// gets **zero supervision for how a song opens** — which instruments the lanes take is
+    /// always handed to it — and a seedless free-run starts from a null tick that training
+    /// never showed at `t = 0`. With it the opening becomes a supervised, autoregressive
+    /// choice: each lane picks its instrument (or none, which is also the "this lane is
+    /// unused" decision) conditioned on every lane before it, instead of 16 marginals drawn
+    /// independently from zero state — the same serialization the stack expansion already
+    /// applies *within* a lane, applied *across* lanes.
+    ///
+    /// Costs `LANES + 1` global ticks per song. `false` restores the un-supervised opening
+    /// (the A/B control).
+    #[config(default = true)]
+    pub opening_lead_in: bool,
+
     /// Size of the instrument **class** space — the alphabet of
     /// [`crate::song::note_sequence::SingleTickNotes::instrument`].
     ///

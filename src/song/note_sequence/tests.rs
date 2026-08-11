@@ -70,7 +70,7 @@ fn expand_lane_leaves_single_changes_as_normal_ticks() {
         step(&c, Some(0), &[60]),
         step(&c, Some(0), &[60]),
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     // no stacking ⇒ one tick per step, every stack bit 0 (all settled).
     assert_eq!(3, out.len());
     assert!(out.iter().all(|t| !t.stack_bit));
@@ -82,7 +82,7 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
     // one step: set instrument AND strike a C-major triad from silence ⇒ 3 fingers + 1
     // instrument = 4 changes ⇒ a stack of 4 ticks.
     let lane = vec![step(&c, Some(0), &[60, 64, 67])];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     assert_eq!(4, out.len());
 
     // look-ahead stack bits: "more coming" on the first three, 0 on the settled tick.
@@ -104,6 +104,51 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
 }
 
 #[test]
+fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment() {
+    let c = cfg();
+    // the same cold chord as above, now with lane 3's slice of the opening lead-in.
+    let lane = vec![step(&c, Some(0), &[60, 64, 67])];
+    let out = expand_lane(&lane, &c, Some(3));
+
+    // lane 3 holds null for ticks 0..=3, then establishes at tick 4 — the settled tick of
+    // the lead-in step, so the alignment freezes it there while later lanes take their turn.
+    let bits: Vec<bool> = out[..5].iter().map(|t| t.stack_bit).collect();
+    assert_eq!(vec![true, true, true, true, false], bits);
+    assert!(out[..4].iter().all(|t| t.is_empty()));
+    assert_eq!(Some(InstrumentIndex(0)), out[4].get_instrument());
+    assert!(!out[4].has_any_note());
+
+    // the lead-in CONSUMED the establishment: the song's first step is now the 3 finger
+    // strikes alone (one fewer tick than the un-prepended expansion's 4).
+    let song_ticks = &out[5..];
+    assert_eq!(3, song_ticks.len());
+    assert_eq!(
+        vec![true, true, false],
+        song_ticks.iter().map(|t| t.stack_bit).collect::<Vec<_>>()
+    );
+    let slots = |t: &SingleTickNotes| t.note_on_finger_slots.clone().unwrap();
+    assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], slots(&song_ticks[0]));
+    assert_eq!(vec![61, 65, 68, 0, 0, 0, 0, 0], slots(&song_ticks[2]));
+}
+
+#[test]
+fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick() {
+    let c = cfg();
+    // an unused lane still takes its turn — "this lane is silent" is part of the opening
+    // arrangement — so it emits the lead-in shape with `none` as its establishment.
+    let lane = vec![step(&c, None, &[]), step(&c, None, &[])];
+    let out = expand_lane(&lane, &c, Some(1));
+    // lane 1: 2 null ticks (it waits for lane 0) + its own establishment, then the song's
+    // 2 changeless steps.
+    assert_eq!(3 + 2, out.len());
+    assert!(out.iter().all(|t| t.is_empty()));
+    assert_eq!(
+        vec![true, true, false, false, false],
+        out.iter().map(|t| t.stack_bit).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
     let c = cfg();
     let lane = vec![
@@ -113,7 +158,7 @@ fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
         step(&c, Some(0), &[60]),         // release two voices
         step(&c, Some(0), &[]),           // release all
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
 
     // exactly one settled (stack bit 0) tick per musical step.
     let settled: Vec<&SingleTickNotes> = out.iter().filter(|t| !t.stack_bit).collect();
@@ -134,7 +179,7 @@ fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
         step(&c, Some(0), &[60, 64, 67]), // strike the triad
         step(&c, Some(0), &[]),           // release everything
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     let last = out.last().unwrap();
     assert!(!last.stack_bit); // settled rest tick
     // no fingers sounding...
@@ -156,7 +201,7 @@ fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
         step(&c, None, &[60, 64]), // add E (finger1)     → 1 change, normal tick
         step(&c, None, &[]),       // release BOTH        → 2 changes ⇒ stack of 2
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     assert_eq!(4, out.len()); // 1 + 1 + 2
 
     // only the release step stacks; its continuation tick carries the look-ahead bit.
@@ -184,7 +229,7 @@ fn expand_lane_treats_a_single_finger_relocation_as_one_tick() {
         step(&c, None, &[60]), // C on finger0
         step(&c, None, &[62]), // D on finger0 (relocation)
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     assert_eq!(2, out.len()); // no stacking
     assert!(out.iter().all(|t| !t.stack_bit)); // both settled
 
@@ -207,7 +252,7 @@ fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
         step(&c, None, &[60]), // C on finger0
         step(&c, None, &[64]), // release C, strike E — E re-ranks onto finger0
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     assert_eq!(2, out.len());
     assert!(out.iter().all(|t| !t.stack_bit)); // no split
 
@@ -234,7 +279,7 @@ fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
         step(&c, None, &[60, 64]), // add E        → finger1 (slots [61,65])
         step(&c, None, &[64, 67]), // release C, sustain E, strike G → re-rank ⇒ 2-tick stack
     ];
-    let out = expand_lane(&lane, &c);
+    let out = expand_lane(&lane, &c, None);
     assert_eq!(4, out.len()); // 1 + 1 + 2
 
     let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();

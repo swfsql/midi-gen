@@ -24,7 +24,7 @@ use rand_chacha::ChaCha8Rng;
 /// rest silent) — the domain the teacher-forced generation seed feeds.
 fn real_io_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
-    let ticks0 = expand_lane(&cn.channels[0].notes, outer);
+    let ticks0 = expand_lane(&cn.channels[0].notes, outer, None);
     let seq = ticks0.len();
     let rest = SingleTickNotes::new(outer);
 

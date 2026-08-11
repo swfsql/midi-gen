@@ -991,8 +991,11 @@ impl<'a> SmfState<'a> {
 /// sequence, identical to what training feeds.
 ///
 /// The leading ticks are the per-lane instrument establishment plus the song's opening, so
-/// the model is primed exactly as it was trained before it free-runs; without a seed the
-/// rollout starts in the silence fixed point.
+/// the model is primed exactly as it was trained before it free-runs. Under
+/// [`IoConfig::opening_lead_in`] that establishment is the lead-in's own `LANES + 1` ticks,
+/// and a seedless rollout is then in-distribution too (it starts from the same all-null tick
+/// the lead-in trains from) — this seeds a *particular* song's opening rather than letting
+/// the model choose one.
 pub fn build_aligned_seed_patches(
     seed_song: &ChannelsNotes,
     io: &IoConfig,
@@ -1150,10 +1153,16 @@ pub(crate) fn rollout(
         // The null tick sounds nothing and holds no instrument, so every finger writes only
         // its rest sentinel and neither key sub-segment is touched — the row is identical
         // for the drum lane and the melodic ones, and one row can be expanded across all 16.
-        let null_io: Tensor<3> = SingleTickNotes::new(&config.io)
-            .to_tensor(device, &config.io, false)
-            .reshape([1, 1, io_dim])
-            .expand([LANES, 1, io_dim]);
+        // Under the opening lead-in it carries stack bit **1**, exactly as training's global
+        // tick 0 does: the lead-in step continues into the per-lane instrument
+        // establishment, so a `0` here would feed an out-of-distribution "already settled".
+        let null_io: Tensor<3> = {
+            let mut null = SingleTickNotes::new(&config.io);
+            null.stack_bit = config.io.opening_lead_in;
+            null.to_tensor(device, &config.io, false)
+                .reshape([1, 1, io_dim])
+                .expand([LANES, 1, io_dim])
+        };
 
         // The previous CLEANED io tick per lane — the model's input, and the freeze store:
         // a frozen lane keeps its slice pinned at its settled tick.
@@ -1165,7 +1174,11 @@ pub(crate) fn rollout(
         // `1 + note_on_fingers` ticks. A free-run that keeps sampling stack bit 1 would
         // otherwise never settle — nothing renders and the clock stays frozen for the rest
         // of the rollout. At the cap the stack column is forced to "settled" for ALL lanes.
+        // The **opening lead-in** is the one legitimately wider step (`LANES + 1` ticks: the
+        // null tick plus one establishment per lane), and it is exactly the ticks at
+        // `step_pos == 0`, so the cap is widened there and nowhere else.
         let max_stack_ticks = 1 + config.io.note_on_fingers;
+        let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES + 1);
         let mut pos_in_step = 0usize;
 
         // t=0 is the initial input tick (no model step); t≥1 consumes tick t−1. Which ticks
@@ -1263,7 +1276,11 @@ pub(crate) fn rollout(
             // stack-runaway guard (predicted ticks only — real ticks respect the cap by
             // construction): the cap-th tick of a step must settle, so overwrite the
             // predicted stack column (a logit here) with a hard "no more coming".
-            let io = if t >= mode.emit_real && pos_in_step + 1 >= max_stack_ticks {
+            let cap = match lead_in_stack_ticks {
+                Some(n) if step_pos == 0 => n,
+                _ => max_stack_ticks,
+            };
+            let io = if t >= mode.emit_real && pos_in_step + 1 >= cap {
                 let forced = io.clone().narrow(2, stack_idx, 1).zeros_like() - 30.0;
                 Tensor::cat(vec![io.narrow(2, 0, stack_idx), forced], 2)
             } else {

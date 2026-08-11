@@ -157,9 +157,9 @@ the model's job per tick is small.
 ### Single-stage pipeline
 
 ```text
-MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lane──► per-lane stacked ticks
-   ──align (16 lanes, freeze)──► global grid ──► [Mamba-3 IoAr] ──► next-tick io logits
-   ──sample + clean──► generated MIDI
+MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lane (+ opening lead-in)──►
+   per-lane stacked ticks ──align (16 lanes, freeze)──► global grid ──► [Mamba-3 IoAr]
+   ──► next-tick io logits ──sample + clean──► generated MIDI
 ```
 
 - **The model** (`auto_regressive/model`, `IoAr`): shared finger embed → shared lane embed →
@@ -187,7 +187,8 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
 - **The grid** (`train/aligned`): the 16 lanes expand independently and are *ragged*, so a
   musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its `cᵢ` change-ticks then
   **freezes** (repeats its settled tick). `batch_size = 1`: one song's grid is its own
-  length, so songs cannot be batched.
+  length, so songs cannot be batched. Step 0 is the **opening lead-in** (below), which rides
+  that same freeze to serialize the 16 instrument establishments one lane per tick.
 - **Generation** (`generation`): per tick, feed the previous cleaned io tick, sample +
   clean the predicted next tick (emitting its MIDI), feed it back. No latent, no round
   trip: the model's input language and its output language are the same hard 0/1 io, so
@@ -346,6 +347,21 @@ spans ≥1 ticks; the settled (last) tick is the full step and the only one that
 frozen **clock** and, at generation, the per-lane freeze (a lane is settled once it emits
 `0`).
 
+**Opening lead-in** (`IoConfig::opening_lead_in`, on): one synthetic step ahead of the song,
+`D(0) = LANES + 1` ticks wide, in which lane `c` holds null until tick `c + 1`, establishes
+its instrument there, and freezes — so **global tick 0 is all-null across every lane** and
+the 16 establishments are serialized **one lane per tick**. Two things it buys. (1) Without
+it the grid's first tick is an input that is never a target, so **how a song opens is never
+supervised** and a seedless free-run starts from a null tick training never showed at `t=0`.
+(2) The 16 instrument choices become an autoregressive chain instead of a product of
+marginals drawn from zero state — the same serialization the stack applies *within* a lane,
+applied *across* lanes, and the one place cross-lane independence would hurt most (mid-song
+the SSM state conditions the lanes; at `t=0` there is no state). A lane whose instrument is
+`none` still takes its turn: "this lane is unused" is part of the arrangement. The lead-in
+**consumes** the establishment, so the song's first step no longer re-emits it. Note the
+standing asymmetry it does *not* fix: one-change-per-tick is a **per-lane** grammar, and all
+16 lanes are still sampled independently within every tick.
+
 `to_tensor` / `write_io_row` lay out `io_dim` as `[note_on (fingers·89) | restrike (fingers)
 | instrument_group (18) | instrument_member (8) | stack (1)]`
 (`IoConfig::io_lengths`/`split`), each finger's block being
@@ -361,8 +377,8 @@ the *class* spaces `SingleTickNotes` and the key-aligned decode multi-hots speak
 uses neither, carrying coordinates instead. **Phase-B held keys**: a *resting* finger's key
 coordinates carry its **last-struck key** (input only — the key losses stay rest-masked),
 all-zeros before its first strike. The instrument is a **sustained per-tick attribute**; its
-*change* is a stack event, and the leading instrument-set/no-note tick doubles as the
-generation seed. `none` writes group 0 with an **all-zero member segment** (nothing to name,
+*change* is a stack event, established once per lane in the opening lead-in (above).
+`none` writes group 0 with an **all-zero member segment** (nothing to name,
 and the member loss is masked there); of the `18 × 8` cells 15 have no program behind them,
 all at a group's tail, so `member ≥ group_members(group)` is the whole validity test and a
 sampled stray decodes as "no selection".
