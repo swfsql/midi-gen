@@ -274,6 +274,37 @@ fn the_opening_lead_in_can_be_switched_off() {
 }
 
 #[test]
+fn a_song_tick_budget_is_widened_by_the_lead_in() {
+    let io = tiny_io();
+    // 6 single-change musical steps after the lead-in ⇒ 6 song ticks available.
+    let s = song(
+        &io,
+        &[vec![
+            vec![60],
+            vec![62],
+            vec![64],
+            vec![65],
+            vec![67],
+            vec![69],
+        ]],
+    );
+    let (aligned, lead_in) = AlignedSong::new_after_lead_in(&s, &io, 4);
+    // the lead-in is the full `LANES`-tick establishment step and is NOT charged to the
+    // budget: 4 ticks of song are still there behind it.
+    assert_eq!(LANES, lead_in);
+    assert_eq!(LANES + 4, aligned.t_global());
+    // the first tick past the lead-in is the song's first sounding tick.
+    assert!(aligned.tick_at(LANES, 0).has_any_note());
+
+    // with the lead-in off the budget is exact again (the establishment is then the song's
+    // own first tick, as `expand_lane` derives it).
+    let io = tiny_io().with_opening_lead_in(false);
+    let (aligned, lead_in) = AlignedSong::new_after_lead_in(&s, &io, 4);
+    assert_eq!(0, lead_in);
+    assert_eq!(4, aligned.t_global());
+}
+
+#[test]
 fn a_silent_song_reports_no_notes() {
     let io = tiny_io();
     let s = song(&io, &[vec![vec![], vec![]]]);

@@ -882,7 +882,9 @@ impl<'a> Env<'a> {
             &mut st.rng,
         );
         // (2) teacher-forced render: the same span with the REAL io fed at every tick, so what
-        // you hear is the per-tick distribution with no drift.
+        // you hear is the per-tick distribution with no drift. Song ticks — the opening
+        // lead-in rides on top (`build_aligned_seed_patches`), exactly as it does in the
+        // free-run sample's seed above, so the two renders stay tick-for-tick comparable.
         let render_ticks = self.config.sample_seed_ticks + self.config.sample_max_steps;
         if self.config.sample_teacher_forced {
             generation::render::render_teacher_forced(

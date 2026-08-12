@@ -23,8 +23,10 @@ use rand_chacha::ChaCha8Rng;
 /// Render the model's next-tick predictions while it is fed the song's REAL grid at every
 /// tick — the drift-free quality readout. Written as `teacher-forced-0-0.mid`.
 ///
-/// `ticks` caps how much of the song is rendered (the same budget the free-run sample uses,
-/// so the two are comparable side by side).
+/// `ticks` caps how much of the song is rendered, in ticks of **actual song** — the opening
+/// lead-in's establishment ticks are prepended on top (see
+/// [`build_aligned_seed_patches`]), the same budget the free-run sample uses, so the two are
+/// comparable side by side.
 pub fn render_teacher_forced(
     model: &IoAr,
     config: &GenerationConfig,
@@ -54,7 +56,8 @@ pub fn render_teacher_forced(
 
 /// Write the **ground-truth** quantized song — the actual model input, before any
 /// prediction — as `quantized-song-0-0.mid`, so every render can be compared against what
-/// the model is trying to reproduce. Emitted once (at the first checkpoint).
+/// the model is trying to reproduce. Emitted once (at the first checkpoint). `ticks` counts
+/// song ticks, as in [`render_teacher_forced`].
 pub fn emit_quantized_song(
     config: &GenerationConfig,
     song: &ChannelsNotes,

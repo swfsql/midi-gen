@@ -77,14 +77,16 @@ pub struct TrainingConfig {
     #[config(default = 256)]
     pub sample_max_steps: usize,
 
-    /// How many of the seed song's real leading aligned ticks to **teacher-force** before the
-    /// sample free-runs. The opening ticks are the per-lane instrument establishment, so a
-    /// value large enough to cover them hands the model a whole arrangement and escapes the
-    /// cold-start silence fixed point — under
-    /// [`IoConfig::opening_lead_in`](crate::song::io::IoConfig::opening_lead_in) that is the
-    /// lead-in's `LANES` ticks. `0` = free-run from the primed start latents, which is
-    /// in-distribution by construction (it is exactly how training's first window opens) and
-    /// lets the model choose its own arrangement.
+    /// How many of the seed song's real aligned ticks to **teacher-force** before the sample
+    /// free-runs — counted in ticks of actual song: the opening lead-in's per-lane
+    /// instrument establishment (`LANES` ticks under
+    /// [`IoConfig::opening_lead_in`](crate::song::io::IoConfig::opening_lead_in)) is
+    /// teacher-forced *on top of* this, not out of it, so the model is always handed the
+    /// whole arrangement plus this much music and the value keeps its meaning if the opening
+    /// is ever laid out differently. That escapes the cold-start silence fixed point. `0` =
+    /// free-run from the primed start latents, which is in-distribution by construction (it
+    /// is exactly how training's first window opens) and lets the model choose its own
+    /// arrangement.
     #[config(default = 32)]
     pub sample_seed_ticks: usize,
 

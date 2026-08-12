@@ -208,7 +208,9 @@ pub fn training_config() -> TrainingConfig {
         // register must come from the io. Free to run — the corpus is re-parsed each pass
         // anyway. `Sorted` is the A/B control.
         .with_lane_order(LaneOrder::Random)
-        .with_sample_seed_ticks(32) // real leading ticks before the sample free-runs
+        // Both counts are ticks of actual SONG: the opening lead-in's 16 establishment
+        // ticks are teacher-forced on top of the seed, not taken out of it.
+        .with_sample_seed_ticks(32) // real song ticks before the sample free-runs
         .with_sample_max_steps(256) // ticks generated after the seed
         .with_sample_teacher_forced(true)
 }

@@ -119,6 +119,19 @@ impl ArGridPlan {
         }
     }
 
+    /// How many global ticks the **opening lead-in** spends before the song's first musical
+    /// step — `D(0)` (= `LANES`: one instrument establishment per lane) when the lead-in is
+    /// on, `0` when it is off. A tick budget that means "this much actual song" has to be
+    /// widened by this. (The start latents cost no tick at all: they open the sequence below
+    /// `in_proj` and their readout predicts grid tick 0, so they add no grid position.)
+    pub(crate) fn lead_in_ticks(&self, io: &IoConfig) -> usize {
+        if io.opening_lead_in && self.n_steps > 0 {
+            self.d_of(0)
+        } else {
+            0
+        }
+    }
+
     /// `D(s)` — the grid's width at musical step `s`: the max serialized-change count over
     /// the 16 lanes (at least 1).
     pub(crate) fn d_of(&self, s: usize) -> usize {
@@ -211,6 +224,21 @@ impl AlignedSong {
         let plan = ArGridPlan::new(song, io);
         let grid = plan.align(budget);
         Self { plan, grid }
+    }
+
+    /// Like [`Self::new`], but `budget` counts ticks of **actual song**: the opening
+    /// lead-in's establishment ticks ([`ArGridPlan::lead_in_ticks`]) are added on top, so a
+    /// caller asking for `n` ticks always gets `n` ticks of music no matter how wide the
+    /// opening is. Returns the grid and the lead-in offset that was prepended.
+    pub(crate) fn new_after_lead_in(
+        song: &ChannelsNotes,
+        io: &IoConfig,
+        budget: usize,
+    ) -> (Self, usize) {
+        let plan = ArGridPlan::new(song, io);
+        let lead_in = plan.lead_in_ticks(io);
+        let grid = plan.align(budget.saturating_add(lead_in));
+        (Self { plan, grid }, lead_in)
     }
 
     pub(crate) fn t_global(&self) -> usize {

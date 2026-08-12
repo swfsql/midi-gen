@@ -595,7 +595,11 @@ loop so they cannot disagree on timing/cleaning/freeze: the free-run sample
 (`generation-*.mid`), the **teacher-forced render** (`teacher-forced-*.mid` — real io in,
 the model's own predictions out, so no drift is possible and what you hear is purely the
 per-tick distribution), and once per run the **ground-truth reference**
-(`quantized-song-*.mid`).
+(`quantized-song-*.mid`). `sample_seed_ticks` / `sample_max_steps` count ticks of **actual
+song**: `build_aligned_seed_patches` prepends the opening lead-in's `LANES` establishment
+ticks on top of the budget rather than spending it on them (the start latents cost no tick —
+they sit below `in_proj` and occupy no grid position), so the renders keep their length when
+the opening's layout changes.
 
 ## Conventions
 

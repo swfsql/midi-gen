@@ -988,16 +988,22 @@ impl<'a> SmfState<'a> {
     }
 }
 
-/// Build the teacher-forcing **seed** for a rollout: the leading `n_ticks` of the seed
-/// song's globally-aligned grid, as `[16, 1, io_dim]` per global tick — the AR's INPUT
-/// sequence, identical to what training feeds.
+/// Build the teacher-forcing **seed** for a rollout: the seed song's globally-aligned grid
+/// from tick 0, as `[16, 1, io_dim]` per global tick — the AR's INPUT sequence, identical to
+/// what training feeds.
 ///
-/// The leading ticks are the per-lane instrument establishment plus the song's opening, so
-/// the model is teacher-forced exactly as it was trained before it free-runs. Under
-/// [`IoConfig::opening_lead_in`] that establishment is the lead-in's own `LANES` ticks. A
-/// seedless rollout is in-distribution too — it opens on the primed start latents, which is
-/// how training's first window opens — so this seeds a *particular* song's opening rather
-/// than letting the model choose one.
+/// **`n_ticks` counts ticks of actual song.** The grid's opening is the per-lane instrument
+/// establishment, which under [`IoConfig::opening_lead_in`] is a whole synthetic step
+/// `LANES` ticks wide (one lane per tick); those ticks are *prepended on top of* `n_ticks`
+/// rather than eaten out of it, so the budget always buys the same amount of music however
+/// the opening is laid out. (The start latents cost no tick here — they sit below `in_proj`
+/// and their readout predicts grid tick 0, so they occupy no grid position.) The returned
+/// vector is therefore `lead_in + n_ticks` long, clipped to the song.
+///
+/// The model is teacher-forced through that opening exactly as it was trained before it
+/// free-runs. A seedless rollout is in-distribution too — it opens on the primed start
+/// latents, which is how training's first window opens — so this seeds a *particular* song's
+/// opening rather than letting the model choose one.
 pub fn build_aligned_seed_patches(
     seed_song: &ChannelsNotes,
     io: &IoConfig,
@@ -1007,8 +1013,8 @@ pub fn build_aligned_seed_patches(
     if n_ticks == 0 {
         return Vec::new();
     }
-    let aligned = AlignedSong::new(seed_song, io, n_ticks);
-    let len = n_ticks.min(aligned.t_global());
+    let (aligned, lead_in) = AlignedSong::new_after_lead_in(seed_song, io, n_ticks);
+    let len = (n_ticks + lead_in).min(aligned.t_global());
     let io_dim = io.io_dim();
     let host = aligned.window_io(0, len, io);
     let width = LANES * io_dim;
