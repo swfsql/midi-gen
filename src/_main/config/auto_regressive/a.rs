@@ -143,6 +143,12 @@ pub fn model_config() -> IoArConfig {
         // supervised target instead of a handed-over null tick, and a free-run starts from
         // exactly what training's first window starts from. `0` is the A/B control.
         .with_start_latents(2)
+        // Per-layer SwiGLU feed-forward sub-block (burn-mamba's `GatedMlp`), off by default:
+        // the mixer-only stack is what every result so far was measured on, so this is its own
+        // A/B. `Some(d_ff)` costs `3 · d_model · d_ff` params per layer — at 12 layers /
+        // d_model 384 the conventional `2 · d_model` would be ~13M, so check VRAM before
+        // enabling.
+        .with_mlp_dim(Some(384))
         .with_clock(midi_gen::song::clock::ClockConfig::new().with_enabled(true))
 }
 

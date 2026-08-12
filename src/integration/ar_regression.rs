@@ -52,10 +52,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
     has_grad("lane_out", &model.lane_out.as_ref().unwrap().weight);
     // the coordinate alphabet shared across fingers AND lanes: one gradient here is every
     // finger of every lane contributing to the same pitch-class / octave / drum directions.
-    has_grad(
-        "finger_embed",
-        &model.finger_embed.as_ref().unwrap().weight,
-    );
+    has_grad("finger_embed", &model.finger_embed.as_ref().unwrap().weight);
     has_grad(
         "finger_unembed",
         &model.finger_unembed.as_ref().unwrap().weight,
@@ -269,10 +266,7 @@ fn consecutive_windows_prime_only_the_first() {
     assert!(a.t_global() >= 2 * t, "need two whole windows");
     let window = |start: usize| {
         Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(
-                a.window_io(start, t, &io),
-                [1, t, LANES * io.io_dim()],
-            ),
+            burn::tensor::TensorData::new(a.window_io(start, t, &io), [1, t, LANES * io.io_dim()]),
             &device,
         )
     };

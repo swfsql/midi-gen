@@ -148,7 +148,11 @@ fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
     assert_eq!(1.0, v[8]);
     assert_eq!(&[0.0, 1.0, 0.0], &v[9..12], "pitch class 1");
     assert_eq!(&[1.0, 0.0], &v[12..14], "octave 0");
-    assert_eq!(&[0.0, 0.0], &v[14..16], "drum segment unused on a melodic lane");
+    assert_eq!(
+        &[0.0, 0.0],
+        &v[14..16],
+        "drum segment unused on a melodic lane"
+    );
     // restrike bits are sigmoid logits: 0 → −1, 1 → +1.
     assert_eq!(&[-1.0, 1.0], &v[16..18]);
     // both instrument axes feed softmaxes, so their one-hots pass through unchanged.
@@ -285,7 +289,17 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
         let model = cfg.init(&device);
         let seq = 3;
         let rows: Vec<Vec<f32>> = (0..seq * LANES)
-            .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 1) % 7], &[1.0, 0.0], i % 3, Some(i % 2), 0.0))
+            .map(|i| {
+                io_row(
+                    &io,
+                    i % LANES == crate::song::instruments::DRUM_LANE,
+                    &[i % 7, (i + 1) % 7],
+                    &[1.0, 0.0],
+                    i % 3,
+                    Some(i % 2),
+                    0.0,
+                )
+            })
             .collect();
         let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
@@ -304,8 +318,88 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
             cache = c;
             let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
             let diff = (y - want).abs().max().into_scalar::<f32>();
-            assert!(diff < 1e-4, "{name}, tick {t}: step and forward disagree by {diff}");
+            assert!(
+                diff < 1e-4,
+                "{name}, tick {t}: step and forward disagree by {diff}"
+            );
         }
+    }
+}
+
+#[test]
+fn the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity() {
+    // `mlp_dim` adds burn-mamba's SwiGLU sub-block to every layer. It is point-wise in the
+    // sequence, so it cannot change what the chunked and recurrent paths compute relative to
+    // each other — this pins both halves of that claim: the params really are allocated (at
+    // the width configured, unrounded), and `step` still tracks `forward` with them in.
+    let device = Device::default();
+    let io = tiny_io();
+    let d_ff = 3;
+    let base = tiny_config(&io)
+        .with_finger_factor_dim(Some(4))
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3));
+
+    // the control: no knob, no sub-block.
+    let plain = base.clone().init(&device);
+    assert!(
+        plain
+            .layers
+            .real_layers
+            .iter()
+            .all(|l| l.mlp.is_none() && l.norm2.is_none())
+    );
+
+    let cfg = base.with_mlp_dim(Some(d_ff));
+    let model = cfg.init(&device);
+    for layer in &model.layers.real_layers {
+        let mlp = layer.mlp.as_ref().expect("mlp_dim was set");
+        // `norm2` is the sub-block's pre-norm; burn-mamba allocates it alongside the mlp.
+        assert!(layer.norm2.is_some());
+        assert_eq!(
+            d_ff,
+            mlp.hidden(),
+            "multiple_of = 1 ⇒ the width configured is allocated"
+        );
+        let d_model = cfg.mamba_block.d_model;
+        assert_eq!(
+            [d_model, 2 * d_ff],
+            mlp.fc1.weight.dims(),
+            "fused value+gate up-projection"
+        );
+        assert_eq!([d_ff, d_model], mlp.fc2.weight.dims());
+    }
+
+    let seq = 3;
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, (i + 1) % 7],
+                &[1.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+    let (chunked, _c, _chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(seq),
+    );
+    let mut cache = caches(&cfg, 1, &device);
+    let mut cursors = cursors_at_start(seq);
+    for t in 0..seq {
+        let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
+        cache = c;
+        let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let diff = (y - want).abs().max().into_scalar::<f32>();
+        assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
     }
 }
 
@@ -366,7 +460,10 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
             let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
             cache = c;
             let diff = (y - row(t + 1)).abs().max().into_scalar::<f32>();
-            assert!(diff < 1e-4, "{name}, tick {t}: step and forward disagree by {diff}");
+            assert!(
+                diff < 1e-4,
+                "{name}, tick {t}: step and forward disagree by {diff}"
+            );
         }
     }
 }
@@ -394,7 +491,17 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
     let model = cfg.init(&device);
     let seq = 4;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 3) % 7], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, (i + 3) % 7],
+                &[0.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
@@ -481,7 +588,17 @@ fn a_clock_enabled_model_consumes_its_clock() {
     let model = cfg.init(&device);
     let seq = 3;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, 0], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, 0],
+                &[0.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
@@ -506,7 +623,17 @@ fn a_clock_enabled_model_rejects_a_missing_clock() {
         tiny_config(&io).with_clock(crate::song::clock::ClockConfig::new().with_enabled(true));
     let model = cfg.init(&device);
     let rows: Vec<Vec<f32>> = (0..LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[0, 0], &[0.0, 0.0], 0, None, 0.0))
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[0, 0],
+                &[0.0, 0.0],
+                0,
+                None,
+                0.0,
+            )
+        })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
     let _ = model.forward_with_caches(x, None, caches(&cfg, 1, &device), &mut cursors_at_start(1));
@@ -601,7 +728,11 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
     };
     // a melodic lane: each finger gets its OWN pitch class's row of the table.
     assert_eq!(vec![0.0, 7.0], octaves(0, 0), "finger naming pitch class 0");
-    assert_eq!(vec![-3.0, 0.0], octaves(0, 1), "finger naming pitch class 2");
+    assert_eq!(
+        vec![-3.0, 0.0],
+        octaves(0, 1),
+        "finger naming pitch class 2"
+    );
     // the drum lane names no pitch class, so its selector is all-zero ⇒ no correction.
     assert_eq!(
         vec![0.0; oct_bins],
@@ -633,7 +764,12 @@ fn the_generation_tables_are_total_even_for_a_bias_only_head() {
     };
     let (octave, member) = model.cond_tables(&chain, LANES);
     assert_eq!(
-        [LANES, io.note_on_fingers, io.key_pc_bins, io.key_octave_bins],
+        [
+            LANES,
+            io.note_on_fingers,
+            io.key_pc_bins,
+            io.key_octave_bins
+        ],
         octave.dims()
     );
     assert_eq!(
@@ -834,13 +970,27 @@ fn the_tied_lane_alphabet_and_state_rim_own_exactly_one_weight_each() {
     // the lane readout's own bias is the full factored io width …
     assert_eq!(
         [f_io],
-        model.lane_out_tied.as_ref().unwrap().bias.as_ref().unwrap().dims()
+        model
+            .lane_out_tied
+            .as_ref()
+            .unwrap()
+            .bias
+            .as_ref()
+            .unwrap()
+            .dims()
     );
     // … and the state read's is the 16 per-lane queries, which is exactly what `in_proj`
     // reads for the lanes (its clock rows are input-only and stay untied).
     assert_eq!(
         [LANES * d_l],
-        model.early_out_tied.as_ref().unwrap().bias.as_ref().unwrap().dims()
+        model
+            .early_out_tied
+            .as_ref()
+            .unwrap()
+            .bias
+            .as_ref()
+            .unwrap()
+            .dims()
     );
     assert_eq!(LANES * d_l, model.rim_in_width);
     assert_eq!(
@@ -881,7 +1031,17 @@ fn the_query_gate_is_one_readout_shared_across_the_lanes() {
 
     // and the diagnostic means still come back as `[mean g_tmp, mean g_copy]` in [0, 1].
     let rows: Vec<Vec<f32>> = (0..LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[1, 3], &[0.0, 0.0], 1, Some(0), 0.0))
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[1, 3],
+                &[0.0, 0.0],
+                1,
+                Some(0),
+                0.0,
+            )
+        })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
     let (y, _c, _chain, means) =
@@ -915,7 +1075,10 @@ fn the_lane_address_factorization_bottlenecks_both_rims() {
     );
     // … and the per-lane maps are what carry lane identity.
     assert_eq!([LANES, d_l, r], model.lane_addr_in.as_ref().unwrap().dims());
-    assert_eq!([LANES, r, d_l], model.lane_addr_out.as_ref().unwrap().dims());
+    assert_eq!(
+        [LANES, r, d_l],
+        model.lane_addr_out.as_ref().unwrap().dims()
+    );
 
     // tied, the read maps ARE the addresses transposed — one Param per lane, not two.
     let tied = cfg.clone().with_tie_rims(true).init(&device);
@@ -924,7 +1087,17 @@ fn the_lane_address_factorization_bottlenecks_both_rims() {
 
     let seq = 3;
     let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, 0], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, 0],
+                &[0.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
     for model in [&model, &tied] {
@@ -972,5 +1145,3 @@ fn the_lane_address_rank_must_compress_the_state_rim() {
         .with_lane_address_rank(Some(2))
         .init(&Device::default());
 }
-
-

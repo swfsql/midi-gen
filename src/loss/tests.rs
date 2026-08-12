@@ -215,8 +215,7 @@ mod numeric {
         );
         assert!((scalar(loss) - 3.0 * LN2).abs() < TOL);
         // and the joint confidence readout is the PRODUCT of the two factors.
-        let (acc, count) =
-            gate_key::key_acc_active(logits, targets, TOY_CHAIN, None);
+        let (acc, count) = gate_key::key_acc_active(logits, targets, TOY_CHAIN, None);
         assert!((scalar(acc) - 0.25).abs() < TOL);
         assert_eq!(1.0, scalar(count));
     }
@@ -372,15 +371,7 @@ mod numeric {
             None,
         ));
         let unweighted = scalar(gate_key::loss(
-            logits,
-            targets,
-            TOY,
-            1.0,
-            1.0,
-            1.0,
-            1.0,
-            None,
-            None,
+            logits, targets, TOY, 1.0, 1.0, 1.0, 1.0, None, None,
         ));
         assert!((weighted - unweighted).abs() < TOL);
     }

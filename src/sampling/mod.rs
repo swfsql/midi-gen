@@ -33,7 +33,6 @@ impl DecodeSource {
     pub fn is_real_io(self) -> bool {
         matches!(self, Self::RealIo)
     }
-
 }
 
 /// Argmax of a slice, returning the **first** index on ties. `std`'s `Iterator::max_by`
@@ -274,11 +273,7 @@ pub mod fingers {
 
     /// Pick one class from raw logits: argmax (ties → first index) when greedy, else a
     /// softmax-weighted draw (shifted by the max for numerical stability). Empty ⇒ `0`.
-    pub(super) fn pick_class<R: Rng + ?Sized>(
-        logits: &[f32],
-        greedy: bool,
-        rng: &mut R,
-    ) -> usize {
+    pub(super) fn pick_class<R: Rng + ?Sized>(logits: &[f32], greedy: bool, rng: &mut R) -> usize {
         if greedy {
             return argmax_first(logits);
         }
@@ -394,8 +389,7 @@ pub mod fingers {
                 }
             } else {
                 let pc = pick_class(
-                    &on_logits_flat
-                        [base + io.key_pc_offset()..base + io.key_pc_offset() + pc_bins],
+                    &on_logits_flat[base + io.key_pc_offset()..base + io.key_pc_offset() + pc_bins],
                     greedy,
                     rng,
                 );

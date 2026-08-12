@@ -101,7 +101,10 @@ fn clock_signals_use_integer_phase_and_wrap_without_drift() {
 /// Build a `[16, 1, io]` generation input from 16 per-channel ticks.
 fn channels_input(c: &IoConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
     let device = Device::default();
-    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(&device, c, false)).collect();
+    let rows: Vec<Tensor<1>> = ticks
+        .iter()
+        .map(|t| t.to_tensor(&device, c, false))
+        .collect();
     Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(1) // [16, io] → [16, 1, io]
 }
 

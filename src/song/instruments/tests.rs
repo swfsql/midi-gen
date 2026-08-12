@@ -65,7 +65,10 @@ fn non_drum_and_drum_index_ranges_are_disjoint() {
 #[test]
 fn family_tables_are_derived_consistently_from_the_program_list() {
     // Row lengths of NON_DRUM_PROGRAMS, as documented in its comment.
-    assert_eq!([7, 8, 8, 6, 7, 8, 8, 8, 7, 8, 5, 8, 8, 6, 8, 4], FAMILY_SIZES);
+    assert_eq!(
+        [7, 8, 8, 6, 7, 8, 8, 8, 7, 8, 5, 8, 8, 6, 8, 4],
+        FAMILY_SIZES
+    );
     assert_eq!(NON_DRUM_PROGRAMS.len(), FAMILY_SIZES.iter().sum::<usize>());
     assert_eq!(NON_DRUM_PROGRAMS.len(), FAMILY_OFFSETS[16]);
     // Each family's slice of the table really is that family.
@@ -112,7 +115,10 @@ fn group_member_roundtrips_for_every_class_and_rejects_the_rest() {
         );
     }
     // Drums are one group; the melodic families are the other 16.
-    assert_eq!(GROUP_DRUMS, InstrumentIndex(NON_DRUM_PROGRAMS.len()).group());
+    assert_eq!(
+        GROUP_DRUMS,
+        InstrumentIndex(NON_DRUM_PROGRAMS.len()).group()
+    );
     assert_eq!(1, InstrumentIndex(0).group()); // program 0 = Piano
     assert_eq!(0, InstrumentIndex(0).member());
     // Group 0 is the absence of a class, whatever member comes with it.

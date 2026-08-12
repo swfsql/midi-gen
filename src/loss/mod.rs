@@ -331,11 +331,7 @@ pub mod gate_key {
             x.clone().narrow(2, 0, 1),
             x.clone().narrow(2, 1, layout.pc_bins),
             x.clone().narrow(2, 1 + layout.pc_bins, layout.octave_bins),
-            x.narrow(
-                2,
-                1 + layout.pc_bins + layout.octave_bins,
-                layout.drum_bins,
-            ),
+            x.narrow(2, 1 + layout.pc_bins + layout.octave_bins, layout.drum_bins),
         )
     }
 
@@ -443,10 +439,7 @@ pub mod gate_key {
             None => active,
         };
         let (melodic_w, drum_w) = match drum_rows(drum_mask.as_ref(), b, rows) {
-            Some(d) => (
-                active_w.clone() * (d.clone().neg() + 1.),
-                active_w * d,
-            ),
+            Some(d) => (active_w.clone() * (d.clone().neg() + 1.), active_w * d),
             None => (active_w, Tensor::<3>::zeros([b, rows, 1], &device)),
         };
         // The octave logits arrive already corrected by the TARGET pitch class (the chain's
@@ -489,8 +482,8 @@ pub mod gate_key {
         let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
         let active = rest.neg() + 1.; // [b, rows, 1]
         // melodic: the chain multiplies; drum: one flat categorical.
-        let melodic = class_confidence(pc_logits, pc_target)
-            * class_confidence(oct_logits, oct_target);
+        let melodic =
+            class_confidence(pc_logits, pc_target) * class_confidence(oct_logits, oct_target);
         let drum = class_confidence(drum_logits, drum_target);
         let row_acc = match drum_rows(drum_mask.as_ref(), b, rows) {
             Some(d) => melodic * (d.clone().neg() + 1.) + drum * d,
@@ -528,10 +521,7 @@ pub mod gate_key {
         let active = rest.neg() + 1.;
         let dtype = active.dtype();
         let (melodic_w, drum_w) = match drum_rows(drum_mask.as_ref(), b, rows) {
-            Some(d) => (
-                active.clone() * (d.clone().neg() + 1.),
-                active * d,
-            ),
+            Some(d) => (active.clone() * (d.clone().neg() + 1.), active * d),
             None => {
                 let device = active.device();
                 (active, Tensor::<3>::zeros([b, rows, 1], &device))
@@ -543,10 +533,7 @@ pub mod gate_key {
             (acc, count)
         };
         [
-            mean(
-                class_confidence(pc_logits, pc_target),
-                melodic_w.clone(),
-            ),
+            mean(class_confidence(pc_logits, pc_target), melodic_w.clone()),
             mean(class_confidence(oct_logits, oct_target), melodic_w),
             mean(class_confidence(drum_logits, drum_target), drum_w),
         ]

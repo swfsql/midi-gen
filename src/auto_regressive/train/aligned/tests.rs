@@ -166,8 +166,8 @@ fn window_sidecars_line_up_with_the_io_they_accompany() {
         for c in 0..LANES {
             let at = (t * LANES + c) * io_dim;
             // column 0 of each finger's BLOCK is the rest sentinel
-            let sounding = (0..io.note_on_fingers)
-                .any(|f| host[at + f * io.note_on_finger_width()] == 0.0);
+            let sounding =
+                (0..io.note_on_fingers).any(|f| host[at + f * io.note_on_finger_width()] == 0.0);
             assert_eq!(
                 sounding,
                 active[t * LANES + c] == 1.0,

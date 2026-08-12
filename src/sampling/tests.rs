@@ -214,7 +214,8 @@ fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
     let on = [
         0.0f32, 0.0, 1.0, 1.0, 0.0, // finger0: ACTIVE (sentinel 0), pc1 + octave0 → class 2
         1.0, 1.0, 0.0, 1.0, 0.0, // finger1: REST + Phase-B held key — must NOT fire
-        1.0, 0.0, 0.0, 0.0, 0.0, // finger2: REST + all-zero unknown key — must NOT fire (no C0)
+        1.0, 0.0, 0.0, 0.0,
+        0.0, // finger2: REST + all-zero unknown key — must NOT fire (no C0)
     ];
     let restrike = [0.0f32, 0.0, 0.0]; // real-io zeros: no restrikes
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(

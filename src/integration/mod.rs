@@ -184,6 +184,9 @@ pub(super) fn aligned_window(aligned: &AlignedSong, io: &IoConfig, device: &Devi
 
 /// Stack a lane's expanded ticks into a `[1, seq, io_dim]` single-lane tensor.
 pub(super) fn lane_tensor(ticks: &[SingleTickNotes], io: &IoConfig, device: &Device) -> Tensor<3> {
-    let rows: Vec<Tensor<1>> = ticks.iter().map(|t| t.to_tensor(device, io, false)).collect();
+    let rows: Vec<Tensor<1>> = ticks
+        .iter()
+        .map(|t| t.to_tensor(device, io, false))
+        .collect();
     Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(0)
 }

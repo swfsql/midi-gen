@@ -71,7 +71,7 @@ use crate::utils::sanity::sanity as san;
 use burn::module::{Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
-use burn_mamba::modules::LayersBuilder;
+use burn_mamba::modules::{GatedMlpConfig, LayersBuilder};
 use burn_mamba::prelude::*;
 use burn_mamba::utils::ClassCursors;
 use burn_mamba::utils::ClassLatent;
@@ -321,6 +321,40 @@ pub struct IoArConfig {
     /// copy+delta model do it?" baseline. Requires [`Self::prev_to_out`].
     #[config(default = false)]
     pub bypass: bool,
+
+    /// **Per-layer SwiGLU feed-forward sub-block** (burn-mamba's
+    /// [`GatedMlp`](burn_mamba::modules::GatedMlp)): with `Some(d_ff)` every Mamba layer runs
+    /// a second Pre-LN residual sub-block after its mixer,
+    ///
+    /// ```text
+    /// h₁ = mixer(norm1(x))                 the SSM sub-block (always)
+    /// h₂ = mlp(norm2(x + h₁))              [v | g] = fc1(·) ; mlp = fc2(v ⊙ silu(g))
+    /// out = x + h₁ + h₂
+    /// ```
+    ///
+    /// `None` (the default, and the A/B control) keeps the mixer-only layers this model has
+    /// always had — the reference configs' `d_intermediate = 0`.
+    ///
+    /// **Why it might help here**: the SSM mixer is where *time* is handled, and this model
+    /// asks a single `d_model` vector to serve all 16 lanes at once; the per-tick work that is
+    /// *not* temporal — combining the 16 lanes' codes with the clock into "which lane changes
+    /// what next" — currently has only the mixer's own point-wise projections to happen in.
+    /// The MLP is exactly that capacity, point-wise in the sequence, so it costs no state and
+    /// leaves every recurrence contract untouched (`forward` / `step` / `prime` parity holds
+    /// by construction — the same map at different ranks).
+    ///
+    /// **Cost**: `3 · d_model · d_ff` parameters *per layer* (`fc1` is fused `d_model → 2·d_ff`,
+    /// `fc2` is `d_ff → d_model`) plus the matching activations — at `n_layer = 12`,
+    /// `d_model = 384` this is ~13M params for the conventional `d_ff = 2·d_model`, so watch
+    /// the 4.6 GB VRAM ceiling. `d_intermediate` is passed **unrounded** (`multiple_of = 1`):
+    /// midi-gen trains from scratch and matches no reference checkpoint's shape, so the width
+    /// configured is the width allocated. Biases follow the block's
+    /// [`Mamba3Config::has_proj_bias`].
+    ///
+    /// Has no effect under [`Self::bypass`], which runs no layers at all. Changes the param
+    /// set ⇒ NOT record-compatible; needs a fresh `name--NNN` dir.
+    #[config(default = "None")]
+    pub mlp_dim: Option<usize>,
 }
 
 impl IoArConfig {
@@ -453,6 +487,16 @@ impl IoArConfig {
             "gate_from_query reads the gates off the temporal query, which bypass does not \
              compute"
         );
+        if let Some(d_ff) = self.mlp_dim {
+            assert!(
+                d_ff >= 1,
+                "mlp_dim is the feed-forward sub-block's inner width; None (not 0) turns it off"
+            );
+            assert!(
+                !self.bypass,
+                "bypass runs no layers, so a per-layer mlp would only add dead parameters"
+            );
+        }
         if let Some(r) = self.lane_address_rank {
             assert!(
                 r >= 1 && r < self.mamba_block.d_model,
@@ -509,7 +553,13 @@ impl ChainCond {
     /// `rank`: `Some(0)` bias-only, `Some(r)` rank-`r`, `None` full (a direct `d_q`-wide
     /// basis, which is *cheaper* than the factored form once `r` passes
     /// `d_q · G · M / (d_q + G · M)` — about 87 for the octave head).
-    fn init(rank: Option<usize>, d_q: usize, groups: usize, members: usize, device: &Device) -> Self {
+    fn init(
+        rank: Option<usize>,
+        d_q: usize,
+        groups: usize,
+        members: usize,
+        device: &Device,
+    ) -> Self {
         let code = match rank {
             Some(0) => None,
             Some(r) => Some(r),
@@ -519,7 +569,8 @@ impl ChainCond {
             Some(r) if r > 0 => Some(LinearConfig::new(d_q, r).with_bias(false).init(device)),
             _ => None,
         };
-        let basis = code.map(|c| Param::from_tensor(Tensor::<3>::zeros([c, groups, members], device)));
+        let basis =
+            code.map(|c| Param::from_tensor(Tensor::<3>::zeros([c, groups, members], device)));
         Self {
             proj,
             basis,
@@ -731,11 +782,9 @@ impl IoArConfig {
         let rim_in = self.rim_in_width();
         let rim_out = self.rim_out_width();
 
-        let finger_embed = self.finger_factor_dim.map(|d_f| {
-            LinearConfig::new(coords, d_f)
-                .with_bias(false)
-                .init(device)
-        });
+        let finger_embed = self
+            .finger_factor_dim
+            .map(|d_f| LinearConfig::new(coords, d_f).with_bias(false).init(device));
         // Tied: the readout IS `finger_embed` transposed, and owns only its bias + scale.
         let finger_unembed = self
             .finger_factor_dim
@@ -769,8 +818,11 @@ impl IoArConfig {
             .lane_address_rank
             .filter(|_| !self.tie_rims)
             .map(|r| addr_init.init_with([LANES, r, d_q], Some(r), Some(d_q), device));
-        let early_out_proj = (!self.tie_rims)
-            .then(|| LinearConfig::new(d_model, rim_out).with_bias(true).init(device));
+        let early_out_proj = (!self.tie_rims).then(|| {
+            LinearConfig::new(d_model, rim_out)
+                .with_bias(true)
+                .init(device)
+        });
         let early_out_tied = self.tie_rims.then(|| TiedOut::init(rim_out, true, device));
 
         // Both rim paths are gated from the LAST Mamba layer's output; init-open, so from
@@ -783,7 +835,9 @@ impl IoArConfig {
                 true => (d_q, 2 * slots),
                 false => (d_model, 2 * LANES * slots),
             };
-            let mut gate = LinearConfig::new(gate_in, gate_out).with_bias(true).init(device);
+            let mut gate = LinearConfig::new(gate_in, gate_out)
+                .with_bias(true)
+                .init(device);
             let bias = Tensor::<1>::ones([gate_out], device).mul_scalar(GATE_OPEN_BIAS);
             gate.bias = Some(Param::from_tensor(bias));
             let scale = Param::from_tensor(
@@ -853,6 +907,13 @@ impl IoArConfig {
                 // `in_proj` (see [`IoArConfig::start_latents`]). burn-mamba owns their
                 // embedding param and their placement; midi-gen only carries the cursor.
                 .with_class_latents(vec![ClassLatent::Start; self.start_latents])
+                // Optional per-layer SwiGLU sub-block (see [`IoArConfig::mlp_dim`]).
+                // Unrounded: nothing here has to match a reference checkpoint's shape.
+                .with_mlp(self.mlp_dim.map(|d_ff| {
+                    GatedMlpConfig::new(d_model, d_ff)
+                        .with_multiple_of(1)
+                        .with_has_proj_bias(self.mamba_block.has_proj_bias)
+                }))
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
             early_out_proj,
@@ -1103,10 +1164,10 @@ impl IoAr {
             .reshape([rows, f, 1])
             .expand([rows, f, self.finger_width])
             .reshape([rows, f * self.finger_width]);
-        let instr = g
-            .clone()
-            .narrow(1, f, 1)
-            .expand([rows, self.instrument_group_bins + self.instrument_member_bins]);
+        let instr = g.clone().narrow(1, f, 1).expand([
+            rows,
+            self.instrument_group_bins + self.instrument_member_bins,
+        ]);
         let stack = g.narrow(1, f + 1, 1).expand([rows, self.stack_bins]);
         Tensor::cat(vec![note_on, gf, instr, stack], 1)
     }
@@ -1126,7 +1187,10 @@ impl IoAr {
             .expand([rows, self.fingers, self.finger_width])
             .reshape([rows, self.fingers * self.finger_width]);
         let instr = Tensor::<2>::ones(
-            [rows, self.instrument_group_bins + self.instrument_member_bins],
+            [
+                rows,
+                self.instrument_group_bins + self.instrument_member_bins,
+            ],
             &device,
         );
         let stack = Tensor::<2>::ones([rows, self.stack_bins], &device);
@@ -1184,9 +1248,7 @@ impl IoAr {
         let (groups, members) = (self.instrument_group_bins, self.instrument_member_bins);
 
         // ---- octave | pitch class, per finger ----
-        let sel_pc = self
-            .pc_selector_rows(sel_io.clone())
-            .reshape([rows, f, pc]);
+        let sel_pc = self.pc_selector_rows(sel_io.clone()).reshape([rows, f, pc]);
         let mut d_oct = self.octave_cond.gather(chain.octave.clone(), sel_pc);
         if let Some(g) = &chain.temporal_gate {
             // The correction is temporal CONTENT, so it rides `g_tmp`: where the rim hands
@@ -1198,22 +1260,16 @@ impl IoAr {
         // scatter back into each finger's octave sub-segment, leaving gate / pitch class /
         // drum key untouched.
         let note_on = y.clone().narrow(1, 0, f * self.finger_width);
-        let tail = y.narrow(
-            1,
-            f * self.finger_width,
-            io_dim - f * self.finger_width,
-        );
+        let tail = y.narrow(1, f * self.finger_width, io_dim - f * self.finger_width);
         let blocks = note_on.reshape([rows * f, self.finger_width]);
         let before = blocks.clone().narrow(1, 0, 1 + pc);
         let octaves = blocks.clone().narrow(1, 1 + pc, oct) + d_oct;
         let after = blocks.narrow(1, 1 + pc + oct, self.drum_key_bins);
-        let note_on = Tensor::cat(vec![before, octaves, after], 1)
-            .reshape([rows, f * self.finger_width]);
+        let note_on =
+            Tensor::cat(vec![before, octaves, after], 1).reshape([rows, f * self.finger_width]);
 
         // ---- member | group ----
-        let sel_group = self
-            .group_selector_rows(sel_io)
-            .reshape([rows, 1, groups]);
+        let sel_group = self.group_selector_rows(sel_io).reshape([rows, 1, groups]);
         let mut d_member = self.member_cond.gather(chain.member.clone(), sel_group);
         if let Some(g) = &chain.temporal_gate {
             d_member = d_member * g.clone().narrow(1, f, 1).reshape([rows, 1, 1]);
@@ -1222,11 +1278,7 @@ impl IoAr {
         let tail_len = tail.dims()[1];
         let pre = tail.clone().narrow(1, 0, f + groups); // restrike | group
         let member = tail.clone().narrow(1, f + groups, members) + d_member;
-        let post = tail.narrow(
-            1,
-            f + groups + members,
-            tail_len - f - groups - members,
-        ); // stack
+        let post = tail.narrow(1, f + groups + members, tail_len - f - groups - members); // stack
         Tensor::cat(vec![note_on, pre, member, post], 1)
     }
 
@@ -1274,9 +1326,7 @@ impl IoAr {
             .table(chain.octave.clone(), rows, &device)
             .reshape([rows, 1, pc, oct])
             .expand([rows, f, pc, oct]);
-        let member = self
-            .member_cond
-            .table(chain.member.clone(), rows, &device);
+        let member = self.member_cond.table(chain.member.clone(), rows, &device);
         match &chain.temporal_gate {
             Some(g) => (
                 octave * g.clone().narrow(1, 0, f).reshape([rows, f, 1, 1]),
@@ -1516,7 +1566,12 @@ impl IoAr {
 /// # Shapes
 ///   - io `[rows, fingers·finger_width + fingers + groups + members + stack_bins]`
 ///   - output: same
-pub fn logit_view(io: Tensor<2>, fingers: usize, finger_width: usize, stack_bins: usize) -> Tensor<2> {
+pub fn logit_view(
+    io: Tensor<2>,
+    fingers: usize,
+    finger_width: usize,
+    stack_bins: usize,
+) -> Tensor<2> {
     let [rows, width] = io.dims();
     let note_on_w = fingers * finger_width;
     let instrument_w = width - note_on_w - fingers - stack_bins;
@@ -1524,8 +1579,7 @@ pub fn logit_view(io: Tensor<2>, fingers: usize, finger_width: usize, stack_bins
         note_on_w + fingers + stack_bins <= width,
         "logit_view: the io layout must tile the row"
     );
-    let mut parts =
-        io.split_with_sizes(vec![note_on_w, fingers, instrument_w, stack_bins], 1);
+    let mut parts = io.split_with_sizes(vec![note_on_w, fingers, instrument_w, stack_bins], 1);
     let stack = parts.pop().unwrap();
     // group and member are adjacent softmax segments and both pass through, so the two are
     // handled as one slice.
@@ -1700,9 +1754,9 @@ impl IoAr {
             cursors.stack += 1;
             (x, caches)
         } else {
-            let (x, caches) =
-                self.layers
-                    .step(x.squeeze_dim(1), Some(caches), Some(cursors));
+            let (x, caches) = self
+                .layers
+                .step(x.squeeze_dim(1), Some(caches), Some(cursors));
             (self.norm_f.forward(x).unsqueeze_dim::<3>(1), caches)
         };
         let (y, chain, _gate_means) = self.output_logits(x, p_rows, io_rows);
@@ -1789,9 +1843,12 @@ impl IoAr {
             let flags: Vec<f32> = (0..rows)
                 .map(|r| f32::from(r % LANES == crate::song::instruments::DRUM_LANE))
                 .collect();
-            Tensor::<1>::from_data(burn::tensor::TensorData::new(flags, [rows]), &logits.device())
-                .reshape([rows, 1])
-                .cast(logits.dtype())
+            Tensor::<1>::from_data(
+                burn::tensor::TensorData::new(flags, [rows]),
+                &logits.device(),
+            )
+            .reshape([rows, 1])
+            .cast(logits.dtype())
         };
         let mut output = regression::regression_loss(
             fold_lanes(targets, io_dim),

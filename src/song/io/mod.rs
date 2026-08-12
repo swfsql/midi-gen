@@ -316,11 +316,11 @@ impl IoConfig {
     /// - Stack bit, see [`Self::stack_width`] (single sigmoid bit).
     pub fn io_lengths(&self) -> Vec<usize> {
         vec![
-            self.note_on_width(),         // note_on_fingers blocks
-            self.restrike_width(),        // note_on_fingers sigmoid bits
-            self.instrument_group_bins,   // classification
-            self.instrument_member_bins,  // classification | group
-            self.stack_width(),           // single sigmoid bit
+            self.note_on_width(),        // note_on_fingers blocks
+            self.restrike_width(),       // note_on_fingers sigmoid bits
+            self.instrument_group_bins,  // classification
+            self.instrument_member_bins, // classification | group
+            self.stack_width(),          // single sigmoid bit
         ]
     }
 

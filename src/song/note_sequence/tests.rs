@@ -378,7 +378,10 @@ fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
         .into_data()
         .iter::<f32>()
         .collect();
-    assert_eq!(0., drum[0], "the finger sounds, so the gate column is clear");
+    assert_eq!(
+        0., drum[0],
+        "the finger sounds, so the gate column is clear"
+    );
     assert_eq!(1., drum[c.drum_key_offset() + slot]);
     assert_eq!(
         vec![0.; c.key_pc_bins + c.key_octave_bins],
@@ -402,7 +405,10 @@ fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
     // A key the corpus never plays on ch9 has no slot: the finger degrades to REST rather
     // than aliasing onto a neighbouring percussion sound.
     let unplayed = 30usize;
-    assert_eq!(None, crate::song::instruments::drum_key_index(unplayed as u8));
+    assert_eq!(
+        None,
+        crate::song::instruments::drum_key_index(unplayed as u8)
+    );
     let mut t2 = SingleTickNotes::new(&c);
     t2.note_on_finger_slots = Some(vec![unplayed + 1, 0, 0, 0, 0, 0, 0, 0]);
     let dropped: Vec<f32> = t2
@@ -410,7 +416,10 @@ fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
         .into_data()
         .iter::<f32>()
         .collect();
-    assert_eq!(1., dropped[0], "unknown drum key ⇒ the finger reads as rest");
+    assert_eq!(
+        1., dropped[0],
+        "unknown drum key ⇒ the finger reads as rest"
+    );
     assert_eq!(vec![0.; width - 1], dropped[1..width].to_vec());
 }
 

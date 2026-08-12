@@ -344,15 +344,12 @@ impl StepMetrics {
             ),
             // the chained instrument head: the joint and its two links. `member` is counted
             // (a window of silent lanes names no member at all).
-            (
-                "instrument/acc",
-                {
-                    let mut series = counted(&[("member", self.instrument_member)]);
-                    series.insert("argmax".into(), self.instrument_acc * 100.);
-                    series.insert("group".into(), self.instrument_group_acc * 100.);
-                    series
-                },
-            ),
+            ("instrument/acc", {
+                let mut series = counted(&[("member", self.instrument_member)]);
+                series.insert("argmax".into(), self.instrument_acc * 100.);
+                series.insert("group".into(), self.instrument_group_acc * 100.);
+                series
+            }),
             // the curriculum's decision variable: the PRODUCT of the two transition-masked
             // rates (an empty population counts as 1.0, so this is not read off the
             // `joint/changed` chart), against the threshold it has to clear.
@@ -880,9 +877,7 @@ impl<'a> Env<'a> {
         }
         (model, false)
     }
-
 }
-
 
 /// The blocking training driver (runs inside `block_in_place`): build the [`Env`], load the
 /// model, init the [`TrainerState`], then drive one [`Env::run_epoch`] per streamed song

@@ -387,6 +387,14 @@ latents alone, no user token (the bootstrap) — all three must agree tick for t
 `prime_then_step_matches_the_chunked_forward_under_start_latents`).
 Streaming state lives in `Mamba3Caches`; `utils/cache.rs` detaches caches between windows.
 
+**Optional per-layer MLP** (`IoArConfig::mlp_dim`, default `None` = the A/B control): with
+`Some(d_ff)` each layer runs burn-mamba's SwiGLU `GatedMlp` as a second Pre-LN residual
+sub-block after the mixer (`out = x + mixer(norm1(x)) + mlp(norm2(x + h₁))`). Point-wise in
+the sequence ⇒ no state, and `forward`/`step`/`prime` parity is untouched (pinned by
+`model::tests::the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity`). Costs
+`3·d_model·d_ff` params **per layer**; passed unrounded (`multiple_of = 1` — nothing here has
+to match a reference checkpoint) with biases following `Mamba3Config::has_proj_bias`.
+
 **`ClassCursors` is the caller's to carry.** burn-mamba owns the latents' param and their
 placement; midi-gen owns *one cursor set per sequence* and passes it to every `forward` /
 `step` / `prime` of that sequence, which is what makes the latents fire exactly once at its

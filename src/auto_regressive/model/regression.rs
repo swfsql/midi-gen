@@ -280,9 +280,12 @@ pub(super) fn in_mask_mass_metric(
         .reshape([batch_size, sequence_len, fingers, width])
         .narrow(3, 1, pc_bins);
     let probs_btfp = burn::tensor::activation::softmax(logits_btfp, 3);
-    let mass_btf = (probs_btfp * mask_btp.clone().reshape([batch_size, sequence_len, 1, pc_bins]))
-        .sum_dim(3)
-        .reshape([batch_size, sequence_len, fingers]);
+    let mass_btf = (probs_btfp
+        * mask_btp
+            .clone()
+            .reshape([batch_size, sequence_len, 1, pc_bins]))
+    .sum_dim(3)
+    .reshape([batch_size, sequence_len, fingers]);
     // weights: active fingers, on ticks that actually carry a mask, minus padding.
     let rest_btf = targets_m
         .narrow(2, 0, fingers * width)
@@ -677,8 +680,13 @@ pub fn regression_loss(
         targets_members,
         targets_stack,
     ] = config.split(targets_io.clone().detach());
-    let [notes_on, restrike_logits, group_logits, member_logits, stack_logits] =
-        config.split(logits.clone());
+    let [
+        notes_on,
+        restrike_logits,
+        group_logits,
+        member_logits,
+        stack_logits,
+    ] = config.split(logits.clone());
 
     // Per-tick **transition weight** `[b, seq, 1]`: a tick whose io content differs from the
     // previous tick weighs `transition_loss_weight`, a hold tick weighs 1.0 — most ticks are

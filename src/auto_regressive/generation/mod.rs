@@ -316,8 +316,7 @@ fn decode_tick_heads(
     assert_eq!([16, 1, io.instrument_group_bins], channels_groups.dims());
     assert_eq!([16, 1, io.instrument_member_bins], channels_members.dims());
 
-    let on_p =
-        channels_notes_on.reshape([16 * io.note_on_fingers, io.note_on_finger_width()]);
+    let on_p = channels_notes_on.reshape([16 * io.note_on_fingers, io.note_on_finger_width()]);
     let restrike_p = channels_restrike.reshape([16 * io.note_on_fingers]);
     // Both instrument axes stay RAW here: the member draw needs the group's correction
     // added before it is normalized, which happens host-side once the group is known.
@@ -339,7 +338,9 @@ fn decode_tick_heads(
         .register(member_p)
         .register(stack_p);
     if let Some(cond) = cond {
-        tx = tx.register(cond.octave.clone()).register(cond.member.clone());
+        tx = tx
+            .register(cond.octave.clone())
+            .register(cond.member.clone());
     }
     let data = tx.execute();
     let mut it = data.into_iter();
