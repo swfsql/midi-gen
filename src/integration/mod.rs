@@ -55,6 +55,20 @@ pub(super) fn tiny_io_ar_config(io: &IoConfig) -> IoArConfig {
         .with_member_cond_rank(Some(2))
 }
 
+/// The same tiny model with **every** sharing knob on: both alphabets tied, the state rim
+/// tied, the rim gates read off each lane's own query, and the per-lane rim blocks factored
+/// through a shared address bottleneck (rank 1 — the toy `d_model` is 2, and the rank has to
+/// compress it). The production run enables a subset; this is what pins that the whole stack
+/// wires up and still trains.
+pub(super) fn tiny_io_ar_config_shared(io: &IoConfig) -> IoArConfig {
+    tiny_io_ar_config(io)
+        .with_tie_finger_alphabet(true)
+        .with_tie_lane_alphabet(true)
+        .with_tie_rims(true)
+        .with_gate_from_query(true)
+        .with_lane_address_rank(Some(1))
+}
+
 pub(super) fn ar_caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
     Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
         .init(device)

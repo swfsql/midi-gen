@@ -173,6 +173,15 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   did not remove the need for the finger alphabet** — it made a pitch class 12 columns
   instead of 128, but still 12 columns *per finger*, and `MovingHand`'s register bands
   starve most `(finger, octave)` cells by construction.
+- **The ties** (`IoArConfig::tie_*`, each its own A/B knob; §Weight ties): either alphabet's
+  two maps can be **tied across the rims** (`E' = Eᵀ`, `lane_out = lane_inᵀ`) so a coordinate
+  / io feature is ONE direction, trained by every occurrence of it as an input *and* as a
+  target; likewise the state rim (`early_out_proj` = `in_proj`'s lane rowsᵀ). A tie shares
+  **weights only** — the readout keeps its own bias and one learnable output scale (`TiedOut`)
+  — and there is exactly one `Param` per pair, read transposed at the use site. Plus
+  `gate_from_query` (the rim gates read each lane's own query, one readout for all 16 instead
+  of per-lane columns off `d_model`) and `lane_address_rank` (the per-lane rim blocks factor
+  into a per-lane address into ONE shared `r`-wide bottleneck).
 - **The loss** (`model/regression.rs`): the 16 lanes are folded into the batch axis
   (`fold_lanes`), so every head is a plain `[batch, sequence, io_dim]` unit — no per-lane
   loop. Note-on = 8 polyphony "fingers", each a **gate + which-note split**: sigmoid `gate`
@@ -222,8 +231,9 @@ coords= 1 + pc + octave + drum − 1 = 88                   # what d_f compresse
 ```
 
 **Input and output share the `io` layout exactly** — that is what makes the structural copy
-a fixed map, and what keeps tying the two rims available later. Every loss is a **weighted
-mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not the scale.
+a fixed map, and what makes tying the two rims possible at all (§Weight ties). Every loss is a
+**weighted mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not
+the scale.
 
 **Forward** (`model/mod.rs`; all rims shared across the 16 lanes):
 
@@ -237,6 +247,9 @@ x       = RmsNorm( mamba([S_0 … S_{k-1} | in_proj([u_t[0] … u_t[15] | clock_
 q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
 y_t[ch] = expand_fingers(lane_out(q_t[ch]))    # Linear(d_q → f_io), then E' per finger → io
 g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, init-open
+                                               # any of the three maps above may be a TIED
+                                               # transpose, and the gate may read q_t[ch]
+                                               # instead of x — see §Weight ties
 g_sil[ch]     = σ(sil_proj(P_t[ch]))           # memoryless per-finger veto, init-open
 copy_t[ch]    = β ⊙ logit_view(io_t[ch])       # STRUCTURAL copy — see below
               [+ expand_nobias(combiner(P_t[ch]))]        # optional zero-init delta
@@ -249,8 +262,37 @@ one bias-free `Linear(coords → d_f)` in and one `Linear(d_f → coords)` out, 
 finger of every lane, with the gate column and the tail left dense. `logits[f, c] = q_f · E'_c`
 — so a coordinate is ONE readout direction and the finger only supplies register/context. The
 compression **is** the sharing: at `d_f = coords` the map is invertible and each finger's
-downstream weights undo it, so `d_f < coords` is asserted. The two maps are untied but exact
-transposes in shape, so tying them is a one-line change.
+downstream weights undo it, so `d_f < coords` is asserted. The two maps are exact transposes
+in shape, and `tie_finger_alphabet` makes them one weight (below).
+
+**Weight ties** (`tie_*` / `gate_from_query` / `lane_address_rank`; all default off, each its
+own A/B knob). A tie shares **weights only**: the mirrored side owns no weight at all, reads
+the owner's transposed at the use site (so there is exactly one `Param` per pair — never two
+module fields holding one id), and keeps its own bias plus **one learnable output scale**
+(`TiedOut`, init 1) — the input rim reads hard 0/1 rows while the output rim emits logits, so
+the tie pinning the magnitude to the input side needs that one scalar back.
+
+```text
+tie_finger_alphabet : E'      = Eᵀ                     owner finger_embed   (needs d_f)
+tie_lane_alphabet   : lane_out= lane_inᵀ               owner lane_in        (needs d_l = d_q)
+tie_rims            : early_out_proj = in_proj[lanes]ᵀ owner in_proj        (clock rows free)
+gate_from_query     : σ(Linear(d_q → 2·slots)) on q_t[ch], shared over the 16 lanes
+lane_address_rank r : a_t = Σ_c N_c u_t[c] ; x = in_proj([a_t | clock]) ; q_t[c] = M_c·read(x)
+                      N_c : d_l → r,  M_c : r → d_q  (per lane; M_c = N_cᵀ under tie_rims)
+```
+
+The first two tie a **vocabulary** (the same io language at both ends — textbook tied
+embeddings, one level apart), and they compose: with both on, the code a tick embeds to and
+the query that re-emits it live in one basis, so "repeat" is the identity direction there.
+`tie_rims` is a **stronger claim** — the residual-stream subspace a lane writes into is the
+one it is read from, across the whole Mamba stack — hence its own knob. `lane_address_rank`
+answers the redundancy `LaneOrder::Random` creates: the 15 non-drum lanes are exchangeable by
+construction, so their per-lane rim blocks (~2.9M of the rim's 3.53M) are 15 copies of the
+same statistics — but tying them outright would collapse the model (identical read columns ⇒
+identical queries ⇒ all 15 lanes predict the same notes), so the sharing goes into the decode
+instead: one `r`-wide bottleneck all lanes write into and read out of, lane identity being
+only the address. `r < d_model` is asserted (at `r = d_model` the shared write is invertible).
+Every one of these changes the param set ⇒ **fresh `name--NNN` dir**.
 
 **Chained heads** (`ChainCond`) — each split's second factor is finished only once the first
 is known, which is what lets two narrow softmaxes lose nothing to one wide one:

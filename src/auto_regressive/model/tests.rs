@@ -36,6 +36,27 @@ fn tiny_config(io: &IoConfig) -> IoArConfig {
         .with_start_latents(0)
 }
 
+/// The sharing knobs, off and **fully on**, over one base config: both alphabets tied, the
+/// state rim tied, the gates read off each lane's query, and the per-lane rim blocks factored
+/// through a shared address bottleneck. Every path (`forward` / `step` / `prime`) must agree
+/// under both, so the parity contracts are checked against each.
+///
+/// The base config must carry a finger alphabet and equal lane dims — the ties are on those.
+/// `lane_address_rank` is `1` because the toy `d_model` is `2` and the rank must compress it.
+fn sharing_variants(cfg: IoArConfig) -> Vec<(&'static str, IoArConfig)> {
+    vec![
+        ("untied", cfg.clone()),
+        (
+            "fully tied",
+            cfg.with_tie_finger_alphabet(true)
+                .with_tie_lane_alphabet(true)
+                .with_tie_rims(true)
+                .with_gate_from_query(true)
+                .with_lane_address_rank(Some(1)),
+        ),
+    ]
+}
+
 /// Cursors at the start of a `ticks`-long sequence — where the start latents are still due.
 fn cursors_at_start(ticks: usize) -> ClassCursors {
     ClassCursors::new(ticks)
@@ -250,35 +271,41 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
 #[test]
 fn step_matches_the_chunked_forward_tick_by_tick() {
     // The recurrent path (generation) and the chunked path (training) must be the same
-    // function — a wiring regression in either shows up as a mismatch here.
+    // function — a wiring regression in either shows up as a mismatch here. Checked with the
+    // sharing knobs off AND fully on: a tie or the address factorization that resolved
+    // differently between the two paths would surface right here.
     let device = Device::default();
     let io = tiny_io();
-    let cfg = tiny_config(&io)
+    let base = tiny_config(&io)
         .with_octave_cond_rank(Some(2))
-        .with_finger_factor_dim(Some(4));
-    let model = cfg.init(&device);
-    let seq = 3;
-    let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 1) % 7], &[1.0, 0.0], i % 3, Some(i % 2), 0.0))
-        .collect();
-    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+        .with_finger_factor_dim(Some(4))
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3));
+    for (name, cfg) in sharing_variants(base) {
+        let model = cfg.init(&device);
+        let seq = 3;
+        let rows: Vec<Vec<f32>> = (0..seq * LANES)
+            .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, (i + 1) % 7], &[1.0, 0.0], i % 3, Some(i % 2), 0.0))
+            .collect();
+        let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
-    let (chunked, _c, _chain, _g) = model.forward_with_caches(
-        x.clone(),
-        None,
-        caches(&cfg, 1, &device),
-        &mut cursors_at_start(seq),
-    );
+        let (chunked, _c, _chain, _g) = model.forward_with_caches(
+            x.clone(),
+            None,
+            caches(&cfg, 1, &device),
+            &mut cursors_at_start(seq),
+        );
 
-    let mut cache = caches(&cfg, 1, &device);
-    let mut cursors = cursors_at_start(seq);
-    for t in 0..seq {
-        let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
-        cache = c;
-        let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-        let diff = (y - want).abs().max().into_scalar::<f32>();
-        assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
+        let mut cache = caches(&cfg, 1, &device);
+        let mut cursors = cursors_at_start(seq);
+        for t in 0..seq {
+            let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+            let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
+            cache = c;
+            let want = chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+            let diff = (y - want).abs().max().into_scalar::<f32>();
+            assert!(diff < 1e-4, "{name}, tick {t}: step and forward disagree by {diff}");
+        }
     }
 }
 
@@ -290,53 +317,57 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
     // would open on a distribution training never scored.
     let device = Device::default();
     let io = tiny_io();
-    let cfg = tiny_config(&io)
+    let base = tiny_config(&io)
         .with_start_latents(3)
-        .with_finger_factor_dim(Some(4));
-    let model = cfg.init(&device);
-    let seq = 3;
-    let rows: Vec<Vec<f32>> = (0..seq * LANES)
-        .map(|i| {
-            io_row(
-                &io,
-                i % LANES == crate::song::instruments::DRUM_LANE,
-                &[i % 7, (i + 1) % 7],
-                &[1.0, 0.0],
-                i % 3,
-                Some(i % 2),
-                0.0,
-            )
-        })
-        .collect();
-    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+        .with_finger_factor_dim(Some(4))
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3));
+    for (name, cfg) in sharing_variants(base) {
+        let model = cfg.init(&device);
+        let seq = 3;
+        let rows: Vec<Vec<f32>> = (0..seq * LANES)
+            .map(|i| {
+                io_row(
+                    &io,
+                    i % LANES == crate::song::instruments::DRUM_LANE,
+                    &[i % 7, (i + 1) % 7],
+                    &[1.0, 0.0],
+                    i % 3,
+                    Some(i % 2),
+                    0.0,
+                )
+            })
+            .collect();
+        let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
 
-    let mut chunk_cursors = cursors_at_start(seq);
-    assert_eq!(1, model.primed_rows(&chunk_cursors));
-    let (chunked, _c, _chain, _g) = model.forward_with_caches(
-        x.clone(),
-        None,
-        caches(&cfg, 1, &device),
-        &mut chunk_cursors,
-    );
-    // one row per tick, plus the primed one; the whole latent run is behind the cursor now.
-    assert_eq!([1, seq + 1, LANES * io.io_dim()], chunked.dims());
-    assert_eq!(3 + seq, chunk_cursors.stack);
-    assert_eq!(0, model.primed_rows(&chunk_cursors));
+        let mut chunk_cursors = cursors_at_start(seq);
+        assert_eq!(1, model.primed_rows(&chunk_cursors));
+        let (chunked, _c, _chain, _g) = model.forward_with_caches(
+            x.clone(),
+            None,
+            caches(&cfg, 1, &device),
+            &mut chunk_cursors,
+        );
+        // one row per tick, plus the primed one; the whole latent run is behind the cursor now.
+        assert_eq!([1, seq + 1, LANES * io.io_dim()], chunked.dims());
+        assert_eq!(3 + seq, chunk_cursors.stack);
+        assert_eq!(0, model.primed_rows(&chunk_cursors));
 
-    let mut cursors = cursors_at_start(seq);
-    let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
-    let (primed, _chain) = primed.expect("start latents were still due");
-    // `prime` consumed the latents and no user token, so the steps below resume in lockstep.
-    assert_eq!(3, cursors.stack);
-    let row = |t: usize| chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-    let diff = (primed - row(0)).abs().max().into_scalar::<f32>();
-    assert!(diff < 1e-4, "prime and forward disagree by {diff}");
-    for t in 0..seq {
-        let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
-        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
-        cache = c;
-        let diff = (y - row(t + 1)).abs().max().into_scalar::<f32>();
-        assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
+        let mut cursors = cursors_at_start(seq);
+        let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+        let (primed, _chain) = primed.expect("start latents were still due");
+        // `prime` consumed the latents and no user token, so the steps below resume in lockstep.
+        assert_eq!(3, cursors.stack);
+        let row = |t: usize| chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let diff = (primed - row(0)).abs().max().into_scalar::<f32>();
+        assert!(diff < 1e-4, "{name}: prime and forward disagree by {diff}");
+        for t in 0..seq {
+            let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+            let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
+            cache = c;
+            let diff = (y - row(t + 1)).abs().max().into_scalar::<f32>();
+            assert!(diff < 1e-4, "{name}, tick {t}: step and forward disagree by {diff}");
+        }
     }
 }
 
@@ -679,3 +710,267 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
     assert_eq!([coords, d_f], model.finger_embed.unwrap().weight.dims());
     assert_eq!([d_f, coords], model.finger_unembed.unwrap().weight.dims());
 }
+
+#[test]
+fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
+    // The tie's arithmetic, pinned: `logits[f, c] = q_f · E_c`, the SAME direction the input
+    // rim embeds coordinate `c` along. A transpose applied on the wrong side would still
+    // typecheck (the map is square in shape terms) and would silently train a second,
+    // unrelated alphabet — this is what catches that.
+    let device = Device::default();
+    let io = tiny_io();
+    let d_f = 4;
+    let cfg = tiny_config(&io)
+        .with_finger_factor_dim(Some(d_f))
+        .with_tie_finger_alphabet(true);
+    let mut model = cfg.init(&device);
+    assert!(
+        model.finger_unembed.is_none(),
+        "a tied pair owns exactly ONE weight — the optimizer must see one entry, not two"
+    );
+    let e = model.finger_embed.as_ref().unwrap().weight.val(); // [coords, d_f]
+    let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
+    let coords = width - 1;
+
+    // one factored row: distinct gate logits and a distinct query per finger.
+    let f_io = cfg.factored_io_dim();
+    let mut row = vec![0.0f32; f_io];
+    for f in 0..fingers {
+        let block = f * (1 + d_f);
+        row[block] = f as f32;
+        for i in 0..d_f {
+            row[block + 1 + i] = 0.5 * (i as f32) - (f as f32);
+        }
+    }
+    let expand = |model: &IoAr| -> Vec<f32> {
+        model
+            .expand_fingers_rows(rows_tensor(vec![row.clone()], f_io, &device), true)
+            .into_data()
+            .iter::<f32>()
+            .collect()
+    };
+    let y = expand(&model);
+
+    // at init the readout's scale is 1 and its bias 0, so it is EXACTLY `q · Eᵀ`.
+    for f in 0..fingers {
+        let block = f * (1 + d_f);
+        let q = rows_tensor(vec![row[block + 1..block + 1 + d_f].to_vec()], d_f, &device);
+        let want: Vec<f32> = q
+            .matmul(e.clone().transpose())
+            .into_data()
+            .iter::<f32>()
+            .collect();
+        let got = &y[f * width + 1..f * width + 1 + coords];
+        for (c, (want, got)) in want.iter().zip(got).enumerate() {
+            assert!(
+                (want - got).abs() < 1e-6,
+                "finger {f}, coordinate {c}: want {want}, got {got}"
+            );
+        }
+    }
+    // the gate column is not part of the alphabet, so it still passes straight through.
+    assert_eq!(0.0, y[0]);
+    assert_eq!(1.0, y[width]);
+
+    // ---- the insurance scalar: one param that rescales the whole tied readout ----
+    // The input side reads hard 0/1 rows and the output side emits logits; the tie pins the
+    // weight magnitude to the input side's, so the readout owns a scale to buy it back.
+    let tied = model.finger_unembed_tied.as_mut().unwrap();
+    tied.scale = Param::from_tensor(Tensor::<1>::ones([1], &device).mul_scalar(2.0));
+    let doubled = expand(&model);
+    for f in 0..fingers {
+        for c in 0..coords {
+            let at = f * width + 1 + c;
+            assert!((2.0 * y[at] - doubled[at]).abs() < 1e-6, "coordinate {c}");
+        }
+        assert_eq!(y[f * width], doubled[f * width], "the gate is not scaled");
+    }
+}
+
+#[test]
+fn the_tied_readout_trains_the_embedding_it_reuses() {
+    // The point of the tie, and the thing a "share the weights" refactor can silently lose:
+    // gradient arriving at the OUTPUT rim must land on the input rim's weight. Here the input
+    // rim is not exercised at all — the queries are a constant — so every bit of this
+    // gradient came through the readout.
+    let device = Device::default().autodiff();
+    let io = tiny_io();
+    let d_f = 4;
+    let model = tiny_config(&io)
+        .with_finger_factor_dim(Some(d_f))
+        .with_tie_finger_alphabet(true)
+        .init(&device);
+    let f_io = model.fingers * (1 + d_f) + io.io_dim() - io.note_on_width();
+
+    let q = Tensor::<2>::ones([1, f_io], &device);
+    let loss = model.expand_fingers_rows(q, true).sum();
+    let grads = loss.backward();
+    let e = model.finger_embed.as_ref().unwrap().weight.val();
+    let g = e
+        .grad(&grads)
+        .expect("the tied readout must train the embedding it reuses");
+    assert!(g.abs().max().into_scalar::<f32>() > 0.0);
+}
+
+#[test]
+fn the_tied_lane_alphabet_and_state_rim_own_exactly_one_weight_each() {
+    // Every tie is weights-only: the mirrored side keeps its own bias and scale, and the
+    // owner's weight is the single Param the optimizer (and the record) sees.
+    let device = Device::default();
+    let io = tiny_io();
+    let (d_l, d_f) = (3, 4);
+    let cfg = tiny_config(&io)
+        .with_finger_factor_dim(Some(d_f))
+        .with_lane_factor_dim(Some(d_l))
+        .with_lane_out_dim(Some(d_l))
+        .with_tie_lane_alphabet(true)
+        .with_tie_rims(true);
+    let model = cfg.init(&device);
+    let f_io = cfg.factored_io_dim();
+
+    assert!(model.lane_out.is_none());
+    assert!(model.early_out_proj.is_none());
+    assert_eq!([f_io, d_l], model.lane_in.as_ref().unwrap().weight.dims());
+    // the lane readout's own bias is the full factored io width …
+    assert_eq!(
+        [f_io],
+        model.lane_out_tied.as_ref().unwrap().bias.as_ref().unwrap().dims()
+    );
+    // … and the state read's is the 16 per-lane queries, which is exactly what `in_proj`
+    // reads for the lanes (its clock rows are input-only and stay untied).
+    assert_eq!(
+        [LANES * d_l],
+        model.early_out_tied.as_ref().unwrap().bias.as_ref().unwrap().dims()
+    );
+    assert_eq!(LANES * d_l, model.rim_in_width);
+    assert_eq!(
+        [LANES * d_l, cfg.mamba_block.d_model],
+        model.in_proj.weight.dims()
+    );
+}
+
+#[test]
+fn the_query_gate_is_one_readout_shared_across_the_lanes() {
+    // `gate_from_query` moves the arbitration off the shared state (16 per-lane column
+    // blocks) onto each lane's own query (one readout for all 16). Lane identity still
+    // reaches it — through the query `early_out_proj` already made lane-specific.
+    let device = Device::default();
+    let io = tiny_io();
+    let d_q = 3;
+    let slots = io.note_on_fingers + 2;
+    let cfg = tiny_config(&io)
+        .with_lane_factor_dim(Some(d_q))
+        .with_lane_out_dim(Some(d_q))
+        .with_gate_from_query(true);
+    let model = cfg.init(&device);
+    assert_eq!(
+        [d_q, 2 * slots],
+        model.path_gate_proj.as_ref().unwrap().weight.dims(),
+        "one gate readout, not one per lane"
+    );
+
+    // the dense control still spends a column block per lane.
+    let dense = tiny_config(&io)
+        .with_lane_factor_dim(Some(d_q))
+        .with_lane_out_dim(Some(d_q))
+        .init(&device);
+    assert_eq!(
+        [cfg.mamba_block.d_model, 2 * LANES * slots],
+        dense.path_gate_proj.as_ref().unwrap().weight.dims()
+    );
+
+    // and the diagnostic means still come back as `[mean g_tmp, mean g_copy]` in [0, 1].
+    let rows: Vec<Vec<f32>> = (0..LANES)
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[1, 3], &[0.0, 0.0], 1, Some(0), 0.0))
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
+    let (y, _c, _chain, means) =
+        model.forward_with_caches(x, None, caches(&cfg, 1, &device), &mut cursors_at_start(1));
+    assert!(all_finite(&y));
+    let g: Vec<f32> = means.unwrap().into_data().iter::<f32>().collect();
+    assert_eq!(2, g.len());
+    assert!(g.iter().all(|v| (0.0..=1.0).contains(v)), "{g:?}");
+    // init-open: both paths start ~fully on (σ(4) ≈ 0.982), as in the dense variant.
+    assert!(g.iter().all(|v| *v > 0.9), "{g:?}");
+}
+
+#[test]
+fn the_lane_address_factorization_bottlenecks_both_rims() {
+    // Addressing × decoding: 16 per-lane addresses into ONE shared `r`-wide bottleneck,
+    // instead of 16 independent `d_l → d_model` writes and `d_model → d_q` reads.
+    let device = Device::default();
+    let io = tiny_io();
+    let (d_l, r) = (3, 1);
+    let d_model = 2;
+    let cfg = tiny_config(&io)
+        .with_lane_factor_dim(Some(d_l))
+        .with_lane_out_dim(Some(d_l))
+        .with_lane_address_rank(Some(r));
+    let model = cfg.init(&device);
+    // the state rim now speaks `r`, not `LANES · d_l` …
+    assert_eq!([r, d_model], model.in_proj.weight.dims());
+    assert_eq!(
+        [d_model, r],
+        model.early_out_proj.as_ref().unwrap().weight.dims()
+    );
+    // … and the per-lane maps are what carry lane identity.
+    assert_eq!([LANES, d_l, r], model.lane_addr_in.as_ref().unwrap().dims());
+    assert_eq!([LANES, r, d_l], model.lane_addr_out.as_ref().unwrap().dims());
+
+    // tied, the read maps ARE the addresses transposed — one Param per lane, not two.
+    let tied = cfg.clone().with_tie_rims(true).init(&device);
+    assert!(tied.lane_addr_out.is_none());
+    assert_eq!([LANES, r, d_l], tied.lane_read_maps().unwrap().dims());
+
+    let seq = 3;
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| io_row(&io, i % LANES == crate::song::instruments::DRUM_LANE, &[i % 7, 0], &[0.0, 0.0], i % 3, Some(i % 2), 0.0))
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+    for model in [&model, &tied] {
+        let (y, _c, _chain, _g) = model.forward_with_caches(
+            x.clone(),
+            None,
+            caches(&cfg, 1, &device),
+            &mut cursors_at_start(seq),
+        );
+        assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
+        assert!(all_finite(&y));
+    }
+}
+
+#[test]
+#[should_panic(expected = "the two lane dims are one dim")]
+fn tying_the_lane_alphabet_needs_its_two_dims_equal() {
+    let io = tiny_io();
+    let _ = tiny_config(&io)
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(4))
+        .with_tie_lane_alphabet(true)
+        .init(&Device::default());
+}
+
+#[test]
+#[should_panic(expected = "the two widths are one width")]
+fn tying_the_state_rim_needs_its_two_widths_equal() {
+    let io = tiny_io();
+    let _ = tiny_config(&io)
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(4))
+        .with_tie_rims(true)
+        .init(&Device::default());
+}
+
+#[test]
+#[should_panic(expected = "must compress the state rim")]
+fn the_lane_address_rank_must_compress_the_state_rim() {
+    let io = tiny_io();
+    // d_model is 2 in the toy block, so rank 2 is the invertible case that shares nothing.
+    let _ = tiny_config(&io)
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3))
+        .with_lane_address_rank(Some(2))
+        .init(&Device::default());
+}
+
+

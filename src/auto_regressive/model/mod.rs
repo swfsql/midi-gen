@@ -30,6 +30,17 @@
 //! 128, but without the shared alphabet it is still **12 columns per finger**, and
 //! `MovingHand`'s register bands starve most `(finger, octave)` cells by construction.
 //!
+//! **Either alphabet's two maps can also be TIED across the rims**
+//! ([`IoArConfig::tie_finger_alphabet`], [`IoArConfig::tie_lane_alphabet`]), so a coordinate —
+//! or an io feature — is one direction rather than two, trained by every occurrence of it as
+//! an input *and* as a target. A tie shares weights only: the readout keeps its own bias and
+//! one learnable output scale ([`TiedOut`]). The state rim can be tied the same way
+//! ([`IoArConfig::tie_rims`]), and the rim gates can be lifted off the state onto each lane's
+//! own query ([`IoArConfig::gate_from_query`]) so 16 lanes stop learning 16 arbitration
+//! policies. Under [`IoArConfig::lane_address_rank`] the per-lane rim blocks themselves
+//! factor into a per-lane address into ONE shared `r`-dimensional bottleneck — the answer to
+//! the 15 non-drum lanes being exchangeable under `LaneOrder::Random`.
+//!
 //! **The heads are chained, not independent** ([`ChainCond`]). A key is
 //! `P(pitch class) · P(octave | pitch class)` and an instrument `P(group) · P(member |
 //! group)`. Two *independent* softmaxes would be a rank-1 table: a model torn between C2 and
@@ -183,6 +194,92 @@ pub struct IoArConfig {
     #[config(default = "None")]
     pub lane_out_dim: Option<usize>,
 
+    /// **Tie the shared finger alphabet's two maps**: the readout becomes `E' = Eᵀ`, so a
+    /// coordinate has ONE direction in the alphabet, trained by every strike of it as an
+    /// input *and* as a target. The textbook tied embedding, one level down: the sharing
+    /// argument [`Self::finger_factor_dim`] makes across fingers and lanes, extended across
+    /// the two rims.
+    ///
+    /// Only the **weights** are shared. The readout keeps its own per-coordinate bias and a
+    /// single learnable output scale ([`TiedOut`]) — the input side reads hard 0/1 rows while
+    /// the output side emits logits, and the tie pins the weight magnitude to the input
+    /// side's. Requires [`Self::finger_factor_dim`]. NOT record-compatible across the switch.
+    #[config(default = false)]
+    pub tie_finger_alphabet: bool,
+
+    /// **Tie the shared lane alphabet's two maps**: `lane_out = lane_inᵀ`. The same argument
+    /// one level up — the lane-invariant io language gets one direction per io feature
+    /// instead of two.
+    ///
+    /// Composes with [`Self::tie_finger_alphabet`]: with both on, the code a tick is embedded
+    /// to and the query that re-emits it live in the same basis, so "the next tick repeats
+    /// this one" is the identity direction there — the property the structural copy already
+    /// exploits, now reachable by the temporal path.
+    ///
+    /// Requires `lane_factor_dim == lane_out_dim` (both `Some`), and **couples them
+    /// permanently**: they can no longer be tuned apart while tied.
+    #[config(default = false)]
+    pub tie_lane_alphabet: bool,
+
+    /// **Tie the state rim**: `early_out_proj` becomes `in_proj`'s lane rows, transposed —
+    /// *the residual-stream direction a lane writes into is the direction it is read from*.
+    /// The clock rows (input-only, so they have no output counterpart) and both biases stay
+    /// untied, and the readout keeps its own scale.
+    ///
+    /// This is a **stronger claim** than the two alphabet ties above: those tie a vocabulary
+    /// (the same io language at both ends), this ties the read/write subspace of the state
+    /// across the whole Mamba stack. Worth its own A/B rather than a free ride.
+    ///
+    /// Requires [`Self::rim_in_width`] `==` [`Self::rim_out_width`], i.e. `lane_factor_dim ==
+    /// lane_out_dim` when dense (automatic under [`Self::lane_address_rank`], where both are
+    /// the address rank). Under the factorization it ties **both** levels: the shared write
+    /// against the shared read, and each lane's address against its own read map.
+    #[config(default = false)]
+    pub tie_rims: bool,
+
+    /// Read the rim path gates off each lane's own **query** (`Linear(d_q → 2·gate_slots)`,
+    /// shared across the 16 lanes) instead of off the shared state (`Linear(d_model →
+    /// 2·16·gate_slots)`, per-lane columns).
+    ///
+    /// `path_gate_proj` is otherwise the last rim component that spends per-lane columns of
+    /// its own: 16 lanes each learn their own temporal-vs-copy arbitration policy from
+    /// scratch. Everything else on the rim already obeys the rule that makes lane sharing
+    /// safe — *anything computed from a lane's own code or query can be shared across lanes,
+    /// because lane identity was already injected by `in_proj` / `early_out_proj`* (the
+    /// silence veto reads its lane's row; the gate does not). At `d_q = 256` that is ~5k
+    /// parameters instead of ~123k, and the gate then rides the same `d_q` bottleneck its
+    /// lane's content does. Incompatible with [`Self::bypass`], which computes no query.
+    #[config(default = false)]
+    pub gate_from_query: bool,
+
+    /// **Addressing × decoding** factorization of the per-lane state rim: instead of 16
+    /// independent `d_l → d_model` writes and 16 independent `d_model → d_q` reads, every
+    /// lane addresses a shared `r`-dimensional bottleneck.
+    ///
+    /// ```text
+    /// in :  a_t = Σ_c N_c · u_t[c]              N_c : d_l → r     (per lane)
+    ///       x   = in_proj([a_t | clock_t])      in_proj : r → d_model  (SHARED write)
+    /// out:  c_t = early_out_proj(x)             early_out_proj : d_model → r (SHARED read)
+    ///       q_t[c] = M_c · c_t                  M_c : r → d_q     (per lane)
+    /// ```
+    ///
+    /// **Why**: under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) the 15
+    /// non-drum lanes are drawn from a uniform permutation on every parse, so they are
+    /// exchangeable by construction and their per-lane rim blocks are 15 copies learning the
+    /// same statistics (~2.9M of the rim's 3.17M at the production config). Tying them
+    /// outright would collapse the model — identical read columns ⇒ identical queries ⇒ all
+    /// 15 lanes predict the same notes — so the sharing goes into the *decode* instead: all
+    /// lanes write into and read out of ONE `r`-dimensional subspace of the state, and lane
+    /// identity is only the address that picks a lane's part out of it.
+    ///
+    /// Note this is a **real bottleneck on both rims**: one tick's whole 16-lane input is
+    /// summed into `r` numbers before it enters the state, and the output rim reads `r` of
+    /// the `d_model` state dimensions. `r` must stay strictly below `d_model` — at `r =
+    /// d_model` the shared write is invertible and the per-lane maps can undo it, so nothing
+    /// is shared (the same argument as [`Self::finger_factor_dim`]).
+    #[config(default = "None")]
+    pub lane_address_rank: Option<usize>,
+
     /// **Structural rim copy** — "the next tick repeats this one", for free. The input io
     /// tick already lives in the logits' layout, so the copy path is the fixed
     /// [`logit_view`] affine times a learnable per-slot `β` (per finger + instrument +
@@ -306,6 +403,65 @@ impl IoArConfig {
     /// event) + one for the stack bit.
     pub const fn gate_slots(&self) -> usize {
         self.note_on_fingers + 2
+    }
+
+    /// What `in_proj` reads for the lanes, **before** the clock columns: the 16 per-lane codes
+    /// concatenated, or the single summed address under [`Self::lane_address_rank`].
+    pub fn rim_in_width(&self) -> usize {
+        self.lane_address_rank
+            .unwrap_or_else(|| LANES * self.lane_in_dim())
+    }
+
+    /// What `early_out_proj` emits: the 16 per-lane queries concatenated, or the shared
+    /// address read under [`Self::lane_address_rank`].
+    pub fn rim_out_width(&self) -> usize {
+        self.lane_address_rank
+            .unwrap_or_else(|| LANES * self.lane_query_dim())
+    }
+
+    /// Every constraint the tie / factorization knobs put on the rest of the layout, checked
+    /// once at init so a bad combination fails at launch rather than as a matmul dim mismatch
+    /// deep inside a forward.
+    fn assert_sharing(&self) {
+        assert!(
+            !self.tie_finger_alphabet || self.finger_factor_dim.is_some(),
+            "tie_finger_alphabet ties the finger alphabet's readout to its embedding, so \
+             there has to be one (finger_factor_dim)"
+        );
+        if self.tie_lane_alphabet {
+            assert_eq!(
+                self.lane_factor_dim, self.lane_out_dim,
+                "tie_lane_alphabet makes lane_out the transpose of lane_in, so the two lane \
+                 dims are one dim — set them equal (and both Some)"
+            );
+            assert!(
+                self.lane_factor_dim.is_some(),
+                "tie_lane_alphabet ties the lane alphabet's two maps, so there has to be one \
+                 (lane_factor_dim / lane_out_dim)"
+            );
+        }
+        assert!(
+            !self.tie_rims || self.rim_in_width() == self.rim_out_width(),
+            "tie_rims makes early_out_proj the transpose of in_proj's lane rows, so the two \
+             widths are one width: got {} in vs {} out (set lane_factor_dim == lane_out_dim, \
+             or use lane_address_rank, which makes both the rank)",
+            self.rim_in_width(),
+            self.rim_out_width(),
+        );
+        assert!(
+            !self.gate_from_query || !self.bypass,
+            "gate_from_query reads the gates off the temporal query, which bypass does not \
+             compute"
+        );
+        if let Some(r) = self.lane_address_rank {
+            assert!(
+                r >= 1 && r < self.mamba_block.d_model,
+                "lane_address_rank must compress the state rim (1 ≤ r < d_model = {}); at \
+                 r = d_model the shared write is invertible and each lane's address can undo \
+                 it, so nothing is shared",
+                self.mamba_block.d_model,
+            );
+        }
     }
 }
 
@@ -443,29 +599,93 @@ pub struct ChainInputs {
     pub temporal_gate: Option<Tensor<2>>,
 }
 
+/// The output side of a **tied pair**: `y = scale · (x · Wᵀ) + bias`, where `W` is the paired
+/// *input* map's weight `[in, out]` and this readout runs `out → in`.
+///
+/// A tie shares **weights only**. Two things stay private to the readout:
+/// - its **bias**, which has no counterpart on the input side at all (zero-init: a logit bias
+///   of 0 is the neutral start, and every head downstream is either a softmax or a sigmoid);
+/// - one learnable **scale**, init `1`. The input side sees hard 0/1 io rows while the output
+///   side emits logits, and the tie pins the weight magnitude to whatever the input side
+///   wants; a single scalar per tied readout buys the output magnitude back and removes the
+///   failure mode outright.
+///
+/// The weight is never stored here — it is read from the owning map at use site
+/// (`w.val().transpose()`), so exactly one [`Param`] exists per tied pair and the optimizer
+/// sees exactly one entry for it.
+#[derive(Module, Debug)]
+pub struct TiedOut {
+    /// Per-output bias `[out]`, zero-init. `None` for a bias-free readout.
+    pub bias: Option<Param<Tensor<1>>>,
+    /// The readout's own output scale `[1]`, init `1`.
+    pub scale: Param<Tensor<1>>,
+}
+
+impl TiedOut {
+    fn init(out: usize, bias: bool, device: &Device) -> Self {
+        Self {
+            bias: bias.then(|| Param::from_tensor(Tensor::<1>::zeros([out], device))),
+            scale: Param::from_tensor(Tensor::<1>::ones([1], device)),
+        }
+    }
+
+    /// `x [rows, out] · Wᵀ` for the paired weight `w [in, out]`, scaled and (optionally)
+    /// biased — the transposed twin of `Linear::forward` on that same `w`.
+    ///
+    /// `bias = false` drops `b` for callers that add it themselves once (the copy combiner
+    /// rides on top of a path that already carries it).
+    fn forward(&self, x: Tensor<2>, w: Tensor<2>, bias: bool) -> Tensor<2> {
+        let y = x.matmul(w.transpose()) * self.scale.val().unsqueeze_dim::<2>(0);
+        match (bias, &self.bias) {
+            (true, Some(b)) => y + b.val().unsqueeze_dim::<2>(0),
+            _ => y,
+        }
+    }
+}
+
 #[derive(Module, Debug)]
 pub struct IoAr {
     /// Shared finger embedding `E: Linear(coords → d_f)` (bias-free), applied to every
-    /// finger of every lane. `None` under the dense layout.
+    /// finger of every lane. `None` under the dense layout. Under
+    /// [`IoArConfig::tie_finger_alphabet`] this is also the **readout**, transposed.
     pub finger_embed: Option<Linear>,
-    /// Shared finger readout `E': Linear(d_f → coords)` (per-coordinate bias). Untied from
-    /// [`Self::finger_embed`].
+    /// Shared finger readout `E': Linear(d_f → coords)` (per-coordinate bias). `None` when
+    /// tied to [`Self::finger_embed`] (then [`Self::finger_unembed_tied`] carries the bias
+    /// and the scale) or when there is no alphabet.
     pub finger_unembed: Option<Linear>,
+    /// The finger readout's own bias + scale under [`IoArConfig::tie_finger_alphabet`].
+    pub finger_unembed_tied: Option<TiedOut>,
     /// Chains the **octave** logits on the pitch class (see [`ChainCond`]).
     pub octave_cond: ChainCond,
     /// Chains the instrument **member** logits on the group.
     pub member_cond: ChainCond,
-    /// Shared per-lane input embedding (see [`IoArConfig::lane_factor_dim`]).
+    /// Shared per-lane input embedding (see [`IoArConfig::lane_factor_dim`]). Under
+    /// [`IoArConfig::tie_lane_alphabet`] this is also the per-lane **output** map, transposed.
     pub lane_in: Option<Linear>,
-    /// Shared per-lane output map (see [`IoArConfig::lane_out_dim`]).
+    /// Shared per-lane output map (see [`IoArConfig::lane_out_dim`]). `None` when tied to
+    /// [`Self::lane_in`] or when there is no lane alphabet.
     pub lane_out: Option<Linear>,
+    /// The lane readout's own bias + scale under [`IoArConfig::tie_lane_alphabet`].
+    pub lane_out_tied: Option<TiedOut>,
+    /// The state write: `[rim_in_width | clock] → d_model`. Under
+    /// [`IoArConfig::tie_rims`] its lane rows are also the state **read**, transposed.
     pub in_proj: Linear,
     pub layers: Layers<Mamba3>,
     pub norm_f: RmsNorm,
-    pub early_out_proj: Linear,
-    /// Rim path gates (`d_model → 2·16·gate_slots`, init-open): first half gates the
-    /// temporal content, second half the copy path. The state emits the
-    /// temporal-vs-copy *decision*; the copy *content* is memoryless.
+    /// The state read: `d_model → rim_out_width`. `None` when tied to [`Self::in_proj`].
+    pub early_out_proj: Option<Linear>,
+    /// The state read's own bias + scale under [`IoArConfig::tie_rims`].
+    pub early_out_tied: Option<TiedOut>,
+    /// Per-lane **address** into the shared rim bottleneck, `[LANES, d_l, r]` (see
+    /// [`IoArConfig::lane_address_rank`]). `None` under the dense rim.
+    pub lane_addr_in: Option<Param<Tensor<3>>>,
+    /// Per-lane **read** out of it, `[LANES, r, d_q]`. `None` under the dense rim, and also
+    /// when tied — [`IoArConfig::tie_rims`] makes it [`Self::lane_addr_in`] transposed.
+    pub lane_addr_out: Option<Param<Tensor<3>>>,
+    /// Rim path gates, init-open: first half gates the temporal content, second half the copy
+    /// path. `d_model → 2·16·gate_slots` (per-lane columns) or, under
+    /// [`IoArConfig::gate_from_query`], `d_q → 2·gate_slots` shared across the lanes. Either
+    /// way the *decision* comes from state and the copy *content* is memoryless.
     pub path_gate_proj: Option<Linear>,
     /// The copy path's per-slot scale `β` `[gate_slots]` (see [`IoArConfig::prev_copy`]).
     pub copy_scale: Option<Param<Tensor<1>>>,
@@ -486,6 +706,14 @@ pub struct IoAr {
     pub instrument_group_bins: usize,
     pub instrument_member_bins: usize,
     pub stack_bins: usize,
+    /// Per-lane query width `d_q` — also the context width the chained heads and (under
+    /// [`IoArConfig::gate_from_query`]) the path gates read.
+    pub lane_query_dim: usize,
+    /// What `in_proj` reads for the lanes, before its clock columns — the rows
+    /// [`IoArConfig::tie_rims`] hands to the state read (see [`IoArConfig::rim_in_width`]).
+    pub rim_in_width: usize,
+    /// See [`IoArConfig::gate_from_query`].
+    pub gate_from_query: bool,
     pub bypass: bool,
     /// Whether the data carries the opening lead-in — read only by [`IoAr::null_rim_io`].
     pub opening_lead_in: bool,
@@ -493,36 +721,70 @@ pub struct IoAr {
 
 impl IoArConfig {
     pub fn init(&self, device: &Device) -> IoAr {
+        self.assert_sharing();
         let d_model = self.mamba_block.d_model;
         let coords = self.finger_coord_dim();
         let f_io = self.factored_io_dim();
         let d_l = self.lane_in_dim();
         let d_q = self.lane_query_dim();
         let slots = self.gate_slots();
+        let rim_in = self.rim_in_width();
+        let rim_out = self.rim_out_width();
 
         let finger_embed = self.finger_factor_dim.map(|d_f| {
             LinearConfig::new(coords, d_f)
                 .with_bias(false)
                 .init(device)
         });
+        // Tied: the readout IS `finger_embed` transposed, and owns only its bias + scale.
         let finger_unembed = self
             .finger_factor_dim
+            .filter(|_| !self.tie_finger_alphabet)
             .map(|d_f| LinearConfig::new(d_f, coords).with_bias(true).init(device));
+        let finger_unembed_tied = (self.finger_factor_dim.is_some() && self.tie_finger_alphabet)
+            .then(|| TiedOut::init(coords, true, device));
         let lane_in = self
             .lane_factor_dim
             .map(|d_l| LinearConfig::new(f_io, d_l).with_bias(false).init(device));
         let lane_out = self
             .lane_out_dim
+            .filter(|_| !self.tie_lane_alphabet)
             .map(|d_q| LinearConfig::new(d_q, f_io).with_bias(true).init(device));
+        let lane_out_tied = self
+            .tie_lane_alphabet
+            .then(|| TiedOut::init(f_io, true, device));
+        // The per-lane addresses into the shared rim bottleneck. Kaiming-uniform on the
+        // fan-in of ONE lane's map, matching what `Linear` would have given the per-lane
+        // column block these replace.
+        let addr_init = Initializer::KaimingUniform {
+            gain: 1.0 / f64::sqrt(3.0),
+            fan_out_only: false,
+        };
+        let lane_addr_in = self.lane_address_rank.map(|r| {
+            addr_init
+                .clone()
+                .init_with([LANES, d_l, r], Some(d_l), Some(r), device)
+        });
+        let lane_addr_out = self
+            .lane_address_rank
+            .filter(|_| !self.tie_rims)
+            .map(|r| addr_init.init_with([LANES, r, d_q], Some(r), Some(d_q), device));
+        let early_out_proj = (!self.tie_rims)
+            .then(|| LinearConfig::new(d_model, rim_out).with_bias(true).init(device));
+        let early_out_tied = self.tie_rims.then(|| TiedOut::init(rim_out, true, device));
 
         // Both rim paths are gated from the LAST Mamba layer's output; init-open, so from
         // step 0 the structural copy already contributes (holds are right immediately) and
         // training learns to CLOSE a path where it should not contribute.
         let (path_gate_proj, copy_scale) = if self.prev_copy {
-            let mut gate = LinearConfig::new(d_model, 2 * LANES * slots)
-                .with_bias(true)
-                .init(device);
-            let bias = Tensor::<1>::ones([2 * LANES * slots], device).mul_scalar(GATE_OPEN_BIAS);
+            // From the shared state (per-lane columns) or from each lane's own query (one
+            // readout, shared across the 16 lanes) — see `gate_from_query`.
+            let (gate_in, gate_out) = match self.gate_from_query {
+                true => (d_q, 2 * slots),
+                false => (d_model, 2 * LANES * slots),
+            };
+            let mut gate = LinearConfig::new(gate_in, gate_out).with_bias(true).init(device);
+            let bias = Tensor::<1>::ones([gate_out], device).mul_scalar(GATE_OPEN_BIAS);
             gate.bias = Some(Param::from_tensor(bias));
             let scale = Param::from_tensor(
                 Tensor::<1>::ones([slots], device).mul_scalar(self.copy_scale_init),
@@ -565,6 +827,7 @@ impl IoArConfig {
         IoAr {
             finger_embed,
             finger_unembed,
+            finger_unembed_tied,
             octave_cond: ChainCond::init(
                 self.octave_cond_rank,
                 d_q,
@@ -581,7 +844,8 @@ impl IoArConfig {
             ),
             lane_in,
             lane_out,
-            in_proj: LinearConfig::new(LANES * d_l + self.clock.dim(), d_model)
+            lane_out_tied,
+            in_proj: LinearConfig::new(rim_in + self.clock.dim(), d_model)
                 .with_bias(true)
                 .init(device),
             layers: LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
@@ -591,9 +855,10 @@ impl IoArConfig {
                 .with_class_latents(vec![ClassLatent::Start; self.start_latents])
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
-            early_out_proj: LinearConfig::new(d_model, LANES * d_q)
-                .with_bias(true)
-                .init(device),
+            early_out_proj,
+            early_out_tied,
+            lane_addr_in,
+            lane_addr_out,
             path_gate_proj,
             copy_scale,
             combiner,
@@ -607,6 +872,9 @@ impl IoArConfig {
             instrument_group_bins: self.instrument_group_bins,
             instrument_member_bins: self.instrument_member_bins,
             stack_bins: self.stack_bins,
+            lane_query_dim: d_q,
+            rim_in_width: rim_in,
+            gate_from_query: self.gate_from_query,
             bypass: self.bypass,
             opening_lead_in: self.opening_lead_in,
         }
@@ -677,21 +945,23 @@ fn embed_fingers_rows(
 }
 
 /// Expand the factored per-lane output back to full io logits through the shared finger
-/// readout (identity when `unembed` is `None`): per finger `[gate | query(d_f)] →
-/// [gate | coords]` with `logits[f, c] = q_f · E'_c (+ b_c)`. `bias = false` drops `b_c` —
-/// the temporal path adds it once, the copy delta is additive on top.
+/// readout (identity when `d_f` is `None`): per finger `[gate | query(d_f)] →
+/// [gate | coords]` with `logits[f, c] = q_f · E'_c (+ b_c)`.
+///
+/// `readout` is the shared map itself — its own `Linear`, or the transposed embedding under
+/// [`IoArConfig::tie_finger_alphabet`] — applied to every finger of every lane at once.
 fn expand_fingers_rows(
-    unembed: Option<&Linear>,
+    d_f: Option<usize>,
     fingers: usize,
     width: usize,
     y: Tensor<2>,
-    bias: bool,
+    readout: impl FnOnce(Tensor<2>) -> Tensor<2>,
 ) -> Tensor<2> {
-    let Some(unembed) = unembed else {
+    let Some(d_f) = d_f else {
         return y;
     };
     let [rows, total] = y.dims();
-    let [d_f, coords] = unembed.weight.dims();
+    let coords = width - 1;
     let head_w = fingers * (1 + d_f);
     let head = y
         .clone()
@@ -699,18 +969,18 @@ fn expand_fingers_rows(
         .reshape([rows * fingers, 1 + d_f]);
     let tail = y.narrow(1, head_w, total - head_w);
     let gate = head.clone().narrow(1, 0, 1); // per-finger gate logit, kept dense
-    let q = head.narrow(1, 1, d_f);
-    let c = if bias {
-        unembed.forward(q)
-    } else {
-        q.matmul(unembed.weight.val())
-    };
+    let c = readout(head.narrow(1, 1, d_f));
     assert_eq!([rows * fingers, coords], c.dims());
     let note_on = Tensor::cat(vec![gate, c], 1).reshape([rows, fingers * width]);
     Tensor::cat(vec![note_on, tail], 1)
 }
 
 impl IoAr {
+    /// The shared finger alphabet's width, `None` under the dense layout.
+    fn finger_factor_dim(&self) -> Option<usize> {
+        self.finger_embed.as_ref().map(|e| e.weight.dims()[1])
+    }
+
     fn embed_fingers_rows(&self, x: Tensor<2>) -> Tensor<2> {
         embed_fingers_rows(
             self.finger_embed.as_ref(),
@@ -720,14 +990,94 @@ impl IoAr {
         )
     }
 
+    /// The shared finger readout applied to `[rows·fingers, d_f]` queries: its own weights,
+    /// or `E`'s transposed under [`IoArConfig::tie_finger_alphabet`]. `bias = false` drops the
+    /// per-coordinate bias — the temporal path adds it once and the copy delta is additive on
+    /// top.
+    fn finger_readout(&self, q: Tensor<2>, bias: bool) -> Tensor<2> {
+        match (&self.finger_unembed, &self.finger_unembed_tied) {
+            (Some(lin), _) if bias => lin.forward(q),
+            (Some(lin), _) => q.matmul(lin.weight.val()),
+            (None, Some(tied)) => {
+                let e = self
+                    .finger_embed
+                    .as_ref()
+                    .expect("a tied finger readout reuses the embedding it is tied to");
+                tied.forward(q, e.weight.val(), bias)
+            }
+            (None, None) => q,
+        }
+    }
+
     fn expand_fingers_rows(&self, y: Tensor<2>, bias: bool) -> Tensor<2> {
         expand_fingers_rows(
-            self.finger_unembed.as_ref(),
+            self.finger_factor_dim(),
             self.fingers,
             self.finger_width,
             y,
-            bias,
+            |q| self.finger_readout(q, bias),
         )
+    }
+
+    /// The shared lane readout applied to `[rows, d_q]` queries: its own weights, or
+    /// `lane_in`'s transposed under [`IoArConfig::tie_lane_alphabet`]. Identity under the
+    /// dense layout.
+    fn lane_readout(&self, q: Tensor<2>) -> Tensor<2> {
+        match (&self.lane_out, &self.lane_out_tied) {
+            (Some(lin), _) => lin.forward(q),
+            (None, Some(tied)) => {
+                let lane_in = self
+                    .lane_in
+                    .as_ref()
+                    .expect("a tied lane readout reuses the embedding it is tied to");
+                tied.forward(q, lane_in.weight.val(), true)
+            }
+            (None, None) => q,
+        }
+    }
+
+    /// The per-lane **read** maps `[LANES, r, d_q]` under
+    /// [`IoArConfig::lane_address_rank`]: their own, or each lane's address transposed under
+    /// [`IoArConfig::tie_rims`]. `None` under the dense rim.
+    fn lane_read_maps(&self) -> Option<Tensor<3>> {
+        match (&self.lane_addr_out, &self.lane_addr_in) {
+            (Some(m), _) => Some(m.val()),
+            (None, Some(n)) => Some(n.val().swap_dims(1, 2)),
+            (None, None) => None,
+        }
+    }
+
+    /// The state **read** for one flattened `[b·seq, d_model]` batch, returning one query row
+    /// per (batch, tick, lane): `[b·seq·LANES, d_q]`.
+    ///
+    /// Dense: `early_out_proj` emits all 16 queries at once (its per-lane columns ARE lane
+    /// identity). Factored: it emits the shared `r`-wide read and each lane's own map picks
+    /// its part out of it (see [`IoArConfig::lane_address_rank`]).
+    fn state_query_rows(&self, x: Tensor<3>) -> Tensor<2> {
+        let [b, seq, d_model] = x.dims();
+        let x2 = x.reshape([b * seq, d_model]);
+        let read = match (&self.early_out_proj, &self.early_out_tied) {
+            (Some(lin), _) => lin.forward(x2),
+            (None, Some(tied)) => {
+                // the tie's owner is `in_proj`; its clock rows are input-only, so only the
+                // lane rows have an output counterpart.
+                let w = self.in_proj.weight.val().narrow(0, 0, self.rim_in_width);
+                tied.forward(x2, w, true)
+            }
+            (None, None) => unreachable!("the state read is either its own map or tied"),
+        };
+        let d_q = self.lane_query_dim;
+        match self.lane_read_maps() {
+            None => read.reshape([b * seq * LANES, d_q]),
+            Some(m) => {
+                let [_lanes, r, _d_q] = m.dims();
+                read.reshape([1, b * seq, r])
+                    .expand([LANES, b * seq, r])
+                    .matmul(m)
+                    .swap_dims(0, 1)
+                    .reshape([b * seq * LANES, d_q])
+            }
+        }
     }
 
     /// One lane's io width.
@@ -958,49 +1308,68 @@ impl IoAr {
         let slots = self.fingers + 2;
 
         // temporal content: per-lane query → shared lane map → shared finger expansion. The
-        // pre-`lane_out` query is also the context the chained heads condition on.
-        let (mut y, chain_code) = if self.bypass {
+        // pre-`lane_out` query is also the context the chained heads condition on, and (under
+        // `gate_from_query`) what the rim gates read.
+        let (mut y, chain_code, q_lane) = if self.bypass {
             // Diagnostic: no temporal content at all, the memoryless rim is the model.
             let zeros = Tensor::<2>::zeros([b * seq * LANES, io_dim], &x.device()).cast(x.dtype());
-            (zeros, (None, None))
+            (zeros, (None, None), None)
         } else {
-            let q = self.early_out_proj.forward(x.clone());
-            let d_q = q.dims()[2] / LANES;
-            let q_lane = flatten_rows(q, d_q);
+            let q_lane = self.state_query_rows(x.clone());
             let code = (
                 self.octave_cond.code(q_lane.clone()),
                 self.member_cond.code(q_lane.clone()),
             );
-            let y = match &self.lane_out {
-                Some(lin) => lin.forward(q_lane),
-                None => q_lane,
-            };
-            (self.expand_fingers_rows(y, true), code)
+            let y = self.lane_readout(q_lane.clone());
+            (self.expand_fingers_rows(y, true), code, Some(q_lane))
         };
 
         let mut temporal_gate = None;
         let mut gate_means = None;
         if let Some(gate_proj) = &self.path_gate_proj {
-            // halves: `[b, seq, 2, lanes, slots]` — first half temporal, second copy.
-            let g = burn::tensor::activation::sigmoid(gate_proj.forward(x));
-            let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
-            gate_means = Some(Tensor::cat(
-                vec![
-                    g_m.clone().narrow(2, 0, LANES * slots).mean(),
-                    g_m.narrow(2, LANES * slots, LANES * slots).mean(),
-                ],
-                0,
-            ));
-            let g = g.reshape([b * seq, 2, LANES, slots]);
-            let take = |half: usize| -> Tensor<2> {
-                g.clone()
-                    .narrow(1, half, 1)
-                    .reshape([b * seq * LANES, slots])
+            let (g_tmp_slots, g_copy_slots, means) = if self.gate_from_query {
+                // One readout shared across the 16 lanes, read off each lane's own query:
+                // `[rows, 2·slots]`, first half temporal, second copy.
+                let q = q_lane
+                    .clone()
+                    .expect("gate_from_query reads the gates off the temporal query");
+                let g = burn::tensor::activation::sigmoid(gate_proj.forward(q));
+                let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
+                let means = Tensor::cat(
+                    vec![
+                        g_m.clone().narrow(1, 0, slots).mean(),
+                        g_m.narrow(1, slots, slots).mean(),
+                    ],
+                    0,
+                );
+                (
+                    g.clone().narrow(1, 0, slots),
+                    g.narrow(1, slots, slots),
+                    means,
+                )
+            } else {
+                // Per-lane columns off the shared state; halves: `[b, seq, 2, lanes, slots]`.
+                let g = burn::tensor::activation::sigmoid(gate_proj.forward(x));
+                let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
+                let means = Tensor::cat(
+                    vec![
+                        g_m.clone().narrow(2, 0, LANES * slots).mean(),
+                        g_m.narrow(2, LANES * slots, LANES * slots).mean(),
+                    ],
+                    0,
+                );
+                let g = g.reshape([b * seq, 2, LANES, slots]);
+                let take = |half: usize| -> Tensor<2> {
+                    g.clone()
+                        .narrow(1, half, 1)
+                        .reshape([b * seq * LANES, slots])
+                };
+                (take(0), take(1), means)
             };
-            let g_tmp_slots = take(0);
+            gate_means = Some(means);
             temporal_gate = Some(g_tmp_slots.clone());
             let g_tmp = self.gate_slice_rows(g_tmp_slots);
-            let g_copy = self.gate_slice_rows(take(1));
+            let g_copy = self.gate_slice_rows(g_copy_slots);
             let mut copy = self.copy_rows(io_rows);
             if let Some(combiner) = &self.combiner {
                 copy = copy + self.expand_fingers_rows(combiner.forward(p_rows.clone()), false);
@@ -1096,7 +1465,21 @@ impl IoAr {
             Some(lin) => lin.forward(p_rows.clone()),
             None => p_rows.clone(),
         };
-        let u = unflatten_rows(u, b, seq, LANES).narrow(1, primed, seq - primed);
+        // Dense: the 16 lane codes side by side, `in_proj`'s per-lane columns doing the
+        // addressing. Factored: each lane addresses the shared bottleneck and the addresses
+        // sum, `in_proj` writing that one vector into the state.
+        let u = match &self.lane_addr_in {
+            None => unflatten_rows(u, b, seq, LANES),
+            Some(addr) => {
+                let [_lanes, d_l, r] = addr.dims();
+                u.reshape([b * seq, LANES, d_l])
+                    .swap_dims(0, 1)
+                    .matmul(addr.val())
+                    .sum_dim(0)
+                    .reshape([b, seq, r])
+            }
+        };
+        let u = u.narrow(1, primed, seq - primed);
         let x = cat_clock3(u, clock);
         // A clock-enabled model widened `in_proj` by the clock columns at init, so a caller
         // that forgets to supply one would otherwise fail as an opaque matmul dim mismatch

@@ -43,7 +43,10 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         assert_eq!(p.val().dims(), g.dims());
     };
     has_grad("in_proj", &model.in_proj.weight);
-    has_grad("early_out_proj", &model.early_out_proj.weight);
+    has_grad(
+        "early_out_proj",
+        &model.early_out_proj.as_ref().unwrap().weight,
+    );
     // the io alphabet shared across the 16 lane slots — the whole point of factoring it.
     has_grad("lane_in", &model.lane_in.as_ref().unwrap().weight);
     has_grad("lane_out", &model.lane_out.as_ref().unwrap().weight);
@@ -75,6 +78,84 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         beta.val().grad(&grads).is_some(),
         "copy_scale got no gradient"
     );
+}
+
+#[test]
+fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
+    // Every tie collapses a pair of maps into one Param, and the lane-address factorization
+    // replaces 16 independent rim blocks with a per-lane address into one shared bottleneck.
+    // What must survive all of that: the loss still reaches every remaining weight, including
+    // the ones that are now doing double duty (a tied map gets gradient from BOTH rims) and
+    // the per-readout scales that buy the output magnitude back.
+    let device = Device::default().autodiff();
+    let io = io_tiny();
+    let a = aligned(chord_plus_single_song(), &io);
+    let cfg = tiny_io_ar_config_shared(&io);
+    let model = cfg.init(&device);
+
+    // the mirrored sides own no weights at all — that is the tie.
+    assert!(model.finger_unembed.is_none());
+    assert!(model.lane_out.is_none());
+    assert!(model.early_out_proj.is_none());
+    assert!(model.lane_addr_out.is_none());
+
+    let (out, _caches) = model.forward_regression(
+        aligned_window(&a, &io, &device),
+        None,
+        1.0,
+        None,
+        None,
+        None,
+        ar_caches(&cfg, 1, &device),
+        &mut ar_cursors(a.t_global()),
+        &io,
+    );
+    assert!(all_finite(&out.loss));
+    let grads = out.loss.backward();
+
+    let has_grad = |name: &str, t: Tensor<2>| {
+        let g = t
+            .grad(&grads)
+            .unwrap_or_else(|| panic!("{name} got no gradient"));
+        assert!(all_finite(&g), "{name} gradient is not finite");
+    };
+    // the owners of the three tied pairs: each now carries its rim's gradient AND its twin's.
+    has_grad(
+        "finger_embed (tied both ways)",
+        model.finger_embed.as_ref().unwrap().weight.val(),
+    );
+    has_grad(
+        "lane_in (tied both ways)",
+        model.lane_in.as_ref().unwrap().weight.val(),
+    );
+    has_grad("in_proj (tied both ways)", model.in_proj.weight.val());
+    // the per-lane addresses, which are also the per-lane reads under `tie_rims`.
+    assert!(
+        model
+            .lane_addr_in
+            .as_ref()
+            .unwrap()
+            .val()
+            .grad(&grads)
+            .is_some(),
+        "lane_addr_in got no gradient"
+    );
+    // and the insurance scalars.
+    for (name, tied) in [
+        ("finger", &model.finger_unembed_tied),
+        ("lane", &model.lane_out_tied),
+        ("rim", &model.early_out_tied),
+    ] {
+        let tied = tied.as_ref().unwrap();
+        assert!(
+            tied.scale.val().grad(&grads).is_some(),
+            "the {name} readout's scale got no gradient"
+        );
+        assert!(
+            tied.bias.as_ref().unwrap().val().grad(&grads).is_some(),
+            "the {name} readout's bias got no gradient"
+        );
+    }
 }
 
 #[test]

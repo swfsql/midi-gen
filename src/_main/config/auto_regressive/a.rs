@@ -105,6 +105,29 @@ pub fn model_config() -> IoArConfig {
         // rim parameters) if the bottleneck under-fits.
         .with_lane_factor_dim(Some(256))
         .with_lane_out_dim(Some(256))
+        // ---- weight ties (see the `tie_*` docs; each is its own A/B knob) ----
+        // Tie each shared alphabet's readout to its embedding, so a coordinate — and an io
+        // feature — has ONE direction, trained by every occurrence of it as an input AND as a
+        // target. Weights only: each readout keeps its own bias and one learnable output
+        // scale (the input side reads hard 0/1 rows, the output side emits logits).
+        .with_tie_finger_alphabet(true)
+        .with_tie_lane_alphabet(true)
+        // The state rim stays UNTIED: tying `early_out_proj` to `in_proj` ties the read/write
+        // subspace of the state across the whole Mamba stack, which is a much stronger claim
+        // than tying a vocabulary. Its own A/B, so a regression is attributable.
+        .with_tie_rims(false)
+        // The gates move off the shared state onto each lane's own query: one readout shared
+        // across the 16 lanes (~5k params instead of ~123k) instead of 16 lanes each learning
+        // their own temporal-vs-copy policy. Lane identity still enters — through the query.
+        .with_gate_from_query(true)
+        // Addressing × decoding for the per-lane state rim, the answer to `LaneOrder::Random`
+        // making the 15 non-drum lanes exchangeable (⇒ their per-lane rim blocks are 15 copies
+        // of the same statistics): all 16 lanes write into and read out of ONE 128-wide
+        // subspace of the state, and lane identity is only the address that picks a lane's
+        // part out of it. Watch for under-fitting — this bottlenecks BOTH rims, so a whole
+        // 16-lane tick is summed into 128 numbers before it enters the state. `None` is the
+        // A/B control; 384 (= d_model) is the invertible case the assert rejects.
+        .with_lane_address_rank(Some(128))
         // The structural rim copy: "the next tick repeats this one" is a fixed affine map of
         // the input, so holds and freezes are correct from step 0 and the temporal path owes
         // only the transition deltas. Load-bearing — see the model docs.
