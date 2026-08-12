@@ -134,7 +134,7 @@ pub fn model_config() -> IoArConfig {
         // part out of it. Watch for under-fitting — this bottlenecks BOTH rims, so a whole
         // 16-lane tick is summed into 128 numbers before it enters the state. `None` is the
         // A/B control; 384 (= d_model) is the invertible case the assert rejects.
-        .with_lane_address_rank(Some(128))
+        .with_lane_address_rank(Some(256))
         // The structural rim copy: "the next tick repeats this one" is a fixed affine map of
         // the input, so holds and freezes are correct from step 0 and the temporal path owes
         // only the transition deltas. Load-bearing — see the model docs.
@@ -155,7 +155,7 @@ pub fn model_config() -> IoArConfig {
         // A/B. `Some(d_ff)` costs `3 · d_model · d_ff` params per layer — at 12 layers /
         // d_model 384 the conventional `2 · d_model` would be ~13M, so check VRAM before
         // enabling.
-        .with_mlp_dim(Some(384))
+        .with_mlp_dim(Some(768))
         .with_clock(midi_gen::song::clock::ClockConfig::new().with_enabled(true))
 }
 
