@@ -41,6 +41,7 @@ cargo test --lib --features "check-inf,check-nan"
   resuming model/optim/step from disk (sheds the host-RAM leak). A `COMPLETE` sentinel is
   written **only** on finishing all `num_epochs` (tells the loop "done" from
   "time-finalized, relaunch").
+- **Formatting**: never run `cargo fmt`, this is foten run manually by the user.
 - **Rough costs**: parse one `.mid` ~200 ms. The whole data path is host-side and cheap —
   there is no encode step to amortize, so nothing is cached to disk.
 - **Tests**: `cargo test --lib` = whole suite on **flex/CPU** (default features,
@@ -150,7 +151,9 @@ the model's job per tick is small.
 - **Therefore: never read the hold-inflated metrics.** The `joint/unmasked` chart
   (`active` / `silent`) is ~free under the copy. The honest numbers are the
   **transition-masked** `joint/changed` chart (`all`, split `stacked` / `isolated`), and the
-  curriculum gates on those alone.
+  curriculum gates on those alone — minus the opening lead-in, which is withheld onto the
+  same chart's `lead_in` series because its targets are irreducibly random under
+  `LaneOrder::Random` (see §Formulas → Frontier metrics).
 - **One change per tick is also what makes the factored heads samplable.** The output is a
   product of independent per-finger/instrument/stack distributions; that is only faithful
   because at most one of them actually moves per lane-tick. A representation that allowed
@@ -364,7 +367,24 @@ musical step, the only tick that renders), and the **changed** population (targe
 tick) split `stacked` (own OR prev stack bit set — the dense-rapid-change hard case) vs
 `isolated`. An empty population reads a vacuous 1.0 with count 0 ⇒ callers skip it.
 **The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`** and never
-on the hold-inflated rates. Plus the **in-mask probability mass** readout
+on the hold-inflated rates.
+
+**The opening lead-in is withheld from those three populations** (`frontier_mask`, the
+trainer's per-target-tick metric-only mask → `regression_loss`'s `frontier_mask_m`) and
+reported as `joint/changed/lead_in` instead. Lane `c` first names its instrument at global
+tick `c`, and `LaneOrder::Random` redraws the channel→lane permutation per parse, so those
+targets are a fresh draw from the song's instrument multiset every epoch — **irreducible
+entropy the model cannot remove**. A lane settles its lead-in tick with its stack bit still
+set, so the reveals land almost entirely in `changed_stacked` (bar lane 0, which settles at
+tick 0 ⇒ `changed_isolated`). Measured on `runescape-harmony.mid`'s window 0: **15 of 174
+`changed_stacked` and 1 of 38 `changed_isolated`**, capping them at 91.4% / 97.4% for a
+frontier product of 0.890 against a 0.95 gate. Since the cap resets to 1 every epoch and
+every window 0 carries the whole lead-in, gating on them **deadlocked every song at window
+0**. They stay fully weighted in the LOSS (learning the instrument marginal is real work) —
+they just stop being a gate, and `lead_in` keeps them visible. Expect it LOW under `Random`;
+that is the point, not a regression.
+
+Plus the **in-mask probability mass** readout
 (`note_on/in_mask`): the pitch-class softmax's mass on the classes inside the lane's settled
 running collection (`utils/frame_analysis::settled_step_masks`) — "did the model DISCOVER
 the scale by itself?". Under the factored layout this is **exact**: the mask's axis and the
@@ -508,7 +528,9 @@ their **factors alongside their joint** on one chart — `note_on/key` carries
 `{true_key, pitch_class, octave, drum_key}` and `instrument/acc` carries
 `{argmax, group, member}` — because that is how you tell *which* link is lagging: a high
 pitch class against a low octave is "right note, wrong register", the failure the chaining
-exists to let the model fix. `curriculum/frontier` plots
+exists to let the model fix. `joint/changed` additionally carries `lead_in` — the same unit
+and range as its siblings, but the one series `frontier()` deliberately does NOT read.
+`curriculum/frontier` plots
 the gate's decision variable (the *product*, so it is not readable off `joint/changed`)
 against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap against both
 ceilings (`max_consecutive_windows` and the song's own window count).

@@ -31,6 +31,7 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
             None,
             None,
             None,
+            None,
             ar_caches(&cfg, 1, &device),
             // each iteration re-teaches the song from its start, so the latents fire every time
             &mut ar_cursors(a.t_global()),

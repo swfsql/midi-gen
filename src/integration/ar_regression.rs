@@ -26,6 +26,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         None,
         None,
         None,
+        None,
         ar_caches(&cfg, 1, &device),
         &mut ar_cursors(a.t_global()),
         &io,
@@ -103,6 +104,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
         None,
         None,
         None,
+        None,
         ar_caches(&cfg, 1, &device),
         &mut ar_cursors(a.t_global()),
         &io,
@@ -173,6 +175,7 @@ fn the_metric_populations_partition_the_window() {
         None,
         None,
         None,
+        None,
         ar_caches(&cfg, 1, &device),
         &mut cursors,
         &io,
@@ -192,6 +195,79 @@ fn the_metric_populations_partition_the_window() {
     assert!(n(&j.silent_settled_count) <= n(&j.silent_count));
     // this song stacks a chord, so the hard population is non-empty.
     assert!(n(&j.changed_stacked_count) > 0.0);
+    // no frontier mask ⇒ nothing is withheld from the gate.
+    assert_eq!(0.0, n(&j.lead_in_count));
+}
+
+#[test]
+fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
+    // The lead-in exclusion contract. A withheld target tick must leave all three `changed`
+    // populations (the curriculum's decision variable) and reappear under `lead_in`, with the
+    // total changed population conserved — the gate stops looking, nothing is hidden, and the
+    // loss is untouched (the mask is metric-only).
+    let device = Device::default();
+    let io = io_tiny();
+    let a = aligned(chord_plus_single_song(), &io);
+    let cfg = tiny_io_ar_config(&io);
+    let model = cfg.init(&device);
+    let window = aligned_window(&a, &io, &device);
+    let targets = a.t_global() - 1 + model.primed_rows(&ar_cursors(a.t_global()));
+    let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
+
+    let run = |withheld: usize| {
+        // 0.0 on the first `withheld` target ticks (the lead-in's shape), 1.0 after.
+        let mask = (withheld > 0).then(|| {
+            let data: Vec<f32> = (0..targets)
+                .flat_map(|j| std::iter::repeat_n(f32::from(j >= withheld), LANES))
+                .collect();
+            Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(data, [1, targets, LANES]),
+                &device,
+            )
+        });
+        let (out, _c) = model.forward_regression(
+            window.clone(),
+            None,
+            1.0,
+            None,
+            None,
+            None,
+            mask,
+            ar_caches(&cfg, 1, &device),
+            &mut ar_cursors(a.t_global()),
+            &io,
+        );
+        out
+    };
+
+    let base = run(0);
+    let masked = run(2);
+    let (b, m) = (&base.joint, &masked.joint);
+
+    // `lead_in` is the CHANGED subset of the withheld ticks (holds there are still free under
+    // the rim copy and belong in no frontier population), so it is non-empty but bounded by
+    // the withheld lane-ticks.
+    assert!(n(&m.lead_in_count) > 0.0);
+    assert!(n(&m.lead_in_count) <= (2 * LANES) as f32);
+    assert_eq!(0.0, n(&b.lead_in_count));
+    // … the changed population is conserved: what the gate dropped, `lead_in` picked up.
+    assert_eq!(
+        n(&b.changed_count),
+        n(&m.changed_count) + n(&m.lead_in_count)
+    );
+    // … and the split still partitions what remains.
+    assert_eq!(
+        n(&m.changed_count),
+        n(&m.changed_stacked_count) + n(&m.changed_isolated_count)
+    );
+    // the mask is metric-only: the loss must not move by so much as a float.
+    assert_eq!(
+        base.loss.clone().into_scalar::<f32>(),
+        masked.loss.clone().into_scalar::<f32>()
+    );
+    // the populations the gate does NOT read are untouched.
+    assert_eq!(n(&b.active_count), n(&m.active_count));
+    assert_eq!(n(&b.silent_count), n(&m.silent_count));
 }
 
 #[test]
@@ -213,6 +289,7 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
             None,
             1.0,
             mask,
+            None,
             None,
             None,
             ar_caches(&cfg, 1, &device),
@@ -285,6 +362,7 @@ fn consecutive_windows_prime_only_the_first() {
             window(i * t),
             None,
             1.0,
+            None,
             None,
             None,
             None,

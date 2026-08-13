@@ -1783,7 +1783,8 @@ impl IoAr {
     /// # Shapes
     ///   - io `[batch_size, sequence, 16 · io_dim]` (`sequence > 1`)
     ///   - clock `[batch_size, sequence, 2K]` (optional)
-    ///   - valid_mask / loss_weight `[batch_size, sequence - 1 + primed, 16]` (optional)
+    ///   - valid_mask / loss_weight / frontier_mask `[batch_size, sequence - 1 + primed, 16]`
+    ///     (optional; `frontier_mask` is metric-only and rides the inner backend)
     ///   - collection `[batch_size, sequence - 1 + primed, 16 · 12]` (optional, inner backend)
     #[allow(clippy::too_many_arguments)]
     pub fn forward_regression(
@@ -1794,6 +1795,7 @@ impl IoAr {
         valid_mask: Option<Tensor<3>>,
         loss_weight: Option<Tensor<3>>,
         collection: Option<Tensor<3>>,
+        frontier_mask: Option<Tensor<3>>,
         caches: Mamba3Caches,
         cursors: &mut ClassCursors,
         config: &IoConfig,
@@ -1814,6 +1816,7 @@ impl IoAr {
             ("valid_mask", &valid_mask),
             ("loss_weight", &loss_weight),
             ("collection", &collection),
+            ("frontier_mask", &frontier_mask),
         ] {
             if let Some(side) = side {
                 assert_eq!(
@@ -1857,6 +1860,7 @@ impl IoAr {
             valid_mask.map(|w| fold_lanes(w, 1)),
             loss_weight.map(|w| fold_lanes(w, 1)),
             collection.map(|c| fold_lanes(c, 12)),
+            frontier_mask.map(|f| fold_lanes(f, 1)),
             Some(drum_mask),
             config,
         );

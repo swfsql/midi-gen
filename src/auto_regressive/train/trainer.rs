@@ -96,6 +96,9 @@ struct StepMetrics {
     joint_changed: (f32, f32),
     joint_changed_stacked: (f32, f32),
     joint_changed_isolated: (f32, f32),
+    /// The lead-in ticks withheld from the frontier gate (see `regression_loss`'s
+    /// `frontier_mask_m`). Reported, never gated on.
+    joint_lead_in: (f32, f32),
     restrike_recall: (f32, f32),
     restrike_specificity: (f32, f32),
     stack_recall: (f32, f32),
@@ -145,6 +148,8 @@ impl StepMetrics {
             .register(output.joint.changed_stacked_count.clone())
             .register(output.joint.changed_isolated_acc.clone())
             .register(output.joint.changed_isolated_count.clone())
+            .register(output.joint.lead_in_acc.clone())
+            .register(output.joint.lead_in_count.clone())
             .register(output.restrike.recall.clone())
             .register(output.restrike.recall_count.clone())
             .register(output.restrike.specificity.clone())
@@ -189,6 +194,7 @@ impl StepMetrics {
         let joint_changed = pair();
         let joint_changed_stacked = pair();
         let joint_changed_isolated = pair();
+        let joint_lead_in = pair();
         let restrike_recall = pair();
         let restrike_specificity = pair();
         let stack_recall = pair();
@@ -227,6 +233,7 @@ impl StepMetrics {
             joint_changed,
             joint_changed_stacked,
             joint_changed_isolated,
+            joint_lead_in,
             restrike_recall,
             restrike_specificity,
             stack_recall,
@@ -288,6 +295,8 @@ impl StepMetrics {
                     ("all", self.joint_changed),
                     ("stacked", self.joint_changed_stacked),
                     ("isolated", self.joint_changed_isolated),
+                    // withheld from `frontier()` — irreducible entropy under `Random`.
+                    ("lead_in", self.joint_lead_in),
                 ]),
             ),
             // the hold-inflated populations — near-ceiling by construction, kept off the
@@ -663,6 +672,25 @@ impl<'a> Env<'a> {
         // active-channel weighting (loss only; `1.0` is a no-op).
         let loss_weight: Option<Tensor<3>> = (self.config.active_channel_loss_weight != 1.0)
             .then(|| active.clone() * (self.config.active_channel_loss_weight - 1.0) + 1.0);
+        // Frontier mask — metric-only, INNER device. `0.0` withholds a target tick from the
+        // curriculum's decision variable (it is reported as `joint/changed/lead_in` instead).
+        // The opening lead-in is the only withheld population: lane `c` first names its
+        // instrument at global tick `c`, and `LaneOrder::Random` redraws which channel that is
+        // on every parse, so those targets are a fresh draw each epoch — entropy the model
+        // cannot remove. A lane settles that tick with its stack bit still set, so the reveals
+        // land in `changed_stacked` and pin it far below `frontier_gate`; since the cap resets
+        // to 1 per epoch and every window 0 carries the whole lead-in, no song would ever
+        // reach window 1. Loss-side they stay fully weighted — see `regression_loss`.
+        let frontier: Option<Tensor<3>> = io_cfg.opening_lead_in.then(|| {
+            let data: Vec<f32> = (0..targets)
+                .flat_map(|j| std::iter::repeat_n(f32::from(target_start + j >= LANES), LANES))
+                .collect();
+            Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(data, [1, targets, LANES]),
+                &self.inference_device,
+            )
+            .cast(crate::PRECISION_D_TYPE)
+        });
         // collection masks — metric-only, so they ride the INNER device.
         let collection_host = aligned.window_collection_padded(target_start, real_targets, targets);
         let collection: Tensor<3> = Tensor::<3>::from_data(
@@ -690,6 +718,7 @@ impl<'a> Env<'a> {
             Some(valid),
             loss_weight,
             Some(collection),
+            frontier,
             caches,
             cursors,
             io_cfg,

@@ -102,6 +102,14 @@ pub struct JointMetrics {
     /// The complement: changed ticks that are whole musical steps on their own.
     pub changed_isolated_acc: Tensor<1>,
     pub changed_isolated_count: Tensor<1>,
+    /// The changed ticks the caller **withheld** from the three populations above via
+    /// `frontier_mask` — in practice the opening lead-in (see [`IoConfig::opening_lead_in`]).
+    /// Reported so nothing is hidden: it is the one place the gate deliberately stops
+    /// looking, and it reads how much of the opening arrangement the model has pinned down.
+    /// Expect it LOW under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) —
+    /// that is the point. See [`regression_loss`]'s `frontier_mask_m`.
+    pub lead_in_acc: Tensor<1>,
+    pub lead_in_count: Tensor<1>,
 }
 
 /// Output of a per-something sigmoid-bit head — shared by the **restrike** and **stack**
@@ -345,6 +353,10 @@ pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
 /// abundant, so a model that nails silence but MISSES every (rare) note reads ~98% even
 /// though `on*` ≈ 0. An empty population is vacuously 1.0 (nothing to get wrong), so a
 /// pure-silence window is gated by `silent` alone and never stalls on `active`.
+///
+/// `frontier_m` `[b, seq]` (`1.0` = counts) withholds ticks from the three **changed**
+/// populations — the curriculum's decision variable — reporting them as `lead_in` instead.
+/// See [`regression_loss`]'s `frontier_mask_m` for why the opening lead-in must not gate.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn joint_metrics(
     notes_on_m: Tensor<3>,
@@ -354,6 +366,7 @@ pub(super) fn joint_metrics(
     // Per-tick changed mask `[b, seq]` ([`changed_tick_mask`] of the full inner io).
     changed_m: Tensor<2>,
     valid_m: Option<Tensor<2>>,
+    frontier_m: Option<Tensor<2>>,
     drum_mask_m: Option<Tensor<2>>,
     layout: loss::gate_key::KeyLayout,
 ) -> JointMetrics {
@@ -391,9 +404,22 @@ pub(super) fn joint_metrics(
     // is `stacked` iff it sits inside a multi-tick stack — own stack bit 1 (mid-stack) OR the
     // previous tick's bit 1 (the settled tick of a stack); window tick 0's previous bit is
     // unknown ⇒ treated 0. `isolated` is the complement.
-    let changed = match &valid_m {
+    let changed_all = match &valid_m {
         Some(vm) => changed_m * vm.clone(),
         None => changed_m,
+    };
+    // Ticks the caller withholds from the gate (the opening lead-in). Still scored, just on
+    // their own series, so the frontier never gates on irreducible entropy.
+    let (changed, lead_in) = match &frontier_m {
+        Some(fm) => (
+            changed_all.clone() * fm.clone(),
+            changed_all * (fm.clone().neg() + 1.),
+        ),
+        None => {
+            let device = changed_all.device();
+            let none = Tensor::<2>::zeros([batch_size, sequence_len], &device);
+            (changed_all, none)
+        }
     };
     let stacked = {
         let prev_stack = if sequence_len > 1 {
@@ -425,7 +451,9 @@ pub(super) fn joint_metrics(
     let (changed_acc, changed_count) = masked_mean(full_ok.clone(), changed);
     let (changed_stacked_acc, changed_stacked_count) =
         masked_mean(full_ok.clone(), changed_stacked);
-    let (changed_isolated_acc, changed_isolated_count) = masked_mean(full_ok, changed_isolated);
+    let (changed_isolated_acc, changed_isolated_count) =
+        masked_mean(full_ok.clone(), changed_isolated);
+    let (lead_in_acc, lead_in_count) = masked_mean(full_ok, lead_in);
     JointMetrics {
         active_acc,
         active_count,
@@ -441,6 +469,8 @@ pub(super) fn joint_metrics(
         changed_stacked_count,
         changed_isolated_acc,
         changed_isolated_count,
+        lead_in_acc,
+        lead_in_count,
     }
 }
 
@@ -648,6 +678,21 @@ fn instrument_head(
 /// - `collection_m` `[b, seq, 12]`: settled-collection pc masks for the in-mask readout,
 ///   already on the INNER backend (metric-only by the V3 io principle: never conditions the
 ///   model, never enters the loss).
+/// - `frontier_mask_m` `[b, seq, 1]`: `1.0` on ticks allowed to gate the curriculum, `0.0` on
+///   ticks withheld from the three **changed** populations and reported as `lead_in` instead.
+///   **Metric-only, INNER backend** — like `collection_m`, and for the same reason: it decides
+///   what a rate *means*, never what the model learns.
+///
+///   Its one caller withholds the **opening lead-in**, where each lane first names its
+///   instrument. Under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) the
+///   channel→lane permutation is redrawn per parse, so those targets are a fresh draw from
+///   the song's instrument multiset every epoch — irreducible entropy, not a model failure.
+///   A lane settles its lead-in tick with its stack bit still set, so the reveals land almost
+///   entirely in `changed_stacked` (bar lane 0, which settles at tick 0 and lands in
+///   `changed_isolated`) and cap both rates under `frontier_gate`. Since the curriculum resets
+///   its window cap to 1 every epoch and every window 0 carries the whole lead-in, gating on
+///   them deadlocks every song at window 0. They stay fully weighted in the LOSS — learning
+///   the instrument marginal is real work — they just stop being a gate.
 #[allow(clippy::too_many_arguments)]
 pub fn regression_loss(
     targets_io: Tensor<3>,
@@ -656,6 +701,7 @@ pub fn regression_loss(
     valid_mask: Option<Tensor<3>>,
     loss_weight: Option<Tensor<3>>,
     collection_m: Option<Tensor<3>>,
+    frontier_mask_m: Option<Tensor<3>>,
     drum_mask: Option<Tensor<2>>,
     config: &IoConfig,
 ) -> RegressionOutputIo {
@@ -711,6 +757,11 @@ pub fn regression_loss(
     // Inner `[b, seq]` copy of the validity mask for the frontier populations.
     let valid_m: Option<Tensor<2>> =
         valid_mask.map(|v| strip_if(v, is_ad).reshape([batch_size, sequence_len]));
+    // Already inner (metric-only, like `collection_m`) — reshape, never strip.
+    let frontier_m: Option<Tensor<2>> = frontier_mask_m.map(|f| {
+        crate::utils::debug_assert_inner(&f);
+        f.reshape([batch_size, sequence_len])
+    });
 
     // The drum-lane flag needs a copy on each topology: the loss terms ride the logits'
     // device, the metrics the inner one.
@@ -761,6 +812,7 @@ pub fn regression_loss(
         tgt_stack_m.clone(),
         changed_m,
         valid_m,
+        frontier_m,
         drum_mask_m,
         key_layout(config),
     );
