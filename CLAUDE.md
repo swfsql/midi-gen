@@ -355,9 +355,23 @@ loss       = note_loss_scale·note + restrike_w·restrike
 
 `pc NLL + octave NLL` **is** the joint key NLL — the chain rule, an identity, not an
 approximation — and likewise for group/member. `valid` = 0 on hold-padded window-tail ticks;
-`extra_weight` = the trainer's `active_channel_loss_weight` (per lane-tick). The member term
+`extra_weight` = the trainer's `active_channel_loss_weight` `A` (per lane-tick). The member term
 is masked where the group is no-instrument: that is the corpus's most common state (a lane
 that never sounds holds it all song) and it names no member to predict.
+
+**Releases are half of a note** (`TrainingConfig::active_weight_covers_releases`, on). Crossed
+with the transition weight `T`, the per-lane-tick weights are `{sustain: A, onset: T·A,
+rest: 1, release: T}` — keying `A` off the TARGET bearing a note put a note's *end* 10× below
+its *start*, on the one cell the structural copy argues against (it predicts "hold the note")
+and `note_gate_pos_weight` biases away from. The knob counts the tick a lane goes fully silent
+as active too (`T·A`, on par with its onset); the silence *after* it stays at 1, and a partial
+release is unaffected (its target still sounds ⇒ already `A`). Measured: HAR-030's gated
+`changed_isolated` sat pinned one lane-tick short for thousands of steps on exactly such a
+tick, emitting the copy verbatim (gate logit +5.8, copy gate open) while releasing the same
+lane and finger correctly elsewhere. This is also generation's most visible failure — a note
+that never ends. Watch `note_on/gate`'s specificity against its recall. `false` = the A/B
+control; the per-finger `note_gate_pos_weight` asymmetry (positives ×8) is deliberately left
+untouched.
 
 **Frontier metrics** (metric-only): a tick is **joint**-correct iff ALL fingers are
 gate+key argmax-correct AND the instrument is (group, member) argmax-correct — a `none`
@@ -577,6 +591,11 @@ per-tick distribution), and once per run the **ground-truth reference**
 - `src/_main/` is binary-only; everything else is the `midi_gen` lib.
 - Note burn's `Config` derive drops field attributes, so **every field is mandatory in the
   persisted JSON** — adding a config field requires a fresh `name--NNN` dir.
+  **`#[config(default = …)]` is NOT `#[serde(default)]`** — very unlike serde, it feeds the
+  *builder* only and deserialization has no defaults at all, so a missing field is a hard
+  load error rather than a silently-defaulted one. A new field therefore gains nothing from a
+  back-compat default: **make the default the behavior new configs should have**, and set the
+  A/B control explicitly at the experiment site when you want to measure against it.
 - **Commit messages**: runs always launch from a **clean working tree**, so the user asks
   for a commit message before each run. **Just write the message as text** (a title line +
   a short body) for the user to copy — do NOT run `git commit` or any git command to create

@@ -185,6 +185,13 @@ pub fn training_config() -> TrainingConfig {
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
         // trained, just not dominant).
         .with_active_channel_loss_weight(10.)
+        // …and count the tick a lane RELEASES on as note-carrying, so the end of a note is
+        // weighted like its start (`4 × 10` either way) instead of falling to the silence
+        // floor. It is the cell the structural copy argues against and `note_gate_pos_weight`
+        // biases away from, it is what a stuck note in free-running generation looks like,
+        // and it is where HAR-030's frontier sat pinned one lane-tick short. `false` is the
+        // A/B control.
+        .with_active_weight_covers_releases(true)
         // Redraw which lane slot each MIDI channel takes on every visit to a song (drums
         // stay pinned to lane 9 — the io layout keys drum-ness off that index alone).
         // `Sorted`, the previous behavior, ordered lanes by instrument program value, which

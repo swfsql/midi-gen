@@ -103,6 +103,32 @@ pub struct TrainingConfig {
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 
+    /// Whether a lane's **release to full silence** counts as active for the weight above.
+    ///
+    /// It is the same weight, not a new one: a release is the end of a note, and keying the
+    /// boost off the TARGET bearing a note put the two halves of a note's life on opposite
+    /// sides of a 10× gap. Crossed with `transition_loss_weight` the per-lane-tick weights
+    /// are `{sustain: A, onset: T·A, rest: 1, release: T}` — the release cell is the only one
+    /// that does not scale with `A`, and it is the cell the structural rim copy argues
+    /// *against* (the copy predicts "hold the note", so the temporal path must actively veto
+    /// it) while `note_gate_pos_weight` biases the gate toward ON. `true` makes it `T·A`, on
+    /// par with the onset it mirrors.
+    ///
+    /// Measured motivation (HAR-030 @ e7528): the run's gated `changed_isolated` population
+    /// sat pinned one lane-tick short for thousands of steps on exactly such a tick — a
+    /// one-step phrase break — where the model emitted the copy verbatim (gate logit +5.8,
+    /// copy gate wide open) while releasing the *same* lane and finger correctly elsewhere.
+    /// Release-to-silence is also what free-running generation fails at most visibly: a note
+    /// that never ends is a stuck note.
+    ///
+    /// A partial release — one finger of several — is unaffected: its target still bears a
+    /// note, so it already carries `A`. Set `false` for the A/B control (the behavior every
+    /// result before this was measured on); the DEFAULT is whatever new configs should have,
+    /// since burn's `Config` derive gives deserialization no defaults at all — a persisted
+    /// JSON missing this field fails to load rather than falling back here.
+    #[config(default = true)]
+    pub active_weight_covers_releases: bool,
+
     /// Where each parsed MIDI channel lands in the 16 lane slots (see [`LaneOrder`]).
     /// [`LaneOrder::Random`] redraws the placement of the 15 non-drum lanes on every visit
     /// to a song, so lane index carries no instrument prior; the fixed sample seed song
@@ -202,3 +228,48 @@ async fn prep_worker(
         }
     }
 }
+
+/// The per-lane-tick **extra weight** the trainer hands `regression_loss` as `loss_weight`
+/// (the `extra_weight` factor of `tick_w`), `[targets · LANES]` in the sidecars' tick-major
+/// order.
+///
+/// `active` is the target ticks' note-bearing flags ([`AlignedSong::window_active_padded`]);
+/// `prev_active` the same flags for the ONE grid tick before the first target, which is what
+/// makes target 0 answerable — a release is a silent target whose predecessor sounded, and
+/// that predecessor lies outside the target range. On a song's first window the predecessor
+/// is the pre-song row (every lane resting), so tick 0 is never a release.
+///
+/// See [`TrainingConfig::active_channel_loss_weight`] and
+/// [`TrainingConfig::active_weight_covers_releases`].
+pub(crate) fn lane_tick_weights(
+    active: &[f32],
+    prev_active: &[f32],
+    active_w: f32,
+    covers_releases: bool,
+) -> Vec<f32> {
+    let lanes = crate::auto_regressive::model::LANES;
+    assert_eq!(lanes, prev_active.len());
+    assert_eq!(0, active.len() % lanes);
+    let sounding = |v: &[f32], at: usize| v[at] > 0.5;
+    (0..active.len())
+        .map(|at| {
+            if sounding(active, at) {
+                return active_w;
+            }
+            if !covers_releases {
+                return 1.0;
+            }
+            // the same lane one target tick earlier: `at - LANES`, or the handed-in
+            // predecessor row for the first target tick.
+            let was = if at < lanes {
+                sounding(prev_active, at)
+            } else {
+                sounding(active, at - lanes)
+            };
+            if was { active_w } else { 1.0 }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

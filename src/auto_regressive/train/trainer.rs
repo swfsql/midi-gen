@@ -651,12 +651,9 @@ impl<'a> Env<'a> {
         .cast(crate::PRECISION_D_TYPE);
 
         // ---- per-target-tick sidecars (the target ticks are `1 - primed .. t`) ----
+        // note-bearing flags per target lane-tick; the loss weight below is built from them
+        // host-side, so they never need to become a tensor of their own.
         let active_host = aligned.window_active_padded(target_start, real_targets, targets);
-        let active: Tensor<3> = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(active_host, [1, targets, LANES]),
-            &self.train_device,
-        )
-        .cast(crate::PRECISION_D_TYPE);
         // validity: 0.0 on the hold-padded tail targets, so they leave both the loss's
         // weighted means and the frontier populations entirely.
         let valid: Tensor<3> = {
@@ -669,9 +666,29 @@ impl<'a> Env<'a> {
             )
             .cast(crate::PRECISION_D_TYPE)
         };
-        // active-channel weighting (loss only; `1.0` is a no-op).
+        // active-channel weighting (loss only; `1.0` is a no-op), optionally covering the tick
+        // a lane RELEASES on — see `TrainingConfig::active_weight_covers_releases`. The
+        // release's predecessor is the grid tick before the first target, which sits outside
+        // the target range: it is the last input tick for a later window, and the pre-song row
+        // (all resting ⇒ nothing to release) on the song's first, primed one.
         let loss_weight: Option<Tensor<3>> = (self.config.active_channel_loss_weight != 1.0)
-            .then(|| active.clone() * (self.config.active_channel_loss_weight - 1.0) + 1.0);
+            .then(|| {
+                let prev_active = match target_start {
+                    0 => vec![0.0; LANES],
+                    t0 => aligned.window_active(t0 - 1, 1),
+                };
+                let data = super::lane_tick_weights(
+                    &active_host,
+                    &prev_active,
+                    self.config.active_channel_loss_weight,
+                    self.config.active_weight_covers_releases,
+                );
+                Tensor::<3>::from_data(
+                    burn::tensor::TensorData::new(data, [1, targets, LANES]),
+                    &self.train_device,
+                )
+                .cast(crate::PRECISION_D_TYPE)
+            });
         // Frontier mask — metric-only, INNER device. `0.0` withholds a target tick from the
         // curriculum's decision variable (it is reported as `joint/changed/lead_in` instead).
         // The opening lead-in is the only withheld population: lane `c` first names its
