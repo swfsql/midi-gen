@@ -175,7 +175,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_batch_size(1)
                 .with_lr(lr)
                 .with_randomize_seed(true)
-                .with_checkpoint_secs(1800) // 30 min
+                .with_checkpoint_secs(1200) // 20 min
                 .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
@@ -202,6 +202,6 @@ pub fn training_config() -> TrainingConfig {
         // anyway. `Sorted` is the A/B control.
         .with_lane_order(LaneOrder::Random)
         .with_sample_seed_ticks(32) // real leading ticks before the sample free-runs
-        .with_sample_max_steps(64) // ticks generated after the seed
+        .with_sample_max_steps(256) // ticks generated after the seed
         .with_sample_teacher_forced(true)
 }
