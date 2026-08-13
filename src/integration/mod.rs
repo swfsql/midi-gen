@@ -26,6 +26,7 @@ mod ar_alignment;
 mod ar_regression;
 mod data_pipeline;
 mod generation_clean;
+mod oracle_metrics;
 mod tail_padding;
 mod training_step;
 
