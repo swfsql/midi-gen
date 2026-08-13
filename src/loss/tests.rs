@@ -207,6 +207,7 @@ mod numeric {
             targets.clone(),
             TOY_CHAIN,
             1.0,
+            true,
             1.0,
             1.0,
             1.0,
@@ -234,6 +235,7 @@ mod numeric {
             melodic_t,
             TOY_CHAIN,
             1.0,
+            true,
             1.0,
             1.0,
             1.0,
@@ -252,6 +254,7 @@ mod numeric {
             drum_t.clone(),
             TOY_CHAIN,
             1.0,
+            true,
             1.0,
             1.0,
             1.0,
@@ -327,7 +330,7 @@ mod numeric {
         let logits = Tensor::<3>::zeros([1, 1, 5], &Device::default());
         // active, pitch class 0, octave 0
         let targets = Tensor::<3>::from_floats([[[0., 1., 0., 1., 0.]]], &Device::default());
-        let loss = gate_key::loss(logits, targets, TOY, 1.0, 1.0, 1.0, 1.0, None, None);
+        let loss = gate_key::loss(logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, None, None);
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
     }
 
@@ -350,6 +353,7 @@ mod numeric {
             targets.clone(),
             TOY,
             1.0,
+            true,
             1.0,
             1.0,
             1.0,
@@ -364,6 +368,7 @@ mod numeric {
             targets.clone(),
             TOY,
             1.0,
+            true,
             1.0,
             1.0,
             1.0,
@@ -371,7 +376,7 @@ mod numeric {
             None,
         ));
         let unweighted = scalar(gate_key::loss(
-            logits, targets, TOY, 1.0, 1.0, 1.0, 1.0, None, None,
+            logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, None, None,
         ));
         assert!((weighted - unweighted).abs() < TOL);
     }
@@ -394,8 +399,170 @@ mod numeric {
         let b1 = LN2;
         let expected = (3.0 * b0 + b1) / 4.0;
         let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
-        let loss = gate_key::loss(logits, targets, TOY, 1.0, 1.0, 1.0, 1.0, Some(w), None);
+        let loss = gate_key::loss(logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, Some(w), None);
         assert!((scalar(loss) - expected).abs() < TOL);
+    }
+
+    /// A window whose finger sounds on tick 0 and rests on tick 1 — one falling edge, and a
+    /// held rest on tick 0's second finger to contrast against.
+    fn released_finger_window() -> (Tensor<3>, Tensor<3>) {
+        let device = Device::default();
+        // 2 fingers × [rest | pc(2) | octave(1) | drum(1)] = 2 × 5 columns.
+        // tick0: finger0 active (pitch class 0), finger1 rest. tick1: both rest.
+        let targets = Tensor::<3>::from_floats(
+            [[
+                [0., 1., 0., 1., 0., /**/ 1., 0., 0., 0., 0.],
+                [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+            ]],
+            &device,
+        );
+        // every gate logit 0 (BCE = ln2) except the released finger's, at 2 — the model
+        // still saying "on" after the note ended, so the term the weight scales is distinct.
+        let logits = Tensor::<3>::from_floats(
+            [[
+                [0., 0., 0., 0., 0., /**/ 0., 0., 0., 0., 0.],
+                [2., 0., 0., 0., 0., /**/ 0., 0., 0., 0., 0.],
+            ]],
+            &device,
+        );
+        (logits, targets)
+    }
+
+    const TOY_TWO: gate_key::KeyLayout = gate_key::KeyLayout {
+        fingers: 2,
+        pc_bins: 2,
+        octave_bins: 1,
+        drum_bins: 1,
+    };
+
+    #[test]
+    fn covering_releases_weights_a_falling_edge_like_a_positive() {
+        // The gate BCE is a weighted mean over the 4 finger-ticks. With `pos_weight = P`:
+        //   tick0 finger0 ACTIVE   → P, bce = ln2
+        //   tick0 finger1 rest     → 1, bce = ln2
+        //   tick1 finger0 FALLING  → 1 (control) or P (covered), bce = softplus(2)
+        //   tick1 finger1 rest     → 1, bce = ln2
+        // The key NLL adds a constant here (one active finger, uniform 2-way pitch class ⇒
+        // ln2 on both paths), so the difference is exactly the gate term's re-weighting.
+        let (logits, targets) = released_finger_window();
+        let p = 4.0f32;
+        let fall = 2.0f32 + (1.0f32 + (-2.0f32).exp()).ln(); // softplus(2)
+        let key = LN2; // pitch class NLL on the single active finger
+        let control = (p * LN2 + LN2 + fall + LN2) / (p + 3.0) + key;
+        let covered = (p * LN2 + LN2 + p * fall + LN2) / (2.0 * p + 2.0) + key;
+        let run = |covers| {
+            scalar(gate_key::loss(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO,
+                p,
+                covers,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                None,
+            ))
+        };
+        assert!((run(false) - control).abs() < TOL, "control: {}", run(false));
+        assert!((run(true) - covered).abs() < TOL, "covered: {}", run(true));
+        // …and the covered path weighs the un-learned release more heavily, which is the
+        // entire point: the same wrong logit costs more.
+        assert!(run(true) > run(false));
+    }
+
+    #[test]
+    fn a_held_rest_is_not_a_falling_edge() {
+        // Both ticks rest throughout: nothing fell, so the knob cannot change a thing. This
+        // is what keeps it from becoming "up-weight silence".
+        let device = Device::default();
+        let targets = Tensor::<3>::from_floats(
+            [[
+                [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+                [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+            ]],
+            &device,
+        );
+        let logits = Tensor::<3>::from_floats(
+            [[
+                [2., 0., 0., 0., 0., /**/ 0., 0., 0., 0., 0.],
+                [0., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+            ]],
+            &device,
+        );
+        let run = |covers| {
+            scalar(gate_key::loss(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO,
+                4.0,
+                covers,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                None,
+            ))
+        };
+        assert!((run(true) - run(false)).abs() < TOL);
+    }
+
+    #[test]
+    fn a_rising_edge_keeps_its_own_weight() {
+        // tick0 rest → tick1 ACTIVE. The onset is a gate positive and already carries the
+        // pos-weight; the knob must not double it (a finger cannot rise and fall at once).
+        let device = Device::default();
+        let targets = Tensor::<3>::from_floats(
+            [[
+                [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+                [0., 1., 0., 1., 0., /**/ 1., 0., 0., 0., 0.],
+            ]],
+            &device,
+        );
+        let logits = Tensor::<3>::zeros([1, 2, 10], &device);
+        let run = |covers| {
+            scalar(gate_key::loss(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO,
+                4.0,
+                covers,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                None,
+            ))
+        };
+        assert!((run(true) - run(false)).abs() < TOL);
+    }
+
+    #[test]
+    fn the_windows_first_tick_has_no_predecessor_to_fall_from() {
+        // A single-tick window: the finger rests, and there is no earlier tick in this call
+        // to have sounded, so it must read as a held rest rather than a release.
+        let device = Device::default();
+        let targets =
+            Tensor::<3>::from_floats([[[1., 0., 0., 0., 0., 1., 0., 0., 0., 0.]]], &device);
+        let logits = Tensor::<3>::from_floats([[[2., 0., 0., 0., 0., 0., 0., 0., 0., 0.]]], &device);
+        let run = |covers| {
+            scalar(gate_key::loss(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO,
+                4.0,
+                covers,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                None,
+            ))
+        };
+        assert!((run(true) - run(false)).abs() < TOL);
+        // both fingers rest, weight 1 each ⇒ the plain mean of the two BCEs
+        let expected = (2.0 + (1.0f32 + (-2.0f32).exp()).ln() + LN2) / 2.0;
+        assert!((run(true) - expected).abs() < TOL);
     }
 
     #[test]

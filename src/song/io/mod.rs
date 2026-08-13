@@ -165,6 +165,31 @@ pub struct IoConfig {
     #[config(default = 1.0)]
     pub note_gate_pos_weight: f32,
 
+    /// Whether a **falling edge** — a finger that sounded on the previous tick and rests now
+    /// — is weighted like a positive by `note_gate_pos_weight` instead of like a held rest.
+    ///
+    /// The pos-weight is a *class* rebalancer (rare actives against abundant rests) applied
+    /// to a signal that also encodes *direction*. Its negatives lump two unlike things: a
+    /// silent finger staying silent — abundant, and free under the structural rim copy — and
+    /// a sounding finger letting go, which is rare, real work, and the one case the copy
+    /// actively opposes (it predicts "hold the note"). So per event an onset carries
+    /// `note_gate_pos_weight`× the gradient of the release that mirrors it, and the copy
+    /// leans the same way in both. This weights by **change** rather than by class, which is
+    /// what `transition_loss_weight` already does one level up at the tick.
+    ///
+    /// Measured on `runescape-harmony.mid`'s first window: of 181 changed lane-ticks, 86
+    /// carry a falling edge (31 of the 37 in the gated `isolated` population), against 90
+    /// onsets — the two directions are near-equal in frequency and were an order of magnitude
+    /// apart in weight. `TrainingConfig::active_weight_covers_releases` covers only the 8 of
+    /// those 86 where the lane goes *fully* silent; this covers the event itself.
+    ///
+    /// Only the gate term moves: a released finger is at rest, and the which-note losses are
+    /// rest-masked by construction. A window's first tick has no predecessor inside it and so
+    /// never counts as falling (at most one tick per window, and the trainer's windows carry
+    /// the SSM state across, not the loss). `false` = the A/B control.
+    #[config(default = true)]
+    pub gate_weight_covers_releases: bool,
+
     /// **Which-note axis**, first factor: scale of the **pitch-class** head's masked
     /// 12-way NLL (trained only on active fingers of melodic lanes) relative to the gate
     /// BCE. `1.0` weights it equally with detection. Orthogonal to

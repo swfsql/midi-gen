@@ -368,7 +368,10 @@ pub mod gate_key {
     /// - gate BCE: target = active indicator (1 on sounding fingers, 0 on rest); per-finger
     ///   weight `gate_pos_weight` on the rare active positives, `1.0` on rest — fights the
     ///   rest-dominated all-off collapse, exactly like the restrike head's `pos_weight`.
-    ///   `gate_pos_weight == 1.0` is a plain gate BCE.
+    ///   `gate_pos_weight == 1.0` is a plain gate BCE. With `covers_releases`, a **falling
+    ///   edge** (active on the previous tick, rest now) is weighted like a positive too: the
+    ///   pos-weight then separates *change* from *hold* rather than ON from OFF. See
+    ///   [`IoConfig::gate_weight_covers_releases`](crate::song::io::IoConfig).
     /// - pitch class + octave NLL (melodic lanes): the chain `P(pc) · P(octave | pc)`, whose
     ///   two `−log` terms simply add. Normalized over the active fingers only.
     /// - drum-key NLL (the drum lane): one flat categorical over the corpus's percussion
@@ -397,6 +400,7 @@ pub mod gate_key {
         targets: Tensor<3>,
         layout: KeyLayout,
         gate_pos_weight: f32,
+        covers_releases: bool,
         pc_loss_weight: f32,
         octave_loss_weight: f32,
         drum_loss_weight: f32,
@@ -426,6 +430,23 @@ pub mod gate_key {
         let bce = (active.clone().neg() + 1.) * gate_logit.clone()
             - burn::tensor::activation::log_sigmoid(gate_logit);
         let mut gate_weight = active.clone() * (gate_pos_weight - 1.) + 1.; // active→pw, rest→1
+        if covers_releases {
+            // A falling edge is a rest whose predecessor sounded. Rows are tick-major with a
+            // tick's fingers contiguous, so the previous tick is one `fingers`-wide row block
+            // back; the window's first tick has no predecessor here and counts as not-falling.
+            // Disjoint from `active` by construction (the finger rests now), so the two
+            // weights add exactly: rest+falling → 1 + (pw − 1) = pw.
+            let seq = rows / fingers;
+            let a = active.clone().reshape([b, seq, fingers]);
+            let zeros = Tensor::<3>::zeros([b, 1, fingers], &a.device()).cast(a.dtype());
+            // a single-tick window has no predecessor at all ⇒ nothing falls
+            let prev = match seq {
+                1 => zeros,
+                _ => Tensor::cat(vec![zeros, a.clone().narrow(1, 0, seq - 1)], 1),
+            };
+            let falling = (prev * (a.neg() + 1.)).reshape([b, rows, 1]);
+            gate_weight = gate_weight + falling * (gate_pos_weight - 1.);
+        }
         if let Some(w) = &tick_weight_rows {
             gate_weight = gate_weight * w.clone();
         }

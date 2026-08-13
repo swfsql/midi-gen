@@ -47,6 +47,13 @@ pub fn io() -> IoConfig {
         // Gate + chained which-note head. The gate (active-finger detection) carries the
         // silence-suppression strength; the which-note factors train undiluted at 1.
         .with_note_gate_pos_weight(8.)
+        // …and spend that weight on CHANGE rather than on ON: a falling edge (the finger
+        // sounded last tick, rests now) counts as a positive too. The pos-weight's negatives
+        // otherwise lump held rests — abundant and free under the rim copy — with releases,
+        // which are rare, real work, and the one case the copy argues against; an onset was
+        // carrying 8× the gradient of the release mirroring it. 86 of one window's 181
+        // changed lane-ticks are falling edges against 90 onsets. `false` is the A/B control.
+        .with_gate_weight_covers_releases(true)
         // `P(pitch class) · P(octave | pitch class)` on melodic lanes — the two `−log` terms
         // add up to the joint key NLL, so equal weights keep that sum honest.
         .with_note_pc_loss_weight(1.)

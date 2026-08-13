@@ -340,7 +340,8 @@ by construction):
 ```text
 tick_w     = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
 mel / drum = active·tick_w on a melodic lane / on lane 9      # disjoint by construction
-gate BCE   = wmean[(active ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
+gate BCE   = wmean[(active OR falling ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
+             # falling = active on the PREVIOUS tick, rest now (gate_weight_covers_releases)
 pc NLL     = wmean[mel]( −log softmax₁₂(true pitch class) )   # rest fingers excluded
 octave NLL = wmean[mel]( −log softmax₁₁(true octave | true pitch class) )
 drum NLL   = wmean[drum]( −log softmax₆₅(true drum key) )
@@ -359,7 +360,26 @@ approximation — and likewise for group/member. `valid` = 0 on hold-padded wind
 is masked where the group is no-instrument: that is the corpus's most common state (a lane
 that never sounds holds it all song) and it names no member to predict.
 
-**Releases are half of a note** (`TrainingConfig::active_weight_covers_releases`, on). Crossed
+**Releases are half of a note**, at two levels — the per-**finger** gate weight
+(`IoConfig::gate_weight_covers_releases`, on) and the per-**lane-tick** weight
+(`TrainingConfig::active_weight_covers_releases`, on). Both say the same thing: a note's *end*
+is the note's work, not the silence around it.
+
+The finger-level one is the general case. `note_gate_pos_weight` is a **class** rebalancer
+(rare actives vs abundant rests) applied to a signal that also encodes **direction**: its
+negatives lump "silent finger stays silent" — abundant, free under the copy — with "sounding
+finger lets go", which is rare, real work, and the one case the copy actively opposes. So per
+event an onset carried `gate_pos_w`× the gradient of the release mirroring it. Counting a
+**falling edge** (active on the previous tick, rest now) as a positive weights by *change*
+rather than by class — what `transition_loss_weight` already does one level up. Measured on
+`runescape-harmony.mid`'s first window: of 181 changed lane-ticks, **86 carry a falling edge**
+(31 of the 37 in the gated `isolated` population) against **90 onsets** — near-equal in
+frequency, an order of magnitude apart in weight. Only the gate term moves (a released finger
+rests, and the which-note losses are rest-masked); a window's first tick has no predecessor in
+the loss's view and never counts as falling.
+
+The lane-level one is the special case where the lane goes *fully* silent (8 of those 86 in
+that window) and is what the pinned-frontier diagnosis found first. Crossed
 with the transition weight `T`, the per-lane-tick weights are `{sustain: A, onset: T·A,
 rest: 1, release: T}` — keying `A` off the TARGET bearing a note put a note's *end* 10× below
 its *start*, on the one cell the structural copy argues against (it predicts "hold the note")
@@ -369,9 +389,8 @@ release is unaffected (its target still sounds ⇒ already `A`). Measured: HAR-0
 `changed_isolated` sat pinned one lane-tick short for thousands of steps on exactly such a
 tick, emitting the copy verbatim (gate logit +5.8, copy gate open) while releasing the same
 lane and finger correctly elsewhere. This is also generation's most visible failure — a note
-that never ends. Watch `note_on/gate`'s specificity against its recall. `false` = the A/B
-control; the per-finger `note_gate_pos_weight` asymmetry (positives ×8) is deliberately left
-untouched.
+that never ends. Watch `note_on/gate`'s specificity against its recall; `false` on either knob
+is that knob's A/B control.
 
 **Frontier metrics** (metric-only): a tick is **joint**-correct iff ALL fingers are
 gate+key argmax-correct AND the instrument is (group, member) argmax-correct — a `none`

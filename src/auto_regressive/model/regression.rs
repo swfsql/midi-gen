@@ -225,6 +225,7 @@ fn note_on_head(
         targets,
         layout,
         config.note_gate_pos_weight,
+        config.gate_weight_covers_releases,
         config.note_pc_loss_weight,
         config.note_octave_loss_weight,
         config.note_drum_key_loss_weight,
