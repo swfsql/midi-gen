@@ -102,32 +102,7 @@ the reference while `−5.77` overshot to 0.44×). And it treats the symptom: it
 calibration itself, and should be measured first so the offset is not compensating for a
 knob that is about to move.
 
-### 6. The teacher-forced render's clock drifts off the real grid
-
-Found while batching the renders. In a teacher-forced rollout the **io** is real at every
-tick, but the **clock** is not: `step_pos` is a counter advanced by
-`SmfState::prev_more`, which comes from each decode's own *predicted* stack bits. One wrong
-stack bit offsets `step_pos` by one **for the rest of the render** — and `bit/stack`
-specificity has been ~98.4%, so a divergence within the first few dozen ticks is likely.
-
-Two consequences:
-
-- the render is not measuring what it claims. It exists so that "what you hear is purely the
-  per-tick distribution, no drift", but the model is being fed an increasingly
-  out-of-distribution clock, which is itself a drift.
-- it is why the two decodes of a teacher-forced span cannot share one forward: their clocks
-  differ, so their logits differ. Fixing this makes the model input decode-independent and
-  collapses that render to a single batch-1 forward whose logits both decodes read — the
-  literal "one forward, two decodes".
-
-**Fix.** Derive `step_pos` from the real grid whenever the tick's input is real, instead of
-from `prev_more`. The real ticks' stack bits are already in `Rollout::real_ticks`.
-
-**Caveat.** This changes the existing sampled teacher-forced render's output, so it is a
-deliberate A/B rather than a silent cleanup. Free-run is unaffected and must stay as it is —
-there the decode's own step count *is* the truth.
-
-### 7. The window curriculum is stuck near the song opening
+### 6. The window curriculum is stuck near the song opening
 
 `curriculum/window_cap` sat at ~2.5 of the song's 21 windows for all of HAR-032, so the run
 only ever trained on roughly the **first 500 of 4032 grid ticks**. `max_window_index` resets
@@ -137,7 +112,7 @@ song's tail is only reachable through a chain of 20 consecutive clears within on
 On a corpus run this means every song contributes only its opening. Worth resolving before
 reading any `ALL-NNN` result as evidence about long-range structure.
 
-### 8. Residual: within-lane over-density on lanes that do sound
+### 7. Residual: within-lane over-density on lanes that do sound
 
 The gate offset does not touch it — on the 4 genuinely-sounding lanes the model emitted ~276
 onsets against a reference 158 **at every offset**. A second, smaller failure (onset /
@@ -153,7 +128,7 @@ A diagnostic pass that adds a constant offset to the gate logits at decode time,
 "the model does not know" from "the decode threshold is in the wrong place". **The tilt
 hypothesis is confirmed.**
 
-### Argmax renders alongside the sampled ones, on one batched rollout
+### Grid-driven timing, a chunked teacher-forced span, and both decodes per render
 
 Every checkpoint now writes both decodes of both predicting renders —
 `{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid` — from a
@@ -172,8 +147,27 @@ The pair at one checkpoint is the calibration readout the charts cannot give: sa
 same span, same truth, so the whole difference between them is the per-tick distribution's
 spread around its own mode. Score them together with `scripts/midi_stat.py --against`.
 
-Not done: a *literal* single forward for the teacher-forced pair. Its two decodes feed
-different clocks, so their logits genuinely differ — see open item 6.
+**Then the timing fix, which was both a correctness bug and the blocker for the real win.**
+`step_pos` was a counter advanced by each decode's *predicted* stack bits — so at ~98.4%
+stack specificity, one wrong bit early on offset the teacher-forced render's clock for the
+whole rest of its span, feeding the model an increasingly out-of-distribution clock. The
+render that exists to show "the per-tick distribution with **no** drift" was itself drifting.
+
+Timing now comes from the real grid whenever every input tick is real
+(`Rollout::timing_from_real_grid`). That also makes the teacher-forced model input
+decode-independent, which collapses the whole span into **one chunked forward**
+(`chunked_span`) — the same call training makes over a window — instead of ~300 recurrent
+steps. Both decodes read those logits, which is the literal "one forward, two decodes".
+Pinned tick-for-tick against the recurrent path, clock enabled, by
+`generation::tests::a_chunked_span_answers_every_tick_exactly_as_stepping_would`.
+
+⚠ This **changes the sampled teacher-forced render's output** — deliberately. Renders from
+before it are not byte-comparable. Free-run timing is untouched and must stay that way: there
+the decode's own step count *is* the truth.
+
+Still open from this thread: `decode_tick_heads` does one device sync per (tick, decode)
+— ~1200 per checkpoint. With the teacher-forced logits now all resolved upfront, its span
+could decode in a single transaction and leave a pure host-side loop.
 
 ### `note_on/false_ons` chart
 

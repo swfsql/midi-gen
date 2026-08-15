@@ -632,15 +632,34 @@ so is the render that should agree with the charts. The gap between the two is c
 which no single render can show. The ground-truth dump is neither: every tick of it is
 `RealIo`.
 
-**The decodes ride the MODEL BATCH, one rollout for all of them.** `Rollout::outputs` is a
-list, `decodes` is the model batch (`batch_size` stays one song), and every tick is a single
-batched `prime`/`step` — so `n` renders of a span cost `n×` the arithmetic but the **same
-number of kernel launches**, which is what a batch-1 recurrent decode is actually bound by.
-Everything that was a per-rollout scalar (`settled`, `step_pos`, `pos_in_step`,
-`last_clean_info`, the `SmfState`) is per-decode, laid out decode-major to match
-`clean_decoded_latents`' `ibatch · 16 + lane` rows, so a decode behaves exactly as it would
-in a rollout of its own — they share the model call and nothing else. `clean_decoded_latents`
-therefore takes a **per-batch-row** `sources: &[DecodeSource]`.
+**Timing comes from the real grid whenever every input tick is real**
+(`Rollout::timing_from_real_grid`, i.e. `feed_real >= total`: the teacher-forced render and
+the ground-truth dump). `real_grid_timing` runs the same musical-step / freeze recurrence the
+free run does, but reads the **real** stack bits instead of the decoded ones, in one device
+sync for the whole span. It has to: `step_pos` is a *counter*, so one wrong decoded stack bit
+offsets the clock for the entire rest of the render. A free run must NOT do this — there the
+decode's own step count *is* the truth.
+
+Consequence: a teacher-forced prediction that opens a stack the grid closes on the next tick
+does not stretch anything. The predicted bit is inert — `last_clean_info` is unreachable
+while every input is real, so nothing the model conditions on ever sees it, and the render
+stays tick-aligned with the reference `.mid`.
+
+**That makes the model input decode-independent, so a teacher-forced span resolves in ONE
+chunked forward** (`chunked_span`) — literally the call training makes over a window: inputs
+are real ticks `0..total−1`, the primed row answers tick 0, and input `i` carries target
+`i+1`'s clock position. `total` recurrent steps collapse into one parallel pass, batch 1, and
+every decode reads the same logits (pinned tick-for-tick against the recurrent path, clock
+enabled, by `generation::tests::a_chunked_span_answers_every_tick_exactly_as_stepping_would`).
+
+**The free run cannot do that — it is autoregressive — so its decodes ride the MODEL BATCH.**
+`Rollout::outputs` is a list, `decodes` is the model batch (`batch_size` stays one song), and
+each tick is a single batched `step`: `n` renders cost `n×` the arithmetic but the **same
+number of kernel launches**, which is what a batch-1 recurrent decode is bound by. Everything
+that was a per-rollout scalar (`settled`, `step_pos`, `pos_in_step`, `last_clean_info`, the
+`SmfState`) is per-decode, laid out decode-major to match `clean_decoded_latents`'
+`ibatch · 16 + lane` rows, so a decode behaves exactly as it would in a rollout of its own.
+`clean_decoded_latents` therefore takes a **per-batch-row** `sources: &[DecodeSource]`.
 
 Two invariants make that equivalent to separate rollouts, both pinned:
 `model::tests::a_batched_step_keeps_its_rows_independent` (no bleed through the carried SSM
@@ -648,13 +667,7 @@ state — nothing exercised batch > 1 before this) and
 `integration::generation_clean::a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently`
 (no bleed through `SmfState`, and a sampled row sharing the call does not perturb the greedy
 row's decode). A greedy collapse draws from the rng nowhere and rows are walked in index
-order, so the sampled render keeps the exact stream it had before the siblings existed.
-
-**Note the teacher-forced clock.** Even with the io teacher-forced at every tick, `step_pos`
-is driven by each decode's own *predicted* stack bits, not the real grid's — so the decodes'
-clocks diverge (and a single wrong stack bit offsets the clock for the rest of the render).
-That is why the teacher-forced case still needs one batch row per decode instead of one
-shared forward. See `BACKLOG.md`.
+order, so the sampled free run keeps the exact stream it had before the siblings existed.
 
 ## Conventions
 

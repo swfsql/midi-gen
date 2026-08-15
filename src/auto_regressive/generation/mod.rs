@@ -1143,6 +1143,145 @@ pub(crate) struct Rollout<'a> {
     pub(crate) outputs: &'a [(DecodeSource, &'a str)],
 }
 
+impl Rollout<'_> {
+    /// Whether this rollout's **timing** — the musical-step clock, the per-lane freeze, and
+    /// the emission's time advance — comes from the REAL grid rather than from what the model
+    /// decoded. True exactly when every input tick is real (`feed_real >= total`): the
+    /// teacher-forced render and the ground-truth dump.
+    ///
+    /// It has to. `step_pos` is a **counter**, so taking it from the decoded stack bits makes
+    /// one wrong bit offset the clock for the whole rest of the render — and at ~98% stack
+    /// specificity that happens early. A teacher-forced render fed a drifting clock is not
+    /// showing "the per-tick distribution with no drift"; it is showing the distribution under
+    /// a progressively out-of-distribution clock.
+    ///
+    /// Taking it from the grid also makes the model's input **decode-independent**, which is
+    /// what lets the whole span resolve in one chunked `forward` (see the rollout's
+    /// `chunked`) instead of `total` recurrent steps.
+    ///
+    /// A free run must NOT do this: there the decode's own step count *is* the truth.
+    fn timing_from_real_grid(&self) -> bool {
+        self.feed_real >= self.total
+    }
+}
+
+/// Per-tick timing read off the real grid, for the rollouts that follow it
+/// ([`Rollout::timing_from_real_grid`]). Same recurrence the decode-driven path runs, fed the
+/// real stack bits instead of the decoded ones — so the two cannot drift apart in definition.
+struct GridTiming {
+    /// Musical-step index per tick — the clock position of the tick being predicted.
+    step_pos: Vec<usize>,
+    /// How many ticks into the current step, per tick (the stack-runaway guard's counter).
+    pos_in_step: Vec<usize>,
+    /// `[total · LANES]`: is this lane frozen (settled while another lane still stacks)?
+    frozen: Vec<bool>,
+    /// Per tick, "some non-frozen lane is still stacking" — the next tick's advance decision.
+    more: Vec<bool>,
+}
+
+/// Resolve [`GridTiming`] from the real ticks' stack bits, in ONE device sync.
+///
+/// The model's *predicted* stack bit is not consulted at all here, which is the point. A
+/// prediction that opens a stack the grid closes on the very next tick simply does not extend
+/// anything: the emitted notes still land at the grid's musical instant, and the bit is inert
+/// because a teacher-forced rollout never feeds its own output back
+/// (`last_clean_info` is unreachable while `feed_real >= total`). The model does see a
+/// stack-open followed immediately by the next step — out of distribution, but only in the
+/// render's MIDI, never in anything it conditions on.
+fn real_grid_timing(real_ticks: &[Tensor<3>], total: usize, stack_idx: usize) -> GridTiming {
+    assert!(
+        real_ticks.len() >= total,
+        "grid timing needs a real tick per rollout tick"
+    );
+    // one sync for the whole span: `[LANES, total, 1]` → lane-major host slice.
+    let stack_host: Vec<f32> = Tensor::cat(real_ticks[..total].to_vec(), 1)
+        .narrow(2, stack_idx, 1)
+        .reshape([LANES * total])
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    let stacking = |t: usize, l: usize| stack_host[l * total + t] > 0.5;
+
+    let mut out = GridTiming {
+        step_pos: Vec::with_capacity(total),
+        pos_in_step: Vec::with_capacity(total),
+        frozen: Vec::with_capacity(total * LANES),
+        more: Vec::with_capacity(total),
+    };
+    let (mut prev_more, mut seen_first) = (false, false);
+    let (mut settled, mut step_pos, mut pos_in_step) = ([false; LANES], 0usize, 0usize);
+    for t in 0..total {
+        let new_step = !prev_more;
+        if new_step {
+            settled = [false; LANES];
+            pos_in_step = 0;
+        } else {
+            pos_in_step += 1;
+        }
+        if seen_first && new_step {
+            step_pos += 1;
+        }
+        let frozen_t: Vec<bool> = (0..LANES).map(|l| prev_more && settled[l]).collect();
+        out.step_pos.push(step_pos);
+        out.pos_in_step.push(pos_in_step);
+        seen_first = true;
+        prev_more = (0..LANES).any(|l| !frozen_t[l] && stacking(t, l));
+        out.more.push(prev_more);
+        for l in 0..LANES {
+            if !frozen_t[l] && !stacking(t, l) {
+                settled[l] = true;
+            }
+        }
+        out.frozen.extend(frozen_t);
+    }
+    out
+}
+
+/// Resolve a whole span's predictions in **one chunked forward** — the same call training
+/// makes over a window, and only valid when the model's input is decode-independent
+/// ([`Rollout::timing_from_real_grid`]).
+///
+/// Inputs are real ticks `0 .. total−1`; the primed row answers tick 0 and each input tick
+/// `i` answers target `i + 1`, carrying THAT tick's clock position (`step_pos[i + 1]`) — the
+/// output-aligned pairing training uses. Returns logits `[1, total, LANES · io_dim]` and the
+/// chain inputs, whose rows run `tick · LANES + lane`.
+///
+/// Batch 1: with grid timing every decode of the span reads these same logits.
+fn chunked_span(
+    model: &IoAr,
+    config: &GenerationConfig,
+    real_ticks: &[Tensor<3>],
+    step_pos: &[usize],
+    cursors: &mut ClassCursors,
+    device: &Device,
+) -> (Tensor<3>, ChainInputs) {
+    let total = step_pos.len();
+    assert!(total >= 2, "a chunked span needs at least one input tick");
+    assert!(real_ticks.len() >= total);
+    let width = LANES * config.io.io_dim();
+    let inputs: Vec<Tensor<3>> = (0..total - 1)
+        .map(|t| real_ticks[t].clone().reshape([1, 1, width]))
+        .collect();
+    let clock = config.model.clock.enabled.then(|| {
+        crate::song::clock::clock_signals(&config.model.clock.periods, &step_pos[1..total], device)
+    });
+    let caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        config.model.n_layer,
+        1,
+        config.model.mamba_block.clone(),
+    )
+    .init(device)
+    .into();
+    let (logits, _caches, chain, _gates) =
+        model.forward_with_caches(Tensor::cat(inputs, 1), clock, caches, cursors);
+    assert_eq!(
+        total,
+        logits.dims()[1],
+        "the chunked pass must answer every tick of the span (the primed row is tick 0)"
+    );
+    (logits, chain)
+}
+
 /// The output stem for a render, per decode mode: the sampled render keeps the historical
 /// name (`generation-0-0.mid`, `teacher-forced-0-0.mid`) and the deterministic one is
 /// suffixed, so a run directory holds both side by side and old tooling still finds the
@@ -1268,6 +1407,29 @@ pub(crate) fn rollout(
         let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES);
         let mut pos_in_step = vec![0usize; decodes];
 
+        // ---- timing, and (when it comes from the grid) the whole span in ONE forward ----
+        let grid_timing = mode
+            .timing_from_real_grid()
+            .then(|| real_grid_timing(mode.real_ticks, mode.total, stack_idx));
+        // With grid timing every model input — the io AND the clock — is known upfront and is
+        // the same for every decode, so this is exactly the call training makes over a window:
+        // one chunked pass yielding all `total` predictions (the primed row supplies tick 0),
+        // instead of `total` recurrent steps. Batch 1: the decodes read the same logits.
+        //
+        // `total < 2` leaves no input tick at all (only the prime), which the chunked path
+        // cannot express — it falls back to stepping.
+        let chunked: Option<(Tensor<3>, ChainInputs)> = match (&grid_timing, model) {
+            (Some(timing), Some(model)) if mode.total >= 2 => Some(chunked_span(
+                model,
+                config,
+                mode.real_ticks,
+                &timing.step_pos,
+                &mut cursors,
+                device,
+            )),
+            _ => None,
+        };
+
         // t=0 is predicted from the primed start latents (no io input); t≥1 consumes tick
         // t−1. Which ticks are fed / emitted from the real grid is [`Rollout`]'s two counters.
         let total = mode.total;
@@ -1285,23 +1447,37 @@ pub(crate) fn rollout(
                     );
                 }
             }
-            // ---- clock + freeze for tick t (from the previous tick's `prev_more`) ----
-            // Per decode: they settle their lanes on their own decoded stack bits, so their
-            // freezes and musical-step clocks diverge as soon as those bits do.
+            // ---- clock + freeze for tick t ----
             let mut frozen = vec![false; decodes * LANES];
-            for b in 0..decodes {
-                let new_step = !smfs.prev_more[b];
-                if new_step {
-                    settled[b] = [false; LANES];
-                    pos_in_step[b] = 0;
-                } else {
-                    pos_in_step[b] += 1;
+            match &grid_timing {
+                // The truth drives it, so every decode shares one timeline and the render
+                // stays tick-aligned with the reference `.mid`.
+                Some(timing) => {
+                    for b in 0..decodes {
+                        step_pos[b] = timing.step_pos[t];
+                        pos_in_step[b] = timing.pos_in_step[t];
+                        frozen[b * LANES..(b + 1) * LANES]
+                            .copy_from_slice(&timing.frozen[t * LANES..(t + 1) * LANES]);
+                    }
                 }
-                if smfs.seen_first[b] && new_step {
-                    step_pos[b] += 1;
-                }
-                for l in 0..LANES {
-                    frozen[b * LANES + l] = smfs.prev_more[b] && settled[b][l];
+                // Free run: each decode settles its lanes on its OWN decoded stack bits, so
+                // their freezes and musical-step clocks diverge as soon as those bits do.
+                None => {
+                    for b in 0..decodes {
+                        let new_step = !smfs.prev_more[b];
+                        if new_step {
+                            settled[b] = [false; LANES];
+                            pos_in_step[b] = 0;
+                        } else {
+                            pos_in_step[b] += 1;
+                        }
+                        if smfs.seen_first[b] && new_step {
+                            step_pos[b] += 1;
+                        }
+                        for l in 0..LANES {
+                            frozen[b * LANES + l] = smfs.prev_more[b] && settled[b][l];
+                        }
+                    }
                 }
             }
             let keep_old = Tensor::<1>::from_floats(
@@ -1320,7 +1496,47 @@ pub(crate) fn rollout(
             // the start latents (no io input at all) and their output predicts it, exactly
             // as training's first window does. Without latents to prime there is nothing to
             // predict it from, and the tick falls back to the real grid (or a null tick).
-            let primed: Option<(Tensor<2>, ChainInputs)> = if t == 0 {
+            // The chunked pass already answered every tick: slice tick `t` out of it and fan
+            // the one batch row over the decodes (they share the logits — with grid timing
+            // nothing about the model input depended on the decode).
+            let pre: Option<(Tensor<3>, Option<CondTables>)> =
+                chunked.as_ref().map(|(logits, chain)| {
+                    if t < mode.emit_real {
+                        return (fan_out(&mode.real_ticks[t]), None);
+                    }
+                    let model = model.expect("a chunked rollout has a model");
+                    let row = logits
+                        .clone()
+                        .narrow(1, t, 1)
+                        .reshape([LANES, 1, io_dim]);
+                    // chain rows are `(b · seq + tick) · LANES + lane`, b = 1 here.
+                    let chain_t = ChainInputs {
+                        octave: chain.octave.clone().map(|c| c.narrow(0, t * LANES, LANES)),
+                        member: chain.member.clone().map(|c| c.narrow(0, t * LANES, LANES)),
+                        temporal_gate: chain
+                            .temporal_gate
+                            .clone()
+                            .map(|g| g.narrow(0, t * LANES, LANES)),
+                    };
+                    let (octave, member) = model.cond_tables(&chain_t, LANES);
+                    let fan4 = |x: Tensor<4>| match decodes {
+                        1 => x,
+                        _ => Tensor::cat(vec![x; decodes], 0),
+                    };
+                    let fan3 = |x: Tensor<3>| match decodes {
+                        1 => x,
+                        _ => Tensor::cat(vec![x; decodes], 0),
+                    };
+                    (
+                        fan_out(&row),
+                        Some(CondTables {
+                            octave: fan4(octave),
+                            member: fan3(member),
+                        }),
+                    )
+                });
+
+            let primed: Option<(Tensor<2>, ChainInputs)> = if t == 0 && pre.is_none() {
                 match model {
                     Some(model) => {
                         let (out, caches_) = model.prime(decodes, caches, &mut cursors);
@@ -1332,7 +1548,9 @@ pub(crate) fn rollout(
             } else {
                 None
             };
-            let (io, cond): (Tensor<3>, Option<CondTables>) = if t == 0 {
+            let (io, cond): (Tensor<3>, Option<CondTables>) = if let Some(pre) = pre {
+                pre
+            } else if t == 0 {
                 match primed.filter(|_| t >= mode.emit_real) {
                     // the primed prediction is discarded when tick 0 is emitted as truth,
                     // but priming still had to run so the state opens the same way.
@@ -1443,19 +1661,34 @@ pub(crate) fn rollout(
             );
 
             // ---- settled + freeze-store update (non-frozen lanes) ----
-            // a lane emitting stack bit 0 ("no more coming") has settled for this step.
-            let stack_col = clean_info
-                .clone()
-                .narrow(2, stack_idx, 1)
-                .reshape([decodes * LANES])
-                .into_data()
-                .iter::<f32>()
-                .collect::<Vec<_>>();
-            for (b, lanes) in settled.iter_mut().enumerate() {
-                for (l, lane_settled) in lanes.iter_mut().enumerate() {
-                    let row = b * LANES + l;
-                    if !frozen[row] && stack_col[row] < 0.5 {
-                        *lane_settled = true;
+            match &grid_timing {
+                // The truth already knows what settles and when. `clean_decoded_latents` just
+                // stored the DECODED "more coming" in `prev_more` (it is what drives the next
+                // tick's time advance) — overwrite it, so a prediction that opens a stack the
+                // grid closes immediately cannot stretch the render's timeline. Nothing else
+                // reads the decoded bit here: `settled` is re-read from `timing` next tick and
+                // `last_clean_info` is unreachable while every input is real.
+                Some(timing) => {
+                    for b in 0..decodes {
+                        smfs.prev_more[b] = timing.more[t];
+                    }
+                }
+                // Free run: a lane emitting stack bit 0 ("no more coming") has settled.
+                None => {
+                    let stack_col = clean_info
+                        .clone()
+                        .narrow(2, stack_idx, 1)
+                        .reshape([decodes * LANES])
+                        .into_data()
+                        .iter::<f32>()
+                        .collect::<Vec<_>>();
+                    for (b, lanes) in settled.iter_mut().enumerate() {
+                        for (l, lane_settled) in lanes.iter_mut().enumerate() {
+                            let row = b * LANES + l;
+                            if !frozen[row] && stack_col[row] < 0.5 {
+                                *lane_settled = true;
+                            }
+                        }
                     }
                 }
             }

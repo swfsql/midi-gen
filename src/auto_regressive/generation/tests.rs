@@ -252,3 +252,141 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
         decode_stem("quantized-song", DecodeSource::RealIo)
     );
 }
+
+// ---- grid-driven timing, and the chunked span it unlocks ----
+
+/// A `[LANES, 1, io_dim]` real tick: every lane resting, `stacking` naming the lanes whose
+/// stack bit is set ("more coming").
+fn timing_tick(io: &IoConfig, stacking: &[usize], device: &Device) -> Tensor<3> {
+    let io_dim = io.io_dim();
+    let rows: Vec<Tensor<1>> = (0..LANES)
+        .map(|l| {
+            let mut tick = SingleTickNotes::new(io);
+            tick.stack_bit = stacking.contains(&l);
+            tick.to_tensor(device, io, l == crate::song::instruments::DRUM_LANE)
+        })
+        .collect();
+    Tensor::stack::<2>(rows, 0).reshape([LANES, 1, io_dim])
+}
+
+#[test]
+fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_stack_bits() {
+    // Hand-derived against the documented stack grammar. Lane 0 opens a 2-tick step, every
+    // other lane settles at once and is therefore FROZEN for the rest of it:
+    //
+    //   tick 0: lane 0 "more coming", the other 15 settle   -> step 0, nothing frozen yet
+    //   tick 1: lane 0 settles                              -> still step 0, lanes 1..15 frozen
+    //   tick 2: a fresh one-tick step                       -> step 1, nothing frozen
+    let device = Device::default();
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let ticks = vec![
+        timing_tick(&io, &[0], &device),
+        timing_tick(&io, &[], &device),
+        timing_tick(&io, &[], &device),
+    ];
+    let stack_idx = io.io_dim() - io.stack_width();
+    let t = real_grid_timing(&ticks, 3, stack_idx);
+
+    // the musical-step clock freezes for the whole of the stacked step, then advances once.
+    assert_eq!(vec![0, 0, 1], t.step_pos);
+    assert_eq!(vec![0, 1, 0], t.pos_in_step);
+    // "some non-frozen lane is still stacking" — only tick 0.
+    assert_eq!(vec![true, false, false], t.more);
+    // freeze: nothing on the step's first tick, the 15 settled lanes on its second, nothing
+    // once the next step opens.
+    assert!(t.frozen[0..LANES].iter().all(|&f| !f));
+    assert!(!t.frozen[LANES]); // lane 0 is still working
+    assert!(t.frozen[LANES + 1..2 * LANES].iter().all(|&f| f));
+    assert!(t.frozen[2 * LANES..].iter().all(|&f| !f));
+}
+
+#[test]
+fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
+    // The teacher-forced render resolves its whole span in ONE forward. That is only sound if
+    // it is the same function as the recurrent path it replaces — including the two things
+    // this wiring could get wrong and the model-level parity test cannot see: which real
+    // ticks are fed as inputs, and which clock position each one is paired with.
+    //
+    // The clock is ENABLED here on purpose: with it off, an off-by-one in the pairing would
+    // pass unnoticed.
+    let device = Device::default();
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let model_cfg = IoArConfig::new(
+        1,
+        Mamba3Config::new(2)
+            .with_state_rank(2)
+            .with_expand(1)
+            .with_per_head_dim(1)
+            .with_ngroups(1)
+            .with_mimo_rank(1)
+            .with_rope_fraction(1.0)
+            .with_rotation(RotationKind::Complex2D),
+    )
+    .with_io_layout(&io)
+    .with_finger_factor_dim(Some(4))
+    .with_lane_factor_dim(Some(3))
+    .with_lane_out_dim(Some(3))
+    .with_octave_cond_rank(Some(2))
+    .with_member_cond_rank(Some(2))
+    .with_clock(crate::song::clock::ClockConfig::new().with_enabled(true));
+    let model = model_cfg.clone().init(&device);
+    let config = GenerationConfig::new(model_cfg, NoteSequenceConfig::new(), io.clone());
+
+    // a span whose steps have different widths, so `step_pos` is not just `0, 1, 2, …`.
+    let ticks: Vec<Tensor<3>> = [vec![0usize], vec![], vec![], vec![3], vec![], vec![]]
+        .iter()
+        .map(|s| timing_tick(&io, s, &device))
+        .collect();
+    let total = ticks.len();
+    let stack_idx = io.io_dim() - io.stack_width();
+    let timing = real_grid_timing(&ticks, total, stack_idx);
+
+    let (chunked, _chain) = chunked_span(
+        &model,
+        &config,
+        &ticks,
+        &timing.step_pos,
+        &mut ClassCursors::stream(),
+        &device,
+    );
+
+    // the recurrent path the rollout used to run: prime for tick 0, then one step per tick
+    // carrying that tick's clock position.
+    let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
+        config.model.n_layer,
+        1,
+        config.model.mamba_block.clone(),
+    )
+    .init(&device)
+    .into();
+    let mut cursors = ClassCursors::stream();
+    let width = LANES * io.io_dim();
+    for t in 0..total {
+        let stepped: Tensor<2> = if t == 0 {
+            let (out, c) = model.prime(1, caches, &mut cursors);
+            caches = c;
+            out.expect("the start latents answer tick 0").0
+        } else {
+            let clock = crate::song::clock::clock_signals(
+                &config.model.clock.periods,
+                &[timing.step_pos[t]],
+                &device,
+            )
+            .reshape([1, config.model.clock.dim()]);
+            let (y, c, _chain) = model.step(
+                ticks[t - 1].clone().reshape([1, width]),
+                Some(clock),
+                caches,
+                &mut cursors,
+            );
+            caches = c;
+            y
+        };
+        let want = chunked.clone().narrow(1, t, 1).reshape([1, width]);
+        let diff = (stepped - want).abs().max().into_scalar::<f32>();
+        assert!(
+            diff < 1e-4,
+            "tick {t}: the chunked span and the recurrent path disagree by {diff}"
+        );
+    }
+}
