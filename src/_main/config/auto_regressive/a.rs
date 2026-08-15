@@ -46,7 +46,7 @@ pub fn io() -> IoConfig {
     IoConfig::new()
         // Gate + chained which-note head. The gate (active-finger detection) carries the
         // silence-suppression strength; the which-note factors train undiluted at 1.
-        .with_note_gate_pos_weight(8.)
+        .with_note_gate_pos_weight(2.)
         // …and spend that weight on CHANGE rather than on ON: a falling edge (the finger
         // sounded last tick, rests now) counts as a positive too. The pos-weight's negatives
         // otherwise lump held rests — abundant and free under the rim copy — with releases,
@@ -191,7 +191,7 @@ pub fn training_config() -> TrainingConfig {
         .with_frontier_gate(0.95)
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
         // trained, just not dominant).
-        .with_active_channel_loss_weight(10.)
+        .with_active_channel_loss_weight(2.)
         // …and count the tick a lane RELEASES on as note-carrying, so the end of a note is
         // weighted like its start (`4 × 10` either way) instead of falling to the silence
         // floor. It is the cell the structural copy argues against and `note_gate_pos_weight`
