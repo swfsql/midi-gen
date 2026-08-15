@@ -901,6 +901,7 @@ impl<'a> Env<'a> {
     /// (returns `capped = true` when the process should exit for the restart loop).
     fn run_checkpoint(&self, st: &mut TrainerState, model: IoAr) -> (IoAr, bool) {
         let epoch = st.epoch;
+        log::info!("e: {epoch}; starting checkpoint");
         let total_batch_iterations = st.total_batch_iterations;
         train_harness::save_checkpoint(
             self.app_args,
