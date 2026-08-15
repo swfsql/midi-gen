@@ -149,8 +149,14 @@ def _mean(xs):
 
 
 def print_summary(root, filters, tail=200):
+    found = find_series(root)
+    # Runs from before the `note_on/false_ons` chart existed only carry the percentage, so
+    # the count is estimated from it (assuming all 128 finger slots rest). When the run logs
+    # the real thing, the estimate is dropped — the logged series counts the ACTUAL rest
+    # fingers and splits by lane kind, which the estimate cannot do.
+    estimate = not any(n.startswith("note_on/false_ons/") for n in found)
     print(f"{'series':<38} {'n':>7} {'first':>10} {'last':>10} {'mean(last %d)' % tail:>14}")
-    for name, d in find_series(root).items():
+    for name, d in found.items():
         if filters and not any(f in name for f in filters):
             continue
         p = series(d)
@@ -160,11 +166,11 @@ def print_summary(root, filters, tail=200):
             f"{name:<38} {len(p):>7} {p[0][1]:>10.4f} {p[-1][1]:>10.4f} "
             f"{_mean([v for _s, v in p[-tail:]]):>14.4f}"
         )
-        if name.endswith("gate/specificity"):
+        if estimate and name.endswith("gate/specificity"):
             spurious = REST_SLOTS * (1 - _mean([v for _s, v in p[-tail:]]) / 100.0)
             print(
                 f"{'':<38} {'':>7} => ~{spurious:.2f} sampled false note-ons per grid tick "
-                f"({REST_SLOTS} rest slots)"
+                f"(estimated; {REST_SLOTS} rest slots)"
             )
 
 

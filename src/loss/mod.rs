@@ -584,10 +584,103 @@ pub mod gate_key {
         (recall, count)
     }
 
+    /// Which folded batch rows **sound at all** in this window: `[b, 1]`, `1.0` where the row
+    /// (one lane of one song) has at least one active finger on at least one valid tick.
+    ///
+    /// Its complement is a lane that is silent for the whole window — the population the
+    /// sampled false-ON rate is worst on, and the one the aggregate readouts hide. Muted
+    /// lanes are ~26% of the corpus's lane slots (4902 note-bearing lanes over 415 songs ⇒
+    /// ~4.2 silent lanes per song) and carry `1/10`–`1/40` of a sounding lane's loss weight,
+    /// so their gate is the least supervised and the most audible.
+    ///
+    /// Window-local by construction: a lane that plays only later in the song reads as muted
+    /// here, which is exactly what the metric asks — *did the model stay quiet where this
+    /// window's data is quiet*.
+    ///
+    /// # Shapes
+    ///   - targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - valid `[batch_size, sequence]` (optional; `0.0` on hold-padded tail ticks)
+    ///   - output `[batch_size, 1]`
+    pub fn voiced_row_mask(
+        targets: Tensor<3>,
+        fingers: usize,
+        valid: Option<Tensor<2>>,
+    ) -> Tensor<2> {
+        let [b, _seq, _w] = targets.dims();
+        let mut active = fingers::active_tick_mask(targets, fingers); // [b, seq]
+        if let Some(v) = valid {
+            active = active * v;
+        }
+        // callers pass inner-backend tensors, so the comparison → `.float()` is safe.
+        active.sum_dim(1).reshape([b, 1]).greater_elem(0.5).float()
+    }
+
+    /// The gate's **silence readout** over one population of folded rows: the total predicted
+    /// ON mass on rest fingers, alongside the two populations it can be normalized against.
+    ///
+    /// [`gate_specificity`] reports `1 − mass / rest_count`, which compresses the whole
+    /// audible range into the last fraction of a percent: at 8 fingers × 16 lanes, 98%
+    /// specificity is ~2.5 spurious note-ons per grid tick and 99.9% is ~0.13 — visually
+    /// identical on a `[0, 100]` chart, 20× apart in what you hear. Keeping the raw mass lets
+    /// the caller report the **count** instead, which is the quantity generation samples:
+    /// the rollout draws `rng.random_bool(σ(gate))` per finger, so `false_on_mass` per grid
+    /// tick *is* the expected spurious note-ons per tick.
+    pub struct GateSilence {
+        /// `Σ σ(gate)` over the population's rest fingers.
+        pub false_on_mass: Tensor<1>,
+        /// `Σ 1` over those same rest fingers — [`gate_specificity`]'s denominator.
+        pub rest_count: Tensor<1>,
+        /// `Σ 1` over the population's `(row, tick)` cells. Lane-ticks, not grid ticks: a
+        /// caller that knows the lane count divides by it to get grid ticks.
+        pub lane_ticks: Tensor<1>,
+    }
+
+    /// [`GateSilence`] over the rows `row_mask` selects (see [`voiced_row_mask`]).
+    ///
+    /// # Shapes
+    ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
+    ///   - row_mask `[batch_size, 1]`; valid `[batch_size, sequence]` (optional)
+    pub fn gate_silence(
+        logits: Tensor<3>,
+        targets: Tensor<3>,
+        fingers: usize,
+        row_mask: Tensor<2>,
+        valid: Option<Tensor<2>>,
+    ) -> GateSilence {
+        let [b, seq, _w] = logits.dims();
+        assert_eq!([b, 1], row_mask.dims());
+        // per-(row, tick) membership in this population, minus the padded tail.
+        let mut cell = row_mask.expand([b, seq]);
+        if let Some(v) = valid {
+            cell = cell * v;
+        }
+        let lane_ticks = cell.clone().sum();
+        // finger-major rows are tick-major with a tick's fingers contiguous, so the per-tick
+        // membership broadcasts the same way the per-tick loss weight does in `loss`.
+        let cell_rows = cell
+            .reshape([b, seq, 1])
+            .expand([b, seq, fingers])
+            .reshape([b, seq * fingers, 1]);
+        let logits = fingers::split_fingers(logits, fingers);
+        let targets = fingers::split_fingers(targets, fingers);
+        let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 on rest
+        let gate = logits.narrow(2, 0, 1);
+        let weight = rest * cell_rows;
+        let false_on_mass = (burn::tensor::activation::sigmoid(gate) * weight.clone()).sum();
+        GateSilence {
+            false_on_mass,
+            rest_count: weight.sum(),
+            lane_ticks,
+        }
+    }
+
     /// `sil*`: gate **specificity** — `E[1 − σ(gate)]` over the **rest** fingers (gate
     /// correctly off on silence). Replaces the old rest-finger softmax accuracy (the same
     /// quantity, now read straight off the gate). Returns `(spec, rest_count)`;
     /// `count == 0` ⇒ skip logging.
+    ///
+    /// **Read this against [`GateSilence`], not on its own** — see there for why a
+    /// percentage hides the audible range.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * classes]`

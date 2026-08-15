@@ -16,15 +16,11 @@ bootstraps seedlessly from the model itself. The SSM core comes from the sibling
 files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lanes** (a
 "lane" = one note-bearing MIDI channel of one song).
 
-> **History**: this used to be a two-stage VQ-VAE + latent-AR pipeline. The auto-encoder
-> and its codebook were removed on the `AR-only` branch; everything else it had learned
-> (the prev-tick rim copy, the transition weighting, the joint frontier metrics, the
-> in-mask readout) ported onto the AR. Old memory files and commit messages that talk about
-> `z`, the codebook, the ẑ disk cache or `--stage ae` describe the removed stage; ones that
-> talk about a 128-key or 122-instrument softmax, or the instrument set-phase, describe the
-> io layout this branch replaced. `key_factor_dim` became `finger_factor_dim`: same
-> mechanism (a shared alphabet across fingers and lanes), now spanning a finger's whole
-> coordinate block rather than just its 128 key columns.
+> **This file describes the system as it is now, and stays run-agnostic.** Open work, the
+> measured evidence behind decisions already taken, and the decoder ring for old commits and
+> memory files (which still speak of a removed VQ-VAE stage) all live in
+> [`BACKLOG.md`](BACKLOG.md). Per-change narrative goes in the commit message. Read the
+> backlog's §History before trusting an old memory file or commit message.
 
 ## Cargo Commands
 
@@ -120,6 +116,9 @@ artifacts — `midi_stat.py` (score a render against the ground-truth `.mid`), `
 `scripts/README.md`. Reach for `midi_stat.py --against` whenever a question is about what a
 render *sounds* like: every frontier metric decodes by **argmax** while generation **samples**,
 so a gate at `σ = 0.4` is correct to the charts and fires 40% of the time in the `.mid`.
+
+**[`BACKLOG.md`](BACKLOG.md)** (repo root) holds the open work, the measured numbers behind
+the knobs this file documents, and the decoder ring for pre-`AR-only` commits and memories.
 
 ## Architecture
 
@@ -378,26 +377,26 @@ negatives lump "silent finger stays silent" — abundant, free under the copy �
 finger lets go", which is rare, real work, and the one case the copy actively opposes. So per
 event an onset carried `gate_pos_w`× the gradient of the release mirroring it. Counting a
 **falling edge** (active on the previous tick, rest now) as a positive weights by *change*
-rather than by class — what `transition_loss_weight` already does one level up. Measured on
-`runescape-harmony.mid`'s first window: of 181 changed lane-ticks, **86 carry a falling edge**
-(31 of the 37 in the gated `isolated` population) against **90 onsets** — near-equal in
-frequency, an order of magnitude apart in weight. Only the gate term moves (a released finger
+rather than by class — what `transition_loss_weight` already does one level up. Falling edges
+and onsets occur at comparable rates (census in `BACKLOG.md`), so the two halves of a note's
+life were an order of magnitude apart in weight. Only the gate term moves (a released finger
 rests, and the which-note losses are rest-masked); a window's first tick has no predecessor in
 the loss's view and never counts as falling.
 
-The lane-level one is the special case where the lane goes *fully* silent (8 of those 86 in
-that window) and is what the pinned-frontier diagnosis found first. Crossed
+The lane-level one is the special case where the lane goes *fully* silent. Crossed
 with the transition weight `T`, the per-lane-tick weights are `{sustain: A, onset: T·A,
 rest: 1, release: T}` — keying `A` off the TARGET bearing a note put a note's *end* 10× below
 its *start*, on the one cell the structural copy argues against (it predicts "hold the note")
 and `note_gate_pos_weight` biases away from. The knob counts the tick a lane goes fully silent
 as active too (`T·A`, on par with its onset); the silence *after* it stays at 1, and a partial
-release is unaffected (its target still sounds ⇒ already `A`). Measured: HAR-030's gated
-`changed_isolated` sat pinned one lane-tick short for thousands of steps on exactly such a
-tick, emitting the copy verbatim (gate logit +5.8, copy gate open) while releasing the same
-lane and finger correctly elsewhere. This is also generation's most visible failure — a note
-that never ends. Watch `note_on/gate`'s specificity against its recall; `false` on either knob
-is that knob's A/B control.
+release is unaffected (its target still sounds ⇒ already `A`). This is generation's most
+visible failure — a note that never ends. Watch `note_on/false_ons` and the gate's
+specificity against its recall; `false` on either knob is that knob's A/B control.
+
+**These three weights MULTIPLY**, and their product is an odds tilt the decode reads
+literally: an onset can carry `pos_w · A · T` times a held rest's weight, so the gate's
+minimiser sits far above the true conditional probability, and further above it on a muted
+lane than on a sounding one. Re-tuning any of them is a live question — see `BACKLOG.md`.
 
 **Frontier metrics** (metric-only): a tick is **joint**-correct iff ALL fingers are
 gate+key argmax-correct AND the instrument is (group, member) argmax-correct — a `none`
@@ -416,11 +415,11 @@ tick `c`, and `LaneOrder::Random` redraws the channel→lane permutation per par
 targets are a fresh draw from the song's instrument multiset every epoch — **irreducible
 entropy the model cannot remove**. A lane settles its lead-in tick with its stack bit still
 set, so the reveals land almost entirely in `changed_stacked` (bar lane 0, which settles at
-tick 0 ⇒ `changed_isolated`). Measured on `runescape-harmony.mid`'s window 0: **15 of 174
-`changed_stacked` and 1 of 38 `changed_isolated`**, capping them at 91.4% / 97.4% for a
-frontier product of 0.890 against a 0.95 gate. Since the cap resets to 1 every epoch and
-every window 0 carries the whole lead-in, gating on them **deadlocked every song at window
-0**. They stay fully weighted in the LOSS (learning the instrument marginal is real work) —
+tick 0 ⇒ `changed_isolated`). They are a large enough share of window 0's changed ticks to cap
+the frontier product below any useful gate (measurement in `BACKLOG.md`), and since the cap
+resets to 1 every epoch and every window 0 carries the whole lead-in, gating on them
+**deadlocked every song at window 0**. They stay fully weighted in the LOSS (learning the
+instrument marginal is real work) —
 they just stop being a gate, and `lead_in` keeps them visible. Expect it LOW under `Random`;
 that is the point, not a regression.
 
@@ -560,7 +559,7 @@ burnpack `.bpk` records via the `cli` helpers. The run lifecycle lives in `train
 series of one call on **one chart** (each becomes a run dir `<chart>/<name>`), so charts are
 the unit of separation and the tag prefix before the first `/` is the dashboard section.
 Series share a chart only when they share a **unit and a range** — `loss/{total,nll,bit}`,
-`joint/{changed,unmasked}`, `note_on/{gate,key,in_mask}`, `bit/{restrike,stack}`,
+`joint/{changed,unmasked}`, `note_on/{gate,key,in_mask,false_ons}`, `bit/{restrike,stack}`,
 `instrument/acc`, `rim_gate/mean`, `curriculum/{frontier,window_cap}`, `optim/lr`. Everything
 in `[0, 1]` is logged as a percentage, so no two planes disagree on scale; a new head's
 metrics get their own chart rather than joining an unrelated one. The chained heads report
@@ -574,6 +573,22 @@ and range as its siblings, but the one series `frontier()` deliberately does NOT
 the gate's decision variable (the *product*, so it is not readable off `joint/changed`)
 against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap against both
 ceilings (`max_consecutive_windows` and the song's own window count).
+
+**`note_on/false_ons` is the silence chart to read** — expected spurious note-ons per grid
+tick under a sampled decode (`{all, voiced, muted}`, the last two summing to the first).
+
+It exists because **every metric above decodes by ARGMAX (`gate ≥ 0`) while generation
+SAMPLES `σ(gate)`**, so a gate parked anywhere in `(0, 0.5)` is free to the joint rates and
+fully audible in a render; observed sampled false-positive rates have run over an order of
+magnitude above the argmax ones. A percentage cannot show this: at 8 fingers × 16 lanes, 98%
+specificity is ~2.5 spurious note-ons per tick and 99.9% is ~0.13 — one pixel apart on a
+`[0, 100]` chart, 20× apart in what you hear.
+
+The `voiced` / `muted` split (a lane sounding somewhere in the window vs silent throughout,
+`loss::gate_key::voiced_row_mask`) is on the same chart, and `note_on/gate` carries the
+matching `spec_{voiced,muted}`. The two populations sit on opposite ends of the multiplied
+weight tilt above, so their aggregate is not a rate of anything. Muted lanes are ~26% of the
+corpus's lane slots and the least supervised part of the output.
 
 **One epoch = one song.** Its aligned grid is sliced into `window_ticks`-long windows that
 carry the SSM caches forward (truncated BPTT) — **and one `ClassCursors` with them**, so the
@@ -589,12 +604,11 @@ window (~9 MB at 192 ticks) as a single host buffer for one upload; the alignmen
 is resolved once into `AlignedGrid::locals` and every per-tick view (io, active, collection,
 clock) is a gather off that one array, so they cannot drift apart.
 
-**No instrument set-phase.** A synthetic phase used to drill all 122 classes uniformly,
-because one streamed song exercises a handful and the rest of the readout would rot between
-visits. It is **deleted**: in AR-only the training distribution *is* the generated
-distribution, so a uniform drill is a distributional commitment, not free robustness. The
-`group × member` parameterization is the on-marginal replacement — a program seen a handful
-of times inherits its family's statistics from the group axis instead of owning a lone
+**Training is on-marginal only.** There is no synthetic phase and no augmented data: in
+AR-only the training distribution *is* the generated distribution, so anything drilled
+off-marginal is a distributional commitment rather than free robustness. Rare classes are
+covered by parameterization instead — a program seen a handful of times inherits its
+family's statistics from the `group × member` split's group axis, rather than owning a lone
 readout column with nothing to train it.
 
 **Diagnostics per checkpoint** (`generation/render.rs`), all through the *same* rollout

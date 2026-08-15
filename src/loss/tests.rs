@@ -565,6 +565,115 @@ mod numeric {
         assert!((run(true) - expected).abs() < TOL);
     }
 
+    // ---- the lane-kind silence split ----
+
+    /// Two folded rows (= two lanes) × two ticks × two fingers, `TOY_TWO`'s block layout.
+    /// Row 0 **sounds** (finger 0 active on tick 0); row 1 is **silent throughout**. Every
+    /// gate logit is 0, so `σ = 0.5` everywhere and every expectation below is a count.
+    fn two_lane_window() -> (Tensor<3>, Tensor<3>) {
+        let device = Device::default();
+        let targets = Tensor::<3>::from_floats(
+            [
+                // row 0: tick0 finger0 active (pitch class 0), everything else rest
+                [
+                    [0., 1., 0., 1., 0., /**/ 1., 0., 0., 0., 0.],
+                    [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+                ],
+                // row 1: all four finger-ticks rest
+                [
+                    [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+                    [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
+                ],
+            ],
+            &device,
+        );
+        let logits = Tensor::<3>::zeros([2, 2, 10], &device);
+        (logits, targets)
+    }
+
+    #[test]
+    fn voiced_row_mask_flags_the_rows_that_sound_somewhere_in_the_window() {
+        let (_, targets) = two_lane_window();
+        let got = gate_key::voiced_row_mask(targets, TOY_TWO.fingers, None);
+        assert_eq!([2, 1], got.dims());
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        assert_eq!(vec![1.0, 0.0], v);
+    }
+
+    #[test]
+    fn a_rows_only_onset_landing_on_padding_reads_as_muted() {
+        // Row 0's single active finger is on tick 0; zeroing tick 0's validity leaves the row
+        // with nothing sounding, so it joins the muted population — the same freeze/padding
+        // rule every other windowed readout follows.
+        let (_, targets) = two_lane_window();
+        let valid = Tensor::<2>::from_floats([[0., 1.], [1., 1.]], &Device::default());
+        let got = gate_key::voiced_row_mask(targets, TOY_TWO.fingers, Some(valid));
+        let v: Vec<f32> = got.into_data().iter::<f32>().collect();
+        assert_eq!(vec![0.0, 0.0], v);
+    }
+
+    #[test]
+    fn gate_silence_counts_the_sampled_on_mass_over_a_rows_population() {
+        let (logits, targets) = two_lane_window();
+        let voiced = gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
+        let muted = voiced.clone().neg() + 1.;
+        let g = |rows| {
+            gate_key::gate_silence(logits.clone(), targets.clone(), TOY_TWO.fingers, rows, None)
+        };
+        let (v, m) = (g(voiced), g(muted));
+        // row 0 has 4 finger-ticks of which 1 is active ⇒ 3 rest; row 1 has all 4.
+        assert_eq!(3.0, scalar(v.rest_count));
+        assert_eq!(4.0, scalar(m.rest_count));
+        // every gate logit is 0 ⇒ σ = 0.5 on each rest finger.
+        assert!((scalar(v.false_on_mass) - 1.5).abs() < TOL);
+        assert!((scalar(m.false_on_mass) - 2.0).abs() < TOL);
+        // 2 ticks per row, and the two populations partition the rows.
+        assert_eq!(2.0, scalar(v.lane_ticks));
+        assert_eq!(2.0, scalar(m.lane_ticks));
+    }
+
+    #[test]
+    fn the_two_silence_populations_partition_the_aggregate_specificity() {
+        // The split must be a decomposition, not a second opinion: the pooled
+        // `1 − mass / rest_count` has to reproduce `gate_specificity` exactly.
+        let (logits, targets) = two_lane_window();
+        let voiced = gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
+        let muted = voiced.clone().neg() + 1.;
+        let g = |rows| {
+            gate_key::gate_silence(logits.clone(), targets.clone(), TOY_TWO.fingers, rows, None)
+        };
+        let (v, m) = (g(voiced), g(muted));
+        let mass = scalar(v.false_on_mass) + scalar(m.false_on_mass);
+        let rest = scalar(v.rest_count) + scalar(m.rest_count);
+        let (spec, count) = gate_key::gate_specificity(logits, targets, TOY_TWO.fingers);
+        assert_eq!(scalar(count), rest);
+        assert!((scalar(spec) - (1. - mass / rest)).abs() < TOL);
+    }
+
+    #[test]
+    fn gate_silence_drops_padded_ticks_from_both_populations() {
+        let (logits, targets) = two_lane_window();
+        // hold-pad tick 1 out of both rows: 2 valid lane-ticks left, one per row.
+        let valid = Tensor::<2>::from_floats([[1., 0.], [1., 0.]], &Device::default());
+        let voiced =
+            gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, Some(valid.clone()));
+        let g = |rows| {
+            gate_key::gate_silence(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO.fingers,
+                rows,
+                Some(valid.clone()),
+            )
+        };
+        let (v, m) = (g(voiced.clone()), g(voiced.neg() + 1.));
+        // row 0's tick 0: finger0 active, finger1 rest ⇒ 1 rest. row 1's tick 0: 2 rest.
+        assert_eq!(1.0, scalar(v.rest_count));
+        assert_eq!(2.0, scalar(m.rest_count));
+        assert_eq!(1.0, scalar(v.lane_ticks));
+        assert_eq!(1.0, scalar(m.lane_ticks));
+    }
+
     #[test]
     fn restrike_recall_specificity_split_active_positives_and_negatives() {
         // 2 active fingers: finger0 restrike=1, finger1 restrike=0; both gate logits 0.

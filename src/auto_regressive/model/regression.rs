@@ -50,6 +50,17 @@ pub struct NoteOnHead {
     pub rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging).
     pub rest_count: Tensor<1>,
+    /// The gate's silence readout on the rows that **sound somewhere in this window**, and
+    /// on the rows that are **silent throughout** — the split
+    /// [`rest_acc`](Self::rest_acc) averages away.
+    ///
+    /// A muted lane's rest fingers carry `1/10`–`1/40` of a sounding lane's loss weight
+    /// (`active_channel_loss_weight` × `transition_loss_weight`) while a sounding finger's
+    /// gate additionally carries `note_gate_pos_weight`, so the two populations are trained
+    /// on opposite ends of a ~320× tilt and cannot be read as one number. See
+    /// [`loss::gate_key::GateSilence`] for why the raw mass is kept rather than a percentage.
+    pub silence_voiced: loss::gate_key::GateSilence,
+    pub silence_muted: loss::gate_key::GateSilence,
     /// **Gate recall**: `E[σ(gate)]` over the *active* fingers (did the gate fire for the
     /// fingers that should sound). The omission-detection signal — low recall is missed
     /// notes, the part that drags the joint `act` half while the key head reads high.
@@ -214,9 +225,33 @@ fn note_on_head(
         logits_m.clone(),
         targets_m.clone(),
         collection_m,
-        valid_m,
+        valid_m.clone(),
         drum_mask_m,
         config,
+    );
+    // Silence, split by lane kind. The mask is derived from the targets themselves rather
+    // than plumbed in: "silent for this whole window" is exactly what the note-on target
+    // already says, and deriving it here keeps the split from drifting off the population
+    // the specificity above is measured on.
+    let voiced_rows = loss::gate_key::voiced_row_mask(
+        targets_m.clone(),
+        config.note_on_fingers,
+        valid_m.clone(),
+    );
+    let muted_rows = voiced_rows.clone().neg() + 1.;
+    let silence_voiced = loss::gate_key::gate_silence(
+        logits_m.clone(),
+        targets_m.clone(),
+        config.note_on_fingers,
+        voiced_rows,
+        valid_m.clone(),
+    );
+    let silence_muted = loss::gate_key::gate_silence(
+        logits_m.clone(),
+        targets_m.clone(),
+        config.note_on_fingers,
+        muted_rows,
+        valid_m,
     );
     let (gate_recall, gate_recall_count) =
         loss::gate_key::gate_recall(logits_m, targets_m, config.note_on_fingers);
@@ -239,6 +274,8 @@ fn note_on_head(
         active_count,
         rest_acc,
         rest_count,
+        silence_voiced,
+        silence_muted,
         gate_recall,
         gate_recall_count,
         in_mask_mass,

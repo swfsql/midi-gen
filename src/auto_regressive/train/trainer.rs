@@ -83,6 +83,19 @@ struct StepMetrics {
     /// the value is a vacuous 1.0, so it is not logged.
     note_on_active: (f32, f32),
     gate_specificity: (f32, f32),
+    /// The same specificity split by lane kind: rows that sound somewhere in this window vs
+    /// rows silent throughout. They are trained on opposite ends of a ~320× weight tilt
+    /// (`note_gate_pos_weight` × `active_channel_loss_weight` × `transition_loss_weight` on
+    /// an onset, against `1` on a muted lane's held rest), so the aggregate above averages
+    /// two different populations.
+    gate_specificity_voiced: (f32, f32),
+    gate_specificity_muted: (f32, f32),
+    /// Expected **spurious note-ons per grid tick** under a sampled decode, split the same
+    /// way — the two sum to the total. This is what generation actually draws
+    /// (`rng.random_bool(σ(gate))` per finger), and the quantity a percentage hides: at
+    /// 8 fingers × 16 lanes, 98% specificity is ~2.5/tick and 99.9% is ~0.13/tick.
+    false_ons_voiced: f32,
+    false_ons_muted: f32,
     gate_recall: (f32, f32),
     in_mask: (f32, f32),
     /// The chained key head's per-factor confidence: pitch class, octave, drum key.
@@ -124,6 +137,12 @@ impl StepMetrics {
             .register(output.note_on.active_count.clone())
             .register(output.note_on.rest_acc.clone())
             .register(output.note_on.rest_count.clone())
+            .register(output.note_on.silence_voiced.false_on_mass.clone())
+            .register(output.note_on.silence_voiced.rest_count.clone())
+            .register(output.note_on.silence_voiced.lane_ticks.clone())
+            .register(output.note_on.silence_muted.false_on_mass.clone())
+            .register(output.note_on.silence_muted.rest_count.clone())
+            .register(output.note_on.silence_muted.lane_ticks.clone())
             .register(output.note_on.gate_recall.clone())
             .register(output.note_on.gate_recall_count.clone())
             .register(output.note_on.in_mask_mass.clone())
@@ -182,6 +201,12 @@ impl StepMetrics {
         let mut pair = || (next(), next());
         let note_on_active = pair();
         let gate_specificity = pair();
+        // the two `GateSilence` structs, in registration order:
+        // `(mass, rest_count, lane_ticks)` for voiced rows then for muted ones. Read as
+        // pairs purely so every `next()` stays inside `pair`'s borrow of the iterator.
+        let (voiced_mass, voiced_rest) = pair();
+        let (voiced_ticks, muted_mass) = pair();
+        let (muted_rest, muted_ticks) = pair();
         let gate_recall = pair();
         let in_mask = pair();
         let key_pc = pair();
@@ -213,6 +238,19 @@ impl StepMetrics {
                 .collect();
             (g[0], g[1])
         });
+        // Grid ticks, not lane-ticks: the two populations partition the window's valid
+        // `(lane, tick)` cells, so their sum over `LANES` is how many grid ticks were scored.
+        // Dividing the ON mass by that turns it into "spurious note-ons per tick", which is
+        // literally what the rollout draws — one Bernoulli per finger per tick.
+        let grid_ticks = (voiced_ticks + muted_ticks) / LANES as f32;
+        let per_tick = |mass: f32| if grid_ticks >= 0.5 { mass / grid_ticks } else { 0. };
+        let false_ons_voiced = per_tick(voiced_mass);
+        let false_ons_muted = per_tick(muted_mass);
+        // `1 − mass / rest_count`, count-gated like every other readout (a window whose lanes
+        // all sound has no muted population at all).
+        let spec = |mass: f32, rest: f32| (if rest >= 0.5 { 1. - mass / rest } else { 1. }, rest);
+        let gate_specificity_voiced = spec(voiced_mass, voiced_rest);
+        let gate_specificity_muted = spec(muted_mass, muted_rest);
         Self {
             loss,
             loss_note_on,
@@ -221,6 +259,10 @@ impl StepMetrics {
             loss_instrument,
             note_on_active,
             gate_specificity,
+            gate_specificity_voiced,
+            gate_specificity_muted,
+            false_ons_voiced,
+            false_ons_muted,
             gate_recall,
             in_mask,
             key_pc,
@@ -311,12 +353,34 @@ impl StepMetrics {
                 ]),
             ),
             // the note-on gate's two sides (recall on active fingers vs specificity on rest
-            // fingers) — one trades against the other, so they belong together.
+            // fingers) — one trades against the other, so they belong together. The
+            // specificity is additionally split by lane kind, because a lane that is silent
+            // all window and one that sounds are trained on opposite ends of a ~320× weight
+            // tilt and their aggregate is not a rate of anything.
             (
                 "note_on/gate",
                 counted(&[
                     ("recall", self.gate_recall),
                     ("specificity", self.gate_specificity),
+                    ("spec_voiced", self.gate_specificity_voiced),
+                    ("spec_muted", self.gate_specificity_muted),
+                ]),
+            ),
+            // THE silence readout: expected spurious note-ons per GRID tick under a sampled
+            // decode — a count, so it gets its own chart rather than joining the percentages
+            // above. `voiced + muted = all` by construction.
+            //
+            // Watch this, not the specificity: 98% and 99.9% are one pixel apart on a
+            // `[0, 100]` chart and 20× apart in what generation emits. Every frontier metric
+            // decodes by ARGMAX (`gate ≥ 0`) while the rollout SAMPLES `σ(gate)`, so a gate
+            // parked anywhere in `(0, 0.5)` is free to the joint rates and audible here.
+            // Observed rates and the open re-tuning questions live in `BACKLOG.md`.
+            (
+                "note_on/false_ons",
+                plane(&[
+                    ("all", self.false_ons_voiced + self.false_ons_muted),
+                    ("voiced", self.false_ons_voiced),
+                    ("muted", self.false_ons_muted),
                 ]),
             ),
             // key-softmax mass on the true key: floor 1/128 ≈ 0.8%.

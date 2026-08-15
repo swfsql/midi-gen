@@ -197,6 +197,21 @@ fn the_metric_populations_partition_the_window() {
     assert!(n(&j.changed_stacked_count) > 0.0);
     // no frontier mask ⇒ nothing is withheld from the gate.
     assert_eq!(0.0, n(&j.lead_in_count));
+
+    // The silence split partitions the same window at the real io width: every scored
+    // lane-tick lands in exactly one of the two lane kinds, and so does every rest finger.
+    // (`voiced + muted = the aggregate` is what lets the trainer report the two as a
+    // decomposition of one number rather than as two unrelated series.)
+    let (v, m) = (&out.note_on.silence_voiced, &out.note_on.silence_muted);
+    assert_eq!(targets, n(&v.lane_ticks) + n(&m.lane_ticks));
+    assert_eq!(
+        n(&out.note_on.rest_count),
+        n(&v.rest_count) + n(&m.rest_count)
+    );
+    // this song sounds on some lanes and not others, so neither population is empty —
+    // which is the case the trainer's count gate has to survive.
+    assert!(n(&v.lane_ticks) > 0.0);
+    assert!(n(&m.lane_ticks) > 0.0);
 }
 
 #[test]
