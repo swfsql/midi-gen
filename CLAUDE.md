@@ -114,6 +114,13 @@ src/
                          #   sentinel/runtime_capped over cli's primitives
 ```
 
+**`scripts/`** (outside the crate) holds read-only Python helpers for inspecting a run's
+artifacts — `midi_stat.py` (score a render against the ground-truth `.mid`), `tb_read.py`
+(TensorBoard scalars), `bpk_read.py` (tensors out of a `.bpk`). No third-party deps; see
+`scripts/README.md`. Reach for `midi_stat.py --against` whenever a question is about what a
+render *sounds* like: every frontier metric decodes by **argmax** while generation **samples**,
+so a gate at `σ = 0.4` is correct to the charts and fires 40% of the time in the `.mid`.
+
 ## Architecture
 
 ### The block is STATEFUL — past state is an input, future state is an output
