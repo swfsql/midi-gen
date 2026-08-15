@@ -41,18 +41,23 @@ pub fn render_teacher_forced(
     config: &GenerationConfig,
     song: &ChannelsNotes,
     ticks: usize,
-    // How predicted ticks collapse — see `Rollout::predicted_decode`. Teacher forcing is
-    // where the two decodes are most worth comparing: with drift ruled out, the whole
+    // One render per decode, all in ONE batched rollout — see `Rollout::outputs`. Teacher
+    // forcing is where the two are most worth comparing: with drift ruled out, the whole
     // difference between the sampled and the argmax render IS the per-tick distribution's
     // spread around its own mode.
-    decode: DecodeSource,
+    decodes: &[DecodeSource],
     device: &Device,
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
     let real = build_aligned_seed_patches(song, &config.io, ticks, device);
     let n = real.len();
-    let stem = decode_stem("teacher-forced", decode);
+    let stems: Vec<(DecodeSource, String)> = decodes
+        .iter()
+        .map(|&d| (d, decode_stem("teacher-forced", d)))
+        .collect();
+    let outputs: Vec<(DecodeSource, &str)> =
+        stems.iter().map(|(d, s)| (*d, s.as_str())).collect();
     rollout(
         Some(model),
         config,
@@ -62,8 +67,7 @@ pub fn render_teacher_forced(
             feed_real: n, // the model always sees the truth …
             emit_real: 0, // … and we always hear its own answer
             total: n,
-            file_stem: &stem,
-            predicted_decode: decode,
+            outputs: &outputs,
         },
         out_dir,
         rng,
@@ -93,10 +97,9 @@ pub fn emit_quantized_song(
             feed_real: n,
             emit_real: n,
             total: n,
-            file_stem: "quantized-song",
-            // every tick is real, so nothing is ever collapsed from logits; the field still
-            // has to name a prediction mode, and the deterministic one is the honest label.
-            predicted_decode: DecodeSource::Greedy,
+            // One output, and its decode is never consulted: every tick is real io. The
+            // deterministic mode is the honest label for a dump that draws nothing.
+            outputs: &[(DecodeSource::Greedy, "quantized-song")],
         },
         out_dir,
         rng,

@@ -1147,3 +1147,67 @@ fn the_lane_address_rank_must_compress_the_state_rim() {
         .with_lane_address_rank(Some(2))
         .init(&Device::default());
 }
+
+#[test]
+fn a_batched_step_keeps_its_rows_independent() {
+    // The generation rollout puts its parallel decodes on the MODEL BATCH — one batched
+    // `step` per tick instead of one rollout per decode — so two rows of a batch must not
+    // see each other through the carried SSM state. Nothing exercised batch > 1 before, so
+    // this is the invariant the whole optimization rests on.
+    //
+    // Run the SAME sequence at batch 1 and as row 0 of a batch of 2 whose row 1 carries a
+    // DIFFERENT sequence. Row 0 must match the batch-1 run tick for tick.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io)
+        .with_octave_cond_rank(Some(2))
+        .with_finger_factor_dim(Some(4))
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3));
+    let model = cfg.init(&device);
+    let seq = 3;
+
+    // two distinct sequences, `[1, seq, LANES · io]` each.
+    let make = |salt: usize| {
+        let rows: Vec<Vec<f32>> = (0..seq * LANES)
+            .map(|i| {
+                io_row(
+                    &io,
+                    i % LANES == crate::song::instruments::DRUM_LANE,
+                    &[(i + salt) % 7, (i + salt + 1) % 7],
+                    &[1.0, 0.0],
+                    (i + salt) % 3,
+                    Some((i + salt) % 2),
+                    0.0,
+                )
+            })
+            .collect();
+        rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()])
+    };
+    let a = make(0);
+    let b = make(3);
+
+    let mut alone = caches(&cfg, 1, &device);
+    let mut alone_cursors = cursors_at_start(seq);
+    let mut together = caches(&cfg, 2, &device);
+    let mut together_cursors = cursors_at_start(seq);
+    for t in 0..seq {
+        let ta = a.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let tb = b.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let (y_alone, c, _chain) = model.step(ta.clone(), None, alone, &mut alone_cursors);
+        alone = c;
+        // rows are TILED (row 0 = sequence a, row 1 = sequence b), the layout the rollout
+        // builds with `cat` and indexes as `decode * LANES + lane`.
+        let pair = Tensor::cat(vec![ta, tb], 0);
+        let (y_pair, c, _chain) = model.step(pair, None, together, &mut together_cursors);
+        together = c;
+
+        let want = y_alone;
+        let got = y_pair.narrow(0, 0, 1);
+        let diff = (got - want).abs().max().into_scalar::<f32>();
+        assert!(
+            diff < 1e-5,
+            "tick {t}: a batched row drifted from the same sequence run alone by {diff}"
+        );
+    }
+}

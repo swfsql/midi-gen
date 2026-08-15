@@ -102,7 +102,32 @@ the reference while `−5.77` overshot to 0.44×). And it treats the symptom: it
 calibration itself, and should be measured first so the offset is not compensating for a
 knob that is about to move.
 
-### 6. The window curriculum is stuck near the song opening
+### 6. The teacher-forced render's clock drifts off the real grid
+
+Found while batching the renders. In a teacher-forced rollout the **io** is real at every
+tick, but the **clock** is not: `step_pos` is a counter advanced by
+`SmfState::prev_more`, which comes from each decode's own *predicted* stack bits. One wrong
+stack bit offsets `step_pos` by one **for the rest of the render** — and `bit/stack`
+specificity has been ~98.4%, so a divergence within the first few dozen ticks is likely.
+
+Two consequences:
+
+- the render is not measuring what it claims. It exists so that "what you hear is purely the
+  per-tick distribution, no drift", but the model is being fed an increasingly
+  out-of-distribution clock, which is itself a drift.
+- it is why the two decodes of a teacher-forced span cannot share one forward: their clocks
+  differ, so their logits differ. Fixing this makes the model input decode-independent and
+  collapses that render to a single batch-1 forward whose logits both decodes read — the
+  literal "one forward, two decodes".
+
+**Fix.** Derive `step_pos` from the real grid whenever the tick's input is real, instead of
+from `prev_more`. The real ticks' stack bits are already in `Rollout::real_ticks`.
+
+**Caveat.** This changes the existing sampled teacher-forced render's output, so it is a
+deliberate A/B rather than a silent cleanup. Free-run is unaffected and must stay as it is —
+there the decode's own step count *is* the truth.
+
+### 7. The window curriculum is stuck near the song opening
 
 `curriculum/window_cap` sat at ~2.5 of the song's 21 windows for all of HAR-032, so the run
 only ever trained on roughly the **first 500 of 4032 grid ticks**. `max_window_index` resets
@@ -112,7 +137,7 @@ song's tail is only reachable through a chain of 20 consecutive clears within on
 On a corpus run this means every song contributes only its opening. Worth resolving before
 reading any `ALL-NNN` result as evidence about long-range structure.
 
-### 7. Residual: within-lane over-density on lanes that do sound
+### 8. Residual: within-lane over-density on lanes that do sound
 
 The gate offset does not touch it — on the 4 genuinely-sounding lanes the model emitted ~276
 onsets against a reference 158 **at every offset**. A second, smaller failure (onset /
@@ -128,17 +153,27 @@ A diagnostic pass that adds a constant offset to the gate logits at decode time,
 "the model does not know" from "the decode threshold is in the wrong place". **The tilt
 hypothesis is confirmed.**
 
-### Argmax renders alongside the sampled ones
+### Argmax renders alongside the sampled ones, on one batched rollout
 
 Every checkpoint now writes both decodes of both predicting renders —
-`{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid` — via
-`Rollout::predicted_decode`. Sampling is not lost: the sampled render keeps its historical
-name and its rng stream (a greedy collapse draws nowhere, so the siblings are free).
+`{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid` — from a
+single rollout each: `Rollout::outputs` is a list and the decodes occupy the **model batch**,
+so two renders cost one sequence of `step` calls, not two. A batch-1 recurrent decode is
+launch-bound, so the extra arithmetic is close to free.
+
+Sampling is not lost: the sampled render keeps its historical name and its exact rng stream
+(a greedy collapse draws nowhere, and rows are walked in index order). Batch > 1 had never
+been exercised before this, so both isolation invariants are pinned —
+`model::tests::a_batched_step_keeps_its_rows_independent` (SSM state) and
+`integration::generation_clean::a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently`
+(`SmfState`, and a sampled row not perturbing a greedy one).
 
 The pair at one checkpoint is the calibration readout the charts cannot give: same model,
 same span, same truth, so the whole difference between them is the per-tick distribution's
-spread around its own mode. Score them together with
-`scripts/midi_stat.py --against`.
+spread around its own mode. Score them together with `scripts/midi_stat.py --against`.
+
+Not done: a *literal* single forward for the teacher-forced pair. Its two decodes feed
+different clocks, so their logits genuinely differ — see open item 6.
 
 ### `note_on/false_ons` chart
 

@@ -748,13 +748,23 @@ impl<'a> SmfState<'a> {
         &mut self,
         decoded_latents: Tensor<3>,
         cond: Option<&CondTables>,
-        source: DecodeSource,
+        // **Per batch row** — one entry per element of `batch_size`. The rollout puts the
+        // same tick's logits in several rows and collapses each differently (a sampled row
+        // and an argmax row of one render), so the mode cannot be a single value. Rows are
+        // decoded in index order, and a greedy row draws nothing, so a sampled row's rng
+        // stream is unaffected by the greedy rows sharing the call.
+        sources: &[DecodeSource],
         mode: CleanMode<'_>,
         batch_size: usize,
         io: &IoConfig,
         quantization: usize,
         rng: &mut ChaCha8Rng,
     ) -> Tensor<3> {
+        assert_eq!(
+            batch_size,
+            sources.len(),
+            "every batch row names how its logits collapse"
+        );
         // sequence length is read from the tensor: `patch_dim` for a multi-tick decode,
         // `1` for the per-tick generation rollout.
         let [_, seq, _io] = decoded_latents.dims();
@@ -806,7 +816,7 @@ impl<'a> SmfState<'a> {
                     // this batch element's 16 lanes out of the tick-wide tables
                     cond.map(|c| c.narrow_batch(ibatch)).as_ref(),
                     io,
-                    source,
+                    sources[ibatch],
                     rng,
                 );
 
@@ -1058,14 +1068,20 @@ pub fn generate_songs(
     // Real-tick prefix to teacher-force at the start of each rollout, as the AR INPUT
     // sequence (each `[16, 1, io_dim]`). Empty = free-run from the primed start latents.
     seed_patches: &[Tensor<3>],
-    // How predicted ticks collapse — see `Rollout::predicted_decode`. The stem is suffixed
-    // for anything but the sampled default, so both can be written into one directory.
-    decode: DecodeSource,
+    // One render per decode, all in ONE batched rollout — see `Rollout::outputs`. Past the
+    // seed each decode free-runs on its own cleaned output, so they genuinely diverge; they
+    // share the `step` calls, not the trajectory.
+    decodes: &[DecodeSource],
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
     let total = seed_patches.len() + config.max_steps;
-    let stem = decode_stem("generation", decode);
+    let stems: Vec<(DecodeSource, String)> = decodes
+        .iter()
+        .map(|&d| (d, decode_stem("generation", d)))
+        .collect();
+    let outputs: Vec<(DecodeSource, &str)> =
+        stems.iter().map(|(d, s)| (*d, s.as_str())).collect();
     rollout(
         Some(model),
         config,
@@ -1077,8 +1093,7 @@ pub fn generate_songs(
             feed_real: seed_patches.len(),
             emit_real: seed_patches.len(),
             total,
-            file_stem: &stem,
-            predicted_decode: decode,
+            outputs: &outputs,
         },
         out_dir,
         rng,
@@ -1107,21 +1122,25 @@ pub(crate) struct Rollout<'a> {
     /// exact); past that the model's prediction is sampled and emitted.
     pub(crate) emit_real: usize,
     pub(crate) total: usize,
-    /// Output file stem: `<stem>-<item>-<batch>.mid`.
-    pub(crate) file_stem: &'a str,
-    /// How a **predicted** tick is collapsed to discrete events —
-    /// [`DecodeSource::Sampled`] (draw every head) or [`DecodeSource::Greedy`] (argmax /
-    /// thresholds). Real ticks are unaffected: they are always [`DecodeSource::RealIo`],
-    /// which is exact on one-hots.
+    /// **The rollout's parallel decodes**: one `(how the model's logits collapse, output
+    /// file stem)` per `.mid` this rollout writes. They occupy the MODEL BATCH — every tick
+    /// is one batched `step` over all of them, not one rollout each — so `n` renders of a
+    /// span cost `n×` the arithmetic of one but the *same number of kernel launches*, which
+    /// is what a batch-1 recurrent decode is actually bound by.
     ///
-    /// The two answer different questions and neither subsumes the other. **Sampled** is the
-    /// honest readout: it is the model's actual distribution, and it is what a listener
-    /// hears — a gate at `σ = 0.4` fires 40% of the time. **Greedy** is what every frontier
-    /// metric scores (`gate ≥ 0`, argmax on each softmax), so it is the render that should
-    /// agree with the charts, and it isolates "is the mode right?" from "is the
-    /// distribution's spread acceptable?". A large gap between the two renders is a
-    /// calibration problem, not a knowledge problem.
-    pub(crate) predicted_decode: DecodeSource,
+    /// Each entry carries its own freeze / musical-step / `SmfState` state, so a decode
+    /// behaves exactly as it would in a rollout of its own — they share the model call and
+    /// nothing else. Real ticks ignore the mode entirely: they are always
+    /// [`DecodeSource::RealIo`], exact on one-hots.
+    ///
+    /// Two decodes of one span answer different questions and neither subsumes the other.
+    /// **Sampled** is the honest readout: it is the model's actual distribution, and it is
+    /// what a listener hears — a gate at `σ = 0.4` fires 40% of the time. **Greedy** is what
+    /// every frontier metric scores (`gate ≥ 0`, argmax on each softmax), so it is the render
+    /// that should agree with the charts, and it isolates "is the mode right?" from "is the
+    /// distribution's spread acceptable?". A large gap between them is calibration, not
+    /// knowledge.
+    pub(crate) outputs: &'a [(DecodeSource, &'a str)],
 }
 
 /// The output stem for a render, per decode mode: the sampled render keeps the historical
@@ -1160,16 +1179,24 @@ pub(crate) fn rollout(
             model.is_some() || mode.emit_real >= mode.total,
             "a model-less rollout can only render real ticks"
         );
+        // The parallel decodes ARE the model batch (one song at a time, `batch_size == 1`
+        // above). Everything below that used to be a per-rollout scalar is a `[decodes]`
+        // vector, and everything that was `[LANES]` is `[decodes · LANES]`, laid out
+        // decode-major to match `clean_decoded_latents`' `ibatch * 16 + lane` rows.
+        let decodes = mode.outputs.len();
+        assert!(decodes >= 1, "a rollout writes at least one render");
+        let sources: Vec<DecodeSource> = mode.outputs.iter().map(|(s, _)| *s).collect();
         assert!(
-            !mode.predicted_decode.is_real_io(),
-            "predicted_decode says how the model's LOGITS collapse (Sampled / Greedy); \
-             RealIo is the real-tick domain marker and the rollout picks it per tick"
+            sources.iter().all(|s| !s.is_real_io()),
+            "an output names how the model's LOGITS collapse (Sampled / Greedy); RealIo is \
+             the real-tick domain marker and the rollout picks it per tick"
         );
+        let real_sources = vec![DecodeSource::RealIo; decodes];
 
         // prepare cache (once per song batch)
         let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
             config.model.n_layer,
-            config.batch_size,
+            decodes,
             config.model.mamba_block.clone(),
         )
         .init(device)
@@ -1181,13 +1208,13 @@ pub(crate) fn rollout(
         // length, and `Start` latents need none.
         let mut cursors = ClassCursors::stream();
 
-        // prepare smfs (once per song batch)
-        let mut smfs = SmfState::new(config.batch_size, &config.note_sequence_config);
+        // prepare smfs (one per decode — each writes its own `.mid`)
+        let mut smfs = SmfState::new(decodes, &config.note_sequence_config);
         // Diagnostic phase markers (MIDI-only): song START here (C3); the teacher→free-run
         // SWITCH inside the loop (C5); END-of-song via `emit_closing_diagnostic` before
         // saving (C4). Distinct octaves of C so the phases stay identifiable even if they
         // blend.
-        for b in 0..config.batch_size {
+        for b in 0..decodes {
             smfs.emit_marker_note(
                 b,
                 config.note_sequence_config.quantization,
@@ -1212,14 +1239,23 @@ pub(crate) fn rollout(
             null.stack_bit = config.io.opening_lead_in;
             null.to_tensor(device, &config.io, false)
                 .reshape([1, 1, io_dim])
-                .expand([LANES, 1, io_dim])
+                .expand([decodes * LANES, 1, io_dim])
+        };
+        // One real grid tick fanned out over the decodes: `cat` (not `expand`/`repeat_dim`)
+        // so the rows are TILED — decode 0's 16 lanes, then decode 1's — which is the row
+        // order every batched consumer here assumes.
+        let fan_out = |t: &Tensor<3>| -> Tensor<3> {
+            match decodes {
+                1 => t.clone(),
+                _ => Tensor::cat(vec![t.clone(); decodes], 0),
+            }
         };
 
         // The previous CLEANED io tick per lane — the model's input, and the freeze store:
         // a frozen lane keeps its slice pinned at its settled tick.
-        let mut last_clean_info: Tensor<3> = Tensor::zeros([LANES, 1, io_dim], device);
-        let mut settled = [false; LANES];
-        let mut step_pos = 0usize; // musical-step clock
+        let mut last_clean_info: Tensor<3> = Tensor::zeros([decodes * LANES, 1, io_dim], device);
+        let mut settled = vec![[false; LANES]; decodes];
+        let mut step_pos = vec![0usize; decodes]; // musical-step clock, per decode
         // Stack-runaway guard: by data construction a lane's step serializes at most one
         // instrument change + one change per finger, so a step never spans more than
         // `1 + note_on_fingers` ticks. A free-run that keeps sampling stack bit 1 would
@@ -1230,7 +1266,7 @@ pub(crate) fn rollout(
         // so the cap is widened there and nowhere else.
         let max_stack_ticks = 1 + config.io.note_on_fingers;
         let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES);
-        let mut pos_in_step = 0usize;
+        let mut pos_in_step = vec![0usize; decodes];
 
         // t=0 is predicted from the primed start latents (no io input); t≥1 consumes tick
         // t−1. Which ticks are fed / emitted from the real grid is [`Rollout`]'s two counters.
@@ -1240,7 +1276,7 @@ pub(crate) fn rollout(
             // events and the first free-run tick's (pure MIDI — no decode or clock state is
             // touched).
             if t == mode.emit_real && t > 0 {
-                for b in 0..config.batch_size {
+                for b in 0..decodes {
                     smfs.emit_marker_note(
                         b,
                         config.note_sequence_config.quantization,
@@ -1250,21 +1286,24 @@ pub(crate) fn rollout(
                 }
             }
             // ---- clock + freeze for tick t (from the previous tick's `prev_more`) ----
-            let new_step = !smfs.prev_more[0];
-            if new_step {
-                for s in settled.iter_mut() {
-                    *s = false;
+            // Per decode: they settle their lanes on their own decoded stack bits, so their
+            // freezes and musical-step clocks diverge as soon as those bits do.
+            let mut frozen = vec![false; decodes * LANES];
+            for b in 0..decodes {
+                let new_step = !smfs.prev_more[b];
+                if new_step {
+                    settled[b] = [false; LANES];
+                    pos_in_step[b] = 0;
+                } else {
+                    pos_in_step[b] += 1;
                 }
-                pos_in_step = 0;
-            } else {
-                pos_in_step += 1;
+                if smfs.seen_first[b] && new_step {
+                    step_pos[b] += 1;
+                }
+                for l in 0..LANES {
+                    frozen[b * LANES + l] = smfs.prev_more[b] && settled[b][l];
+                }
             }
-            if smfs.seen_first[0] && new_step {
-                step_pos += 1;
-            }
-            let frozen: Vec<bool> = (0..LANES)
-                .map(|l| smfs.prev_more[0] && settled[l])
-                .collect();
             let keep_old = Tensor::<1>::from_floats(
                 frozen
                     .iter()
@@ -1284,7 +1323,7 @@ pub(crate) fn rollout(
             let primed: Option<(Tensor<2>, ChainInputs)> = if t == 0 {
                 match model {
                     Some(model) => {
-                        let (out, caches_) = model.prime(config.batch_size, caches, &mut cursors);
+                        let (out, caches_) = model.prime(decodes, caches, &mut cursors);
                         caches = caches_;
                         out
                     }
@@ -1299,16 +1338,16 @@ pub(crate) fn rollout(
                     // but priming still had to run so the state opens the same way.
                     Some((logits, chain)) => {
                         let model = model.expect("a primed rollout has a model");
-                        let (octave, member) = model.cond_tables(&chain, config.batch_size * LANES);
+                        let (octave, member) = model.cond_tables(&chain, decodes * LANES);
                         (
-                            logits.reshape([LANES, 1, io_dim]),
+                            logits.reshape([decodes * LANES, 1, io_dim]),
                             Some(CondTables { octave, member }),
                         )
                     }
                     None => (
                         mode.real_ticks
                             .first()
-                            .cloned()
+                            .map(&fan_out)
                             .unwrap_or_else(|| null_io.clone()),
                         None,
                     ),
@@ -1317,51 +1356,66 @@ pub(crate) fn rollout(
                 // Training pairs each input tick with its TARGET tick's clock position, so
                 // the clock here is tick `t`'s musical-step index (after this tick's
                 // advance) — the position of the tick being predicted.
+                // One clock row per decode — `clock_signals` is position-major, so the
+                // `[1, decodes, 2K]` it returns reshapes straight into `[decodes, 2K]`.
                 let clock: Option<Tensor<2>> = clock_cfg.enabled.then(|| {
-                    crate::song::clock::clock_signals(&clock_cfg.periods, &[step_pos], device)
-                        .reshape([config.batch_size, clock_cfg.dim()])
+                    crate::song::clock::clock_signals(&clock_cfg.periods, &step_pos, device)
+                        .reshape([decodes, clock_cfg.dim()])
                 });
-                // the consumed tick is `t−1`: real while the grid still covers it, else the
-                // model's own cleaned output.
+                // the consumed tick is `t−1`: real while the grid still covers it (the same
+                // row for every decode), else each decode's own cleaned output.
                 let prev = if t - 1 < mode.feed_real {
-                    mode.real_ticks[t - 1].clone()
+                    fan_out(&mode.real_ticks[t - 1])
                 } else {
                     last_clean_info.clone()
                 };
                 match model {
                     Some(model) => {
-                        let ar_in = prev.reshape([config.batch_size, LANES * io_dim]);
+                        let ar_in = prev.reshape([decodes, LANES * io_dim]);
                         let (logits, caches_, chain) =
                             model.step(ar_in, clock, caches, &mut cursors);
                         caches = caches_;
                         if t < mode.emit_real {
                             // emitted as truth; the prediction is discarded, but the step
                             // still had to run so the state keeps advancing.
-                            (mode.real_ticks[t].clone(), None)
+                            (fan_out(&mode.real_ticks[t]), None)
                         } else {
                             // The chained heads finish host-side, once each first factor is
                             // drawn; these tables carry every outcome's correction.
-                            let (octave, member) =
-                                model.cond_tables(&chain, config.batch_size * LANES);
+                            let (octave, member) = model.cond_tables(&chain, decodes * LANES);
                             (
-                                logits.reshape([LANES, 1, io_dim]),
+                                logits.reshape([decodes * LANES, 1, io_dim]),
                                 Some(CondTables { octave, member }),
                             )
                         }
                     }
-                    None => (mode.real_ticks[t].clone(), None),
+                    None => (fan_out(&mode.real_ticks[t]), None),
                 }
             };
 
             // stack-runaway guard (predicted ticks only — real ticks respect the cap by
             // construction): the cap-th tick of a step must settle, so overwrite the
             // predicted stack column (a logit here) with a hard "no more coming".
-            let cap = match lead_in_stack_ticks {
-                Some(n) if step_pos == 0 => n,
-                _ => max_stack_ticks,
-            };
-            let io = if t >= mode.emit_real && pos_in_step + 1 >= cap {
-                let forced = io.clone().narrow(2, stack_idx, 1).zeros_like() - 30.0;
+            //
+            // Per decode: each runs its own musical-step clock, so they hit the cap on
+            // different ticks. The forcing is a blend rather than an overwrite, so a decode
+            // that has not hit its cap keeps its own predicted column.
+            let force: Vec<f32> = (0..decodes)
+                .flat_map(|b| {
+                    let cap = match lead_in_stack_ticks {
+                        Some(n) if step_pos[b] == 0 => n,
+                        _ => max_stack_ticks,
+                    };
+                    let hit = t >= mode.emit_real && pos_in_step[b] + 1 >= cap;
+                    std::iter::repeat_n(if hit { 1.0f32 } else { 0.0 }, LANES)
+                })
+                .collect();
+            let io = if force.iter().any(|&f| f > 0.5) {
+                let f = Tensor::<1>::from_floats(force.as_slice(), device)
+                    .reshape([decodes * LANES, 1, 1])
+                    .cast(io.dtype());
+                let stack = io.clone().narrow(2, stack_idx, 1);
+                let forced = stack * (f.clone().neg() + 1.) + f * -30.0;
                 Tensor::cat(vec![io.narrow(2, 0, stack_idx), forced], 2)
             } else {
                 io
@@ -1372,18 +1426,17 @@ pub(crate) fn rollout(
             // collapsed per `mode.predicted_decode`. The chained correction tables come with
             // a prediction and only with one, so they are the domain marker — including at
             // tick 0, which is a prediction whenever there were start latents to prime.
-            let source = if cond.is_some() {
-                mode.predicted_decode
-            } else {
-                DecodeSource::RealIo
-            };
+            // A real tick is real for every decode at once (`emit_real` is shared), so the
+            // whole batch switches domain together.
+            let is_real = cond.is_none();
+            let sources_now: &[DecodeSource] = if is_real { &real_sources } else { &sources };
             let clean_info = smfs.clean_decoded_latents(
                 io,
                 // real io names its own coordinates; only a logits decode needs the chain
-                cond.as_ref().filter(|_| !source.is_real_io()),
-                source,
+                cond.as_ref().filter(|_| !is_real),
+                sources_now,
                 CleanMode::Generation { frozen: &frozen },
-                config.batch_size,
+                decodes,
                 &config.io,
                 config.note_sequence_config.quantization,
                 rng,
@@ -1394,31 +1447,36 @@ pub(crate) fn rollout(
             let stack_col = clean_info
                 .clone()
                 .narrow(2, stack_idx, 1)
-                .reshape([LANES])
+                .reshape([decodes * LANES])
                 .into_data()
                 .iter::<f32>()
                 .collect::<Vec<_>>();
-            for l in 0..LANES {
-                if !frozen[l] && stack_col[l] < 0.5 {
-                    settled[l] = true;
+            for (b, lanes) in settled.iter_mut().enumerate() {
+                for (l, lane_settled) in lanes.iter_mut().enumerate() {
+                    let row = b * LANES + l;
+                    if !frozen[row] && stack_col[row] < 0.5 {
+                        *lane_settled = true;
+                    }
                 }
             }
             // Next tick's input = this tick's cleaned io; a frozen lane keeps its stored
             // settled tick (exactly the freeze the aligned training grid shows).
-            let mask3 = keep_old.reshape([LANES, 1, 1]);
+            let mask3 = keep_old.reshape([decodes * LANES, 1, 1]);
             last_clean_info =
                 last_clean_info.clone() * mask3.clone() + clean_info * (mask3.neg() + 1.);
         }
 
         // Diagnostic closing note: dangling note-offs + a single common pitch on every
         // channel, so each channel's instrument is audible at a glance.
-        for b in 0..config.batch_size {
+        for b in 0..decodes {
             smfs.emit_closing_diagnostic(b, config.note_sequence_config.quantization);
         }
 
-        for (s, smf) in smfs.smfs.into_iter().enumerate() {
-            smf.save(out_dir.join(format!("{}-{i}-{s}.mid", mode.file_stem)))
-                .unwrap();
+        // One file per decode. The trailing `-0` is the song slot within the batch, kept in
+        // the name for continuity — `batch_size == 1` above, so it is always 0, and the
+        // decode is named by the stem instead.
+        for (smf, (_, stem)) in smfs.smfs.into_iter().zip(mode.outputs) {
+            smf.save(out_dir.join(format!("{stem}-{i}-0.mid"))).unwrap();
         }
         i += config.batch_size;
     }
@@ -1458,9 +1516,15 @@ pub async fn generate(
         // standalone generation has no source song to seed from → free-run from the prime.
         // Both decodes, as the periodic training renders do: the sampled one is the model's
         // actual distribution, the argmax one its mode.
-        for decode in [DecodeSource::Sampled, DecodeSource::Greedy] {
-            generate_songs(&model, &gen_config, &device, &[], decode, &out_dir, &mut rng);
-        }
+        generate_songs(
+            &model,
+            &gen_config,
+            &device,
+            &[],
+            &[DecodeSource::Sampled, DecodeSource::Greedy],
+            &out_dir,
+            &mut rng,
+        );
     });
 
     Ok(())

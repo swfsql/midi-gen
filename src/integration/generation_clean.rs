@@ -78,7 +78,7 @@ fn clean(
     state.clean_decoded_latents(
         decoded,
         None,
-        DecodeSource::Greedy, // logits, deterministic faithfulness decode
+        &[DecodeSource::Greedy], // logits, deterministic faithfulness decode
         CleanMode::Reconstruction,
         1, // batch_size
         outer,
@@ -146,7 +146,7 @@ fn clean_with(decoded: Tensor<3>, source: DecodeSource, seed: u64, outer: &IoCon
         .clean_decoded_latents(
             decoded,
             None,
-            source,
+            &[source],
             CleanMode::Reconstruction,
             1,
             outer,
@@ -186,6 +186,78 @@ fn the_argmax_decode_ignores_the_rng_and_the_sampled_one_does_not() {
     );
 }
 
+/// Clean `batch` tiled copies of one decoded tensor, returning the per-copy row blocks.
+fn clean_batched(
+    decoded: Tensor<3>,
+    sources: &[DecodeSource],
+    seed: u64,
+    outer: &IoConfig,
+) -> Vec<Vec<f32>> {
+    let batch = sources.len();
+    let tiled = Tensor::cat(vec![decoded; batch], 0);
+    let cleaned = SmfState::new(batch, &NoteSequenceConfig::new()).clean_decoded_latents(
+        tiled,
+        None,
+        sources,
+        CleanMode::Reconstruction,
+        batch,
+        outer,
+        NoteSequenceConfig::new().quantization,
+        &mut ChaCha8Rng::seed_from_u64(seed),
+    );
+    (0..batch)
+        .map(|b| {
+            cleaned
+                .clone()
+                .narrow(0, b * 16, 16)
+                .into_data()
+                .iter::<f32>()
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently() {
+    // The rollout runs its parallel decodes on the model batch, so one `clean_decoded_latents`
+    // call now carries a sampled row and an argmax row of the SAME tick. Two things have to
+    // hold for that to be equivalent to separate rollouts:
+    //
+    //   1. rows are isolated — `prev_more` / `seen_first` / `active_instruments` are all keyed
+    //      by batch index, and nothing may leak across;
+    //   2. a greedy row is unaffected by a sampled row sharing the call, i.e. the sampled
+    //      row's draws do not shift the greedy row's decode.
+    //
+    // (2) is what lets the `-argmax` render be emitted alongside the sampled one without
+    // either changing.
+    let device = Device::default();
+    let outer = io_tiny();
+    let (decoded, _seq) = decoded_16ch(&outer, &device);
+
+    // (1) two greedy rows of identical input decode identically, and match a lone greedy run.
+    let solo = clean_with(decoded.clone(), DecodeSource::Greedy, 7, &outer);
+    let both = clean_batched(
+        decoded.clone(),
+        &[DecodeSource::Greedy, DecodeSource::Greedy],
+        7,
+        &outer,
+    );
+    assert_eq!(both[0], both[1], "two greedy rows must not diverge");
+    assert_eq!(solo, both[0], "a batched greedy row must match a lone one");
+
+    // (2) the greedy row is byte-identical whether or not a sampled row rides with it.
+    let mixed = clean_batched(
+        decoded,
+        &[DecodeSource::Sampled, DecodeSource::Greedy],
+        7,
+        &outer,
+    );
+    assert_eq!(
+        solo, mixed[1],
+        "a sampled row sharing the call must not perturb the greedy row"
+    );
+}
+
 #[test]
 fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     // The AR rollout's teacher-forced seed path: REAL 0/1 io ticks cleaned under
@@ -202,7 +274,7 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
         state.clean_decoded_latents(
             input,
             None,
-            DecodeSource::RealIo,
+            &[DecodeSource::RealIo],
             CleanMode::Generation { frozen: &frozen },
             1, // batch_size
             &outer,
@@ -245,7 +317,7 @@ fn a_teacher_forced_seed_tick_re_encodes_in_the_layout_it_arrived_in() {
     let cleaned = state.clean_decoded_latents(
         real_io.clone(),
         None, // real io names its own coordinates — no chained correction to apply
-        DecodeSource::RealIo, // the seed domain: real 0/1 io, always greedy
+        &[DecodeSource::RealIo], // the seed domain: real 0/1 io, always greedy
         CleanMode::Generation {
             frozen: &[false; 16],
         },

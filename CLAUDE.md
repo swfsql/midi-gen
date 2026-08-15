@@ -622,17 +622,39 @@ ticks on top of the budget rather than spending it on them (the start latents co
 they sit below `in_proj` and occupy no grid position), so the renders keep their length when
 the opening's layout changes.
 
-**Both predicting renders are emitted twice, once per decode of the model's own logits**
-(`Rollout::predicted_decode`): `DecodeSource::Sampled` keeps the plain name and
-`DecodeSource::Greedy` writes a `-argmax` sibling, so a sample dir holds
+**Both predicting renders write one `.mid` per decode of the model's own logits**
+(`Rollout::outputs`): `DecodeSource::Sampled` keeps the plain name and `DecodeSource::Greedy`
+writes a `-argmax` sibling, so a sample dir holds
 `{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid`. Neither
 subsumes the other — **sampled** is the model's actual distribution and what a listener
 hears, **argmax** is what every frontier metric scores (`gate ≥ 0`, argmax per softmax) and
 so is the render that should agree with the charts. The gap between the two is calibration,
-which no single render can show. A greedy collapse draws from the rng nowhere, so the argmax
-siblings cost the sampled renders nothing in reproducibility (pinned by
-`integration::generation_clean::the_argmax_decode_ignores_the_rng_and_the_sampled_one_does_not`).
-The ground-truth dump is neither: every tick of it is `RealIo`.
+which no single render can show. The ground-truth dump is neither: every tick of it is
+`RealIo`.
+
+**The decodes ride the MODEL BATCH, one rollout for all of them.** `Rollout::outputs` is a
+list, `decodes` is the model batch (`batch_size` stays one song), and every tick is a single
+batched `prime`/`step` — so `n` renders of a span cost `n×` the arithmetic but the **same
+number of kernel launches**, which is what a batch-1 recurrent decode is actually bound by.
+Everything that was a per-rollout scalar (`settled`, `step_pos`, `pos_in_step`,
+`last_clean_info`, the `SmfState`) is per-decode, laid out decode-major to match
+`clean_decoded_latents`' `ibatch · 16 + lane` rows, so a decode behaves exactly as it would
+in a rollout of its own — they share the model call and nothing else. `clean_decoded_latents`
+therefore takes a **per-batch-row** `sources: &[DecodeSource]`.
+
+Two invariants make that equivalent to separate rollouts, both pinned:
+`model::tests::a_batched_step_keeps_its_rows_independent` (no bleed through the carried SSM
+state — nothing exercised batch > 1 before this) and
+`integration::generation_clean::a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently`
+(no bleed through `SmfState`, and a sampled row sharing the call does not perturb the greedy
+row's decode). A greedy collapse draws from the rng nowhere and rows are walked in index
+order, so the sampled render keeps the exact stream it had before the siblings existed.
+
+**Note the teacher-forced clock.** Even with the io teacher-forced at every tick, `step_pos`
+is driven by each decode's own *predicted* stack bits, not the real grid's — so the decodes'
+clocks diverge (and a single wrong stack bit offsets the clock for the rest of the render).
+That is why the teacher-forced case still needs one batch row per decode instead of one
+shared forward. See `BACKLOG.md`.
 
 ## Conventions
 
