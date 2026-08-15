@@ -1058,10 +1058,14 @@ pub fn generate_songs(
     // Real-tick prefix to teacher-force at the start of each rollout, as the AR INPUT
     // sequence (each `[16, 1, io_dim]`). Empty = free-run from the primed start latents.
     seed_patches: &[Tensor<3>],
+    // How predicted ticks collapse — see `Rollout::predicted_decode`. The stem is suffixed
+    // for anything but the sampled default, so both can be written into one directory.
+    decode: DecodeSource,
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
     let total = seed_patches.len() + config.max_steps;
+    let stem = decode_stem("generation", decode);
     rollout(
         Some(model),
         config,
@@ -1073,7 +1077,8 @@ pub fn generate_songs(
             feed_real: seed_patches.len(),
             emit_real: seed_patches.len(),
             total,
-            file_stem: "generation",
+            file_stem: &stem,
+            predicted_decode: decode,
         },
         out_dir,
         rng,
@@ -1104,6 +1109,31 @@ pub(crate) struct Rollout<'a> {
     pub(crate) total: usize,
     /// Output file stem: `<stem>-<item>-<batch>.mid`.
     pub(crate) file_stem: &'a str,
+    /// How a **predicted** tick is collapsed to discrete events —
+    /// [`DecodeSource::Sampled`] (draw every head) or [`DecodeSource::Greedy`] (argmax /
+    /// thresholds). Real ticks are unaffected: they are always [`DecodeSource::RealIo`],
+    /// which is exact on one-hots.
+    ///
+    /// The two answer different questions and neither subsumes the other. **Sampled** is the
+    /// honest readout: it is the model's actual distribution, and it is what a listener
+    /// hears — a gate at `σ = 0.4` fires 40% of the time. **Greedy** is what every frontier
+    /// metric scores (`gate ≥ 0`, argmax on each softmax), so it is the render that should
+    /// agree with the charts, and it isolates "is the mode right?" from "is the
+    /// distribution's spread acceptable?". A large gap between the two renders is a
+    /// calibration problem, not a knowledge problem.
+    pub(crate) predicted_decode: DecodeSource,
+}
+
+/// The output stem for a render, per decode mode: the sampled render keeps the historical
+/// name (`generation-0-0.mid`, `teacher-forced-0-0.mid`) and the deterministic one is
+/// suffixed, so a run directory holds both side by side and old tooling still finds the
+/// file it expects.
+pub(crate) fn decode_stem(base: &str, decode: DecodeSource) -> String {
+    match decode {
+        DecodeSource::Sampled => base.to_string(),
+        DecodeSource::Greedy => format!("{base}-argmax"),
+        DecodeSource::RealIo => base.to_string(),
+    }
 }
 
 pub(crate) fn rollout(
@@ -1129,6 +1159,11 @@ pub(crate) fn rollout(
         assert!(
             model.is_some() || mode.emit_real >= mode.total,
             "a model-less rollout can only render real ticks"
+        );
+        assert!(
+            !mode.predicted_decode.is_real_io(),
+            "predicted_decode says how the model's LOGITS collapse (Sampled / Greedy); \
+             RealIo is the real-tick domain marker and the rollout picks it per tick"
         );
 
         // prepare cache (once per song batch)
@@ -1333,12 +1368,12 @@ pub(crate) fn rollout(
             };
 
             // ---- clean + emit (frozen lanes skipped) ----
-            // Real ticks are REAL 0/1 io, reproduced exactly (greedy); predicted ticks are
-            // logits, sampled. The chained correction tables come with a prediction and only
-            // with one, so they are the domain marker — including at tick 0, which is a
-            // prediction whenever there were start latents to prime.
+            // Real ticks are REAL 0/1 io, reproduced exactly; predicted ticks are logits,
+            // collapsed per `mode.predicted_decode`. The chained correction tables come with
+            // a prediction and only with one, so they are the domain marker — including at
+            // tick 0, which is a prediction whenever there were start latents to prime.
             let source = if cond.is_some() {
-                DecodeSource::Sampled
+                mode.predicted_decode
             } else {
                 DecodeSource::RealIo
             };
@@ -1421,7 +1456,11 @@ pub async fn generate(
 
         let out_dir = app_args.artifacts_path.join("inference");
         // standalone generation has no source song to seed from → free-run from the prime.
-        generate_songs(&model, &gen_config, &device, &[], &out_dir, &mut rng);
+        // Both decodes, as the periodic training renders do: the sampled one is the model's
+        // actual distribution, the argmax one its mode.
+        for decode in [DecodeSource::Sampled, DecodeSource::Greedy] {
+            generate_songs(&model, &gen_config, &device, &[], decode, &out_dir, &mut rng);
+        }
     });
 
     Ok(())

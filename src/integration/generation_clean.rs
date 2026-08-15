@@ -139,6 +139,53 @@ fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
     assert_eq!(va, vb, "greedy cleaning must be deterministic");
 }
 
+/// Clean a decoded tensor under an explicit decode mode and rng seed — the knob the periodic
+/// renders now vary to emit a sampled and an argmax `.mid` of the same span.
+fn clean_with(decoded: Tensor<3>, source: DecodeSource, seed: u64, outer: &IoConfig) -> Vec<f32> {
+    SmfState::new(1, &NoteSequenceConfig::new())
+        .clean_decoded_latents(
+            decoded,
+            None,
+            source,
+            CleanMode::Reconstruction,
+            1,
+            outer,
+            NoteSequenceConfig::new().quantization,
+            &mut ChaCha8Rng::seed_from_u64(seed),
+        )
+        .into_data()
+        .iter::<f32>()
+        .collect()
+}
+
+#[test]
+fn the_argmax_decode_ignores_the_rng_and_the_sampled_one_does_not() {
+    // The contract behind emitting BOTH renders per checkpoint: `Greedy` must be a pure
+    // function of the logits (so the `-argmax` sibling is reproducible and, crucially,
+    // consumes no draws — which is what lets it be emitted alongside the sampled render
+    // without perturbing the rng stream the sampled one has always seen), while `Sampled`
+    // must genuinely draw.
+    //
+    // All-zero logits are the maximum-entropy input: every gate is σ(0) = 0.5 and every
+    // softmax uniform, so `Sampled` decides 16 lanes × 4 ticks × 2 fingers of coin flips and
+    // agreeing across two seeds is a `~0.5^128` event. `Greedy` reads the same input as
+    // "gate 0 ⇒ rest" (the strict threshold) on every cell.
+    let outer = io_tiny();
+    let seq = 4;
+    let zeros = Tensor::<3>::zeros([16, seq, outer.io_dim()], &Device::default());
+
+    assert_eq!(
+        clean_with(zeros.clone(), DecodeSource::Greedy, 1, &outer),
+        clean_with(zeros.clone(), DecodeSource::Greedy, 9_999, &outer),
+        "the argmax decode must not depend on the rng"
+    );
+    assert_ne!(
+        clean_with(zeros.clone(), DecodeSource::Sampled, 1, &outer),
+        clean_with(zeros, DecodeSource::Sampled, 9_999, &outer),
+        "the sampled decode must actually draw"
+    );
+}
+
 #[test]
 fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     // The AR rollout's teacher-forced seed path: REAL 0/1 io ticks cleaned under

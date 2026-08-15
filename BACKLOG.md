@@ -89,17 +89,18 @@ autoregressive chain the model can *count* along ("12 placed, make the rest none
 `joint/changed/lead_in` has been flat at ~60% for a whole run, so it is not learning to.
 Item 2 is the cheap first probe; if it does not move, this needs its own thinking.
 
-### 5. Sampled vs argmax decoding at generation
+### 5. A gate threshold / temperature at generation
 
-Raised by the user. Argmax would remove the sampled false-positive channel outright — but it
-is **complementary to items 1–2, not a replacement**: it also removes all musical variety
-from the free run, and it hides rather than fixes a mis-calibrated gate. The gate-offset
-sweep is the middle ground and already shows the tilt is a decision-threshold problem, not a
-knowledge problem.
+The argmax half of this is **done** (see below) — both decodes are now rendered every
+checkpoint. What is still open is the middle ground the offset sweep explored: a per-head
+threshold or temperature, so the free run can keep its variety without reading a tilted
+gate literally.
 
-If a per-head threshold/temperature is wanted at generation, note that free-run needs a
-**smaller** offset than teacher-forced: suppression compounds through the feedback loop
-(see the sweep numbers below).
+If it is built, note that free-run needs a **smaller** offset than teacher-forced —
+suppression compounds through the feedback loop (`−3.47` put free-run total onsets at 1.18×
+the reference while `−5.77` overshot to 0.44×). And it treats the symptom: items 1–2 fix the
+calibration itself, and should be measured first so the offset is not compensating for a
+knob that is about to move.
 
 ### 6. The window curriculum is stuck near the song opening
 
@@ -126,6 +127,18 @@ restrike over-firing on already-active lanes). Do not expect items 1–2 to cure
 A diagnostic pass that adds a constant offset to the gate logits at decode time, to separate
 "the model does not know" from "the decode threshold is in the wrong place". **The tilt
 hypothesis is confirmed.**
+
+### Argmax renders alongside the sampled ones
+
+Every checkpoint now writes both decodes of both predicting renders —
+`{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid` — via
+`Rollout::predicted_decode`. Sampling is not lost: the sampled render keeps its historical
+name and its rng stream (a greedy collapse draws nowhere, so the siblings are free).
+
+The pair at one checkpoint is the calibration readout the charts cannot give: same model,
+same span, same truth, so the whole difference between them is the per-tick distribution's
+spread around its own mode. Score them together with
+`scripts/midi_stat.py --against`.
 
 ### `note_on/false_ons` chart
 

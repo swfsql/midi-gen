@@ -622,6 +622,18 @@ ticks on top of the budget rather than spending it on them (the start latents co
 they sit below `in_proj` and occupy no grid position), so the renders keep their length when
 the opening's layout changes.
 
+**Both predicting renders are emitted twice, once per decode of the model's own logits**
+(`Rollout::predicted_decode`): `DecodeSource::Sampled` keeps the plain name and
+`DecodeSource::Greedy` writes a `-argmax` sibling, so a sample dir holds
+`{generation, generation-argmax, teacher-forced, teacher-forced-argmax}-*.mid`. Neither
+subsumes the other — **sampled** is the model's actual distribution and what a listener
+hears, **argmax** is what every frontier metric scores (`gate ≥ 0`, argmax per softmax) and
+so is the render that should agree with the charts. The gap between the two is calibration,
+which no single render can show. A greedy collapse draws from the rng nowhere, so the argmax
+siblings cost the sampled renders nothing in reproducibility (pinned by
+`integration::generation_clean::the_argmax_decode_ignores_the_rng_and_the_sampled_one_does_not`).
+The ground-truth dump is neither: every tick of it is `RealIo`.
+
 ## Conventions
 
 - **Shape-suffixed tensor names** (`x_bhpr`, etc.) backed by `assert_eq!` on `.dims()`,

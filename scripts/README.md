@@ -23,6 +23,14 @@ ART=/shared/artifacts/HAR-032
 # Falling spurious with steady voiced = a threshold problem; both falling = a knowledge problem.
 scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" "$ART/ar-sample-e*/teacher-forced-0-0.mid"
 
+# Each sample dir holds BOTH decodes of each render: the plain name is sampled, the `-argmax`
+# sibling is the deterministic one the frontier metrics actually score. Comparing the pair at
+# one checkpoint is the calibration readout — same model, same span, same span of truth, so
+# the whole difference is the distribution's spread around its own mode.
+scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" \
+  "$ART/ar-sample-e10595-it14006/teacher-forced-0-0.mid" \
+  "$ART/ar-sample-e10595-it14006/teacher-forced-argmax-0-0.mid"
+
 # Per-channel dump of one file (onsets, median duration, 1-tick share, programs).
 scripts/midi_stat.py "$ART/ar-sample-e10595-it14006/generation-0-0.mid"
 

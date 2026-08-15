@@ -16,6 +16,7 @@ use crate::auto_regressive::generation::{self, GenerationConfig};
 use crate::auto_regressive::model::regression::RegressionOutputIo;
 use crate::auto_regressive::model::{IoAr, IoArConfig, LANES};
 use crate::cli::AppArgs;
+use crate::sampling::DecodeSource;
 use crate::song::note_sequence::ChannelsNotes;
 use crate::train_harness::{self, EpochOutcome};
 use crate::utils::cache::unset_grad_and_detach;
@@ -929,6 +930,19 @@ impl<'a> Env<'a> {
             .expect("the sample seed song must be set by the first checkpoint");
         let valid = model.valid();
 
+        // Both renders below are emitted TWICE, once per decode of the model's own logits:
+        // `Sampled` keeps the historical file name and is the honest readout (it is the
+        // distribution, and it is what a listener hears — a gate at σ = 0.4 fires 40% of the
+        // time), `Greedy` writes a `-argmax` sibling and is what every frontier metric
+        // scores, so it is the render that should agree with the charts. The gap between the
+        // two is calibration, which no single render can show.
+        //
+        // Order matters for reproducibility and this is the safe one: a greedy collapse
+        // draws from `rng` nowhere (`sampling::fingers::pick_class` returns before touching
+        // it), so the sampled renders see exactly the rng stream they saw before the argmax
+        // siblings existed.
+        let decodes = [DecodeSource::Sampled, DecodeSource::Greedy];
+
         // (1) free-run sample: teacher-forced through the song's leading aligned ticks, then
         // the model's own output feeds back.
         let seed_patches = generation::build_aligned_seed_patches(
@@ -937,29 +951,35 @@ impl<'a> Env<'a> {
             self.config.sample_seed_ticks,
             &self.inference_device,
         );
-        generation::generate_songs(
-            &valid,
-            &gen_config,
-            &self.inference_device,
-            &seed_patches,
-            &sample_dir,
-            &mut st.rng,
-        );
+        for decode in decodes {
+            generation::generate_songs(
+                &valid,
+                &gen_config,
+                &self.inference_device,
+                &seed_patches,
+                decode,
+                &sample_dir,
+                &mut st.rng,
+            );
+        }
         // (2) teacher-forced render: the same span with the REAL io fed at every tick, so what
         // you hear is the per-tick distribution with no drift. Song ticks — the opening
         // lead-in rides on top (`build_aligned_seed_patches`), exactly as it does in the
         // free-run sample's seed above, so the two renders stay tick-for-tick comparable.
         let render_ticks = self.config.sample_seed_ticks + self.config.sample_max_steps;
         if self.config.sample_teacher_forced {
-            generation::render::render_teacher_forced(
-                &valid,
-                &gen_config,
-                &seed_song,
-                render_ticks,
-                &self.inference_device,
-                &sample_dir,
-                &mut st.rng,
-            );
+            for decode in decodes {
+                generation::render::render_teacher_forced(
+                    &valid,
+                    &gen_config,
+                    &seed_song,
+                    render_ticks,
+                    decode,
+                    &self.inference_device,
+                    &sample_dir,
+                    &mut st.rng,
+                );
+            }
         }
         // (3) the ground-truth reference, once per run — what every render is compared to.
         if !st.emitted_reference {

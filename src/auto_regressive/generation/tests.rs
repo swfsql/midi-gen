@@ -231,3 +231,24 @@ fn a_collision_carried_in_from_a_stack_resolves_when_the_stack_settles() {
     let slots = reconcile_finger_slots(&[3, 3, 0], &[3, 3, 0], &on_mask(5, &[3]), true, 3);
     assert_eq!(vec![3, 0, 0], slots);
 }
+
+#[test]
+fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
+    // A run directory holds both decodes of the same span, so the two must not collide —
+    // and the sampled one must keep the name every existing render, script and habit already
+    // uses (`generation-0-0.mid`, `teacher-forced-0-0.mid`).
+    assert_eq!("generation", decode_stem("generation", DecodeSource::Sampled));
+    assert_eq!(
+        "generation-argmax",
+        decode_stem("generation", DecodeSource::Greedy)
+    );
+    assert_eq!(
+        "teacher-forced-argmax",
+        decode_stem("teacher-forced", DecodeSource::Greedy)
+    );
+    // the ground-truth dump names no decode: every tick of it is real io.
+    assert_eq!(
+        "quantized-song",
+        decode_stem("quantized-song", DecodeSource::RealIo)
+    );
+}

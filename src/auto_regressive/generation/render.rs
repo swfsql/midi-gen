@@ -12,9 +12,17 @@
 //! - [`emit_quantized_song`] renders the real grid itself — the exact input the model is
 //!   trained on, after quantization / finger assignment / stack expansion. Emitted once per
 //!   run as the thing every other render is compared to.
+//!
+//! The two *predicting* renders are each emitted twice, once per `Rollout::predicted_decode`
+//! (the sampled one keeps the plain stem, the deterministic one gets `-argmax`). That third
+//! axis separates a third failure: every frontier metric scores the ARGMAX decode while
+//! generation SAMPLES, so a gate parked in `(0, 0.5)` is invisible to the charts and loud in
+//! the `.mid`. Sampled-vs-argmax at one checkpoint is the calibration gap; teacher-forced vs
+//! free-run is the drift; either against the reference is the quality.
 
-use super::{GenerationConfig, Rollout, build_aligned_seed_patches, rollout};
+use super::{GenerationConfig, Rollout, build_aligned_seed_patches, decode_stem, rollout};
 use crate::auto_regressive::model::IoAr;
+use crate::sampling::DecodeSource;
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::ChannelsNotes;
 use burn::prelude::*;
@@ -27,17 +35,24 @@ use rand_chacha::ChaCha8Rng;
 /// lead-in's establishment ticks are prepended on top (see
 /// [`build_aligned_seed_patches`]), the same budget the free-run sample uses, so the two are
 /// comparable side by side.
+#[allow(clippy::too_many_arguments)]
 pub fn render_teacher_forced(
     model: &IoAr,
     config: &GenerationConfig,
     song: &ChannelsNotes,
     ticks: usize,
+    // How predicted ticks collapse — see `Rollout::predicted_decode`. Teacher forcing is
+    // where the two decodes are most worth comparing: with drift ruled out, the whole
+    // difference between the sampled and the argmax render IS the per-tick distribution's
+    // spread around its own mode.
+    decode: DecodeSource,
     device: &Device,
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
     let real = build_aligned_seed_patches(song, &config.io, ticks, device);
     let n = real.len();
+    let stem = decode_stem("teacher-forced", decode);
     rollout(
         Some(model),
         config,
@@ -47,7 +62,8 @@ pub fn render_teacher_forced(
             feed_real: n, // the model always sees the truth …
             emit_real: 0, // … and we always hear its own answer
             total: n,
-            file_stem: "teacher-forced",
+            file_stem: &stem,
+            predicted_decode: decode,
         },
         out_dir,
         rng,
@@ -78,6 +94,9 @@ pub fn emit_quantized_song(
             emit_real: n,
             total: n,
             file_stem: "quantized-song",
+            // every tick is real, so nothing is ever collapsed from logits; the field still
+            // has to name a prediction mode, and the deterministic one is the honest label.
+            predicted_decode: DecodeSource::Greedy,
         },
         out_dir,
         rng,
