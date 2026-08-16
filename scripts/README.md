@@ -5,6 +5,10 @@ dependencies** — the training host has neither `mido` nor `tensorboard` nor `p
 each script carries the ~60 lines of format parsing it needs. Nothing here writes to an
 artifacts dir or touches the model.
 
+The one exception is `lane_diag.py`, which needs **numpy**: it reduces whole logit tensors
+(millions of floats) rather than the handful of scalars the others read, and pure Python is
+the wrong tool for that. Everything else stays dependency-free.
+
 Each file's module docstring is the real documentation (`--help`, or just read the top of the
 file). This is the index.
 
@@ -13,6 +17,7 @@ file). This is the index.
 | `midi_stat.py` | `*.mid` renders | "what would I actually hear?" — the metrics decode by argmax, generation samples |
 | `tb_read.py` | `ar-tensorboard/` | a series' value or trend, without launching TensorBoard |
 | `bpk_read.py` | `ar-model.bpk` | "what did the model decide?" — small learned scalars the loss curves cannot show |
+| `lane_diag.py` ⚠ | `lane-diag/` dump (`--lane-diag`) | **needs numpy** — does the model still know which lane is which (`BACKLOG.md` open item 1)? |
 
 ```bash
 ART=/shared/artifacts/HAR-032
@@ -43,6 +48,11 @@ scripts/tb_read.py "$ART/ar-tensorboard" --trend note_on/gate/specificity   # is
 # Learned scalars. Named tensors of <= 32 elements are printed outright.
 scripts/bpk_read.py "$ART/ar-model.bpk" copy_scale sil_proj.bias _tied.scale
 scripts/bpk_read.py "$ART/ar-model.bpk" --names
+
+# Lane identity (open item 1). First produce the dump — one forward, no training, no .mid:
+#   cargo run --release --features "backend-cuda,fusion" -- --lane-diag --artifacts-path "$ART"
+# then analyse it as many times as you like, for free:
+scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"
 ```
 
 ## Two traps these encode

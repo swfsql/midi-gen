@@ -67,6 +67,20 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     // caching them, trading compute for lower peak VRAM (the 4.6GB cap).
     let train_device = device.clone().autodiff().gradient_checkpointing();
 
+    // Diagnostic dump (BACKLOG.md open item 1): reads the checkpoint, writes one
+    // teacher-forced span's per-lane logits, exits. Before training, so it can never touch a run.
+    if app_args.lane_diag {
+        let () = tokio::task::block_in_place(|| {
+            auto_regressive::generation::lane_diag::lane_diag(
+                model_config.clone(),
+                &training_config,
+                device.clone(),
+                app_args,
+            )
+        })?;
+        return Ok(());
+    }
+
     if app_args.training {
         auto_regressive::train::train(
             training_config.clone(),
@@ -89,7 +103,7 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         )
         .await?;
     }
-    if !app_args.training && !app_args.inference {
+    if !app_args.training && !app_args.inference && !app_args.lane_diag {
         println!("neither --training nor --inference were enabled");
         println!("{}", midi_gen::cli::HELP);
     }

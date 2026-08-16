@@ -58,8 +58,11 @@ cargo test --lib --features "check-inf,check-nan"
 
 ## Entry Point & Configs
 
-`src/main.rs` dispatches on `--stage`: `ar` (default; `--training` / `--inference`) or
-`sanity` (corpus diagnostics, no training). The hardcoded experiment config lives in
+`src/main.rs` dispatches on `--stage`: `ar` (default; `--training` / `--inference` /
+`--lane-diag`) or `sanity` (corpus diagnostics, no training). `--lane-diag` is a read-only
+model diagnostic: it loads a checkpoint, dumps one teacher-forced span's per-lane logits and
+returns before training, so it can never perturb a run (see `generation/lane_diag`). The
+hardcoded experiment config lives in
 `src/_main/config/auto_regressive/a.rs` (binary-only); artifacts/TensorBoard go under
 `/shared/artifacts` (`utils::ARTIFACT_DIR`), each run creating a fresh `name--NNN` subdir.
 
@@ -92,7 +95,8 @@ src/
 │  │  │                  #   aligned = ArGridPlan → AlignedGrid → AlignedSong (window views);
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
 │  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
-│                        #   render = teacher-forced + ground-truth diagnostics
+│                        #   render = teacher-forced + ground-truth diagnostics;
+│                        #   lane_diag = `--lane-diag`: one span's per-lane logits → .npy
 ├─ utils/
 │  ├─ cache              # SSM cache detach + broadcast_batch
 │  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
@@ -112,7 +116,8 @@ src/
 
 **`scripts/`** (outside the crate) holds read-only Python helpers for inspecting a run's
 artifacts — `midi_stat.py` (score a render against the ground-truth `.mid`), `tb_read.py`
-(TensorBoard scalars), `bpk_read.py` (tensors out of a `.bpk`). No third-party deps; see
+(TensorBoard scalars), `bpk_read.py` (tensors out of a `.bpk`), `lane_diag.py` (the
+`--lane-diag` dump; the one script that needs numpy). No other third-party deps; see
 `scripts/README.md`. Reach for `midi_stat.py --against` whenever a question is about what a
 render *sounds* like: every frontier metric decodes by **argmax** while generation **samples**,
 so a gate at `σ = 0.4` is correct to the charts and fires 40% of the time in the `.mid`.

@@ -33,6 +33,7 @@ fn args_in(dir: &std::path::Path) -> AppArgs {
         stage: Stage::Ar,
         training: false,
         inference: false,
+        lane_diag: false,
         remove_artifacts: false,
         training_config: None,
         model_config: None,

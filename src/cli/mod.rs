@@ -71,6 +71,10 @@ OPTIONS:
     -t, --training              Run training (creates or updates model / optimizer)
     -i, --inference             Run inference (generate .mid) after training (if both
                                 flags) or immediately
+        --lane-diag             Diagnostic: dump one teacher-forced span's per-lane logits
+                                + targets as .npy into <artifacts>/lane-diag/, then exit.
+                                Reads a trained checkpoint; trains nothing, writes no .mid.
+                                Analyse with scripts/lane_diag.py
     -r, --remove-artifacts      Delete existing model and optimizer files from the
                                 artifacts directory before training
     -c, --training-config <PATH>
@@ -97,6 +101,9 @@ pub struct AppArgs {
     pub training: bool,
     /// Whether to run inference.
     pub inference: bool,
+    /// Run the lane-identity dump instead of training/inference.
+    /// See `auto_regressive::generation::lane_diag`.
+    pub lane_diag: bool,
     /// Whether to delete existing model/optim artifacts before training.
     pub remove_artifacts: bool,
     /// Optional path to load the training config from.
@@ -155,6 +162,7 @@ impl AppArgs {
             // must parse flags after values
             training: pargs.contains(["-t", "--training"]),
             inference: pargs.contains(["-i", "--inference"]),
+            lane_diag: pargs.contains("--lane-diag"),
             remove_artifacts: pargs.contains(["-r", "--remove-artifacts"]),
             extra_args,
         };

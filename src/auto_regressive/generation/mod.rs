@@ -16,6 +16,9 @@ use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 
+/// `--lane-diag`: an offline dump of one span's per-lane logits. Diagnostic only — nothing
+/// in the training, inference or render paths reads it.
+pub mod lane_diag;
 pub mod render;
 
 #[derive(Config, Debug)]
