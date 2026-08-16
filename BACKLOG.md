@@ -71,6 +71,35 @@ So the per-tick distribution already contains the seed. What teacher-forcing can
 because the teacher corrects the leak on the next tick. That is item 2's stuck-note mechanism
 compounding this one's seed, and it is why the two items are probably one.
 
+**And in the free run it accumulates** (`lane-diag-free/`, 256 ticks past a 48-tick seed).
+Onsets per lane per window, plus how many lanes sound at all:
+
+```
+lane |    48    80   112   144   176   208   240   272
+   0 |     6     6     4     7     4     0     7     5
+   2 |     0     0     0     0     0     0     2     3
+   3 |     0     0     0     0     0     0     0     1
+   4 |     0     0     0     1     0     0     2     2
+   7 |     1     0     7     8     4     2     8     3
+  10 |     0     0     0     0     0     0     0     1
+  12 |     8    10     8     7     5     9     8     9
+   9 |     0     0     3     1     0     1     5     5
+lanes|     3     2     4     5     3     3     6     8
+```
+
+- **No drain.** Lane 12 (the busiest) holds its part start to finish, and lane 0 nearly so —
+  consistent with that form having healed.
+- **Lane 7 acquires one.** It starts at the reference's ~1 onset per window and becomes a busy
+  lane from t=112 on (33 onsets over the free run against a reference ~6). The leak sticks.
+- **The lane count climbs 3 → 8.** Lanes 2, 3, 4 and 10 wake up only in the last two windows.
+  Contamination compounds with distance from the seed, which is precisely what teacher-forcing
+  cannot show.
+
+And the leak is **time-locked, not just pitch-related**: all 12 sparse-lane onsets landed on a
+tick where a busy lane also onset, against a baseline of 36% of ticks carrying one — `p ≈ 4e-6`
+under independence — and 58% shared its pitch class (chance 15%). So the sparse lanes are not
+firing on their own schedule at all; they fire *when something else does*.
+
 **The lanes are NOT confused about their roles — that hypothesis is refuted.** This item used to
 claim the per-lane read maps had converged and lanes could no longer be told apart. The
 assignment matrix says otherwise: scored against its own target on its own changed ticks, each
@@ -113,10 +142,8 @@ lane-tick, identically to any other error: the metric folds the lane axis into t
 the objective says an event belongs to exactly one lane.
 
 **Probes, cheapest first.**
-- ✅ **Built**: the free-run `--lane-diag` half (`lane-diag-free/`, sections F1–F3), captured
-  from inside the render's own rollout. F2 is the drain readout (a lane's column falling to
-  zero while another's grows) and F3 the leak one (do a sparse lane's onsets land on a busy
-  lane's tick, carrying its pitch class). **Not yet run against a checkpoint.**
+- ✅ **Done**: the free-run `--lane-diag` half (`lane-diag-free/`, sections F1–F3), captured
+  from inside the render's own rollout. Measured above.
 - Re-run the dump under two or three `LaneOrder::Random` draws. If the weakness follows the
   *sparse part* rather than lane index 7, it is a supervision problem; if it follows the index,
   lane identity is implicated after all. Cheap, and decisive between the two readings.
@@ -224,6 +251,31 @@ residual tuning.
 If it is ever built, note that free-run needs a **smaller** offset than teacher-forced —
 suppression compounds through the feedback loop (`−3.47` put free-run total onsets at 1.18× the
 reference while `−5.77` overshot to 0.44×).
+
+### 7. PROPOSAL (user, not yet worked): lane stacking, and positions inside a stack
+
+Not actionable yet — recorded so the design survives the session. Two halves:
+
+**Give the LANES stacking semantics too.** They already have it for one thing: the opening
+lead-in serializes the 16 instrument establishments one lane per tick. The proposal is to
+extend that to *every* tick, so a step's cross-lane changes serialize the way a lane's
+per-finger changes already do. Today one-change-per-tick is a **per-lane** grammar and all 16
+lanes are still sampled independently within a tick (`CLAUDE.md` says so explicitly) — which is
+exactly the independence item 1 measures leaking. If a tick carried at most one *lane's* change,
+a leak would have to displace a real event rather than ride alongside it.
+
+**Give a stack a POSITION.** The clock advances per musical step and is frozen for a whole
+stack (`ClockCursor`), so every tick inside a stack shares one position and the model is left to
+infer where it is in the run from state alone. An SSM should manage that, but the model is small
+and a positional signal is cheap — for the finger stack and, under the above, for the lane stack
+too. The precedent is direct: serializing simultaneous onsets into a finger stack helped
+enormously in the AE era, when the single-lane model could not predict simultaneous onsets.
+
+The hypothesis is that making lanes and fingers alike in their stacking semantics is what makes
+lane separation easy, rather than something the model has to hold together by itself.
+
+Costs: a wider grid (every multi-lane step gets wider), a changed io layout and clock, and a
+fresh `name--NNN` dir. Worth measuring the width blow-up on the corpus before committing.
 
 ---
 

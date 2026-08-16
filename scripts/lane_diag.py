@@ -425,7 +425,16 @@ def free_run_sections(meta, targets, predicted):
         row = [int(onset[edges[i]:edges[i + 1], c].sum()) for i in range(nwin)]
         if sum(row):
             print(f"   {c:4d} |" + "".join(f"{v:6d}" for v in row))
-    print("   (a lane whose column goes to zero while another's grows is the hand-off)")
+    # How many lanes are sounding at all, per window. A rising count is contamination
+    # ACCUMULATING — the thing a free run does that teacher-forcing cannot show.
+    live = [
+        int(sum(onset[edges[i]:edges[i + 1], c].any() for c in range(nL)))
+        for i in range(nwin)
+    ]
+    print("   ---- |" + "-" * (6 * nwin))
+    print("  lanes |" + "".join(f"{v:6d}" for v in live))
+    print("   (a lane whose column goes to zero while another's grows is the hand-off;")
+    print("    a rising `lanes` row is contamination accumulating over the run)")
 
     if not sparse or not busy:
         print("\n== F3. skipped: need both a busy and a sparse lane in the free run")
@@ -444,10 +453,17 @@ def free_run_sections(meta, targets, predicted):
                     coincident += 1
                     matched += int(pc_of[t, b, i]) in busy_pcs
                     base.append(len(busy_pcs) / pc)
+    # Coincidence needs its own baseline: onsets cluster on musical-step boundaries, so
+    # "landed on a busy tick" is only meaningful against how many ticks ARE busy ticks.
+    busy_tick = np.array([bool(onset[t, busy].any()) for t in range(nT)])
+    base_coin = busy_tick[seed:].mean()
     print(f"   sparse-lane onsets: {total_on}")
     if total_on:
         print(f"     coincident with a busy lane's onset: {coincident} "
-              f"({100 * coincident / total_on:.0f}%)")
+              f"({100 * coincident / total_on:.0f}%, baseline {100 * base_coin:.0f}% of ticks "
+              f"carry one)")
+        if coincident == total_on and total_on >= 4:
+            print(f"       ...all of them, p ~ {base_coin ** total_on:.1e} if independent")
     if coincident:
         print(f"     ...and sharing its pitch class:      {matched} "
               f"({100 * matched / coincident:.0f}%, chance {100 * np.mean(base):.0f}%)")
