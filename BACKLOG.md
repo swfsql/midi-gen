@@ -27,8 +27,22 @@ pair was predicted to act on the same mechanism; do not make it the habit.
 ### 1. Lane identity is collapsing on the READ rim
 
 **The symptom.** By ear, the model confuses which lane is entitled to do what, and collapses
-several lanes' melodic content onto one lane. Present early in training and **still present at
-high step counts** — it is not a warm-up artifact.
+several lanes' melodic content onto one lane — identifiable as *specific* melodies from the
+known song landing on the wrong lane or interfering with another's. Present early in training
+and **still present at high step counts**, so it is not a warm-up artifact.
+
+**It is a FREE-RUN symptom** (`generation-*.mid`), and teacher-forcing cannot show it by
+construction: there every lane is handed its own correct input every tick, so no lane can
+drift into another's part however confused the readout is. That splits the item in two, and
+the split is the diagnosis:
+
+- lane-confused in the **teacher-forced** per-tick distribution ⇒ the readout is at fault, and
+  the free run only amplifies it;
+- clean there but collapsed in the **free run** ⇒ the distribution is fine and the collapse is
+  a feedback effect — a different bug needing a different fix.
+
+`--lane-diag` currently covers only the teacher-forced half. A free-run variant (same arrays,
+decoded ticks fed back) is the missing measurement.
 
 **The mechanism is measurable in the weights, and it is the failure `93628e7` predicted.**
 That commit rejected tying the 15 exchangeable non-drum lanes outright because "identical read
@@ -63,6 +77,7 @@ identically to a right-lane one by every per-lane head — the frontier joint is
 folded lanes, so lane-swapped content is only wrong twice, never "misassigned").
 
 **Probes, cheapest first.**
+- A **free-run** `--lane-diag` variant — the half that can actually see the symptom (above).
 - Log the shared-energy fraction of `lane_addr_out` as a scalar. It is 16 small matrices; a
   per-checkpoint readout turns this from an autopsy into a trend.
 - A/B `lane_address_rank: Some(256) → None` (the dense rim, the pre-`93628e7` control). Costs

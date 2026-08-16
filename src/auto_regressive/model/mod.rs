@@ -1347,6 +1347,19 @@ impl IoAr {
     /// The logits are **unconditioned**: the octave and member segments still need
     /// [`Self::condition_logits`], because their correction depends on an outcome this
     /// forward does not have (the target during training, a draw during generation).
+    ///
+    /// **That correction is not a small one, and the returned segments are not a usable
+    /// prediction on their own.** It is tempting to read them as "the answer, plus a tweak" —
+    /// they are the chain's FIRST factor, and the second factor is *entirely* in the
+    /// correction. The register decision in particular lives there: measured on HAR-034, an
+    /// octave argmax taken off this raw segment scores **53%** where the conditioned decode
+    /// scores **100%**, because the raw segment carries only the octave *marginal* and the
+    /// true octave sits a median **13.8 logits** behind the max until the correction lands.
+    /// The static tables (`octave_cond.bias`, ~0.13) look negligible next to that, but the
+    /// dynamic term is `code(q) · U` and scales with `‖q‖` — do not size it from the
+    /// parameters alone. Any consumer that decodes, scores, or dumps these logits must apply
+    /// [`Self::condition_logits`] (or ship [`Self::cond_tables`] alongside them, as
+    /// `--lane-diag` does) or it is measuring a marginal, silently and plausibly.
     fn output_logits(
         &self,
         x: Tensor<3>,

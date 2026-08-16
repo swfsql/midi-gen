@@ -5,11 +5,25 @@
 tensors rather than a handful of scalars, which pure Python cannot carry.
 
 Reads the dump written by `midi-gen --lane-diag` (see
-`auto_regressive::generation::lane_diag`): `logits.npy`, `targets.npy`, `meta.json`, all for
-one teacher-forced span of the fixed sample song.
+`auto_regressive::generation::lane_diag`): `logits.npy`, `targets.npy`, `octave_cond.npy`,
+`member_cond.npy`, `meta.json`, all for one teacher-forced span of the fixed sample song.
+
+THE CHAIN CORRECTION IS NOT OPTIONAL. The rim emits the octave and member segments as the
+chain's first factor only; the second factor is finished by a correction selected by the
+first factor's outcome (the target here, as in training). That correction is where the
+REGISTER decision lives — reading an octave argmax off the raw segment scores the octave
+marginal and reads ~53% where the model's real accuracy is 100%. Every decode below applies
+it, exactly as `regression_loss` and the sampler do.
 
     scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag
     scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag --model /shared/artifacts/HAR-034/ar-model.bpk
+
+THE SPAN IS TEACHER-FORCED, so it measures the per-tick distribution, NOT the audible
+collapse. "Lane A's melody migrating onto lane B" is heard in the free run; teacher-forcing
+hands every lane its own correct input every tick, so no lane can drift into another's part
+no matter how confused the readout is. Lane-confused here means the readout is at fault;
+clean here but collapsed in the free run means the distribution is fine and the collapse is a
+feedback effect — a different bug with a different fix.
 
 Three measurements, in order of how directly they answer the question.
 
@@ -51,10 +65,16 @@ def load(dump_dir):
         meta = json.load(f)
     logits = np.load(os.path.join(dump_dir, "logits.npy"))
     targets = np.load(os.path.join(dump_dir, "targets.npy"))
+    oct_cond = np.load(os.path.join(dump_dir, "octave_cond.npy"))
+    mem_cond = np.load(os.path.join(dump_dir, "member_cond.npy"))
     t, lanes, io_dim = logits.shape
     assert targets.shape == logits.shape, (logits.shape, targets.shape)
     assert (t, lanes, io_dim) == (meta["ticks"], meta["lanes"], meta["io_dim"])
-    return meta, logits, targets
+    assert oct_cond.shape == (t, lanes, meta["fingers"], meta["key_pc_bins"],
+                              meta["key_octave_bins"]), oct_cond.shape
+    assert mem_cond.shape == (t, lanes, meta["instrument_group_bins"],
+                              meta["instrument_member_bins"]), mem_cond.shape
+    return meta, logits, targets, oct_cond, mem_cond
 
 
 def segments(meta):
@@ -73,11 +93,16 @@ def gate_cols(meta):
     return np.arange(f) * w
 
 
-def decode_symbols(rows, meta, drum):
+def decode_symbols(rows, meta, drum, oct_cond=None, sel_pc=None):
     """Per-finger decoded symbol: 0 = rest, else key+1. Mirrors `all_correct_per_tick`.
 
     `rows` is `[..., io_dim]` of logits (gate thresholded at >= 0, argmax per softmax).
     `drum` picks the flat drum-key axis over pitch class x octave, per the lane's kind.
+
+    On a melodic lane the octave logits MUST be finished with the chain correction
+    (`oct_cond` `[..., fingers, pc, octave]`) selected by `sel_pc` `[..., fingers]` — the
+    first factor's outcome, which is the target's pitch class here exactly as in training.
+    Without it this reads the octave marginal (~53% where the truth is 100%).
     """
     f, w = meta["fingers"], meta["finger_width"]
     pc, oct_ = meta["key_pc_bins"], meta["key_octave_bins"]
@@ -86,9 +111,14 @@ def decode_symbols(rows, meta, drum):
     if drum:
         key = blocks[..., 1 + pc + oct_ :].argmax(-1)
     else:
-        key = blocks[..., 1 + pc : 1 + pc + oct_].argmax(-1) * pc + blocks[
-            ..., 1 : 1 + pc
-        ].argmax(-1)
+        oct_logits = blocks[..., 1 + pc : 1 + pc + oct_]
+        if oct_cond is not None:
+            assert sel_pc is not None, "conditioning the octave needs its selector"
+            # each finger's correction row for the selected pitch class
+            oct_logits = oct_logits + np.take_along_axis(
+                oct_cond, sel_pc[..., None, None], axis=-2
+            )[..., 0, :]
+        key = oct_logits.argmax(-1) * pc + blocks[..., 1 : 1 + pc].argmax(-1)
     return np.where(on, key + 1, 0)
 
 
@@ -107,12 +137,36 @@ def target_symbols(rows, meta, drum):
     return np.where(active, key + 1, 0)
 
 
-def instrument_ok(pred, tgt, meta):
-    """Chained instrument correctness: group right, and member too where one is named."""
+def target_pitch_classes(rows, meta):
+    """The target row's per-finger pitch class — the octave chain's selector, `[..., fingers]`."""
+    f, w = meta["fingers"], meta["finger_width"]
+    pc = meta["key_pc_bins"]
+    blocks = rows[..., : f * w].reshape(rows.shape[:-1] + (f, w))
+    return blocks[..., 1 : 1 + pc].argmax(-1)
+
+
+def target_groups(rows, meta):
+    """The target row's instrument group — the member chain's selector, `[...]`."""
+    s = segments(meta)
+    return rows[..., s["restrike"] : s["group"]].argmax(-1)
+
+
+def instrument_ok(pred, tgt, meta, mem_cond=None, sel_group=None):
+    """Chained instrument correctness: group right, and member too where one is named.
+
+    As with the octave, the member logits are the chain's unfinished second factor until
+    `mem_cond` `[..., groups, members]` is added at the selected group.
+    """
     s = segments(meta)
     pg = pred[..., s["restrike"] : s["group"]].argmax(-1)
     tg = tgt[..., s["restrike"] : s["group"]].argmax(-1)
-    pm = pred[..., s["group"] : s["member"]].argmax(-1)
+    mem_logits = pred[..., s["group"] : s["member"]]
+    if mem_cond is not None:
+        assert sel_group is not None, "conditioning the member needs its selector"
+        mem_logits = mem_logits + np.take_along_axis(
+            mem_cond, sel_group[..., None, None], axis=-2
+        )[..., 0, :]
+    pm = mem_logits.argmax(-1)
     tm = tgt[..., s["group"] : s["member"]].argmax(-1)
     has_member = tgt[..., s["restrike"]] < 0.5  # group class 0 is no-instrument
     return (pg == tg) & (~has_member | (pm == tm))
@@ -120,6 +174,7 @@ def instrument_ok(pred, tgt, meta):
 
 def section_identical_pairs(meta, logits, targets):
     print("\n== 1. identical-input lane pairs (the copy cancels; only queries remain)")
+    print("   (raw rim output: the gate columns are exact, the octave/member segments are\n    the chain's unfinished first factor)")
     lanes, gates = meta["lanes"], gate_cols(meta)
     n_pairs = 0
     d_gate, d_full, cos_full = [], [], []
@@ -154,13 +209,12 @@ def section_identical_pairs(meta, logits, targets):
           "   (1.000 = the two lanes are indistinguishable)")
 
 
-def section_cross_lane(meta, logits, targets):
+def section_cross_lane(meta, logits, targets, oct_cond, mem_cond):
     print("\n== 2. cross-lane assignment: joint-correct rate of PREDICTED lane p vs TARGET lane t")
     lanes = meta["lanes"]
     melodic = [c for c in range(lanes) if c != meta["drum_lane"]]
     T = logits.shape[0]
 
-    pred_sym = np.stack([decode_symbols(logits[:, c], meta, False) for c in melodic])
     tgt_sym = np.stack([target_symbols(targets[:, c], meta, False) for c in melodic])
     # a target tick "changed" when its io row differs from the same lane's previous row
     changed = np.zeros((len(melodic), T), dtype=bool)
@@ -169,13 +223,22 @@ def section_cross_lane(meta, logits, targets):
         changed[i, 1:] = np.any(targets[1:, c] != targets[:-1, c], axis=-1)
 
     S = np.full((len(melodic), len(melodic)), np.nan)
-    for i in range(len(melodic)):
-        for j in range(len(melodic)):
+    for i, p in enumerate(melodic):
+        for j, t in enumerate(melodic):
             m = changed[j]
             if not m.any():
                 continue
-            fingers_ok = np.all(pred_sym[i][m] == tgt_sym[j][m], axis=-1)
-            instr = instrument_ok(logits[:, melodic[i]][m], targets[:, melodic[j]][m], meta)
+            # The chain's selector is TARGET lane t's outcome — the cell asks "does lane p's
+            # prediction reproduce lane t's tick", so lane t supplies both factors' truth.
+            pred_sym = decode_symbols(
+                logits[:, p][m], meta, False,
+                oct_cond[:, p][m], target_pitch_classes(targets[:, t][m], meta),
+            )
+            fingers_ok = np.all(pred_sym == tgt_sym[j][m], axis=-1)
+            instr = instrument_ok(
+                logits[:, p][m], targets[:, t][m], meta,
+                mem_cond[:, p][m], target_groups(targets[:, t][m], meta),
+            )
             S[i, j] = float(np.mean(fingers_ok & instr))
 
     # A lane that never sounds in the span has a constant all-rest target, so EVERY lane
@@ -212,6 +275,7 @@ def section_cross_lane(meta, logits, targets):
 
 def section_raw_coherence(meta, logits):
     print("\n== 3. raw cross-lane logit coherence (context: includes the lane-specific copy)")
+    print("   (raw rim output, unconditioned — see section 1)")
     melodic = [c for c in range(meta["lanes"]) if c != meta["drum_lane"]]
     Y = logits[:, melodic]  # [T, 15, io]
 
@@ -263,14 +327,14 @@ def main():
         raise SystemExit(2)
     dump_dir = args[0]
 
-    meta, logits, targets = load(dump_dir)
+    meta, logits, targets, oct_cond, mem_cond = load(dump_dir)
     print(f"lane-diag: {dump_dir}")
     print(f"   {meta['ticks']} ticks x {meta['lanes']} lanes x {meta['io_dim']} io "
           f"| {meta['fingers']} fingers | lane order {meta['lane_order']} | drum lane "
           f"{meta['drum_lane']}")
 
     section_identical_pairs(meta, logits, targets)
-    section_cross_lane(meta, logits, targets)
+    section_cross_lane(meta, logits, targets, oct_cond, mem_cond)
     section_raw_coherence(meta, logits)
     if model_path:
         section_static_maps(model_path)
