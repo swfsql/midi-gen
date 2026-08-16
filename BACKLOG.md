@@ -196,45 +196,79 @@ carry that lane's pitch class. So the residual is a *routing* failure at event t
 threshold sitting slightly too low, and this item is plausibly item 1 plus feedback: lane 7's
 28 free-run onsets against a reference 6 are the same lane that takes 7 of the 17 leaks.
 
-### 3. The silence gate is inert by construction
+### 3. ✅ The silence gate was inert by construction — replaced by the rectified veto
 
-`IoArConfig::silence_gate` multiplies the combined rim output by `σ(·) ∈ (0, 1)` — but the
-output is **logits**, so the product moves `σ(gate)` toward `0.5`, never toward `0`. It
-cannot flip a sign, so it can never veto anything; all it can do is erode the copy's clean
-`−β` on rest fingers. Its docstring claims the opposite.
+**Shipped for HAR-035.** `IoArConfig::silence_gate` is gone; `IoArConfig::silence_veto` is the
+replacement. Kept here because the diagnosis is the design rationale, and because **every run
+to date is a fair "off" control** for it.
 
-The optimizer agrees: `sil_proj.bias` learned to `3.56 … 4.12` in HAR-032 and `2.94 … 4.47`
-in HAR-034 ⇒ `g_sil ≈ 0.95…0.99`, pinned open across every weighting so far, because closing
-it would *raise* the false-ON rate. ~5k parameters doing nothing.
+**The diagnosis.** The old gate multiplied the combined rim output by `σ(·) ∈ (0, 1)` — but
+the output is **logits**, so the product moves `σ(gate)` toward `0.5`, never toward `0`. It
+could not flip a sign, so it could never veto anything; all it could do is erode the copy's
+clean `−β` on rest fingers. On a resting finger at `ℓ ≈ −9` a fully closed gate *raised* the
+on-probability ~4000×, and against a false positive at `ℓ = +2` the best it could win was a
+coin flip. Two further faults found while implementing:
 
-**Options.** Make it additive in logit space (e.g. `gate += −softplus(sil_proj(P))`), or
-delete it. Either changes the param set ⇒ fresh run dir.
+- On the **softmax** segments `×g` is a **temperature**: closing it made the key *more* random.
+- It landed at `model/mod.rs`'s rim, **before** `condition_logits`. So a closing gate flattened
+  the octave/member *base* while leaving the zero-init chain correction at full size —
+  desynchronising the two factors of a chained head, and worsening as it closed.
 
-Three things to get right if it is built additively.
+The optimizer agreed: `sil_proj.bias` learned to `3.56 … 4.12` in HAR-032 and `2.94 … 4.47` in
+HAR-034 ⇒ `g_sil ≈ 0.95…0.99`, pinned open across every weighting, because closing it would
+*raise* the false-ON rate. Companion evidence: `copy_scale` climbed 6.0 → 9.30 while
+`g_sil ≈ 0.97` — multiply out and effective `β ≈ 9.0`, i.e. a constant ~3% shrink the copy paid
+back. That is the whole reason prior runs are a valid control.
 
-- **Which slots.** The finger gate + restrike bits only. A slot pushing the instrument toward
-  `group[none]` has **no positive examples anywhere in the corpus** (census below), and one
-  pushing the stack bit toward settled has an unbounded blast radius — a wrong stack bit
-  offsets the free run's clock for the rest of the render, and a term that can only settle
-  *earlier* is a systematic bias on exactly that bit. Fingers-only also keeps the A/B
-  one-dimensional and the population the one items 1–2 name.
-- **Zero-at-init fights the gradient.** For `x ≪ 0`, `softplus(x) ≈ σ(x) ≈ eˣ`, and `σ` *is*
-  softplus's derivative — so the size of the no-op violation and the gradient magnitude are
-  the same number (bias `−10` ⇒ both `4.5e-5`). This is unlike `ChainCond`'s `U`/`A`, which are
-  linear: value 0, gradient at full size, no tension. The fix is the other idiom already in the
-  repo — a `TiedOut`-style learnable output scale, `v = s · softplus(W·q + b)` with `s` init 0
-  and `b` init 0: `∂L/∂s = softplus(·) ≈ 0.693 ≠ 0`, so `s` moves on step 1 and unfreezes `W`.
-  Note a free `s` drops the sign restriction at init; what stays load-bearing is *ungated +
-  zero-init*, not the direction.
+**What shipped**: `v[f] = softplus(W·q_t[ch] + b)` subtracted from the logits, `W` zero-init,
+`b = −2`, no output scale, ungated, `2·fingers + 1` slots. Rationale in
+`IoArConfig::silence_veto` and CLAUDE.md §Formulas; the reasoning that moved between the
+proposal and the ship:
+
+- **Which slots — every sigmoid, nothing else.** Earlier draft said fingers-only. Corrected:
+  restrike and the stack bit are sigmoids too, and withholding the term from them withholds
+  real expressive power. The softmax segments get nothing for a *mathematical* reason, not a
+  statistical one — a uniform additive shift on a softmax is the exact identity, so a slot
+  there would be a no-op carrying parameters. (This supersedes the earlier "no positive
+  examples for `group[none]`" argument, which was true but not the reason.) On the stack bit
+  the fixed sign points toward **settling sooner**, which is the direction the rollout's
+  runaway guard already defends — the risk is truncated stacks, not unbounded ones.
+- **Gate and restrike get SEPARATE slots per finger.** They encode different predicates
+  (existence vs articulation-given-existence) over different populations: restrike's BCE is
+  masked to target-**active** fingers (`loss/mod.rs`), so it contributes nothing on the resting
+  and releasing fingers the gate cares about, while the abundant sustain-with-`bit = 0`
+  population would push a shared scalar **up** — onto the gate of a correctly sounding note.
+  Restrike also wants the term *bidirectionally* (the copy re-predicts a restrike on the tick
+  after every restrike), which a one-sided term only half serves — a known limitation, not a
+  bug.
+- **No learnable output scale.** The proposal reached for the `TiedOut` / ReZero idiom (`s`
+  init 0) to get an exact no-op at init. Dropped, because the tension it solves is not real:
+  the residual at `b = −2` is a *constant* `0.127` on every slot, lane and tick — that is a
+  bias, and the readout's own bias absorbs it in a step or two. What must be absent at init is
+  **structure**, and `W = 0` already gives that. Meanwhile `∂v/∂W = σ(−2)·q = 0.119·q ≠ 0`, so
+  the weight moves on step 1 without any bootstrap. The scale would have cost two things: it
+  zeroes `∂L/∂W` at init (`W` frozen until `s` moves), and at init `v` is constant, so `∂L/∂s`
+  is one global scalar — "is the gate on average too high?" — deciding the term's **sign**. A
+  negative `s` turns the rectifier into a global additive *boost*, permanently. The sign is
+  load-bearing: a bidirectional ungated term on the gate column is just "ungate that column",
+  and the copy's free holds go with it.
 - **Read `q`, not `P_t`.** Cheaper (`d_q → slots` beats `f_io → slots`), and a per-finger
   function of the lane's own previous tick is *identical* across the two populations item 1
   separates ("another lane onsets" 0.148% vs "nobody does" 0.000%) — that information is in the
   state and nowhere else. Its content is redundant besides: "was this finger resting?" is what
-  the structural copy already encodes.
+  the structural copy already encodes. Consequence: the veto is inert under `bypass`, which
+  runs no temporal query.
 
 The placement is the point: an ungated downward term is the one thing that can oppose a
 wide-open `g_copy` (mean 90.2% in HAR-032, exactly 1.000 on HAR-030's stuck tick), which is
 item 2's failure mode.
+
+**What to watch on HAR-035.** `note_on/false_ons` (`{all, voiced, muted}`) against
+`joint/changed`; the veto is meant to buy the first without paying the second. `bit/restrike`'s
+recall is the canary for the restrike slots — a one-sided term can suppress spurious restrikes
+but cannot help genuine ones, so a falling recall against a rising specificity means the
+restrike slots want their own bidirectional treatment. A per-slot mean readout of `v` is not
+logged yet; `bpk_read.py` on `veto_proj` covers it offline.
 
 ### 4. The lane COUNT: the instrument head and the lead-in lock
 
@@ -518,7 +552,7 @@ Learned scalars, HAR-034 `ar-model.bpk`:
 - `copy_scale`: `9.30 9.22 8.99 8.95 8.77 8.01 8.28 7.42 | 11.16 instr | 5.33 stack`, up from
   HAR-032's `7.59 … 6.53 | 8.37 | 5.32` and an init of `6.0`. With the tilt gone the copy
   absorbed more of the work, which is the tilt story holding together.
-- `sil_proj.bias`: `2.94 … 4.47` ⇒ still pinned open (open item 3).
+- `sil_proj.bias`: `2.94 … 4.47` ⇒ still pinned open (the removed gate; item 3).
 - Per-lane rim map coherence (open item 1): see that item's table.
 
 ### HAR-032 (single song, the pre-A/B architecture)
@@ -543,7 +577,7 @@ Learned scalars out of `ar-model.bpk` (`scripts/bpk_read.py`):
   8.37 | 5.32`, up from `copy_scale_init = 6.0`. The copy is healthy and strengthening; the
   rest-gate floor it alone implies is `σ(−7 × 0.9) ≈ 0.0018` ⇒ only ~0.23 pops/tick, so
   ~90% of the noise is the temporal path actively pushing positive.
-- `sil_proj.bias`: `3.56 … 4.12` ⇒ `g_sil ≈ 0.98` (open item 3).
+- `sil_proj.bias`: `3.56 … 4.12` ⇒ `g_sil ≈ 0.98` (the removed gate; item 3).
 
 Renders, 288 song ticks, `scripts/midi_stat.py --against`:
 
@@ -617,8 +651,9 @@ of every change event in the corpus. Under `LaneOrder::Random` it lands on any l
 
 - a lane with no notes is `none` for its whole length; a lane with notes is instrumented from
   tick 0. So `none → instrument` and `instrument → none` are **unreachable**, not merely rare
-  — the io can express them and the corpus demonstrates neither (item 4's reframing, item 3's
-  slot cut).
+  — the io can express them and the corpus demonstrates neither (item 4's reframing; it was
+  also item 3's original reason to skip the instrument slots, though the shipped veto skips
+  them for the stronger reason that a shift on a softmax is the identity).
 - a program change with no note after it never reaches the model at all (37 in the corpus).
 
 Two corpus mechanics worth knowing before running anything over it: `MIDI_FILES_PATTERN` is

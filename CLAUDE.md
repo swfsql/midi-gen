@@ -265,12 +265,46 @@ g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, 
                                                # any of the three maps above may be a TIED
                                                # transpose, and the gate may read q_t[ch]
                                                # instead of x — see §Weight ties
-g_sil[ch]     = σ(sil_proj(P_t[ch]))           # memoryless per-finger veto, init-open
+v_t[ch]       = softplus(veto_proj(q_t[ch]))   # RECTIFIED VETO, 2·fingers+1 slots, UNGATED
 copy_t[ch]    = β ⊙ logit_view(io_t[ch])       # STRUCTURAL copy — see below
               [+ expand_nobias(combiner(P_t[ch]))]        # optional zero-init delta
-y_t[ch] = g_sil ⊙ ( g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] )
+y_t[ch] = g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] − scatter(v_t[ch])
         [+ prev_to_out(P_t[ch])]                          # optional always-on skip
 ```
+
+**The rectified veto** (`IoArConfig::silence_veto`, on; `false` = the control) is an
+**additive, one-directional, UNGATED** correction subtracted from every **sigmoid** logit in
+the row — each finger's on-gate, each finger's restrike bit, the stack bit — and from nothing
+else: `scatter` writes exact zeros over the softmax segments, where a uniform shift is the
+identity and a slot would be a no-op carrying parameters. Three properties carry it, and each
+is a fix for something the multiplicative gate it replaces could not do.
+
+- **Additive and rectified.** Scaling a logit by `σ ∈ (0, 1)` can only shrink it toward `0`,
+  and `σ(0) = 0.5` — so the old "fully closed" was *maximum uncertainty*, not silence: on a
+  resting finger sitting at the copy's `ℓ ≈ −9` it **raised** the on-probability ~4000×, and
+  the most it could ever win against a false positive was a coin flip. `−softplus` is off most
+  of the time and unbounded when on, so it can push a logit past the boundary.
+- **Ungated.** It sits outside both rim gates. `g_copy` runs wide open and the copy insists on
+  holding; the temporal path can argue only through `g_tmp`, which is attenuable on that very
+  slot. This is the one term that can oppose a wide-open copy unconditionally — which is what
+  "release a note the copy is holding" needs. The fixed sign is load-bearing: a *bidirectional*
+  ungated term on the gate column would simply ungate that column and the copy's free holds
+  would go with it.
+- **Read off `q_t[ch]`, not `P_t[ch]`.** Cross-lane onset bleed is time-locked to *another*
+  lane onsetting this tick; a function of this lane's own previous row is identical on both
+  populations. That lives in the state alone. Reading `q` is also cheaper (`d_q < f_io`) and
+  non-redundant — "was this finger resting?" is already what `copy_t` encodes structurally.
+
+Gate and restrike take **separate** slots per finger rather than sharing one: they encode
+different predicates (existence vs articulation-given-existence) over different populations —
+restrike's loss is masked to target-active fingers — so one shared scalar would let the
+abundant sustain-without-restrike population push the veto *up* on the gate of a correctly
+sounding note. Init is `W = 0`, `b = −2`: no structure, a flat `softplus(−2) = 0.127` the
+readout's own bias absorbs, and `∂v/∂W = σ(−2)·q ≠ 0` so the weight moves on step 1. There is
+deliberately **no** learnable output scale (the `TiedOut` / ReZero idiom): `softplus' = σ`, so
+in the left tail the value and the gradient are the same number and "exact no-op at init"
+would cost as much gradient as it bought, while a scale init at 0 would hand the term's sign
+to one global scalar statistic. Inert under `bypass`.
 
 **`E_finger` / `E'` = the shared coordinate alphabet** (`finger_factor_dim`, `Some(48)`):
 one bias-free `Linear(coords → d_f)` in and one `Linear(d_f → coords)` out, applied to every

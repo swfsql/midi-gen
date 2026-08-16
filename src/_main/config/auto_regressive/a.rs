@@ -143,7 +143,7 @@ pub fn model_config() -> IoArConfig {
         .with_copy_combiner(false)
         // Memoryless per-finger veto read from the input tick (the analogue of the AE
         // decoder's `z`-driven silence gate).
-        .with_silence_gate(true)
+        .with_silence_veto(true)
         .with_prev_to_out(false)
         // The seedless bootstrap: 2 learnable `d_model` rows opening every sequence, below
         // `in_proj`. The last one's output predicts grid tick 0, so the song's opening is a

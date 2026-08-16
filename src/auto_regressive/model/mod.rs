@@ -16,9 +16,9 @@
 //! q_t[ch] = early_out_proj(x)[ch]                            # the chain's context    → d_q
 //! y_t[ch] = expand_fingers(lane_out(q_t[ch]))                                         → io
 //! g_tmp, g_copy = σ(path_gate_proj(x))                       # 2 × 16 × (fingers+2), init-open
-//! g_sil[ch]     = σ(sil_proj(P_t[ch]))                       # memoryless per-finger veto
+//! v_t[ch]       = softplus(veto_proj(q_t[ch]))               # UNGATED rectified veto, 2·f+1 slots
 //! copy_t[ch]    = β ⊙ logit_view(io_t[ch])  [+ expand_nobias(combiner(P_t[ch]))]
-//! y_t[ch] = g_sil ⊙ ( g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] )  [+ prev_to_out(P_t[ch])]
+//! y_t[ch] = g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] − scatter(v_t[ch])  [+ prev_to_out(P_t[ch])]
 //! y_t[ch][octave | member] += g_tmp ⊙ ChainCond(q_t[ch], first factor)   # see `ChainCond`
 //! ```
 //!
@@ -81,6 +81,21 @@ pub mod regression;
 /// Init-open gate bias: `sigmoid(4) ≈ 0.982`, so a freshly-initialized gate is ~open and
 /// training learns to *close* it.
 pub(crate) const GATE_OPEN_BIAS: f32 = 4.0;
+
+/// Init bias of the **rectified veto** ([`IoArConfig::silence_veto`]), inside the softplus.
+///
+/// It is deliberately NOT far enough negative to make the term vanish. `softplus' = σ`, so in
+/// the left tail the value and the gradient are the *same* number — buying "exact no-op at
+/// init" costs exactly as many orders of magnitude of gradient as it buys in no-op-ness. What
+/// actually has to be absent at init is **structure**, and the zero-init weight already
+/// supplies that: at `b = −2` the term is a *constant* `softplus(−2) = 0.1269` on every slot,
+/// lane and tick, which is a bias — and the readout's own bias absorbs it in a step or two.
+/// Meanwhile `∂v/∂W = σ(−2)·q = 0.119·q ≠ 0`, so the weight moves immediately. This is why
+/// there is no learnable output scale here (the [`TiedOut`] / ReZero idiom): a scale init at 0
+/// would zero the weight's gradient too, and would hand the term's SIGN to one global scalar
+/// statistic in the first few steps — see [`IoArConfig::silence_veto`] for why the sign is the
+/// load-bearing part.
+pub(crate) const VETO_INIT_BIAS: f32 = -2.0;
 
 /// How many MIDI channels ("lanes") the model reads and writes per tick. Fixed by MIDI.
 pub const LANES: usize = 16;
@@ -303,13 +318,57 @@ pub struct IoArConfig {
     #[config(default = false)]
     pub copy_combiner: bool,
 
-    /// **Memoryless silence veto**: a per-finger `σ(Linear(factored_io → fingers))` read
-    /// from the *input tick* (not from state) multiplying the combined rim output, so a
-    /// silent previous tick can suppress both temporal hallucination and copy persistence
-    /// without spending state. Instrument/stack tails are left ungated (the instrument
-    /// persists through rests; the stack bit is a per-tick flag). Init-open.
+    /// **Rectified veto**: an UNGATED, one-directional, additive correction
+    /// `−softplus(Linear(d_q → 2·fingers + stack))` read off each lane's own query, subtracted
+    /// from every **sigmoid** logit in the row — each finger's on-gate, each finger's restrike
+    /// bit, and the stack bit.
+    ///
+    /// **This replaces a multiplicative gate, which could not veto anything.** The old form
+    /// scaled the *combined* rim output by `σ ∈ (0, 1)`, and scaling a logit only shrinks it
+    /// toward **0** — where `σ(0) = 0.5`. So "fully closed" was maximum uncertainty, not
+    /// silence: on a resting finger sitting at the copy's `ℓ ≈ −9` it *raised* the on-probability
+    /// by ~4000×, and the best it could ever win on a false positive was a coin flip. Worse, on
+    /// the softmax segments `×g` is a **temperature** (closing made the key more random), and it
+    /// landed before [`Self::condition_logits`], so a closing gate flattened the octave/member
+    /// *base* while leaving the zero-init chain correction at full size — desynchronising the two
+    /// factors of a chained head. The optimizer pinned it open in every run, which was the
+    /// correct response to the shape rather than a verdict on the idea.
+    ///
+    /// Three properties carry the replacement:
+    ///
+    /// - **Additive and rectified.** `softplus ≥ 0` subtracted, so the term is off most of the
+    ///   time and unbounded when on — it can push a logit past the decision boundary, which is
+    ///   what "veto" has to mean.
+    /// - **Ungated.** It sits outside both rim gates. `g_copy` runs wide open and the copy
+    ///   insists on holding (a sounding finger keeps sounding, a restrike repeats); the temporal
+    ///   path can only argue with it through `g_tmp`, which is attenuable on that very slot. An
+    ///   ungated downward term is the one thing that can oppose a wide-open copy unconditionally
+    ///   — and "release a note the copy insists on holding" is the free run's most audible
+    ///   failure. Note the sign is what keeps this from degenerating: a *bidirectional* ungated
+    ///   term on the gate column would simply ungate that column, and the copy's free holds
+    ///   (the property the whole design leans on) would go with it.
+    /// - **Read off `q`, not the input tick.** Cross-lane onset bleed is time-locked to
+    ///   *another* lane onsetting this tick; a function of this lane's own previous row is
+    ///   identical on both populations and cannot express it. That information is in the state
+    ///   and nowhere else. Reading `q` is also strictly cheaper (`d_q < f_io`) and non-redundant
+    ///   — "was this finger resting?" is already what `copy_t` encodes structurally.
+    ///
+    /// **Every sigmoid slot gets one; the softmax segments get nothing, because there is nothing
+    /// to give them.** A uniform additive shift on a softmax is the exact identity, so a per-slot
+    /// veto on pitch class / octave / drum key / group / member would be a no-op with parameters
+    /// — not expressive power withheld. The gate and restrike columns take **separate** slots
+    /// rather than sharing one per finger: they encode different predicates (existence vs
+    /// articulation-given-existence) over different populations — restrike's loss is masked to
+    /// target-active fingers — and a shared scalar would let the abundant sustain-without-restrike
+    /// population push the veto *up* on the gate of a correctly sounding note.
+    ///
+    /// On the stack bit the veto's fixed sign points toward **settling sooner**, which is the
+    /// direction [`crate::auto_regressive::generation`]'s runaway guard already defends; the risk
+    /// it adds is truncated stacks, not unbounded ones.
+    ///
+    /// Inert under [`Self::bypass`] (there is no temporal query to read). `false` = the control.
     #[config(default = true)]
-    pub silence_gate: bool,
+    pub silence_veto: bool,
 
     /// Always-on bias-free `Linear(factored_io → io)` skip from the input tick straight to
     /// the logits, added outside the gates. Overlaps the copy path; default off.
@@ -743,8 +802,9 @@ pub struct IoAr {
     /// Optional zero-init learned delta on the copy path (see
     /// [`IoArConfig::copy_combiner`]).
     pub combiner: Option<Linear>,
-    /// Optional memoryless silence veto (see [`IoArConfig::silence_gate`]).
-    pub sil_proj: Option<Linear>,
+    /// Optional rectified veto readout, `d_q → 2·fingers + stack` (see
+    /// [`IoArConfig::silence_veto`]). Zero-init weight, bias [`VETO_INIT_BIAS`].
+    pub veto_proj: Option<Linear>,
     /// Optional always-on input→logits skip (see [`IoArConfig::prev_to_out`]).
     pub prev_out: Option<Linear>,
     // io layout, carried so the forward can slice/broadcast without the config.
@@ -856,11 +916,17 @@ impl IoArConfig {
                 .with_initializer(Initializer::Zeros)
                 .init(device)
         });
-        let sil_proj = self.silence_gate.then(|| {
-            let mut lin = LinearConfig::new(f_io, self.note_on_fingers)
+        // The rectified veto: one slot per SIGMOID logit in a lane's row — each finger's
+        // on-gate, each finger's restrike bit, the stack bit. Zero weight so it carries no
+        // structure at init, and a bias that keeps `softplus`'s derivative alive so the weight
+        // moves on step 1 anyway (see `VETO_INIT_BIAS`).
+        let veto_proj = self.silence_veto.then(|| {
+            let slots = 2 * self.note_on_fingers + self.stack_bins;
+            let mut lin = LinearConfig::new(d_q, slots)
                 .with_bias(true)
+                .with_initializer(Initializer::Zeros)
                 .init(device);
-            let bias = Tensor::<1>::ones([self.note_on_fingers], device).mul_scalar(GATE_OPEN_BIAS);
+            let bias = Tensor::<1>::ones([slots], device).mul_scalar(VETO_INIT_BIAS);
             lin.bias = Some(Param::from_tensor(bias));
             lin
         });
@@ -923,7 +989,7 @@ impl IoArConfig {
             path_gate_proj,
             copy_scale,
             combiner,
-            sil_proj,
+            veto_proj,
             prev_out,
             fingers: self.note_on_fingers,
             finger_width: self.note_on_finger_width(),
@@ -1172,29 +1238,37 @@ impl IoAr {
         Tensor::cat(vec![note_on, gf, instr, stack], 1)
     }
 
-    /// The **memoryless silence veto** at full io width (see
-    /// [`IoArConfig::silence_gate`]): per-finger sigmoid from the input tick's factored
-    /// embedding, broadcast over each finger's bins + restrike bit; instrument and stack
-    /// tails pinned to `1`. `None` when the gate is disabled.
-    fn silence_gate_rows(&self, p: &Tensor<2>) -> Option<Tensor<2>> {
-        let proj = self.sil_proj.as_ref()?;
-        let [rows, _] = p.dims();
-        let device = p.device();
-        let g = burn::tensor::activation::sigmoid(proj.forward(p.clone())); // [rows, fingers]
-        let note_on = g
-            .clone()
-            .reshape([rows, self.fingers, 1])
-            .expand([rows, self.fingers, self.finger_width])
-            .reshape([rows, self.fingers * self.finger_width]);
-        let instr = Tensor::<2>::ones(
-            [
-                rows,
-                self.instrument_group_bins + self.instrument_member_bins,
+    /// The **rectified veto** scattered to full io width (see [`IoArConfig::silence_veto`]),
+    /// ready to be SUBTRACTED from the logits: `softplus(veto_proj(q))`'s `2·fingers + stack`
+    /// slots land on each finger's on-gate column, each finger's restrike bit and the stack
+    /// bit; **every other column is exactly zero** — the softmax segments (pitch class, octave,
+    /// drum key, group, member) are shift-invariant, so a slot there would be a no-op carrying
+    /// parameters.
+    ///
+    /// `None` when the veto is disabled. `q` is `[rows, d_q]`, the same per-lane query the
+    /// chained heads condition on.
+    fn veto_rows(&self, q: &Tensor<2>) -> Option<Tensor<2>> {
+        let proj = self.veto_proj.as_ref()?;
+        let [rows, _] = q.dims();
+        let (f, device) = (self.fingers, q.device());
+        // `beta = 1` — the plain softplus, whose derivative is `sigmoid`.
+        let v = burn::tensor::activation::softplus(proj.forward(q.clone()), 1.0);
+        assert_eq!([rows, 2 * f + self.stack_bins], v.dims());
+        let zeros = |w: usize| Tensor::<2>::zeros([rows, w], &device).cast(v.dtype());
+        // each finger's block is `[gate | pitch class | octave | drum key]`: the veto takes
+        // column 0 and nothing else.
+        let note_on = Tensor::cat(
+            vec![
+                v.clone().narrow(1, 0, f).reshape([rows, f, 1]),
+                zeros(f * (self.finger_width - 1)).reshape([rows, f, self.finger_width - 1]),
             ],
-            &device,
-        );
-        let stack = Tensor::<2>::ones([rows, self.stack_bins], &device);
-        Some(Tensor::cat(vec![note_on, g, instr, stack], 1))
+            2,
+        )
+        .reshape([rows, f * self.finger_width]);
+        let restrike = v.clone().narrow(1, f, f);
+        let instr = zeros(self.instrument_group_bins + self.instrument_member_bins);
+        let stack = v.narrow(1, 2 * f, self.stack_bins);
+        Some(Tensor::cat(vec![note_on, restrike, instr, stack], 1))
     }
 
     /// The **structural copy** logits: the input io tick reinterpreted as "predict this
@@ -1439,8 +1513,14 @@ impl IoAr {
             }
             y = y * g_tmp + copy * g_copy;
         }
-        if let Some(g_sil) = self.silence_gate_rows(&p_rows) {
-            y = y * g_sil;
+        // The rectified veto, OUTSIDE both rim gates: this is the only term that can oppose a
+        // wide-open `g_copy`. It touches sigmoid columns only, and `condition_logits` touches
+        // the octave and member segments only, so the two are disjoint and their order is
+        // immaterial. Inert under `bypass`, which runs no temporal query at all.
+        if let Some(q) = &q_lane
+            && let Some(veto) = self.veto_rows(q)
+        {
+            y = y - veto;
         }
         if let Some(skip) = &self.prev_out {
             y = y + skip.forward(p_rows);

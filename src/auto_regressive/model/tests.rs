@@ -541,7 +541,10 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
     let io = tiny_io();
     let cfg = tiny_config(&io)
         .with_prev_copy(true)
-        .with_silence_gate(false) // an untrained veto would fight the copy
+        // The veto stays ON: at init it is a flat `softplus(-2) = 0.127` against a copy that
+        // holds at `β = 12`, so it cannot flip a hold. The multiplicative gate it replaced had
+        // to be switched off here — it scaled the copy itself.
+        .with_silence_veto(true)
         .with_copy_scale_init(12.0);
     let model = cfg.init(&device);
     let seq = 5;
@@ -576,6 +579,77 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
     );
     let acc = out.joint.active_acc.into_scalar::<f32>();
     assert!(acc > 0.99, "a pure hold should decode exactly; got {acc}");
+}
+
+/// The rectified veto lands on the **sigmoid** columns and nowhere else, points DOWN, and at
+/// init is the flat `softplus(VETO_INIT_BIAS)` — no structure, just a bias the readout absorbs.
+///
+/// Differencing the same model against itself with `veto_proj` removed isolates the term
+/// exactly (every other weight is shared), so this pins the scatter layout, the sign and the
+/// init magnitude in one shot. A slot on a softmax segment would be invisible to the loss but
+/// very visible here, which is the point: the zeros are as load-bearing as the values.
+#[test]
+fn the_veto_subtracts_a_flat_softplus_from_the_sigmoid_columns_and_nothing_else() {
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io).with_silence_veto(true);
+    let model = cfg.init(&device);
+    let mut without = model.clone();
+    without.veto_proj = None;
+
+    let seq = 3;
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 3, 1],
+                &[0.0, 0.0],
+                1,
+                Some(0),
+                0.0,
+            )
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+    let run = |m: &IoAr| {
+        m.forward_with_caches(
+            x.clone(),
+            None,
+            caches(&cfg, 1, &device),
+            &mut cursors_at_start(seq),
+        )
+        .0
+    };
+    // `without − with` is the veto itself, one entry per (tick, lane, io column).
+    let delta = (run(&without) - run(&model))
+        .into_data()
+        .iter::<f32>()
+        .collect::<Vec<_>>();
+
+    // softplus(−2) = ln(1 + e⁻²).
+    let expected = (1.0 + (VETO_INIT_BIAS as f64).exp()).ln() as f32;
+    assert!((expected - 0.126_928).abs() < 1e-5, "{expected}");
+
+    let io_dim = io.io_dim();
+    let (f, fw) = (io.note_on_fingers, io.note_on_finger_width());
+    let restrike_at = io.note_on_width();
+    let stack_at = io_dim - io.stack_width();
+    assert!(!delta.is_empty());
+    for (i, &d) in delta.iter().enumerate() {
+        let col = i % io_dim;
+        let is_gate = col < restrike_at && col.is_multiple_of(fw);
+        let is_restrike = (restrike_at..restrike_at + f).contains(&col);
+        let want = if is_gate || is_restrike || col >= stack_at {
+            expected
+        } else {
+            0.0
+        };
+        assert!(
+            (d - want).abs() < 1e-5,
+            "io column {col}: expected a veto of {want}, got {d}"
+        );
+    }
 }
 
 /// A clock-enabled model widens `in_proj` by the clock columns at init, so every call site
