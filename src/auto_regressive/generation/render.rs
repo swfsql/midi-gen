@@ -71,6 +71,7 @@ pub fn render_teacher_forced(
         },
         out_dir,
         rng,
+        None,
     );
 }
 
@@ -103,6 +104,7 @@ pub fn emit_quantized_song(
         },
         out_dir,
         rng,
+        None,
     );
 }
 

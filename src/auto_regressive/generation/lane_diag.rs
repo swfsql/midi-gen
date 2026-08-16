@@ -33,19 +33,23 @@
 //! ([`super::chunked_span`]), the same call training makes over a window, with the timing taken
 //! from the real grid: every input tick is real, so no decode is involved anywhere.
 //!
-//! **The audible symptom is a FREE-RUN one, and teacher-forcing cannot reproduce it by
-//! construction.** "Lane A's melody migrating onto lane B" was heard in `generation-*.mid`, not
-//! in `teacher-forced-*.mid`: under teacher-forcing every lane is handed its own correct input
-//! every tick, so no lane can drift into another's part however confused the readout is. So
-//! this dump measures the **per-tick distribution**, not the collapse itself, and the two
-//! answer different halves of the question:
+//! **Teacher-forcing bounds what this can see, but not as tightly as it first appears.** The
+//! audible symptom — lane A's melody migrating onto lane B and staying there — is a free-run
+//! one: here every lane is handed its own correct input every tick, so no lane can *drift*
+//! into another's part. What does survive is the **seed** of that drift, a single-tick leak,
+//! and it is plainly measurable: on HAR-034 a holding lane's argmax false-positive rate is
+//! `0.148%` on ticks where another lane onsets against **exactly `0.000%`** where none does,
+//! and 82% of those leaked notes carry the pitch class the other lane just struck (chance
+//! 10%). So this dump measures the per-tick **propensity**; the free-run renders show what
+//! feedback then does with it.
 //!
-//! - lane-confused *here* ⇒ the readout is the problem, and free-run only amplifies it;
-//! - clean *here* but collapsed in the free run ⇒ the distribution is fine and the collapse is
-//!   a **feedback** effect, which is a different bug with a different fix.
-//!
-//! Either outcome is informative, but neither is the whole answer. A free-run variant of this
-//! dump — same arrays, decoded ticks fed back — is the missing half; see `BACKLOG.md` item 1.
+//! The **free-run dump** closes the gap and is written alongside it, into `lane-diag-free/`.
+//! It is the same rollout the `generation-*.mid` renders use — captured from inside that loop
+//! ([`super::RolloutCapture`]) rather than re-run, so it cannot disagree with them on timing,
+//! cleaning or the per-lane freeze. Its `targets.npy` is not the song: it holds the model's own
+//! **committed** tick, which is what later ticks were actually conditioned on. Every question
+//! the teacher-forced analysis asks then re-asks itself against the model's own timeline —
+//! which is the only way to see a leak *persist*, since nothing corrects it there.
 //!
 //! # The chain tables ship with it
 //!
@@ -62,6 +66,7 @@ use crate::auto_regressive::model::{IoAr, IoArConfig, LANES};
 use crate::auto_regressive::train::TrainingConfig;
 use crate::cli::AppArgs;
 use crate::song::corpus::{LaneOrder, smf_to_channels_notes};
+use crate::song::io::IoConfig;
 use burn::prelude::*;
 use burn_mamba::utils::ClassCursors;
 use midly::Smf;
@@ -168,15 +173,133 @@ pub fn lane_diag(
         mem_tbl.reshape([total * LANES * groups * members]),
         &[total, LANES, groups, members],
     )?;
+    write_meta(&out_dir, &io, total, song_path, "teacher-forced")?;
+    log::info!("lane-diag: wrote {out_dir:?}");
 
+    free_run_dump(
+        &model,
+        &model_config,
+        training_config,
+        &song,
+        &device,
+        app_args,
+        song_path,
+    )
+}
+
+/// The **free-run** half: the same rollout the `generation-*.mid` renders use, captured from
+/// inside it ([`super::RolloutCapture`]) so it cannot disagree with them.
+///
+/// Writes `lane-diag-free/` with the same `logits.npy` shape plus:
+/// - `targets.npy` — **not the song**. It is the model's own CLEANED tick, which is what later
+///   ticks were conditioned on and therefore the only thing a free-run analysis can compare
+///   against; past the seed the song's timeline and the model's have diverged.
+/// - `predicted.npy` `[ticks]` — `1.0` where the tick is the model's own, `0.0` over the
+///   teacher-forced seed.
+///
+/// **No correction tables here, deliberately.** The chain is finished host-side by the sampler
+/// during the rollout, so the *decoded* rows already carry the conditioned outcome; the raw
+/// logits' octave/member segments are still the unfinished first factor and must not be
+/// argmax'd (see [`IoAr::output_logits`]). Every free-run question — does a leak happen, does it
+/// persist, does a lane drain — is a question about the decoded rows, and the one thing read
+/// off the logits is the gate column, which the chain never touches.
+#[allow(clippy::too_many_arguments)]
+fn free_run_dump(
+    model: &IoAr,
+    model_config: &IoArConfig,
+    training_config: &TrainingConfig,
+    song: &crate::song::note_sequence::ChannelsNotes,
+    device: &Device,
+    app_args: &AppArgs,
+    song_path: &str,
+) -> crate::Result<()> {
+    let io = training_config.io.clone();
+    let io_dim = io.io_dim();
+    // Exactly the render's shape: `sample_seed_ticks` of real song (plus the lead-in on top)
+    // teacher-forced, then `sample_max_steps` of free run.
+    let seed = build_aligned_seed_patches(song, &io, training_config.sample_seed_ticks, device);
+    let gen_config = GenerationConfig::new(
+        model_config.clone(),
+        training_config.note_sequence_config.clone(),
+        io.clone(),
+    )
+    .with_batch_size(1)
+    // ONE song: `items` defaults to 10 and `rollout` loops over it, which would concatenate ten
+    // trajectories into the capture (and write ten `.mid`s).
+    .with_items(1)
+    .with_max_steps(training_config.sample_max_steps)
+    .with_seed(training_config.run.seed);
+
+    let total = seed.len() + training_config.sample_max_steps;
+    let mut capture = super::RolloutCapture::default();
+    // One decode, sampled — the render a listener hears, and the one the symptom lives in.
+    let outputs = [(crate::sampling::DecodeSource::Sampled, "generation")];
+    let out_dir = app_args.artifacts_path.join("lane-diag-free");
+    std::fs::create_dir_all(&out_dir)?;
+    let mut rng = ChaCha8Rng::seed_from_u64(training_config.run.seed);
+    super::rollout(
+        Some(model),
+        &gen_config,
+        device,
+        super::Rollout {
+            real_ticks: &seed,
+            feed_real: seed.len(),
+            emit_real: seed.len(),
+            total,
+            outputs: &outputs,
+        },
+        &out_dir,
+        &mut rng,
+        Some(&mut capture),
+    );
+
+    assert_eq!(total, capture.predicted.len());
+    assert_eq!(total * LANES * io_dim, capture.logits.len());
+    assert_eq!(total * LANES * io_dim, capture.decoded.len());
+    let host = |v: Vec<f32>, n: usize| -> Tensor<1> {
+        Tensor::<1>::from_data(burn::tensor::TensorData::new(v, [n]), device)
+    };
+    write_npy(
+        &out_dir.join("logits.npy"),
+        host(capture.logits, total * LANES * io_dim),
+        &[total, LANES, io_dim],
+    )?;
+    write_npy(
+        &out_dir.join("targets.npy"),
+        host(capture.decoded, total * LANES * io_dim),
+        &[total, LANES, io_dim],
+    )?;
+    write_npy(
+        &out_dir.join("predicted.npy"),
+        host(capture.predicted, total),
+        &[total],
+    )?;
+    write_meta(&out_dir, &io, total, song_path, "free-run")?;
+    log::info!(
+        "lane-diag: wrote {out_dir:?} ({} seed ticks + {} free-run)",
+        seed.len(),
+        training_config.sample_max_steps
+    );
+    Ok(())
+}
+
+/// The layout sidecar both dumps carry, so the analysis never has to guess an offset.
+fn write_meta(
+    out_dir: &std::path::Path,
+    io: &IoConfig,
+    ticks: usize,
+    song_path: &str,
+    mode: &str,
+) -> crate::Result<()> {
     let [pc, oct, drum] = [io.key_pc_bins, io.key_octave_bins, io.drum_key_bins];
     let meta = format!(
-        "{{\n  \"ticks\": {total},\n  \"lanes\": {LANES},\n  \"io_dim\": {io_dim},\n  \
-         \"fingers\": {},\n  \"finger_width\": {},\n  \"key_pc_bins\": {pc},\n  \
-         \"key_octave_bins\": {oct},\n  \"drum_key_bins\": {drum},\n  \
+        "{{\n  \"mode\": \"{mode}\",\n  \"ticks\": {ticks},\n  \"lanes\": {LANES},\n  \
+         \"io_dim\": {},\n  \"fingers\": {},\n  \"finger_width\": {},\n  \
+         \"key_pc_bins\": {pc},\n  \"key_octave_bins\": {oct},\n  \"drum_key_bins\": {drum},\n  \
          \"instrument_group_bins\": {},\n  \"instrument_member_bins\": {},\n  \
          \"stack_width\": {},\n  \"drum_lane\": {},\n  \"lane_order\": \"Sorted\",\n  \
          \"song\": \"{song_path}\"\n}}\n",
+        io.io_dim(),
         io.note_on_fingers,
         io.note_on_finger_width(),
         io.instrument_group_bins,
@@ -185,7 +308,6 @@ pub fn lane_diag(
         crate::song::instruments::DRUM_LANE,
     );
     std::fs::write(out_dir.join("meta.json"), meta)?;
-    log::info!("lane-diag: wrote {out_dir:?}");
     Ok(())
 }
 

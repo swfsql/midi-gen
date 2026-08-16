@@ -390,3 +390,128 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         );
     }
 }
+
+#[test]
+fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
+    // `--lane-diag`'s free-run half reads the rollout from the INSIDE rather than re-running
+    // the loop, so the dump cannot disagree with `generation-*.mid` about timing, cleaning or
+    // the per-lane freeze. That only holds if the capture is inert: same rng draws, same
+    // bytes. Run the identical rollout twice — once plain, once capturing — and compare.
+    let device = Device::default();
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let model_cfg = IoArConfig::new(
+        1,
+        Mamba3Config::new(2)
+            .with_state_rank(2)
+            .with_expand(1)
+            .with_per_head_dim(1)
+            .with_ngroups(1)
+            .with_mimo_rank(1)
+            .with_rope_fraction(1.0)
+            .with_rotation(RotationKind::Complex2D),
+    )
+    .with_io_layout(&io)
+    .with_finger_factor_dim(Some(4))
+    .with_lane_factor_dim(Some(3))
+    .with_lane_out_dim(Some(3))
+    .with_octave_cond_rank(Some(2))
+    .with_member_cond_rank(Some(2));
+    let model = model_cfg.clone().init(&device);
+    let config = GenerationConfig::new(model_cfg, NoteSequenceConfig::new(), io.clone())
+        .with_batch_size(1)
+        .with_items(1);
+
+    let seed: Vec<Tensor<3>> = [vec![0usize], vec![], vec![3]]
+        .iter()
+        .map(|s| timing_tick(&io, s, &device))
+        .collect();
+    let total = seed.len() + 4; // 3 teacher-forced seed ticks, then 4 free-run
+    let outputs = [(DecodeSource::Sampled, "generation")];
+    let dir = std::env::temp_dir().join("midi_gen_rollout_capture_test");
+    let (plain, captured) = (dir.join("plain"), dir.join("captured"));
+
+    let run = |out: &std::path::Path, cap: Option<&mut RolloutCapture>| {
+        std::fs::create_dir_all(out).unwrap();
+        rollout(
+            Some(&model),
+            &config,
+            &device,
+            Rollout {
+                real_ticks: &seed,
+                feed_real: seed.len(),
+                emit_real: seed.len(),
+                total,
+                outputs: &outputs,
+            },
+            out,
+            // the SAME seed both times: a capture that drew from the rng would diverge here
+            &mut ChaCha8Rng::seed_from_u64(7),
+            cap,
+        );
+    };
+    let mut capture = RolloutCapture::default();
+    run(&plain, None);
+    run(&captured, Some(&mut capture));
+
+    // `items` defaults to 10 and the rollout loops over it, so a capture on a multi-song
+    // config would silently concatenate the trajectories. It must refuse instead.
+    let many = GenerationConfig::new(
+        config.model.clone(),
+        config.note_sequence_config.clone(),
+        io.clone(),
+    )
+    .with_batch_size(1)
+    .with_items(2);
+    let mut two = RolloutCapture::default();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rollout(
+            Some(&model),
+            &many,
+            &device,
+            Rollout {
+                real_ticks: &seed,
+                feed_real: seed.len(),
+                emit_real: seed.len(),
+                total,
+                outputs: &outputs,
+            },
+            &captured,
+            &mut ChaCha8Rng::seed_from_u64(7),
+            Some(&mut two),
+        );
+    }));
+    assert!(caught.is_err(), "a captured rollout must reject items > 1");
+
+    let a = std::fs::read(plain.join("generation-0-0.mid")).unwrap();
+    let b = std::fs::read(captured.join("generation-0-0.mid")).unwrap();
+    assert_eq!(a, b, "capturing changed the render");
+
+    let width = LANES * io.io_dim();
+    assert_eq!(total, capture.predicted.len());
+    assert_eq!(total * width, capture.logits.len());
+    assert_eq!(total * width, capture.decoded.len());
+    // the seed is emitted as truth, everything past it is the model's own
+    let want: Vec<f32> = (0..total)
+        .map(|t| if t < seed.len() { 0.0 } else { 1.0 })
+        .collect();
+    assert_eq!(want, capture.predicted);
+    // `decoded` is CLEANED io — hard 0/1 rows, never logits.
+    assert!(
+        capture.decoded.iter().all(|v| *v == 0.0 || *v == 1.0),
+        "the decoded stream must be hard io"
+    );
+    // and over the teacher-forced seed it is exactly the ticks that were fed in
+    for (t, tick) in seed.iter().enumerate() {
+        let want: Vec<f32> = tick
+            .clone()
+            .reshape([width])
+            .into_data()
+            .iter::<f32>()
+            .collect();
+        assert_eq!(
+            want,
+            capture.decoded[t * width..(t + 1) * width].to_vec(),
+            "seed tick {t} was not reproduced in the capture"
+        );
+    }
+}

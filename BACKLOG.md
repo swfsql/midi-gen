@@ -24,75 +24,110 @@ Moving two knobs in one run costs the attribution — the weighting change below
 that and the split between its two halves is now unknowable. It was worth it there because the
 pair was predicted to act on the same mechanism; do not make it the habit.
 
-### 1. Lane identity is collapsing on the READ rim
+### 1. Cross-lane onset bleed: one lane's event leaks into the lanes that are holding
 
-**The symptom.** By ear, the model confuses which lane is entitled to do what, and collapses
-several lanes' melodic content onto one lane — identifiable as *specific* melodies from the
-known song landing on the wrong lane or interfering with another's. Present early in training
-and **still present at high step counts**, so it is not a warm-up artifact.
+**The symptom, by ear, in the free run — two forms, with different fates.**
 
-**It is a FREE-RUN symptom** (`generation-*.mid`), and teacher-forcing cannot show it by
-construction: there every lane is handed its own correct input every tick, so no lane can
-drift into another's part however confused the readout is. That splits the item in two, and
-the split is the diagnosis:
+- **Leak (PERSISTS to the latest checkpoint).** A quiet-but-instrumented lane pops a note
+  closely related to *another* lane's melody; once popped and stuck it may continue with a few
+  more of that melody's notes. Sometimes two lanes that should both be quiet replicate the same
+  super-position.
+- **Absorb-and-drain (LARGELY RESOLVED, slowly).** A lane super-imposes another's melody
+  outright and the source lane thins out or stops. Common at early checkpoints, gone by the
+  late ones — the model learns its way out, but it takes a long time. **A learning-incentive
+  boost for this is wanted**, since nothing in the objective rewards it directly.
 
-- lane-confused in the **teacher-forced** per-tick distribution ⇒ the readout is at fault, and
-  the free run only amplifies it;
-- clean there but collapsed in the **free run** ⇒ the distribution is fine and the collapse is
-  a feedback effect — a different bug needing a different fix.
+The drain is visible in the renders (`scripts/midi_stat.py`, onsets per lane, same 288-tick
+span):
 
-`--lane-diag` currently covers only the teacher-forced half. A free-run variant (same arrays,
-decoded ticks fed back) is the missing measurement.
-
-**The mechanism is measurable in the weights, and it is the failure `93628e7` predicted.**
-That commit rejected tying the 15 exchangeable non-drum lanes outright because "identical read
-columns ⇒ identical queries ⇒ all 15 lanes predict the same notes", and pushed the sharing into
-`lane_address_rank` instead: every lane's query is `q_c = M_c · (W x)`, a linear image of one
-`r`-wide read. Nothing *enforces* that the `M_c` stay distinct, and they are not staying
-distinct. Decomposing the 15 non-drum maps into a shared mean plus a residual
-(`scripts/bpk_read.py` + a Frobenius projection):
-
-| run | steps | `lane_addr_in` shared energy | `lane_addr_out` shared energy |
+| lane | reference | e7815 | e24973 |
 |---|---|---|---|
-| HAR-032 | 18.0k | 5.3% | 22.9% |
-| HAR-033 | 12.2k | 6.3% | 21.6% |
-| HAR-034 | 38.7k | 6.5% | **36.0%** |
+| 0 | 56 | **33** (59%) | 63 (113%) |
+| 7 | 6 | **0** | 28 |
+| 9 (drums) | 14 | **5** (36%) | 15 (107%) |
+| 12 | 88 | **104** (118%) | 78 (89%) |
 
-The **write** side stays clean — lanes address near-orthogonal directions (pairwise
-`|cos| ≈ 0.016`) and it does not drift. The **read** side does not: at HAR-034 a third of every
-lane's read map is a component *common to all 15 lanes*, and feeding one state through all 15
-maps gives queries with pairwise `cos ≈ 0.30` (chance ≈ 0.004). Removing the shared mean still
-leaves residual pairwise `|cos| = 0.072`, ~18× chance, so it is not a single mode.
+At e7815 lane 12 carried **69%** of all onsets against a reference 54%, while 0/7/9 drained; by
+e24973 every major lane is within ±13% of its reference count. So the two forms are not one
+phenomenon at different strengths — one heals with training and the other does not.
 
-So the state still knows which lane is which (writes are separated); **the readout has
-partially stopped asking.** That is exactly "several lanes play the same thing". Only the final
-checkpoint of each run survives pruning, so the within-run trend is not directly observable —
-but the three runs are monotone in step count across two different knob settings, which points
-at training time rather than at the weighting change (see Done).
+**Measured, `--lane-diag` on HAR-034 (teacher-forced, 304 ticks).** A melodic lane that should
+be HOLDING fires a spurious note-on:
 
-**Why it drifts that way.** The 15 lanes really are exchangeable under `LaneOrder::Random`, so
-a shared read component is the loss-minimising thing to do *on average*; what it costs is
-exactly the ability to differentiate, which the loss barely prices (a wrong-lane note is scored
-identically to a right-lane one by every per-lane head — the frontier joint is per-tick over
-folded lanes, so lane-swapped content is only wrong twice, never "misassigned").
+| holding melodic lane | argmax | sampled | population |
+|---|---|---|---|
+| **another lane onsets that tick** | 0.148% | 0.262% | 1433 lane-ticks |
+| no other lane onsets | **0.000%** | 0.009% | 2821 lane-ticks |
+
+Every argmax false positive in the span lands on a tick where some other lane onsets — none at
+all on the 2821 quiet ones — and the sampled rate is **29× higher** there. The leaked note is
+not arbitrary: **82% of them (14/17) carry a pitch class another lane struck that same tick**,
+against a 10% chance baseline. Twice, two different silent lanes leaked the *same* note on the
+same tick (t=247, lanes 2 and 3, both pitch class 9) — the replicated super-position, visible
+under teacher-forcing.
+
+So the per-tick distribution already contains the seed. What teacher-forcing cannot show is the
+*sustained* version — the note sticking, the follow-on notes, the source lane thinning out —
+because the teacher corrects the leak on the next tick. That is item 2's stuck-note mechanism
+compounding this one's seed, and it is why the two items are probably one.
+
+**The lanes are NOT confused about their roles — that hypothesis is refuted.** This item used to
+claim the per-lane read maps had converged and lanes could no longer be told apart. The
+assignment matrix says otherwise: scored against its own target on its own changed ticks, each
+sounding lane beats every other lane by 20–160×.
+
+| predicted lane | own target | best other lane |
+|---|---|---|
+| 0 | 97.2% | 0.0% |
+| 7 | 57.1% | 7.1% |
+| 12 | 98.3% | 0.6% |
+
+3/3 sounding lanes win their own target. Folded over all 16 lanes the same decode reads 97.17%
+against the trainer's `joint/changed/all` of 98.14% — it is the training metric, reproduced.
+
+**So the 36% shared read-map energy is a COMMON MODE, not a collapse.** The measurement stands
+(`lane_addr_out` shared energy 22.9% / 21.6% / 36.0% over HAR-032/033/034, the write side
+near-orthogonal at `|cos| ≈ 0.016`), but its reading inverts: remove each tick's cross-lane mean
+and the residuals are essentially orthogonal (`cos 0.0062`) and demonstrably carry working
+lane-specific information. All 16 lanes genuinely do share "mostly hold, mostly rest" — that is
+what the shared component encodes. Identical-input lane pairs also stay distinguishable
+(`|Δgate| 1.35` against `|gate| 11.6`, `cos 0.967`).
+
+**Where it does go wrong is the SPARSE lane, and it fails on everything at once.**
+
+| lane | reference onsets | joint | gate | key | instrument |
+|---|---|---|---|---|---|
+| 0 | 56 | 97.2% | 98.1% | 99.0% | 99.1% |
+| **7** | **6** | **57.1%** | **64.3%** | **50.0%** | **92.9%** |
+| 9 (drums) | 14 | 100.0% | 100.0% | 100.0% | 100.0% |
+| 12 | 88 | 98.3% | 98.9% | 99.8% | 99.4% |
+
+Lane 7 is the sparsest sounding lane and is bad on *every head simultaneously* — the signature
+of "barely supervised", not of lane confusion. It also takes 7 of the 17 leaks, and it is the
+lane that blows up in the free run (28 onsets against a reference 6, median duration 960 against
+576). Sparse lanes look like the shared root of this item and item 2.
+
+**Why the loss does not price it.** A leaked note costs `joint/changed/*` exactly one wrong
+lane-tick, identically to any other error: the metric folds the lane axis into the batch, so
+"lane B played lane A's note" and "lane B played a random note" are the same number. Nothing in
+the objective says an event belongs to exactly one lane.
 
 **Probes, cheapest first.**
-- A **free-run** `--lane-diag` variant — the half that can actually see the symptom (above).
-- Log the shared-energy fraction of `lane_addr_out` as a scalar. It is 16 small matrices; a
-  per-checkpoint readout turns this from an autopsy into a trend.
-- A/B `lane_address_rank: Some(256) → None` (the dense rim, the pre-`93628e7` control). Costs
-  ~2M parameters and settles whether the bottleneck causes it or merely exposes it.
-- `r` is currently equal to `d_q = 256`, which makes every `M_c` square and invertible — the
-  per-lane map has full freedom to *not* differentiate. `assert_sharing` only checks
-  `r < d_model`; it does not relate `r` to `d_q`. Try `r < d_q`.
-- Consider a decorrelation penalty on the `M_c` (or on the queries they produce), which is the
-  direct expression of "lane identity must survive the decode".
+- ✅ **Built**: the free-run `--lane-diag` half (`lane-diag-free/`, sections F1–F3), captured
+  from inside the render's own rollout. F2 is the drain readout (a lane's column falling to
+  zero while another's grows) and F3 the leak one (do a sparse lane's onsets land on a busy
+  lane's tick, carrying its pitch class). **Not yet run against a checkpoint.**
+- Re-run the dump under two or three `LaneOrder::Random` draws. If the weakness follows the
+  *sparse part* rather than lane index 7, it is a supervision problem; if it follows the index,
+  lane identity is implicated after all. Cheap, and decisive between the two readings.
+- Promote the bleed rate to a logged series — it is a conditional false-positive rate, and
+  `note_on/false_ons` already computes the unconditional one.
+- Only if those implicate the rim: A/B `lane_address_rank: Some(256) → None` (the dense rim, the
+  pre-`93628e7` control, ~2M parameters), or `r < d_q` — `r` currently equals `d_q = 256`, which
+  makes every `M_c` square and invertible, and `assert_sharing` never relates the two.
 
-**Watch.** No existing series shows this. `joint/changed/*` cannot: it folds the lane axis into
-the batch, so it scores each lane against *its own* target and a swap fails both lanes
-symmetrically rather than reading as a distinct failure mode. A **per-lane-permutation** metric
-(is the emitted content a better match under some other lane assignment?) would be the honest
-readout and does not exist yet.
+**Caveats.** One song, one permutation (`Sorted`), 17 leak events, and lane 7 carries only 14
+changed ticks. The direction is strong (0.000% is a hard floor) but the magnitudes are not.
 
 ### 2. Residual spurious note-ons, and they get STUCK in free-run
 
@@ -125,7 +160,12 @@ with a median duration of 960 against a reference 6 onsets at 576.
 So this is the note-on gate and the **release** path compounding, not the gate alone. Candidate
 directions: raise `active_weight_covers_releases`'s reach (it currently covers only the tick a
 lane goes *fully* silent), a dedicated release weight, or an explicit maximum-duration prior.
-See also item 1 — lane 7 picking up 28 onsets is as much a misassignment as an over-firing.
+
+**These pops are not uniform noise — item 1 measured where they come from.** Every argmax
+false positive on a holding lane in that span fires on a tick when another lane onsets, and 82%
+carry that lane's pitch class. So the residual is a *routing* failure at event ticks, not a
+threshold sitting slightly too low, and this item is plausibly item 1 plus feedback: lane 7's
+28 free-run onsets against a reference 6 are the same lane that takes 7 of the 17 leaks.
 
 ### 3. The silence gate is inert by construction
 
@@ -260,6 +300,34 @@ the decode's own step count *is* the truth.
 Still open from this thread: `decode_tick_heads` does one device sync per (tick, decode)
 — ~1200 per checkpoint. With the teacher-forced logits now all resolved upfront, its span
 could decode in a single transaction and leave a pure host-side loop.
+
+### `--lane-diag` + `scripts/lane_diag.py`
+
+One chunked teacher-forced forward, dumped as `.npy` (logits, targets, and both chain
+correction tables), so the lane-identity question can be re-asked in Python without a CUDA run
+per hypothesis. Five measurements; see the module docs. It refuted the read-rim collapse
+hypothesis and found the onset bleed instead — both now in open item 1.
+
+**Two traps it encodes, both of which caught me first.**
+
+`IoAr::output_logits` returns the octave and member segments **unconditioned** — they are the
+chain's first factor, and the second is *entirely* in a correction selected by the first
+factor's outcome. Decoding without it scores the octave **marginal**: 53% where the conditioned
+decode reads 100%, because the true octave sits a median 13.8 logits behind the max until the
+correction lands. Sizing that correction from the static parameters (`octave_cond.bias` ≤ 0.13
+against gate logits ~11.6) is what makes it look ignorable — the dynamic term is `code(q)·U`
+and scales with `‖q‖`. Any consumer that decodes, scores or dumps these logits must apply
+`condition_logits` or ship `cond_tables` with them. Now documented at `output_logits` itself.
+
+The **assignment matrix and the bleed measure different things**, and only the second sees the
+symptom. `S[p, t]` asks whether lane `p` can impersonate lane `t` on `t`'s own changed ticks —
+a question about roles, which the model passes. The symptom is the complement: does `p` fire at
+all on a tick where it should hold and someone else onsets? A model can be perfect on the first
+and bad on the second, and this one is.
+
+Validation: the folded decode reproduces the trainer's `joint/changed/all` (97.17% vs 98.14%),
+and the octave bug was caught by an independent path — the argmax teacher-forced render's ch12
+octaves match the reference almost exactly.
 
 ### `note_on/false_ons` chart
 

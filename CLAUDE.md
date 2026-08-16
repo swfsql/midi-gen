@@ -96,7 +96,8 @@ src/
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
 │  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
 │                        #   render = teacher-forced + ground-truth diagnostics;
-│                        #   lane_diag = `--lane-diag`: one span's per-lane logits → .npy
+│                        #   lane_diag = `--lane-diag`: per-lane logits → .npy, teacher-
+│                        #     forced AND free-run (the latter via RolloutCapture)
 ├─ utils/
 │  ├─ cache              # SSM cache detach + broadcast_batch
 │  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
@@ -117,7 +118,7 @@ src/
 **`scripts/`** (outside the crate) holds read-only Python helpers for inspecting a run's
 artifacts — `midi_stat.py` (score a render against the ground-truth `.mid`), `tb_read.py`
 (TensorBoard scalars), `bpk_read.py` (tensors out of a `.bpk`), `lane_diag.py` (the
-`--lane-diag` dump; the one script that needs numpy). No other third-party deps; see
+`--lane-diag` dumps; the one script that needs numpy). No other third-party deps; see
 `scripts/README.md`. Reach for `midi_stat.py --against` whenever a question is about what a
 render *sounds* like: every frontier metric decodes by **argmax** while generation **samples**,
 so a gate at `σ = 0.4` is correct to the charts and fires 40% of the time in the `.mid`.

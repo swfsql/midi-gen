@@ -17,7 +17,7 @@ file). This is the index.
 | `midi_stat.py` | `*.mid` renders | "what would I actually hear?" — the metrics decode by argmax, generation samples |
 | `tb_read.py` | `ar-tensorboard/` | a series' value or trend, without launching TensorBoard |
 | `bpk_read.py` | `ar-model.bpk` | "what did the model decide?" — small learned scalars the loss curves cannot show |
-| `lane_diag.py` ⚠ | `lane-diag/` dump (`--lane-diag`) | **needs numpy** — does the model still know which lane is which (`BACKLOG.md` open item 1)? |
+| `lane_diag.py` ⚠ | `lane-diag/` + `lane-diag-free/` dumps (`--lane-diag`) | **needs numpy** — does one lane's material end up on another (`BACKLOG.md` open item 1)? |
 
 ```bash
 ART=/shared/artifacts/HAR-032
@@ -49,10 +49,12 @@ scripts/tb_read.py "$ART/ar-tensorboard" --trend note_on/gate/specificity   # is
 scripts/bpk_read.py "$ART/ar-model.bpk" copy_scale sil_proj.bias _tied.scale
 scripts/bpk_read.py "$ART/ar-model.bpk" --names
 
-# Lane identity (open item 1). First produce the dump — one forward, no training, no .mid:
+# Lane identity (open item 1). One run writes BOTH halves — the teacher-forced per-tick
+# distribution and the free run's own trajectory; no training, and only the free half emits .mid:
 #   cargo run --release --features "backend-cuda,fusion" -- --lane-diag --artifacts-path "$ART"
-# then analyse it as many times as you like, for free:
-scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"
+# then analyse either as many times as you like, for free:
+scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"   # propensity: does it leak?
+scripts/lane_diag.py "$ART/lane-diag-free"                          # consequence: does it stick?
 ```
 
 ## Two traps these encode

@@ -1100,6 +1100,7 @@ pub fn generate_songs(
         },
         out_dir,
         rng,
+        None,
     );
 }
 
@@ -1297,6 +1298,29 @@ pub(crate) fn decode_stem(base: &str, decode: DecodeSource) -> String {
     }
 }
 
+/// Per-tick record of a rollout's **first decode**, for `--lane-diag` (see
+/// [`lane_diag`](super::generation::lane_diag)). Diagnostic only: nothing in the render path
+/// reads it, and `rollout` fills it exactly when a caller asks for one.
+///
+/// The point of capturing it *inside* the rollout rather than re-running the loop is the rule
+/// the renders already follow — one loop, so the diagnostic cannot disagree with generation
+/// about timing, cleaning or the per-lane freeze.
+///
+/// Costs one extra device sync per tick, so it is off by default.
+#[derive(Default)]
+pub struct RolloutCapture {
+    /// `[ticks · LANES · io_dim]` — the model's raw logits. Meaningless on ticks emitted as
+    /// truth (see [`Self::predicted`]), where the slot holds the real io instead.
+    pub logits: Vec<f32>,
+    /// `[ticks · LANES · io_dim]` — the CLEANED io actually fed forward: the model's own
+    /// committed tick. In a free run this, not the song, is what later ticks are conditioned
+    /// on, so it is what any free-run analysis has to compare against.
+    pub decoded: Vec<f32>,
+    /// `[ticks]` — `1.0` where the tick is the model's own prediction, `0.0` where it was
+    /// emitted from the real grid (the teacher-forced seed).
+    pub predicted: Vec<f32>,
+}
+
 pub(crate) fn rollout(
     // `None` renders the real grid alone (the ground-truth dump): no prediction is ever
     // consulted, so no model — and no step — is needed. Requires `emit_real >= total`.
@@ -1306,9 +1330,19 @@ pub(crate) fn rollout(
     mode: Rollout<'_>,
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
+    // `Some` records decode 0 tick by tick (see [`RolloutCapture`]); `None` is the render path.
+    mut capture: Option<&mut RolloutCapture>,
 ) {
     std::fs::create_dir_all(out_dir).ok();
 
+    // A capture is per-trajectory, but this loops `items` times and would silently concatenate
+    // them into one array — which reads as a dump `items×` too long, far from here.
+    assert!(
+        capture.is_none() || config.items == 1,
+        "a captured rollout must generate exactly one song (items = {}); \
+         the capture has no way to separate the trajectories",
+        config.items,
+    );
     log::info!("starting generation for {} songs", config.items);
     let mut i = 0;
     loop {
@@ -1650,6 +1684,17 @@ pub(crate) fn rollout(
             // A real tick is real for every decode at once (`emit_real` is shared), so the
             // whole batch switches domain together.
             let is_real = cond.is_none();
+            // Diagnostic tap (decode 0 only), before `io` is consumed below.
+            if let Some(cap) = capture.as_deref_mut() {
+                cap.logits.extend(
+                    io.clone()
+                        .narrow(0, 0, LANES)
+                        .reshape([LANES * io_dim])
+                        .into_data()
+                        .iter::<f32>(),
+                );
+                cap.predicted.push(if is_real { 0.0 } else { 1.0 });
+            }
             let sources_now: &[DecodeSource] = if is_real { &real_sources } else { &sources };
             let clean_info = smfs.clean_decoded_latents(
                 io,
@@ -1700,6 +1745,19 @@ pub(crate) fn rollout(
             let mask3 = keep_old.reshape([decodes * LANES, 1, 1]);
             last_clean_info =
                 last_clean_info.clone() * mask3.clone() + clean_info * (mask3.neg() + 1.);
+
+            // …and the committed tick, AFTER the freeze store folds in: a frozen lane's slice
+            // is its stored settled tick, which is what the model will actually read next.
+            if let Some(cap) = capture.as_deref_mut() {
+                cap.decoded.extend(
+                    last_clean_info
+                        .clone()
+                        .narrow(0, 0, LANES)
+                        .reshape([LANES * io_dim])
+                        .into_data()
+                        .iter::<f32>(),
+                );
+            }
         }
 
         // Diagnostic closing note: dangling note-offs + a single common pitch on every
