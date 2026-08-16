@@ -10,7 +10,9 @@ narrative belongs in the commit message.
 
 Runs are `HAR-NNN` (single song, `runescape-harmony.mid`) and `ALL-NNN` (whole corpus),
 with artifacts under `/shared/artifacts/<name>/`. `scripts/` reads a run's TensorBoard,
-checkpoints and renders with no third-party dependencies — see `scripts/README.md`.
+checkpoints and renders, and answers corpus-level questions off the `.mid` files themselves
+— see `scripts/README.md` (two of them need `pip install -r scripts/requirements.txt`; the
+box does not preserve pip installs).
 
 ---
 
@@ -208,6 +210,32 @@ it would *raise* the false-ON rate. ~5k parameters doing nothing.
 **Options.** Make it additive in logit space (e.g. `gate += −softplus(sil_proj(P))`), or
 delete it. Either changes the param set ⇒ fresh run dir.
 
+Three things to get right if it is built additively.
+
+- **Which slots.** The finger gate + restrike bits only. A slot pushing the instrument toward
+  `group[none]` has **no positive examples anywhere in the corpus** (census below), and one
+  pushing the stack bit toward settled has an unbounded blast radius — a wrong stack bit
+  offsets the free run's clock for the rest of the render, and a term that can only settle
+  *earlier* is a systematic bias on exactly that bit. Fingers-only also keeps the A/B
+  one-dimensional and the population the one items 1–2 name.
+- **Zero-at-init fights the gradient.** For `x ≪ 0`, `softplus(x) ≈ σ(x) ≈ eˣ`, and `σ` *is*
+  softplus's derivative — so the size of the no-op violation and the gradient magnitude are
+  the same number (bias `−10` ⇒ both `4.5e-5`). This is unlike `ChainCond`'s `U`/`A`, which are
+  linear: value 0, gradient at full size, no tension. The fix is the other idiom already in the
+  repo — a `TiedOut`-style learnable output scale, `v = s · softplus(W·q + b)` with `s` init 0
+  and `b` init 0: `∂L/∂s = softplus(·) ≈ 0.693 ≠ 0`, so `s` moves on step 1 and unfreezes `W`.
+  Note a free `s` drops the sign restriction at init; what stays load-bearing is *ungated +
+  zero-init*, not the direction.
+- **Read `q`, not `P_t`.** Cheaper (`d_q → slots` beats `f_io → slots`), and a per-finger
+  function of the lane's own previous tick is *identical* across the two populations item 1
+  separates ("another lane onsets" 0.148% vs "nobody does" 0.000%) — that information is in the
+  state and nowhere else. Its content is redundant besides: "was this finger resting?" is what
+  the structural copy already encodes.
+
+The placement is the point: an ungated downward term is the one thing that can oppose a
+wide-open `g_copy` (mean 90.2% in HAR-032, exactly 1.000 on HAR-030's stuck tick), which is
+item 2's failure mode.
+
 ### 4. The lane COUNT: the instrument head and the lead-in lock
 
 Distinct from item 1 (which lane plays what) — this is how many lanes play at all. Two
@@ -229,6 +257,23 @@ the chain is not being used. The cheap probes are spent; this now needs its own 
 it plausibly shares a root with item 1 (both are "the model does not commit to a per-lane
 role").
 
+**The lock is not a modelling shortcut — it is what the corpus demonstrates** (census below).
+The instrument rides *note events*, not program-change ticks, so a lane is either silent and
+`none` for its whole length or sounding and instrumented from tick 0: `none → instrument` and
+`instrument → none` both occur **zero** times in 4902 sounding lanes. `instrument → other
+instrument` is real (87 events) but never touches `none`.
+
+That changes what a fix can be. "Let the model revise the draw later" is a capability with no
+training signal behind it — nothing in training ever revises it, so nothing could teach it.
+The options are to make the single draw better, or to manufacture the signal. The second is
+already written down as a TODO at `note_sequence/mod.rs:1360` ("consider sometimes randomly
+delaying the early initialization of the instruments so the model better learns to change
+instruments on-the-fly"), and it sits in direct tension with the no-off-marginal-training
+principle: delaying establishment is arguably a *representation* choice about when a lane's
+instrument becomes known rather than augmentation, and progressive lane entries are musically
+ordinary — but it is unambiguously a distribution the corpus does not contain. Decide it
+deliberately.
+
 ### 5. The window curriculum is stuck near the song opening
 
 `curriculum/window_cap` sat at ~2.5 of the song's 21 windows in HAR-032 and **2.62 in
@@ -241,6 +286,11 @@ through a chain of 20 consecutive clears within one epoch.
 On a corpus run this means every song contributes only its opening. Worth resolving before
 reading any `ALL-NNN` result as evidence about long-range structure — and note it interacts
 with item 1: the opening is exactly where lane roles are least established.
+
+A sharp instance, from the census below: mid-song instrument changes sit at p50 = 49% of song
+length, and only **30 of 87** fall within the first 500 musical steps — an *upper* bound, since
+one musical step spans ≥ 1 grid tick. So corpus-wide, across every run to date, the instrument
+head has been trained on the lead-in establishment plus at most ~30 change events.
 
 ### 6. A gate threshold / temperature at generation
 
@@ -276,6 +326,34 @@ lane separation easy, rather than something the model has to hold together by it
 
 Costs: a wider grid (every multi-lane step gets wider), a changed io layout and clock, and a
 fresh `name--NNN` dir. Worth measuring the width blow-up on the corpus before committing.
+
+**Measure it as `Σ_s Σ_i c_i` vs `Σ_s max_i c_i`, twice**: pooled, *and* restricted to the
+first `window_ticks × max_consecutive_windows` of each song. Item 5 says every run so far has
+consumed only the opening, which is precisely where lanes co-onset hardest (everyone enters),
+so the pooled ratio understates the cost in the region that actually gets trained. Compare
+against the current grid **including** its `D(0) = LANES` lead-in, since full serialization
+subsumes that construction — part of the widening is already being paid. Hold steps are `D = 1`
+either way, so the blow-up concentrates on event steps and the ratio is empirical.
+
+**A cheaper probe first: a within-tick lane chain.** The mechanism is already in the repo twice
+(`ChainCond`: pc → octave, group → member). Ascending over lanes, `q_t[c] += Σ_{c' < c} W ·
+lane_in(drawn_row[c'])` with `W` zero-init ⇒ starts as today's independent product, a clean A/B
+paying weight decay for any cross-lane dependence. Training costs nothing (the selector is the
+target row, teacher-forced, one chunked pass); no grid, clock or data-layout change; and under
+`LaneOrder::Random` the chain order is a fresh permutation per parse, so it learns an
+order-agnostic "condition on whoever went before". It buys the *selection* the leak needs ("A
+took it, I hold") but **not** the density anchor — only serialization makes a leak displace a
+real event instead of adding one. Run it first: if it moves the bleed rate, serialization is
+worth its cost; if it does not, the leak is something else. Its cost lands entirely in the
+rollout — each lane's context needs the previous lanes' *drawn and cleaned* rows, so the 16
+readouts serialize with a clean between each, and `decode_tick_heads` already syncs once per
+(tick, decode) ⇒ 16× that per tick. Affordable (renders are a per-checkpoint diagnostic) but it
+makes the `decode_tick_heads` sync a soft prerequisite, and it shows up as slower checkpoints,
+which is easy to misattribute.
+
+Note from the census below what the *existing* within-stack instrument slot is worth: outside
+the lead-in, a lane changes instrument 87 times in the whole corpus. The "instrument first,
+then fingers ascending" position inside a stack is very nearly a lead-in-only phenomenon.
 
 ---
 
@@ -507,6 +585,48 @@ Motivated `frontier_mask`. **15 of 174 `changed_stacked` and 1 of 38 `changed_is
 ticks are lead-in instrument reveals, capping those rates at 91.4% / 97.4% — a frontier
 product of 0.890 against a 0.95 gate. Since the cap resets to 1 every epoch and every window
 0 carries the whole lead-in, gating on them **deadlocked every song at window 0**.
+
+### Instrument-change census (whole corpus, `scripts/instrument_changes.py`)
+
+Motivated open items 3/4/5/7. **Counting `ProgramChange` messages answers the wrong
+question** — the parse stores no such event. It keeps a running `active_instruments[16]`,
+stamps it onto each *note-on* (`note_sequence/mod.rs:1284–1290`), back-fills the first stamp
+to tick 0 and forward-fills every later one to the end of the song (`1355–1376`). The script
+reproduces that pipeline; its sounding-lane total lands on the documented **4902** exactly,
+which is its regression test.
+
+| | |
+|---|---|
+| songs | 415 |
+| songs with ≥1 mid-song instrument change | 38 (9.2%) |
+| sounding lanes | 4902 |
+| sounding lanes that change instrument | 42 (0.9%) |
+| mid-song change events | 87 |
+|   crossing a group boundary | 61 |
+|   same group, different member | 26 |
+|   drum-lane kit swap | 1 |
+| program changes on silent lanes | 37 *(invisible to the representation)* |
+| change position, fraction of song | p50 0.49, max 0.98 |
+| changes within the first 500 musical steps | 30 / 87 |
+| changes per changing lane | 1×31, 2×3, 3×5, 4×2, **27×1** |
+
+The 27-event outlier is `runescape-egypt.mid` ch0 — one lane cycling instruments carries 31%
+of every change event in the corpus. Under `LaneOrder::Random` it lands on any lane slot.
+
+**Two structural facts, not statistics.** Because the instrument rides note events:
+
+- a lane with no notes is `none` for its whole length; a lane with notes is instrumented from
+  tick 0. So `none → instrument` and `instrument → none` are **unreachable**, not merely rare
+  — the io can express them and the corpus demonstrates neither (item 4's reframing, item 3's
+  slot cut).
+- a program change with no note after it never reaches the model at all (37 in the corpus).
+
+Two corpus mechanics worth knowing before running anything over it: `MIDI_FILES_PATTERN` is
+`/shared/data/runescape/*.mid`, which at time of writing holds **one** file
+(`runescape-harmony.mid`) — the 415 live in `bak/`, and the pattern needs restoring before an
+`ALL-NNN` run. And `runescape-attack 1.mid` is RIFF-wrapped RMID: `midly` reads it, `mido`
+refuses, so any Python sweep must strip the wrapper or it silently drops a song (12 lanes —
+the difference between 4890 and 4902).
 
 ---
 

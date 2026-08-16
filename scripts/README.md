@@ -1,13 +1,16 @@
 # scripts/
 
-Read-only analysis helpers for a training run's artifacts. Python 3, **no third-party
-dependencies** — the training host has neither `mido` nor `tensorboard` nor `protobuf`, so
-each script carries the ~60 lines of format parsing it needs. Nothing here writes to an
-artifacts dir or touches the model.
+Read-only analysis helpers for a training run's artifacts and for the corpus. Python 3,
+**no third-party dependencies by default** — the training host has neither `mido` nor
+`tensorboard` nor `protobuf`, so each script carries the ~60 lines of format parsing it
+needs. Nothing here writes to an artifacts dir or touches the model.
 
-The one exception is `lane_diag.py`, which needs **numpy**: it reduces whole logit tensors
-(millions of floats) rather than the handful of scalars the others read, and pure Python is
-the wrong tool for that. Everything else stays dependency-free.
+Two exceptions, both declared in **`requirements.txt`** (`pip install -r
+scripts/requirements.txt` — the box does not preserve pip installs, so expect to redo this):
+`lane_diag.py` needs **numpy** because it reduces whole logit tensors (millions of floats)
+rather than the handful of scalars the others read, and `instrument_changes.py` needs
+**mido** because it re-derives the parse's own semantics over all 415 files and hand-rolling
+a second SMF reader would just be a second place for them to drift.
 
 Each file's module docstring is the real documentation (`--help`, or just read the top of the
 file). This is the index.
@@ -18,6 +21,7 @@ file). This is the index.
 | `tb_read.py` | `ar-tensorboard/` | a series' value or trend, without launching TensorBoard |
 | `bpk_read.py` | `ar-model.bpk` | "what did the model decide?" — small learned scalars the loss curves cannot show |
 | `lane_diag.py` ⚠ | `lane-diag/` + `lane-diag-free/` dumps (`--lane-diag`) | **needs numpy** — does one lane's material end up on another (`BACKLOG.md` open item 1)? |
+| `instrument_changes.py` ⚠ | the corpus `.mid` files | **needs mido** — how often does a lane change instrument mid-song, and where in the song? |
 
 ```bash
 ART=/shared/artifacts/HAR-032
@@ -55,14 +59,28 @@ scripts/bpk_read.py "$ART/ar-model.bpk" --names
 # then analyse either as many times as you like, for free:
 scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"   # propensity: does it leak?
 scripts/lane_diag.py "$ART/lane-diag-free"                          # consequence: does it stick?
+
+# Corpus question, no run needed (~90 s over 415 files). The training corpus lives behind
+# MIDI_FILES_PATTERN; the full set is in bak/.
+scripts/instrument_changes.py --dir /shared/data/runescape/bak
+scripts/instrument_changes.py --dir /shared/data/runescape/bak --verbose   # per-song listing
 ```
 
-## Two traps these encode
+## Three traps these encode
 
 **Percentages hide counts.** `note_on/gate/specificity` is a per-element rate over
 `16 lanes x 8 fingers = 128` rest slots per tick, so 98% and 99.9% look identical on a 0-100
 chart and differ by 20x in audible noise: 98% is ~2.5 spurious note-ons *every tick*. `tb_read`
 prints that conversion next to the series.
+
+**A MIDI event is not a representation event.** Counting `ProgramChange` messages answers a
+question the model never sees: the parse keeps a running `active_instruments[16]`, stamps it
+onto each *note-on*, back-fills the first note's stamp to tick 0 and forward-fills every later
+one to the end of the song. So a program change with no note after it is invisible, a silent
+channel is no-instrument for the whole song, and a sounding one carries an instrument from
+tick 0. `instrument_changes.py` reproduces that pipeline rather than counting messages, which
+is why its sounding-lane total lands on the documented 4902 exactly — treat that agreement as
+the script's regression test if you edit it.
 
 **Guessed file offsets fail silently.** A `.bpk`'s `data_offsets` are relative to the start of
 the tensor blob, not the file, and the length prefix is not a plain u32. Guessing the blob base

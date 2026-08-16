@@ -1,0 +1,8 @@
+# Python dependencies for scripts/ — this box does NOT preserve pip installs, so
+# reinstall with:  pip install -r scripts/requirements.txt
+#
+# Most scripts here are deliberately dependency-free (midi_stat.py, tb_read.py,
+# bpk_read.py). Only the two below need anything.
+
+numpy      # lane_diag.py — reads the --lane-diag .npy dumps
+mido       # instrument_changes.py — MIDI parsing for corpus-level questions
