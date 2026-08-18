@@ -61,7 +61,7 @@ version = "0.1.0"
 ## path = "../burn/crates/burn"
 ## version = "0.22.0-pre.1"
 git = "https://github.com/tracel-ai/burn.git"
-rev = "d0e69ca54157e6e8772f2d6d63377a95190af908"
+rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
 default-features = false
 features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 
@@ -91,7 +91,7 @@ features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 ## path = "../burn/crates/burn-store"
 ## version = "0.22.0-pre.1"
 git = "https://github.com/tracel-ai/burn.git"
-rev = "d0e69ca54157e6e8772f2d6d63377a95190af908"
+rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
 default-features = false
 #features = ["autodiff", "dataset", "autotune", "std"]
 features = ["safetensors", "std"]
@@ -101,7 +101,7 @@ features = ["safetensors", "std"]
 [dependencies.burn-pack]
 ## path = "../burn/crates/burn-pack"
 git = "https://github.com/tracel-ai/burn.git"
-rev = "d0e69ca54157e6e8772f2d6d63377a95190af908"
+rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
 default-features = false
 features = ["std"]
 
@@ -109,7 +109,7 @@ features = ["std"]
 [dependencies.burn-mamba]
 # path = "../burn-mamba"
 git = "https://github.com/swfsql/burn-mamba.git"
-rev = "ec0e2f1f7f29b875b401cda986b84d4fdc929216"
+rev = "f9316784c2ca273f033f8d5787cf2f131aa48f92"
 default-features = false
 # features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]

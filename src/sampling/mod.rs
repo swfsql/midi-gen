@@ -73,7 +73,7 @@ pub mod binary_classification {
         };
         probabilities
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
             .into_iter()
             .map(|p| rng.random_bool(p.to_f64()))
@@ -131,7 +131,7 @@ pub mod categorical {
             "uses into_data, autodiff device is not allowed"
         );
         // materialize the whole batch to host once, then pick each row.
-        let flat = probabilities.into_data().to_vec::<f32>().unwrap();
+        let flat = probabilities.into_data().try_to_vec::<f32>().unwrap();
         multinomial_pick_host(&flat, batch_size, num_classes, greedy, rng)
     }
 
@@ -184,7 +184,7 @@ pub mod categorical {
             !probabilities.device().is_autodiff(),
             "uses into_data, autodiff device is not allowed"
         );
-        let probabilities = probabilities.into_data().to_vec::<f32>().unwrap();
+        let probabilities = probabilities.into_data().try_to_vec::<f32>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
         let class = rand::seq::index::sample_weighted(rng, num_classes, get_weight, 1).unwrap();
         class.iter().next().unwrap()

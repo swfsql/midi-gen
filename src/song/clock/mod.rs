@@ -187,8 +187,8 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, io: &IoConfig) -> 
         .reshape([b16, io.instrument_group_bins])
         .narrow(1, 0, 1)
         .reshape([b16]);
-    let nonrest = nonrest_mass.into_data().to_vec::<f32>().unwrap();
-    let no_instr = no_instr.into_data().to_vec::<f32>().unwrap();
+    let nonrest = nonrest_mass.into_data().try_to_vec::<f32>().unwrap();
+    let no_instr = no_instr.into_data().try_to_vec::<f32>().unwrap();
     (0..batch_size)
         .map(|b| (0..16).all(|c| nonrest[b * 16 + c] < 0.5 && no_instr[b * 16 + c] > 0.5))
         .collect()

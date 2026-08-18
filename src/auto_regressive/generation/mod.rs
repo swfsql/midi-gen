@@ -348,15 +348,15 @@ fn decode_tick_heads(
     let data = tx.execute();
     let mut it = data.into_iter();
     let mut next = || it.next().expect("transaction returned too few tensors");
-    let on_flat = next().to_vec::<f32>().unwrap();
-    let restrike_flat = next().to_vec::<f32>().unwrap();
-    let group_flat = next().to_vec::<f32>().unwrap();
-    let member_flat = next().to_vec::<f32>().unwrap();
+    let on_flat = next().try_to_vec::<f32>().unwrap();
+    let restrike_flat = next().try_to_vec::<f32>().unwrap();
+    let group_flat = next().try_to_vec::<f32>().unwrap();
+    let member_flat = next().try_to_vec::<f32>().unwrap();
     let d_stack = next();
     let (octave_cond, member_cond) = match cond {
         Some(_) => (
-            Some(next().to_vec::<f32>().unwrap()),
-            Some(next().to_vec::<f32>().unwrap()),
+            Some(next().try_to_vec::<f32>().unwrap()),
+            Some(next().try_to_vec::<f32>().unwrap()),
         ),
         None => (None, None),
     };
@@ -365,7 +365,7 @@ fn decode_tick_heads(
     // as "settled" (a `≥` froze the clock for the whole seed — no time advance, all
     // notes piling onto one step).
     let stack_bits: Vec<bool> = d_stack
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap()
         .iter()
         .map(|&v| v > 0.5)
