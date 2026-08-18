@@ -393,3 +393,4 @@ fn consecutive_windows_prime_only_the_first() {
     // the latents were spliced once, and the cursor counts them plus every tick fed since.
     assert_eq!(latents + 2 * (t - 1), cursors.stack);
 }
+

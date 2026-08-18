@@ -26,7 +26,27 @@ Moving two knobs in one run costs the attribution — the weighting change below
 that and the split between its two halves is now unknowable. It was worth it there because the
 pair was predicted to act on the same mechanism; do not make it the habit.
 
+**After HAR-036, items 1 and 2 need re-measuring before they can be worked on.** Lane
+serialization changed what both of them are: their old readouts described a failure the
+sampler can no longer express, and each now reduces to a narrower question the new
+`schedule/acc` chart answers directly. Both entries open with what survived and what has to be
+re-run. Item 5 is the one item HAR-036 made unambiguously *worse*, and is the most likely thing
+to be blocking everything else.
+
 ### 1. Cross-lane onset bleed: one lane's event leaks into the lanes that are holding
+
+**Status after HAR-036 (lane serialization): the ADD form is now structurally impossible;
+whether the leak survives as a DISPLACEMENT is the open question, and it is a fresh
+measurement, not a re-read of the old one.** A tick carries at most one change of one lane,
+drawn from a single categorical, so two lanes can no longer fire together and a holding lane
+cannot pop a note alongside the lane that is actually moving. What that does *not* rule out is
+the model spending its one draw on the wrong lane — naming a quiet lane and giving it the
+melody that belonged to the moving one. The old readout (`--lane-diag`, "share of a lane's
+predicted onsets that carry a co-onsetting lane's pitch class") does not measure that, because
+under the new grammar there is no co-onsetting lane. **The replacement readout is
+`schedule/acc`'s `moving` series plus the acting head's confusion over lanes** — build the
+latter into the `--lane-diag` dump before drawing any conclusion. Everything below is the
+pre-serialization evidence and is kept as the baseline the new measurement has to beat.
 
 **The symptom, by ear, in the free run — two forms, with different fates.**
 
@@ -52,6 +72,10 @@ span):
 At e7815 lane 12 carried **69%** of all onsets against a reference 54%, while 0/7/9 drained; by
 e24973 every major lane is within ±13% of its reference count. So the two forms are not one
 phenomenon at different strengths — one heals with training and the other does not.
+
+**Unmoved by HAR-035's rectified veto** — same 0.148% argmax rate, same 17 leaks, same
+time-locking (§Measured evidence → HAR-035). The veto reads `q`, so it *could* have learned the
+cross-lane predicate; nothing forced it to, and it did not. This item is exactly where it was.
 
 **Measured, `--lane-diag` on HAR-034 (teacher-forced, 304 ticks).** A melodic lane that should
 be HOLDING fires a spurious note-on:
@@ -160,6 +184,17 @@ changed ticks. The direction is strong (0.000% is a hard floor) but the magnitud
 
 ### 2. Residual spurious note-ons, and they get STUCK in free-run
 
+**Status after HAR-036: the mechanism described below is cut off at two points, and the
+residue is a different failure that has not been measured.** The pops were one Bernoulli per
+finger per lane per tick, all 16 lanes at once; now a tick spends one draw on one lane and
+copies the other fifteen, so a pop must win the acting draw *and* the slot draw against the
+real event competing for the same tick. The lengthening story is cut too: a pop that gets fed
+back can only be extended by a lane that keeps being named. What can still happen is the model
+spending a tick on a silent lane — the same wrong-lane failure item 1 now reduces to — so
+**`note_on/false_ons` and `schedule/acc`'s `moving` are now the same question asked twice**,
+and a divergence between them is informative. Re-measure before acting on anything below; it
+is the HAR-034 baseline.
+
 The weighting change (see Done) cut the sampled false-positive rate ~19× and that is **not
 yet good enough**. At
 HAR-034's last checkpoint the teacher-forced render still puts 14 spurious onsets on lanes that
@@ -176,8 +211,9 @@ lane  onsets  median dur  1-tick        (teacher-forced, HAR-034 @ it38692)
 ```
 
 Every one is a single-tick pop of exactly one grid tick, and they land hardest on lanes that
-**have not sounded yet at all** — the population the retired item 7 was supposed to have
-fixed, and only mostly did.
+**have not sounded yet at all** — the population the *retired* item 7 (within-lane
+over-density, refuted by the gate-offset sweep; see Done) was supposed to have fixed, and only
+mostly did. Not the live item 7 above, which is a different question that reused the number.
 
 **The free-run consequence is worse than the count suggests.** Free-run carries *more* total
 onsets than teacher-forced (199 vs 190) but a far lower one-tick share (8% vs 19%). The pops are
@@ -263,12 +299,28 @@ The placement is the point: an ungated downward term is the one thing that can o
 wide-open `g_copy` (mean 90.2% in HAR-032, exactly 1.000 on HAR-030's stuck tick), which is
 item 2's failure mode.
 
-**What to watch on HAR-035.** `note_on/false_ons` (`{all, voiced, muted}`) against
-`joint/changed`; the veto is meant to buy the first without paying the second. `bit/restrike`'s
-recall is the canary for the restrike slots — a one-sided term can suppress spurious restrikes
-but cannot help genuine ones, so a falling recall against a rising specificity means the
-restrike slots want their own bidirectional treatment. A per-slot mean readout of `v` is not
-logged yet; `bpk_read.py` on `veto_proj` covers it offline.
+**Outcome: accepted on HAR-035.** Numbers in §Measured evidence → HAR-035. In short: same
+quality as HAR-034 at ~65% of the steps, the gain concentrated on **muted** lanes (`false_ons`
+−41% vs −7% voiced), gate recall *and* specificity both up, and every one of the 17 slots
+learned a live weight. The two slots I argued against including (restrike, stack) both improved
+their recall, so neither the restrike canary nor the stack's settle-sooner bias fired.
+
+**Two things this left open.**
+
+- **The veto term is still not directly observable.** Everything above is inferred from the
+  logits it acts on. A `veto/mean` TensorBoard plane (per family: gate / restrike / stack) and a
+  `veto.npy` in the `--lane-diag` dump are both trivial and would remove the inference. Do this
+  before the next run rather than infer it a third time.
+- **The one-directional limitation may be biting on ONSETS, not restrike.** On HAR-035's
+  lane-diag span, genuine onsets sit 1.2 logits lower than HAR-034's with p05 crossing zero
+  (+0.69 → −0.97) and argmax failures 3.2% → 10.3%. That is the signature of a downward-only
+  term over-applying — but the two dumps are **not step-matched** (24.7k vs 38.7k) and the
+  step-matched TensorBoard numbers say the opposite, so it is a hypothesis, not a finding. The
+  free test: re-run `--lane-diag` once HAR-035 passes ~38.7k. If onsets recover it is clean; if
+  10% persists at matched steps, a second opposite-signed rectified term on the gate column is
+  justified — with the caveat that it is the bidirectional design rejected above, whose objection
+  (it degenerates into ungating the gate column, losing the copy's free holds) is *weakened* by
+  the `silent` population having 13.6 logits of margin and not having moved.
 
 ### 4. The lane COUNT: the instrument head and the lead-in lock
 
@@ -290,6 +342,17 @@ has been flat at ~60% across HAR-032/033/034 — three runs, two weightings, 12k
 the chain is not being used. The cheap probes are spent; this now needs its own thinking, and
 it plausibly shares a root with item 1 (both are "the model does not commit to a per-lane
 role").
+
+**HAR-036 gave this a signal it did not have.** The lead-in is no longer a bespoke
+construction — it is the ordinary `Σᵢ cᵢ` serialization applied to a step in which every lane
+changes exactly once — so the opening is now supervised by the *same* scheduler head as the
+rest of the song, and `schedule/acc` reads it. More to the point, the acting head makes the
+count observable: at the lead-in the target sequence is exactly "lane 0, lane 1, …, lane 15",
+the most predictable acting sequence in the corpus, so `moving` over the opening 16 ticks is a
+direct readout of whether the model tracks its position in the chain at all. If it cannot
+predict *which lane's turn it is* when the answer is a counter, the "does not commit to a
+per-lane role" reading is confirmed at its cheapest possible instance. **Split `schedule/acc`
+by lead-in vs the rest before spending a run on this.**
 
 **The lock is not a modelling shortcut — it is what the corpus demonstrates** (census below).
 The instrument rides *note events*, not program-change ticks, so a lane is either silent and
@@ -321,6 +384,15 @@ On a corpus run this means every song contributes only its opening. Worth resolv
 reading any `ALL-NNN` result as evidence about long-range structure — and note it interacts
 with item 1: the opening is exactly where lane roles are least established.
 
+**HAR-036 made this strictly worse and it is now the clearest blocker.** Lane serialization
+widened the grid ~1.65× over exactly this prefix (census under Done), and `window_ticks` stayed
+at 192, so the same window cap now reaches ~40% less *music* than the numbers above describe.
+The 500-grid-tick figure is unchanged; the musical span behind it shrank. Two levers, and they
+are not equivalent: widening `window_ticks` costs VRAM against the 4.6GB corruption cliff and
+is bounded, whereas the cap itself is bounded by nothing but the gate — which is the thing to
+look at first, especially now that `changed_isolated` has degenerated (see Done) and the
+product is effectively `changed_stacked` alone.
+
 A sharp instance, from the census below: mid-song instrument changes sit at p50 = 49% of song
 length, and only **30 of 87** fall within the first 500 musical steps — an *upper* bound, since
 one musical step spans ≥ 1 grid tick. So corpus-wide, across every run to date, the instrument
@@ -336,62 +408,108 @@ If it is ever built, note that free-run needs a **smaller** offset than teacher-
 suppression compounds through the feedback loop (`−3.47` put free-run total onsets at 1.18× the
 reference while `−5.77` overshot to 0.44×).
 
-### 7. PROPOSAL (user, not yet worked): lane stacking, and positions inside a stack
+### 7. Positions inside a stack (the half of lane stacking that did NOT ship)
 
-Not actionable yet — recorded so the design survives the session. Two halves:
+Lane serialization shipped in HAR-036 (see Done below). Its second half did not, and is
+still worth a slot.
 
-**Give the LANES stacking semantics too.** They already have it for one thing: the opening
-lead-in serializes the 16 instrument establishments one lane per tick. The proposal is to
-extend that to *every* tick, so a step's cross-lane changes serialize the way a lane's
-per-finger changes already do. Today one-change-per-tick is a **per-lane** grammar and all 16
-lanes are still sampled independently within a tick (`CLAUDE.md` says so explicitly) — which is
-exactly the independence item 1 measures leaking. If a tick carried at most one *lane's* change,
-a leak would have to displace a real event rather than ride alongside it.
+**Give a stack a POSITION.** The clock advances per musical step and is frozen for the whole
+step (`ClockCursor`), so every tick inside it shares one position and the model has to infer
+where it is in the run from state alone. That was already true of the finger stack; under
+`Σ` the runs are ~1.65× longer, so it is more true now. An SSM should manage it, but the
+model is small and a positional signal is cheap.
 
-**Give a stack a POSITION.** The clock advances per musical step and is frozen for a whole
-stack (`ClockCursor`), so every tick inside a stack shares one position and the model is left to
-infer where it is in the run from state alone. An SSM should manage that, but the model is small
-and a positional signal is cheap — for the finger stack and, under the above, for the lane stack
-too. The precedent is direct: serializing simultaneous onsets into a finger stack helped
-enormously in the AE era, when the single-lane model could not predict simultaneous onsets.
+**It is nearly free — `pos_in_step` is already tracked on both paths.** `real_grid_timing`
+computes it and so does the free-run loop (reset on settle, incremented otherwise), pinned by
+`generation::tests`, and its only consumer today is the runaway cap. So the work is: `align`
+pushes `dd` into a parallel `sub_positions` vec (one line), a second period bank in
+`ClockConfig`, and the rollout passes the counter it already has. Causality is already handled
+(only elapsed `j` is ever available), and it inherits the existing output-aligned exposure
+rather than a new one. It belongs in the **clock, not the io** — the clock is explicitly
+synthetic positional conditioning that is never supervised, so it does not touch the "io
+carries codec-minimal MIDI-derivable content, no analyzer annotations" principle. The run slot
+is the whole cost.
 
-The hypothesis is that making lanes and fingers alike in their stacking semantics is what makes
-lane separation easy, rather than something the model has to hold together by itself.
-
-Costs: a wider grid (every multi-lane step gets wider), a changed io layout and clock, and a
-fresh `name--NNN` dir. Worth measuring the width blow-up on the corpus before committing.
-
-**Measure it as `Σ_s Σ_i c_i` vs `Σ_s max_i c_i`, twice**: pooled, *and* restricted to the
-first `window_ticks × max_consecutive_windows` of each song. Item 5 says every run so far has
-consumed only the opening, which is precisely where lanes co-onset hardest (everyone enters),
-so the pooled ratio understates the cost in the region that actually gets trained. Compare
-against the current grid **including** its `D(0) = LANES` lead-in, since full serialization
-subsumes that construction — part of the widening is already being paid. Hold steps are `D = 1`
-either way, so the blow-up concentrates on event steps and the ratio is empirical.
-
-**A cheaper probe first: a within-tick lane chain.** The mechanism is already in the repo twice
-(`ChainCond`: pc → octave, group → member). Ascending over lanes, `q_t[c] += Σ_{c' < c} W ·
-lane_in(drawn_row[c'])` with `W` zero-init ⇒ starts as today's independent product, a clean A/B
-paying weight decay for any cross-lane dependence. Training costs nothing (the selector is the
-target row, teacher-forced, one chunked pass); no grid, clock or data-layout change; and under
-`LaneOrder::Random` the chain order is a fresh permutation per parse, so it learns an
-order-agnostic "condition on whoever went before". It buys the *selection* the leak needs ("A
-took it, I hold") but **not** the density anchor — only serialization makes a leak displace a
-real event instead of adding one. Run it first: if it moves the bleed rate, serialization is
-worth its cost; if it does not, the leak is something else. Its cost lands entirely in the
-rollout — each lane's context needs the previous lanes' *drawn and cleaned* rows, so the 16
-readouts serialize with a clean between each, and `decode_tick_heads` already syncs once per
-(tick, decode) ⇒ 16× that per tick. Affordable (renders are a per-checkpoint diagnostic) but it
-makes the `decode_tick_heads` sync a soft prerequisite, and it shows up as slower checkpoints,
-which is easy to misattribute.
-
-Note from the census below what the *existing* within-stack instrument slot is worth: outside
-the lead-in, a lane changes instrument 87 times in the whole corpus. The "instrument first,
-then fingers ascending" position inside a stack is very nearly a lead-in-only phenomenon.
-
----
+**Also still unbuilt, from the same analysis: a per-tick COUNT head.** A head predicting how
+many lanes onset at `t+1`, logged against the free run's realized count, turns item 1's
+accumulation into a per-tick calibration error you can watch. Serialization has since made the
+*sampler* incapable of firing two lanes at once, so the question it answers has narrowed — but
+"does the model know how dense this passage should be?" is not the same question as "can it
+emit two events in one tick", and only the first is now open. Ship it as a metric; the obvious
+follow-on (sample `N`, take the top-`N` onset probabilities) is a genuine distributional edit
+and stays undecided.
 
 ## Done
+
+### Lane stacking: one change, of one lane, per tick (HAR-036, commit `24d8349`)
+
+Item 7's first half, and the direct answer to item 1. The grid now serializes the **lanes**
+against each other as well as each lane's own changes: a musical step spans `D = Σᵢ cᵢ` ticks
+instead of `maxᵢ cᵢ`, lanes take their turns in ascending index, and a lane holds its waiting
+row until its turn then freezes on its settled tick. The io names the command outright —
+`acting (1)` + `change (1 + fingers)` per lane, io 747 → 757 — supervised as a chain,
+`P(which lane moves) · P(which slot | that lane)`, the first factor being the 16 `acting`
+columns read as ONE 17-way categorical. Generation draws from that joint and **projects** onto
+it: unnamed lanes are copied verbatim, and the named lane's row is its previous row with only
+the named slot re-decoded. Full design rationale is in the commit message; `CLAUDE.md` carries
+the resulting system.
+
+**The width census that decided it** (415 songs, `LaneOrder::Random`, production `IoConfig`;
+`c` counted per lane per step, the lead-in as one change per lane):
+
+| grid width                       | pooled    | first ~500 current-grid ticks |
+| -------------------------------- | --------- | ----------------------------- |
+| current, `Σₛ maxᵢ cᵢ`            | 1.00×     | 1.00×                         |
+| full serialization, `Σₛ Σᵢ cᵢ`   | **1.96×** | **1.65×**                     |
+| drums-parallel hybrid            | 1.56×     | 1.40×                         |
+
+Widest single step under `Σ`: **35 ticks**, against a theoretical `LANES · (1 + fingers)` =
+144. Per-lane share of `Σ cᵢ`: lane 9 alone is **27.3%**, the 15 melodic lanes a near-uniform
+4.6–5.2% each (which is `LaneOrder::Random` working — there is no lane-index structure left to
+read).
+
+Two predictions from the earlier analysis came out **wrong**, both usefully:
+
+- The prefix ratio is *lower* than the pooled one (1.65× vs 1.96×), not higher. The reasoning
+  was that the opening is where lanes co-onset hardest, so restricting to the region a run
+  actually reaches should make serialization look worse. It does the opposite — the opening's
+  16-tick lead-in is already fully serialized under both schemes, and the entries it front-loads
+  are spread over more steps than assumed.
+- The runaway guard's 16× loosening (`max_stack_ticks` 9 → 144) was called "the sharpest
+  argument against full serialization". At a measured widest step of 35 it is a backstop, not a
+  live constraint. It remains true that under `Σ` **any** lane's spurious stack bit stalls the
+  whole global step, where under `max` one lane's was bounded by the step's widest — that is a
+  real change in failure mode, just not a real change in headroom.
+
+The hybrid (drums parallel, the 15 melodic lanes serialized) was rejected: it saves 1.65 → 1.40
+and splits the grammar in two, and the whole point is that the sampler cannot express a
+simultaneous pair.
+
+**Three things this changed that were not the point, and are easy to trip over:**
+
+- **The transition weight and the frontier's `changed` populations now compare the io's musical
+  CONTENT only** (`regression::content_width` = the row minus `stack | acting | change`). The
+  scheduler tail moves on *every* lane at *every* tick by construction, so comparing whole rows
+  would mark every lane-tick changed and flatten both into no-ops — silently, with every chart
+  still drawing.
+- **`changed_isolated` degenerated into the rare split.** The stack bit is global, so it is set
+  on every tick of a multi-change step: a tick is isolated only when its whole musical step,
+  across all 16 lanes, is one tick wide. Sparse passages still produce them (the tiny
+  integration song has 2 of 10 changed ticks), but the frontier product is now carried in
+  practice by `changed_stacked`, and on a window with no isolated ticks it degenerates to that
+  factor alone via the vacuous-1.0 rule. **Read the counts on `joint/changed`, not just the
+  rates.**
+- **Restrike became a one-tick pulse**, cleared by the next tick unless re-named. It had to:
+  otherwise `row_t = row_{t−1} + the named change` is not an identity — a bit survives a freeze
+  it does not belong to — and generation's fed-back row drifts off-distribution from tick 1.
+  `logit_view` reads the same rule (`x ↦ 2·stack·x − 1`), so the copy stays exact and
+  parameter-free.
+
+**`window_ticks` stayed at 192.** A tick buys ~40% less music now, and widening the window is
+the obvious compensation — but VRAM is already near the 4.6GB corruption cliff, and holding it
+fixed keeps HAR-036 a single-variable change against HAR-035 on everything but the
+representation. The consequence lands on item 5, which is now strictly more binding than when
+it was written.
 
 ### The gate weight stack: `note_gate_pos_weight 8 → 1`, `active_channel_loss_weight 10 → 1`
 
@@ -408,7 +526,7 @@ free-run total 4.00× the reference → **1.21×**. Numbers below.
 
 Two things this taught that the plan did not predict:
 
-- **Old item 7 (within-lane over-density) was wrong.** It claimed the gate offset did not touch
+- **The then-item 7 (within-lane over-density) was wrong.** It claimed the gate offset did not touch
   it and items 1–2 would not cure it. They largely did: voiced onsets 289 → 176 against a
   reference 164. What survives is a different failure — single-tick pops on never-sounded lanes
   that *lengthen* under free-run feedback (new item 2).
@@ -503,6 +621,106 @@ range. See `CLAUDE.md` §TensorBoard planes.
 ---
 
 ## Measured evidence
+
+### HAR-035 (single song, the rectified-veto A/B)
+
+Config diff against HAR-034 is **exactly one field** (`silence_gate` → `silence_veto`);
+everything else — weights, ties, `mlp_dim`, `pos_w 1`, `A 1`, `T 4` — is identical, so this is a
+clean single-variable comparison. Only the RNG seed differs. HAR-034 ran to 39.3k, HAR-035 was
+accepted at 24.7k, so **`tb_read`'s trailing means are NOT comparable**; everything below is
+banded to `[23k, 25.4k]` on both runs.
+
+| series | HAR-034 | HAR-035 | Δ |
+|---|---:|---:|---:|
+| `joint/changed/all` | 95.399 | **97.085** | +1.686 |
+| `joint/changed/stacked` | 95.762 | 97.132 | +1.370 |
+| `joint/changed/isolated` | 95.509 | 97.233 | +1.724 |
+| `note_on/false_ons/all` | 0.1856 | **0.1333** | −28% |
+| ↳ `muted` | 0.1154 | **0.0678** | **−41%** |
+| ↳ `voiced` | 0.0702 | 0.0655 | −7% |
+| `note_on/gate/recall` | 97.777 | 98.564 | +0.787 |
+| `note_on/gate/specificity` | 99.849 | 99.891 | +0.042 |
+| `curriculum/window_cap/cap` | 1.983 | 2.381 | +20% |
+| `loss/total` | 0.0396 | 0.0292 | −26% |
+| `bit/restrike/recall` | 99.749 | 99.902 | +0.153 |
+| `bit/stack/recall` | 99.492 | 99.705 | +0.213 |
+| `joint/changed/lead_in` | 60.93 | 60.48 | −0.45 |
+| `rim_gate/mean/copy` | 96.92 | 93.68 | −3.24 |
+| `rim_gate/mean/temporal` | 79.68 | 69.99 | −9.69 |
+
+**HAR-035 at 25.4k ≈ HAR-034 at 39.3k across the board** (`joint/changed/all` 97.92 vs 98.14,
+`false_ons/all` 0.115 vs 0.122 — already better, curriculum cap 2.59 vs 2.62): same quality at
+~65% of the steps, still climbing.
+
+**Recall AND specificity both rose.** A term that merely biased toward silence trades one for the
+other; both moving is discrimination, not thresholding. And the gain is concentrated on **muted**
+lanes (−41% vs −7% voiced) — the population the design targeted.
+
+**The learned veto (`bpk_read.py` on `veto_proj`, 24.7k).** Every slot alive: weights moved from
+exactly 0 to ±0.33, biases from −2.0 to −1.10…−1.70.
+
+| family | mean bias | `softplus(b)` | mean ‖w‖ (per unit ‖q‖) |
+|---|---:|---:|---:|
+| gate (8) | −1.394 | 0.222 | **1.324** |
+| restrike (8) | −1.174 | 0.272 | 0.760 |
+| stack (1) | −1.454 | 0.210 | 0.746 |
+
+The gate carries **1.74×** the conditional weight of restrike, and the two families split in
+*opposite* directions on bias vs weight — restrike took the largest constant veto and the
+smallest conditional one, the gate the reverse. **A shared scalar per finger could not have
+represented that**, which retroactively settles the separate-slots decision.
+
+**`--lane-diag` on HAR-035 (24.7k) vs HAR-034 (38.7k, its final checkpoint).** Not step-matched —
+HAR-034 has 57% more training — so read directional results only where the gap makes them harder,
+not easier.
+
+*Cross-lane bleed is UNMOVED* (item 1 untouched, as designed — nothing forced the veto to learn a
+cross-lane predicate):
+
+| teacher-forced | HAR-034 | HAR-035 |
+|---|---:|---:|
+| another lane onsets — argmax | 0.148% | 0.148% |
+| another lane onsets — sampled | 0.262% | 0.254% |
+| no other onset — argmax | 0.000% | 0.000% |
+| leaked notes | 17 | 17 |
+| pitch class = one just onset elsewhere | 82% | 88% |
+
+*Gate logits by transition* — the measurement that shows where the veto acts (`wrong` = argmax
+error on that population):
+
+| population | n | HAR-034 mean | wrong | HAR-035 mean | wrong |
+|---|---:|---:|---:|---:|---:|
+| **release** (act→rest) | 154 | −7.41 | 0.649% | **−9.00** | **0.000%** |
+| sustain (act→act) | 1196 | +8.51 | 0.167% | +7.86 | 0.836% |
+| onset (rest→act) | 156 | +5.01 | 3.205% | +3.81 | 10.256% |
+| silent (rest→rest) | 37278 | −12.77 | 0.056% | −13.56 | 0.054% |
+
+On a release the copy pushes ON by `β·g_copy ≈ 7.7 × 0.94 ≈ +7.2`, and HAR-035 still reaches
+−9.0 — **~16 logits of net downward force against a wide-open copy**, with release failures
+1/154 → **0/154**. That is the design's central claim, and it survives the step gap because
+HAR-034 had *more* training and still missed one. **It is conditional, not a bias**: `silent` is
+96% of the population and barely moved, so all the movement sits in the four ticks around a
+note's life. The onset/sustain regressions are the open question recorded in item 3.
+
+*Lane individuation improved* (with 36% fewer steps):
+
+| | HAR-034 | HAR-035 |
+|---|---:|---:|
+| mean \|Δgate logit\| / mean \|gate logit\| | 0.116 | 0.133 |
+| mean `cos(row_a, row_b)` | 0.9673 | 0.9496 |
+| `cos` after removing each tick's mean | +0.0062 | **−0.0218** |
+| `lane_addr_out` shared energy | 36.0% | **29.7%** |
+| `lane_addr_out` pairwise \|cos\| | 0.3147 | 0.2465 |
+
+Mean row norm also halved (178 → 88) while mean \|gate logit\| rose (11.63 → 12.12) — magnitude
+concentrating on the decision column.
+
+**Trap this run encodes: single-checkpoint renders are worthless here.** HAR-034's free-run
+spurious count swings 8 → 31 → 25 on *adjacent* checkpoints. Band them. Over `[15k, 25.5k]`,
+lanes sounding: HAR-034 `12,14,10,13,10,13,12,14` (mean 12.25, no trend) vs HAR-035
+`11,11,8,10,7,8,8` (mean 9.0, trending down) against a reference of **4** — while spurious and
+voiced onset counts are a wash. The audible win is lanes that should not sound at all, which is
+item 4's *symptom* moving without item 4's causes being touched.
 
 ### HAR-033 / HAR-034 (single song, the weighting A/B)
 
@@ -679,6 +897,16 @@ onto the AR.
 - `key_factor_dim` became `finger_factor_dim`: same mechanism (a shared alphabet across
   fingers and lanes), now spanning a finger's whole coordinate block rather than just its
   128 key columns.
+- Anything stating an **io width of 747**, a step width of `D = maxᵢ cᵢ`, a **per-lane** stack
+  bit, or "all 16 lanes are sampled independently within a tick" predates HAR-036
+  (`24d8349`). See the Done entry above: the io is 757, a step is `Σᵢ cᵢ` wide, the stack bit
+  is global on the grid (per-lane only on a ragged expanded lane), and a tick carries at most
+  one change of one lane.
+- **`expand_lane`'s third argument changed meaning**, silently and compatibly: it was
+  `Option<lane_index>` (how many null ticks to prepend) and is now `bool` (lead-in on/off).
+  The grid, not the expansion, is what spreads the 16 establishments over 16 ticks.
+- A **restrike bit that persists across a freeze** is pre-HAR-036 behavior. Restrike is now a
+  one-tick pulse.
 
 **The instrument set-phase.** A synthetic training phase used to drill all 122 instrument
 classes uniformly, because one streamed song exercises a handful and the rest of the readout

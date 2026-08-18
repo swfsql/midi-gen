@@ -1,11 +1,13 @@
 //! Parse → stack-expand → **globally align** → model, end to end on a real (in-memory) song.
 //!
 //! The 16 lanes are expanded independently and are therefore *ragged*: a step where lane `i`
-//! changes `cᵢ` fingers becomes `cᵢ` ticks. [`chord_plus_single_song`] makes the lanes
-//! disagree on purpose — channel 0 strikes a 2-note chord (≥2 change ticks) while channel 1
-//! strikes one note (1 tick) — so the grid must widen that step to `D = maxᵢ cᵢ` and FREEZE
-//! channel 1 (repeat its settled tick) for the remainder. Getting this wrong misplaces every
-//! lane downstream, and the model would train against a grid generation does not reproduce.
+//! changes `cᵢ` slots becomes `cᵢ` ticks. The grid then serializes the lanes against each
+//! other too — step `s` spans `D = Σᵢ cᵢ` ticks and the lanes take their turns in ascending
+//! index — so a lane is FROZEN for all of the step but its own turn.
+//! [`chord_plus_single_song`] makes the lanes disagree on purpose: channel 0 strikes a
+//! 2-note chord (≥2 change ticks) while channel 1 strikes one note (1 tick). Getting this
+//! wrong misplaces every lane downstream, and the model would train against a grid
+//! generation does not reproduce.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
@@ -22,26 +24,37 @@ fn a_widened_step_freezes_the_lane_that_settled_first() {
         "the chord step must serialize into ≥2 ticks, got {widest}"
     );
 
-    // wherever a lane runs out of changes before the step ends, the grid must repeat its
-    // SETTLED tick (stack bit 0) rather than advance it.
+    // Outside its own turn a lane must show a row it is HOLDING — the tick before its first
+    // change while it waits, its settled tick once it is done — never a fresh one.
     let mut froze_somewhere = false;
     let mut t = 0usize;
     for s in 0..a.plan.n_steps {
         let d = a.plan.d_of(s);
+        let mut offsets = [0usize; LANES];
+        let mut acc = 0usize;
+        for (c, off) in offsets.iter_mut().enumerate() {
+            *off = acc;
+            acc += a.plan.steps[c][s].changes;
+        }
         for dd in 0..d {
-            for c in 0..LANES {
-                let (start, len) = a.plan.steps[c][s];
+            for (c, &offset) in offsets.iter().enumerate() {
+                let span = a.plan.steps[c][s];
                 let local = a.grid.locals[t * LANES + c] as usize;
-                if dd < len {
-                    assert_eq!(start + dd, local, "step {s} offset {dd} lane {c}");
+                if dd >= offset && dd < offset + span.changes {
+                    assert_eq!(
+                        span.change(dd - offset),
+                        local,
+                        "step {s} offset {dd} lane {c}"
+                    );
+                    assert!(a.plan.expanded[c][local].change.is_some());
                 } else {
                     froze_somewhere = true;
-                    assert_eq!(
-                        start + len - 1,
-                        local,
-                        "a frozen lane must repeat its settled tick"
-                    );
-                    assert!(!a.plan.expanded[c][local].stack_bit);
+                    let want = if dd < offset {
+                        span.waiting()
+                    } else {
+                        span.settled()
+                    };
+                    assert_eq!(want, local, "a held lane must repeat a settled row");
                 }
             }
             t += 1;

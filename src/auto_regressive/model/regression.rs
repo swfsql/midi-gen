@@ -173,9 +173,34 @@ pub struct RegressionOutputIo {
     pub stack: BitHead,
     /// Instrument one-hot head.
     pub instrument: InstrumentHead,
+    /// The serialized grammar's **scheduler**: which lane moves at this tick, and which of
+    /// its slots. See [`ScheduleHead`].
+    pub schedule: ScheduleHead,
     /// Diagnostic rim-gate means `[2]` = `[mean g_tmp, mean g_copy]`. Set by the forward
     /// wrapper; `None` when the rim copy is off. Tracks copy-path engagement.
     pub path_gate_means: Option<Tensor<1>>,
+}
+
+/// The scheduler head's output: the acting-lane categorical and the chained change slot.
+///
+/// The **acting** rate is reported twice on purpose. Most musical steps change nothing
+/// anywhere, so `acting_acc` over every tick is dominated by the `none` class and reads high
+/// for free — `acting_acc_moving`, restricted to the ticks where some lane really does move,
+/// is the honest one, and it is the number to watch: it is what decides who is allowed to
+/// change at generation, so a miss there is not a wrong column, it is the tick handed to the
+/// wrong lane.
+pub struct ScheduleHead {
+    /// Inner-backend copy of the unweighted `acting + change` term.
+    pub loss: Tensor<1>,
+    /// Argmax accuracy of the `LANES + 1`-way acting categorical over **every** tick.
+    pub acting_acc: Tensor<1>,
+    /// The same, restricted to ticks where some lane moves (`none` excluded).
+    pub acting_acc_moving: Tensor<1>,
+    /// How many ticks that population held (`0` ⇒ skip logging).
+    pub acting_moving_count: Tensor<1>,
+    /// Argmax accuracy of the change slot over the acting lane-ticks.
+    pub change_acc: Tensor<1>,
+    pub change_count: Tensor<1>,
 }
 
 /// Gate×key note-on head.
@@ -367,6 +392,22 @@ pub(super) fn in_mask_mass_metric(
 /// previous tick to compare — also where the detached SSM state is coldest). Shared by the
 /// transition loss weight (on the loss device) and the transition-masked joint populations
 /// (on the inner backend) so the two definitions can never drift.
+/// The io's **content** prefix — everything before the scheduler tail, i.e. `note_on |
+/// restrike | group | member`.
+///
+/// This is what "did this tick change?" has to be asked of. The tail's three columns move on
+/// *every* lane at *every* tick by construction: the acting one-hot follows whichever lane
+/// is taking its turn, its `change` slot moves with it, and the global stack bit counts down
+/// the step. Comparing whole rows would therefore mark every lane-tick as changed and quietly
+/// flatten both the transition loss weight and the frontier's `changed` populations into
+/// no-ops. The musical content — onset, release, relocation, restrike, instrument change —
+/// is the thing those two are about, and it lives entirely in this prefix.
+pub(super) fn content_width(config: &IoConfig) -> usize {
+    config.io_dim() - config.stack_width() - config.acting_width() - config.change_bins()
+}
+
+/// Per-tick "the target differs from the previous tick" mask, `[b, seq]`. Pass the
+/// [`content_width`] prefix, not the whole row.
 pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
     let [batch_size, sequence_len, _] = t.dims();
     if sequence_len > 1 {
@@ -698,6 +739,105 @@ fn instrument_head(
     (term, head, ok)
 }
 
+/// The **scheduler** head: which lane changes at this tick, and which of its slots.
+///
+/// This is the one head that is NOT per-lane. `acting` is a single io column, but the 16
+/// lanes' copies of it are one categorical: at most one lane may move per tick, so the
+/// distribution has `LANES + 1` outcomes (each lane, or "nothing moves"). Reading them as 16
+/// independent bits would put the whole point of serializing the lanes back where it was —
+/// a sampled tick could fire two lanes at once, and a cross-lane leak could ride alongside a
+/// real event instead of having to displace it.
+///
+/// The 17th logit is a **constant `0`**, not a parameter. `lane_out`'s bias on the acting
+/// column is shared across the lanes, so shifting all 16 logits together is already
+/// expressible; a learnable reference would be exactly that degree of freedom twice.
+///
+/// `change` chains off it — `P(which lane) · P(which slot | that lane)` — and is masked to
+/// the acting lane, the same way the member NLL is masked where the group is `none`: a lane
+/// that is not moving names no slot, and its io leaves the segment all-zero.
+///
+/// Both `logits`/`targets` pairs arrive in the **lane-folded** view (`batch = b · LANES`,
+/// laid out batch-major then lane, per [`super::fold_lanes`]); the acting term unfolds back.
+#[allow(clippy::too_many_arguments)]
+fn schedule_head(
+    acting_logits: Tensor<3>,
+    acting_targets: Tensor<3>,
+    change_logits: Tensor<3>,
+    change_targets: Tensor<3>,
+    acting_m: Tensor<3>,
+    tgt_acting_m: Tensor<3>,
+    change_m: Tensor<3>,
+    tgt_change_m: Tensor<3>,
+    tick_weight: Option<Tensor<3>>,
+    lanes: usize,
+    is_ad: bool,
+    config: &IoConfig,
+) -> (Tensor<1>, ScheduleHead) {
+    let [rows, sequence_len, _] = acting_targets.dims();
+    assert_eq!(0, rows % lanes);
+    let batch = rows / lanes;
+    let change_bins = change_targets.dims()[2];
+    let device = acting_logits.device();
+
+    // `[b·lanes, seq, 1] → [b, seq, lanes]`, then the 17th "nothing moves" outcome: a
+    // constant-0 logit, and a target column that is 1 exactly when no lane's is.
+    let across = |x: Tensor<3>| -> Tensor<3> {
+        x.reshape([batch, lanes, sequence_len]).swap_dims(1, 2)
+    };
+    let with_none = |x: Tensor<3>, none: Tensor<3>| Tensor::cat(vec![x, none], 2);
+    let zeros = |d: &Device| Tensor::<3>::zeros([batch, sequence_len, 1], d);
+    let acting_l = across(acting_logits);
+    let acting_t = across(acting_targets.clone());
+    let none_t = (acting_t.clone().sum_dim(2).neg() + 1.).clamp(0., 1.);
+    let acting_l17 = with_none(acting_l, zeros(&device));
+    let acting_t17 = with_none(acting_t, none_t.clone());
+
+    // Per-TICK weight for a per-tick head: the lane-mean of the per-lane-tick weight. Tail
+    // padding is zero on every lane, so a padded tick still drops out entirely.
+    let tick_w = tick_weight.unwrap_or_else(|| Tensor::<3>::ones([rows, sequence_len, 1], &device));
+    let acting_w = across(tick_w.clone()).mean_dim(2);
+    let acting_term = loss::categorical::nll_loss_masked(
+        acting_l17,
+        acting_t17.clone(),
+        acting_w.expand([batch, sequence_len, lanes + 1]),
+    );
+    // The slot, only where a lane actually moves.
+    let change_term = loss::categorical::nll_loss_masked(
+        change_logits,
+        change_targets,
+        (acting_targets.clone() * tick_w).expand([rows, sequence_len, change_bins]),
+    );
+    let term = acting_term * config.acting_loss_weight + change_term * config.change_loss_weight;
+
+    // ---- metrics (inner backend) ----
+    let m_device = acting_m.device();
+    let acting_m17 = with_none(across(acting_m), zeros(&m_device));
+    let tgt_m17 = {
+        let t = across(tgt_acting_m.clone());
+        let none = (t.clone().sum_dim(2).neg() + 1.).clamp(0., 1.);
+        with_none(t, none)
+    };
+    let acting_ok = loss::categorical::correct_per_tick(acting_m17, tgt_m17.clone());
+    // The `none` class is the majority (most musical steps change nothing anywhere), so the
+    // aggregate rate is not readable on its own — split out the ticks that actually move.
+    let moving = (tgt_m17.narrow(2, lanes, 1).neg() + 1.).reshape([batch, sequence_len]);
+    let moving_count = moving.clone().sum();
+    let acting_acc_moving = (acting_ok.clone() * moving).sum() / moving_count.clone().clamp_min(1.);
+    let acting_flag_m = tgt_acting_m.reshape([rows, sequence_len]);
+    let change_ok =
+        loss::categorical::correct_per_tick(change_m, tgt_change_m) * acting_flag_m.clone();
+    let change_count = acting_flag_m.sum();
+    let head = ScheduleHead {
+        loss: strip_if(term.clone(), is_ad),
+        acting_acc: acting_ok.mean(),
+        acting_acc_moving,
+        acting_moving_count: moving_count,
+        change_acc: change_ok.sum() / change_count.clone().clamp_min(1.),
+        change_count,
+    };
+    (term, head)
+}
+
 /// Loss + metrics for one batch of **lane-ticks**, `[batch, sequence, io_dim]` — call it on
 /// the lane-folded view ([`super::fold_lanes`]), so `batch = b · 16`.
 ///
@@ -741,6 +881,7 @@ pub fn regression_loss(
     collection_m: Option<Tensor<3>>,
     frontier_mask_m: Option<Tensor<3>>,
     drum_mask: Option<Tensor<2>>,
+    lanes: usize,
     config: &IoConfig,
 ) -> RegressionOutputIo {
     let [batch_size, sequence_len, input_dim] = targets_io.dims();
@@ -755,6 +896,8 @@ pub fn regression_loss(
     // round-trips), so the forward tensors are stripped to the inner backend ONCE via this
     // bool and every metric derives from the `_m` copies.
     let is_ad = logits.device().is_autodiff();
+    // Transitions are asked of the musical content only — see `content_width`.
+    let content_w = content_width(config);
 
     // Targets for the LOSS: grad-free but on the logits' device (autodiff in training).
     let [
@@ -763,6 +906,8 @@ pub fn regression_loss(
         targets_groups,
         targets_members,
         targets_stack,
+        targets_acting,
+        targets_change,
     ] = config.split(targets_io.clone().detach());
     let [
         notes_on,
@@ -770,6 +915,8 @@ pub fn regression_loss(
         group_logits,
         member_logits,
         stack_logits,
+        acting_logits,
+        change_logits,
     ] = config.split(logits.clone());
 
     // Per-tick **transition weight** `[b, seq, 1]`: a tick whose io content differs from the
@@ -777,7 +924,7 @@ pub fn regression_loss(
     // holds the rim copy reproduces for free, so this re-concentrates the gradient on the
     // rare events that actually move the model. A loss-only CONSTANT on the logits' device.
     let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
-        let changed = changed_tick_mask(targets_io.clone().detach()); // [b, seq]
+        let changed = changed_tick_mask(targets_io.clone().detach().narrow(2, 0, content_w)); // [b, seq]
         let w = changed * (config.transition_loss_weight - 1.) + 1.;
         san(&w);
         w.reshape([batch_size, sequence_len, 1])
@@ -806,14 +953,29 @@ pub fn regression_loss(
     let drum_mask_m = drum_mask.clone().map(|d| strip_if(d, is_ad));
 
     // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
-    let [notes_on_m, restrike_m, groups_m, members_m, stack_m] =
-        config.split(strip_if(logits, is_ad));
+    let [
+        notes_on_m,
+        restrike_m,
+        groups_m,
+        members_m,
+        stack_m,
+        acting_m,
+        change_m,
+    ] = config.split(strip_if(logits, is_ad));
     let targets_m = strip_if(targets_io, is_ad);
     // Inner changed mask for the transition-masked joint populations (the same helper as the
     // loss weight, on the metric topology; computed unconditionally — the metric exists even
     // at `transition_loss_weight` 1.0).
-    let changed_m = changed_tick_mask(targets_m.clone());
-    let [tgt_on_m, tgt_re_m, tgt_group_m, tgt_member_m, tgt_stack_m] = config.split(targets_m);
+    let changed_m = changed_tick_mask(targets_m.clone().narrow(2, 0, content_w));
+    let [
+        tgt_on_m,
+        tgt_re_m,
+        tgt_group_m,
+        tgt_member_m,
+        tgt_stack_m,
+        tgt_acting_m,
+        tgt_change_m,
+    ] = config.split(targets_m);
 
     let (notes_on_term, note_on) = note_on_head(
         notes_on,
@@ -870,16 +1032,32 @@ pub fn regression_loss(
         targets_stack,
         stack_m,
         tgt_stack_m,
+        tick_weight.clone(),
+        is_ad,
+        config,
+    );
+    let (schedule_term, schedule) = schedule_head(
+        acting_logits,
+        targets_acting,
+        change_logits,
+        targets_change,
+        acting_m,
+        tgt_acting_m,
+        change_m,
+        tgt_change_m,
         tick_weight,
+        lanes,
         is_ad,
         config,
     );
 
-    // total loss: the heads logged their unweighted terms; the weights live here.
+    // total loss: the heads logged their unweighted terms; the weights live here (the
+    // scheduler head carries its own two, since it composes two terms).
     let loss: Tensor<1> = notes_on_term * note_loss_scale
         + restrike_term * config.restrike_loss_weight
         + instrument_term
-        + stack_term * config.stack_loss_weight;
+        + stack_term * config.stack_loss_weight
+        + schedule_term;
     san(&loss);
 
     RegressionOutputIo {
@@ -889,6 +1067,7 @@ pub fn regression_loss(
         restrike,
         stack,
         instrument,
+        schedule,
         path_gate_means: None,
     }
 }

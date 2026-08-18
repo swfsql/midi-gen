@@ -436,5 +436,58 @@ pub mod fingers {
     }
 }
 
+pub mod schedule {
+    use super::*;
+    use crate::song::io::IoConfig;
+    use crate::song::note_sequence::ChangeSlot;
+
+    /// Collapse the **scheduler** heads of one tick: which lane changes, and which of its
+    /// slots.
+    ///
+    /// `acting` is the 16 lanes' `acting` columns in lane order, read as ONE categorical
+    /// with a 17th "no lane moves" outcome whose logit is a constant `0` (see
+    /// `IoConfig::acting_width`). Drawing from the joint is the whole point of serializing
+    /// the lanes — two lanes cannot come out of one draw, so a spurious event has to
+    /// displace the real one instead of joining it.
+    ///
+    /// `change_flat` is `[lanes · change_bins]`; only the acting lane's segment is read,
+    /// and only if a lane acts at all.
+    ///
+    /// **Real io is not a logit read.** A hard row has `acting = 1` on exactly one lane, or
+    /// `0` everywhere when the step changes nothing — and `0` ties the constant `none`
+    /// logit, which an argmax would resolve to lane 0. So the real-io branch tests the
+    /// column outright rather than ranking it.
+    pub fn collapse_schedule_host<R: Rng + ?Sized>(
+        acting: &[f32],
+        change_flat: &[f32],
+        lanes: usize,
+        io: &IoConfig,
+        source: DecodeSource,
+        rng: &mut R,
+    ) -> (Option<usize>, Option<ChangeSlot>) {
+        assert_eq!(lanes, acting.len());
+        assert_eq!(lanes * io.change_bins(), change_flat.len());
+        let actor = if source.is_real_io() {
+            acting.iter().position(|&v| v > 0.5)
+        } else {
+            // the 17th outcome sits at index `lanes`, logit 0.
+            let mut with_none = acting.to_vec();
+            with_none.push(0.0);
+            let pick = super::fingers::pick_class(&with_none, source.is_greedy(), rng);
+            (pick < lanes).then_some(pick)
+        };
+        let change = actor.and_then(|c| {
+            let bins = io.change_bins();
+            let slot = super::fingers::pick_class(
+                &change_flat[c * bins..(c + 1) * bins],
+                source.is_greedy(),
+                rng,
+            );
+            ChangeSlot::from_index(slot, io.note_on_fingers)
+        });
+        (actor, change)
+    }
+}
+
 #[cfg(test)]
 mod tests;

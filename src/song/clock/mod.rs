@@ -168,7 +168,7 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, io: &IoConfig) -> 
     let [b16, one, _io] = input.dims();
     assert_eq!(one, 1);
     assert_eq!(b16, batch_size * 16);
-    let [notes_on, _restrike, groups, _member, _stack] = io.split(input);
+    let [notes_on, _restrike, groups, _member, _stack, _acting, _change] = io.split(input);
     let f = io.note_on_fingers;
     let width = io.note_on_finger_width();
     // non-rest note-on mass per row: everything past the gate column of every finger —

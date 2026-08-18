@@ -112,13 +112,22 @@ def load(dump_dir):
 
 
 def segments(meta):
-    """Offsets of the io row's five segments, per `IoConfig::split`."""
+    """END offsets of the io row's segments, per `IoConfig::split`.
+
+    The tail past `member` is the serialized grammar's scheduler: the global stack bit, this
+    lane's `acting` column (a one-hot ACROSS the 16 lanes) and the `change` one-hot naming
+    which of its slots it moves. Dumps that predate those two omit them from `meta`.
+    """
     f, w = meta["fingers"], meta["finger_width"]
     note_on = f * w
     restrike = note_on + f
     group = restrike + meta["instrument_group_bins"]
     member = group + meta["instrument_member_bins"]
-    return dict(note_on=note_on, restrike=restrike, group=group, member=member)
+    stack = member + meta.get("stack_width", 1)
+    acting = stack + meta.get("acting_width", 0)
+    change = acting + meta.get("change_bins", 0)
+    return dict(note_on=note_on, restrike=restrike, group=group, member=member,
+                stack=stack, acting=acting, change=change)
 
 
 def gate_cols(meta):

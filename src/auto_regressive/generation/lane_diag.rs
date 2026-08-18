@@ -123,7 +123,9 @@ pub fn lane_diag(
 
     // Timing from the real grid: every input tick is real, so the decoded stack bits are never
     // consulted and the clock is exactly the grid's own (see CLAUDE.md §Diagnostics).
-    let timing = real_grid_timing(&real, total, io_dim - io.stack_width());
+    let change_idx = io_dim - io.change_bins();
+    let acting_idx = change_idx - io.acting_width();
+    let timing = real_grid_timing(&real, total, acting_idx - io.stack_width(), acting_idx);
     let mut cursors = ClassCursors::stream();
     let (logits, chain) = chunked_span(
         &model,
@@ -297,7 +299,8 @@ fn write_meta(
          \"io_dim\": {},\n  \"fingers\": {},\n  \"finger_width\": {},\n  \
          \"key_pc_bins\": {pc},\n  \"key_octave_bins\": {oct},\n  \"drum_key_bins\": {drum},\n  \
          \"instrument_group_bins\": {},\n  \"instrument_member_bins\": {},\n  \
-         \"stack_width\": {},\n  \"drum_lane\": {},\n  \"lane_order\": \"Sorted\",\n  \
+         \"stack_width\": {},\n  \"acting_width\": {},\n  \"change_bins\": {},\n  \
+         \"drum_lane\": {},\n  \"lane_order\": \"Sorted\",\n  \
          \"song\": \"{song_path}\"\n}}\n",
         io.io_dim(),
         io.note_on_fingers,
@@ -305,6 +308,8 @@ fn write_meta(
         io.instrument_group_bins,
         io.instrument_member_bins,
         io.stack_width(),
+        io.acting_width(),
+        io.change_bins(),
         crate::song::instruments::DRUM_LANE,
     );
     std::fs::write(out_dir.join("meta.json"), meta)?;

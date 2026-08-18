@@ -24,7 +24,7 @@ use rand_chacha::ChaCha8Rng;
 /// rest silent) — the domain the teacher-forced generation seed feeds.
 fn real_io_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), outer);
-    let ticks0 = expand_lane(&cn.channels[0].notes, outer, None);
+    let ticks0 = expand_lane(&cn.channels[0].notes, outer, false);
     let seq = ticks0.len();
     let rest = SingleTickNotes::new(outer);
 
@@ -75,16 +75,18 @@ fn clean(
     rng: &mut ChaCha8Rng,
 ) -> Tensor<3> {
     let _ = seq;
-    state.clean_decoded_latents(
-        decoded,
-        None,
-        &[DecodeSource::Greedy], // logits, deterministic faithfulness decode
-        CleanMode::Reconstruction,
-        1, // batch_size
-        outer,
-        NoteSequenceConfig::new().quantization,
-        rng,
-    )
+    state
+        .clean_decoded_latents(
+            decoded,
+            None,
+            &[DecodeSource::Greedy], // logits, deterministic faithfulness decode
+            CleanMode::Reconstruction,
+            1, // batch_size
+            outer,
+            NoteSequenceConfig::new().quantization,
+            rng,
+        )
+        .0
 }
 
 #[test]
@@ -153,6 +155,7 @@ fn clean_with(decoded: Tensor<3>, source: DecodeSource, seed: u64, outer: &IoCon
             NoteSequenceConfig::new().quantization,
             &mut ChaCha8Rng::seed_from_u64(seed),
         )
+        .0
         .into_data()
         .iter::<f32>()
         .collect()
@@ -195,16 +198,17 @@ fn clean_batched(
 ) -> Vec<Vec<f32>> {
     let batch = sources.len();
     let tiled = Tensor::cat(vec![decoded; batch], 0);
-    let cleaned = SmfState::new(batch, &NoteSequenceConfig::new()).clean_decoded_latents(
-        tiled,
-        None,
-        sources,
-        CleanMode::Reconstruction,
-        batch,
-        outer,
-        NoteSequenceConfig::new().quantization,
-        &mut ChaCha8Rng::seed_from_u64(seed),
-    );
+    let (cleaned, _sched) = SmfState::new(batch, &NoteSequenceConfig::new())
+        .clean_decoded_latents(
+            tiled,
+            None,
+            sources,
+            CleanMode::Reconstruction,
+            batch,
+            outer,
+            NoteSequenceConfig::new().quantization,
+            &mut ChaCha8Rng::seed_from_u64(seed),
+        );
     (0..batch)
         .map(|b| {
             cleaned
@@ -261,26 +265,28 @@ fn a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently()
 #[test]
 fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     // The AR rollout's teacher-forced seed path: REAL 0/1 io ticks cleaned under
-    // `CleanMode::Generation` (stack-bit timing + Phase-B held-key/stack-bit feedback,
-    // no lane frozen) — the mode combination the recon tests above don't touch.
+    // `CleanMode::Generation` (stack-bit timing + Phase-B held-key/stack-bit feedback, and
+    // the serialized grammar's one-lane-per-tick freeze) — the mode combination the recon
+    // tests above don't touch.
     let device = Device::default();
     let outer = io_tiny();
     let (real, seq) = real_io_16ch(&outer, &device);
-    let frozen = vec![false; 16];
 
     let clean = |rng_seed: u64, input: Tensor<3>| {
         let mut state = SmfState::new(1, &NoteSequenceConfig::new());
         let mut rng = ChaCha8Rng::seed_from_u64(rng_seed);
-        state.clean_decoded_latents(
-            input,
-            None,
-            &[DecodeSource::RealIo],
-            CleanMode::Generation { frozen: &frozen },
-            1, // batch_size
-            &outer,
-            NoteSequenceConfig::new().quantization,
-            &mut rng,
-        )
+        state
+            .clean_decoded_latents(
+                input,
+                None,
+                &[DecodeSource::RealIo],
+                CleanMode::Generation,
+                1, // batch_size
+                &outer,
+                NoteSequenceConfig::new().quantization,
+                &mut rng,
+            )
+            .0
     };
 
     let a = clean(1, real.clone());
@@ -296,31 +302,33 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
 }
 
 #[test]
-fn a_teacher_forced_seed_tick_re_encodes_in_the_layout_it_arrived_in() {
-    // The rollout feeds its seed ticks (real 0/1 io, parsed under the production
-    // MovingHand layout) through the SAME cleaning stage, and it is the CLEANED tensor —
-    // not the seed patch — that the model consumes. So cleaning must return the seed's
-    // own finger layout untouched, or the seed puts the model in a state it never
-    // trained on.
+fn the_projection_reproduces_the_expansion_tick_for_tick() {
+    // The rollout feeds its seed ticks (real 0/1 io, parsed under the production MovingHand
+    // layout) through the SAME cleaning stage, and it is the CLEANED tensor — not the seed
+    // patch — that the model consumes.
+    //
+    // Under the serialized grammar that cleaning is a **projection**: the acting lane's row
+    // is its previous row with only the named slot re-decoded, and every other lane is a
+    // copy the caller carries. So this pins the projection against the expansion that
+    // produced the input — apply "previous row + the one named change" down the stream and
+    // you must land back on exactly the row `expand_lane` wrote. Anything else and the
+    // rollout's own feedback drifts out of the training distribution from tick 1.
     //
     // `two_note_song` is the discriminating case at `note_on_fingers = 2`: key 60 sounds,
-    // ends, then key 64 sounds. MovingHand parks 60 on finger0 and gives 64 a fresh
-    // finger1 (register-ordered); re-deriving the layout here — as a sticky pass does —
-    // refills the lowest FREE finger and puts 64 back on finger0. Comparing the note-on
-    // block (gates, keys, and the Phase-B held-key overlay on resting fingers) pins it.
+    // ends, then key 64 sounds. MovingHand parks 60 on finger0 and gives 64 a fresh finger1
+    // (register-ordered); re-deriving the layout here — as a sticky pass does — refills the
+    // lowest FREE finger and puts 64 back on finger0.
     let device = Device::default();
     let outer = io_tiny();
     let (real_io, seq) = real_io_16ch(&outer, &device);
 
     let mut state = SmfState::new(1, &NoteSequenceConfig::new());
     let mut rng = ChaCha8Rng::seed_from_u64(0);
-    let cleaned = state.clean_decoded_latents(
+    let (cleaned, _sched) = state.clean_decoded_latents(
         real_io.clone(),
         None, // real io names its own coordinates — no chained correction to apply
         &[DecodeSource::RealIo], // the seed domain: real 0/1 io, always greedy
-        CleanMode::Generation {
-            frozen: &[false; 16],
-        },
+        CleanMode::Generation,
         1, // batch_size
         &outer,
         NoteSequenceConfig::new().quantization,
@@ -328,12 +336,30 @@ fn a_teacher_forced_seed_tick_re_encodes_in_the_layout_it_arrived_in() {
     );
     assert_eq!([16, seq, outer.io_dim()], cleaned.dims());
 
-    let [on_in, ..] = outer.split(real_io);
+    // Only lane 0 carries anything here, and only on the ticks where it acts — the rest of
+    // the tensor is the caller's carried state, not this call's output.
+    let width = outer.note_on_width();
+    let [on_in, ..] = outer.split(real_io.clone());
     let [on_out, ..] = outer.split(cleaned);
-    let expected: Vec<f32> = on_in.into_data().iter::<f32>().collect();
-    let actual: Vec<f32> = on_out.into_data().iter::<f32>().collect();
-    assert_eq!(
-        expected, actual,
-        "the cleaned seed tick must keep the finger→key assignment it arrived with"
-    );
+    let expected: Vec<f32> = on_in.narrow(0, 0, 1).into_data().iter::<f32>().collect();
+    let actual: Vec<f32> = on_out.narrow(0, 0, 1).into_data().iter::<f32>().collect();
+    let acting: Vec<f32> = real_io
+        .narrow(2, outer.io_dim() - outer.change_bins() - outer.acting_width(), 1)
+        .narrow(0, 0, 1)
+        .into_data()
+        .iter::<f32>()
+        .collect();
+    let mut acted = 0usize;
+    for t in 0..seq {
+        if acting[t] < 0.5 {
+            continue;
+        }
+        acted += 1;
+        assert_eq!(
+            &expected[t * width..(t + 1) * width],
+            &actual[t * width..(t + 1) * width],
+            "tick {t}: the projection must land on the row the expansion wrote"
+        );
+    }
+    assert!(acted >= 2, "the song must exercise more than one change");
 }

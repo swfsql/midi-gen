@@ -30,7 +30,7 @@ fn parse_expand_tensorize_feeds_the_model_end_to_end() {
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &io);
 
     // event-stack serialization of channel 0's musical steps → the tick stream the model reads.
-    let ticks = expand_lane(&cn.channels[0].notes, &io, None);
+    let ticks = expand_lane(&cn.channels[0].notes, &io, false);
     assert!(!ticks.is_empty());
 
     // per-tick tensor is exactly one lane's io width.
@@ -58,7 +58,7 @@ fn expanded_settled_ticks_carry_the_stack_bit_grammar() {
     // musical step clears it. So the final tick of the whole lane must be settled (bit 0).
     let io = io_tiny();
     let cn = notes_sequence(two_note_song(), &NoteSequenceConfig::new(), &io);
-    let ticks = expand_lane(&cn.channels[0].notes, &io, None);
+    let ticks = expand_lane(&cn.channels[0].notes, &io, false);
     assert!(
         !ticks.last().unwrap().stack_bit,
         "the lane's final tick must be settled"

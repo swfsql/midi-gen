@@ -72,6 +72,15 @@ pub fn io() -> IoConfig {
         // the continuation ticks of a multi-change step). Watch `stack_recall`.
         .with_stack_pos_weight(6.0)
         .with_stack_loss_weight(1.0)
+        // The serialized grammar's scheduler: `P(which lane moves next)` — one 17-way
+        // categorical read across the 16 lanes' `acting` columns plus a "nothing moves"
+        // reference — chained with `P(which of its slots | that lane)`. Full weight, on par
+        // with the instrument group: generation reads the first head to decide which lane is
+        // even allowed to change, and copies the other fifteen verbatim, so a miss there is
+        // not a wrong column but a tick handed to the wrong lane. Watch `schedule/acc`'s
+        // `moving` series — `all` is dominated by the `none` class and sits high for free.
+        .with_acting_loss_weight(1.0)
+        .with_change_loss_weight(1.0)
         .with_finger_layout(FingerLayout::MovingHand)
         // Opening lead-in: the 16 instrument establishments serialized one lane per tick, so
         // the opening arrangement is an autoregressive chain rather than 16 marginals drawn
@@ -186,7 +195,13 @@ pub fn training_config() -> TrainingConfig {
                 .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
-        .with_window_ticks(128 + 64) // aligned ticks per forward
+        // Aligned ticks per forward. Held at 192 across the lane-serialization change even
+        // though a tick now buys ~40% less music (a step spans `Σᵢ cᵢ` instead of `maxᵢ cᵢ`;
+        // measured ~1.65× over the prefix a run actually reaches). Widening the window is the
+        // obvious compensation and it is NOT free: VRAM is already near the 4.6GB corruption
+        // cliff, and holding the window fixed keeps this run a single-variable change against
+        // HAR-035 on everything but the representation.
+        .with_window_ticks(128 + 64)
         .with_max_consecutive_windows(60)
         .with_frontier_gate(0.95)
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still

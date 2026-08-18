@@ -8,7 +8,9 @@ A Rust application that **generates MIDI songs with a Mamba-3 SSM**. **One model
 autoregressor that reads a whole globally-aligned tick of an **event-serialized
 ("stacked") note representation** — all 16 MIDI channels at once — and predicts the
 **next** tick's io, supervised by a factored head stack (gate + chained pitch class ×
-octave note-on, restrike, chained instrument group × member, stack bit). The sequence opens
+octave note-on, restrike, chained instrument group × member, stack bit, and the chained
+scheduler naming which lane changes and in which slot). The serialization is **global**: a
+tick carries at most one change, of one lane. The sequence opens
 on **learnable start latents** whose readout predicts the song's first tick, so generation
 bootstraps seedlessly from the model itself. The SSM core comes from the sibling crate
 [`burn-mamba`](../burn-mamba/CLAUDE.md) (path dependency at `../burn-mamba`) on the
@@ -81,7 +83,9 @@ src/
 ├─ _main/config/         # binary-only experiment configs: {auto_regressive,generation}/a.rs
 ├─ song/                 # the MIDI data representation (parse → tensor), shared by everything
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane
-│  │                     #   (stack) → to_tensor / write_io_row (the host row writer)
+│  │                     #   (stack) → to_tensor / write_io_row (the host row writer);
+│  │                     #   ChangeSlot = the command a tick names; RowOverlay = the two
+│  │                     #   columns the aligned grid owns rather than the gathered tick
 │  ├─ io                 # IoConfig: io layout (5-way split) + per-head loss weights
 │  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum); the io's
 │  │                     #   group × member axes; DRUM_KEYS + DRUM_LANE
@@ -93,6 +97,7 @@ src/
 │  │                     #   regression = the per-head loss/metric units + regression_loss
 │  ├─ train/             # mod = TrainingConfig + async train entry + prep_worker;
 │  │  │                  #   aligned = ArGridPlan → AlignedGrid → AlignedSong (window views);
+│  │  │                  #     StepSpan = a lane's slice of a step (waiting/change/settled);
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
 │  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
 │                        #   render = teacher-forced + ground-truth diagnostics;
@@ -110,7 +115,8 @@ src/
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
 ├─ cli                   # AppArgs (pico-args); checkpoint prune/load; model+optim records
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
-├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor decode
+├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor decode;
+│                        #   schedule = the acting-lane × change-slot collapse
 └─ train_harness         # run lifecycle: RunConfig + resume/checkpoint_due/save_checkpoint/
                          #   sentinel/runtime_capped over cli's primitives
 ```
@@ -206,15 +212,26 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   and D2; the chain rule is an identity and costs nothing. **Lane 9 is exempt**: a GM drum
   number names a sound, not a pitch, so it keeps one flat softmax over the corpus's 65-key
   percussion vocabulary. The instrument chains the same way (`group × member`). **restrike**
-  = per-finger sigmoid bit (re-articulation while note-on stays high). **stack** = per-tick
-  sigmoid bit (look-ahead, below). The bit heads are pos-weighted against all-zero collapse
-  (with logged recall), and everything folds in the per-tick **transition weight**
-  (`IoConfig::transition_loss_weight`: changed ticks > holds; `1.0` = off).
-- **The grid** (`train/aligned`): the 16 lanes expand independently and are *ragged*, so a
-  musical step spans `D = maxᵢ cᵢ` ticks — a lane serializes its `cᵢ` change-ticks then
-  **freezes** (repeats its settled tick). `batch_size = 1`: one song's grid is its own
-  length, so songs cannot be batched. Step 0 is the **opening lead-in** (below), which rides
-  that same freeze to serialize the 16 instrument establishments one lane per tick.
+  = per-finger sigmoid **pulse** (re-articulation while note-on stays high; it belongs to the
+  tick that names it and is cleared by the next). **stack** = per-tick sigmoid bit
+  (look-ahead, below), now GLOBAL — the lanes are serialized, so "does this musical step
+  continue?" has one answer and all 16 columns carry it. The **scheduler** chains the same way
+  as the instrument: `P(which lane changes) · P(which of its slots | that lane)`, the first
+  factor being the 16 lanes' `acting` columns read as ONE 17-way categorical (16 lanes + "no
+  lane moves"), the second a per-lane `1 + fingers`-way softmax masked to the acting lane. The
+  bit heads are pos-weighted against all-zero collapse (with logged recall), and everything
+  folds in the per-tick **transition weight** (`IoConfig::transition_loss_weight`: changed
+  ticks > holds; `1.0` = off), which reads the io's musical CONTENT only — the scheduler tail
+  moves on every lane at every tick by construction (`regression::content_width`).
+- **The grid** (`train/aligned`): the 16 lanes expand independently and are *ragged*, and the
+  grid serializes **them** against each other too, so a musical step spans `D = Σᵢ cᵢ` ticks:
+  the lanes take their turns in ascending index, a lane holding its **waiting** row until its
+  turn, laying down its `cᵢ` change-ticks one per global tick, then **freezing** on its settled
+  tick. `batch_size = 1`: one song's grid is its own length, so songs cannot be batched. Step 0
+  is the **opening lead-in** (below) — no longer a special construction, just this rule applied
+  to a step in which every lane changes exactly once. Two columns cannot be a gather off
+  `locals` and are overlaid per `(tick, lane)` (`song::note_sequence::RowOverlay`): `acting`,
+  and the global stack bit.
 - **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` rows
   (burn-mamba `ClassLatent::Start`, which owns their param) open every sequence **below
   `in_proj`** — they are not io ticks and carry no io semantics, only state. The **last**
@@ -228,10 +245,13 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
 - **Generation** (`generation`): tick 0 comes from the prime; thereafter feed the previous
   cleaned io tick, sample + clean the predicted next tick (emitting its MIDI), feed it back.
   No latent, no round trip: the model's input language and its output language are the same
-  hard 0/1 io, so the free-run distribution matches training by construction. A **frozen**
-  lane re-feeds its stored settled tick and emits nothing — purely an io-level operation,
-  since the SSM state is joint over all 16 lanes and a frozen lane is *supposed* to look
-  static to it.
+  hard 0/1 io, so the free-run distribution matches training by construction. The sample is a
+  **legality projection** onto the grammar, not a free row: the acting draw names one lane,
+  every other lane re-feeds its stored row and emits nothing, and the named lane's next row is
+  its previous row with ONLY the named slot re-decoded (restrike pulses clear either way). So a
+  spurious event has to *displace* a real one rather than ride alongside it. Freezing is purely
+  an io-level operation — the SSM state is joint over all 16 lanes and a frozen lane is
+  *supposed* to look static to it.
 
 ### Formulas
 
@@ -239,9 +259,11 @@ The canonical math (matches the code; update together). `σ` = sigmoid, `⊙` = 
 `[a | b]` = concat. One lane's io width is
 
 ```text
-io    = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1
-      = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 = 747       # the production layout
-f_io  = fingers·(1 + d_f) + tail = 8·(1 + 48) + 35 = 427  # the factored view, d_f = 48
+io    = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1 + 1 + (1 + fingers)
+      = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 + 1 + 9 = 757   # the production layout
+        #                                     stack ─┘ │   └─ change (acting lane's slot)
+        #                                      acting ─┘
+f_io  = fingers·(1 + d_f) + tail = 8·(1 + 48) + 45 = 437  # the factored view, d_f = 48
 coords= 1 + pc + octave + drum − 1 = 88                   # what d_f compresses
 ```
 
@@ -367,14 +389,26 @@ under the softmax or already covered by the base logits.
 the logits row share a layout, but two segments read inverted, so the map is fixed:
 
 ```text
-per-finger col 0  : x ↦ 1 − 2x     # io REST sentinel → ON-gate logit (rest → −1, active → +1)
-pc | octave | drum: x ↦ x          # each feeds a softmax, which is shift-invariant
-group | member    : x ↦ x          # ditto
-restrike, stack   : x ↦ 2x − 1     # sigmoid bits, centered
+per-finger col 0  : x ↦ 1 − 2x         # io REST sentinel → ON-gate logit (rest → −1, active → +1)
+pc | octave | drum: x ↦ x              # each feeds a softmax, which is shift-invariant
+group | member    : x ↦ x              # ditto
+change            : x ↦ x              # ditto (the acting lane's slot)
+stack, acting     : x ↦ 2x − 1         # single centered columns
+restrike          : x ↦ 2·stack·x − 1  # CONDITIONAL — see below
 ```
 
 Scaled by the learnable per-slot `β` this is an **exact hold predictor**, which is why the
 temporal path never has to learn identity, and why holds/freezes are correct from step 0.
+
+Restrike is the one conditional row, and it is still parameter-free. The bits are **pulses**:
+a restrike belongs to the tick that names it and is cleared by the next, so "repeat this row"
+means repeating them only while the row's own stack bit says the musical step continues —
+`stack·(2r − 1) + (1 − stack)·(−1)`, which collapses to the line above. That gate is a column
+of the input row, so the map stays a fixed elementwise function of it. Without the rule,
+`row_t = row_{t−1} + the named change` would not be an identity: a bit would survive a freeze
+it does not belong to, and generation's fed-back row would drift off-distribution from tick 1.
+`acting` is centered rather than passed through because a per-lane shift is **not** invariant
+there — the 16 columns are one categorical across the lanes, not sixteen separate softmaxes.
 
 **Loss** (`model/regression.rs`; `bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)`). Inputs `io[0..T-1]`
 predict targets `io[1..T]` — **plus `io[0]` from the start latents on a song's first window**
@@ -443,10 +477,19 @@ gate+key argmax-correct AND the instrument is (group, member) argmax-correct —
 group needing only the group right. Populations:
 note-bearing/silent, their **settled** variants (next tick's target stack bit is 0 = one
 musical step, the only tick that renders), and the **changed** population (target ≠ previous
-tick) split `stacked` (own OR prev stack bit set — the dense-rapid-change hard case) vs
-`isolated`. An empty population reads a vacuous 1.0 with count 0 ⇒ callers skip it.
+tick, asked of the io's musical CONTENT only — `regression::content_width`) split `stacked`
+(own OR prev stack bit set — the dense-rapid-change hard case) vs `isolated`. An empty
+population reads a vacuous 1.0 with count 0 ⇒ callers skip it.
 **The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`** and never
 on the hold-inflated rates.
+
+**Serializing the lanes made `isolated` much the rarer split.** The stack bit is global, so it
+is set on every tick of a multi-change step: a tick counts as isolated only when its whole
+musical step — across all 16 lanes — is one tick wide, i.e. exactly one change anywhere in the
+arrangement at that instant. Sparse passages still produce them, but the gate is now carried
+in practice by `changed_stacked`, and on a window that happens to contain none the product
+degenerates to that factor alone (the vacuous-1.0 rule). Read the two counts on
+`joint/changed`, not just the rates.
 
 **The opening lead-in is withheld from those three populations** (`frontier_mask`, the
 trainer's per-target-tick metric-only mask → `regression_loss`'s `frontier_mask_m`) and
@@ -519,16 +562,25 @@ model consumes. A step where `c` fingers change state (strike/relocation/release
 plus instrument change) is **serialized** into a **stack** of `c` ticks — one change per
 tick, instrument first then fingers ascending. `c ≤ 1` = a single normal tick. **A step
 spans ≥1 ticks; the settled (last) tick is the full step and the only one that renders.**
+Every emitted tick **names** the change it applies (`SingleTickNotes::change`), which the io
+carries as the `acting` column plus the `change` one-hot — so the model reads the command
+instead of recovering it by diffing rows. `c` is also the lane's contribution to the grid's
+global step width, so a lane holding still costs the grid nothing.
 
 **Stack bit** (look-ahead): per-tick scalar — io input feature *and* sigmoid output head —
-`1` iff **more stack ticks follow**, `0` on the settled tick and normal ticks. Drives the
-frozen **clock** and, at generation, the per-lane freeze (a lane is settled once it emits
-`0`).
+`1` iff **more ticks of this musical step follow**, `0` on the settled tick and normal ticks.
+Drives the frozen **clock**. Per-lane on a ragged expanded lane (which is what cuts it into
+steps); **global** on the aligned grid, where the lanes are serialized too and the question
+has one answer.
 
 **Opening lead-in** (`IoConfig::opening_lead_in`, on): one synthetic step ahead of the song,
-`D(0) = LANES` ticks wide, in which lane `c` holds null until tick `c`, establishes its
-instrument there, and freezes — the 16 establishments serialized **one lane per tick**. What
-it buys: the 16 instrument choices become an autoregressive chain instead of a product of
+`D(0) = LANES` ticks wide, in which lane `c` holds its pre-turn null row until tick `c`,
+establishes its instrument there, and freezes — the 16 establishments serialized **one lane
+per tick**. It is not a special construction any more: each lane's expansion just opens with a
+null row and one instrument change, and the grid's ordinary `Σᵢ cᵢ` serialization spreads them
+out. The null row is what the general rule needs and cannot otherwise get — "a waiting lane
+shows the tick before its first change", and at step 0 there is no earlier step to supply one.
+What it buys: the 16 instrument choices become an autoregressive chain instead of a product of
 marginals drawn from one state — the same serialization the stack applies *within* a lane,
 applied *across* lanes, and the one place cross-lane independence would hurt most (mid-song
 the SSM state conditions the lanes; at the opening there is none). A lane whose instrument is
@@ -536,8 +588,9 @@ the SSM state conditions the lanes; at the opening there is none). A lane whose 
 **consumes** the establishment, so the song's first step no longer re-emits it. There is
 deliberately **no leading all-null tick**: supervising the opening tick is the *model's* job
 (the start latents predict it), so every grid tick is a target. Note the standing asymmetry
-the lead-in does *not* fix: one-change-per-tick is a **per-lane** grammar, and all 16 lanes
-are still sampled independently within every tick.
+the lead-in used to leave standing — one-change-per-tick was a **per-lane** grammar and all 16
+lanes were sampled independently within a tick — is now closed by the grid's own
+serialization; the lead-in is simply its first step.
 
 **Lane order** (`song/corpus::LaneOrder`, `TrainingConfig::lane_order`, `Random` in
 production): which of the 16 lane slots each parsed MIDI channel lands in. **Lane 9 never
@@ -600,7 +653,8 @@ series of one call on **one chart** (each becomes a run dir `<chart>/<name>`), s
 the unit of separation and the tag prefix before the first `/` is the dashboard section.
 Series share a chart only when they share a **unit and a range** — `loss/{total,nll,bit}`,
 `joint/{changed,unmasked}`, `note_on/{gate,key,in_mask,false_ons}`, `bit/{restrike,stack}`,
-`instrument/acc`, `rim_gate/mean`, `curriculum/{frontier,window_cap}`, `optim/lr`. Everything
+`instrument/acc`, `schedule/acc`, `rim_gate/mean`, `curriculum/{frontier,window_cap}`,
+`optim/lr`. Everything
 in `[0, 1]` is logged as a percentage, so no two planes disagree on scale; a new head's
 metrics get their own chart rather than joining an unrelated one. The chained heads report
 their **factors alongside their joint** on one chart — `note_on/key` carries
@@ -613,6 +667,14 @@ and range as its siblings, but the one series `frontier()` deliberately does NOT
 the gate's decision variable (the *product*, so it is not readable off `joint/changed`)
 against `frontier_gate`, and `curriculum/window_cap` the live per-epoch cap against both
 ceilings (`max_consecutive_windows` and the song's own window count).
+
+**`schedule/acc` is read on `moving`, not on `all`.** The acting head is the serialized
+grammar's scheduler, and "no lane moves" is its majority outcome (most musical steps change
+nothing anywhere), so the all-ticks rate sits near the ceiling for free. `moving` restricts to
+the ticks where some lane really does change; `change` is the slot within that lane, over the
+acting lane-ticks. A miss on `moving` is not a wrong column — generation reads that draw to
+decide which lane is even allowed to move and copies the other fifteen verbatim, so it hands
+the tick to the wrong lane.
 
 **`note_on/false_ons` is the silence chart to read** — expected spurious note-ons per grid
 tick under a sampled decode (`{all, voiced, muted}`, the last two summing to the first).

@@ -1,37 +1,48 @@
 //! One song's **globally-aligned grid** — the AR's training data.
 //!
 //! Each of the 16 lanes is stack-expanded independently (`song::note_sequence::expand_lane`),
-//! which makes them *ragged*: a musical step where lane `i` changes `cᵢ` fingers serializes
-//! into `cᵢ` ticks. The AR reads all 16 lanes at once, so the lanes are laid onto one shared
-//! grid where musical step `s` spans `D(s) = max(1, maxᵢ cᵢ(s))` ticks: a lane lays down its
-//! `cᵢ` change-ticks and then **freezes** — repeating its settled tick — until the step ends.
-//! A frozen lane is literally static, which is exactly what the model's rim copy predicts for
-//! free, and it is the same freeze generation performs per lane.
+//! which makes them *ragged*: a musical step where lane `i` changes `cᵢ` slots serializes
+//! into `cᵢ` ticks, one named change each. The AR reads all 16 lanes at once, and the lanes
+//! are serialized **against each other** too: musical step `s` spans
+//! `D(s) = max(1, Σᵢ cᵢ(s))` ticks, in which the lanes take their turns in ascending index
+//! order. A lane holds its **waiting** row until its turn, lays down its `cᵢ` change-ticks
+//! one per global tick, then **freezes** on its settled tick until the step ends.
 //!
 //! ```text
-//! step s:        |<--------------- D(s) = 3 ---------------->|
-//! lane 0 (c=3):   change      change      change(settled)
-//! lane 1 (c=1):   change(settled) ─freeze─────────freeze─────
-//! lane 2 (c=0):   ─freeze──────────freeze─────────freeze─────
+//! step s:        |<----------------- D(s) = 4 ------------------>|
+//! lane 0 (c=3):   change   change   change(settled) ─freeze──────
+//! lane 1 (c=0):   ─freeze──────────────freeze──────────freeze────
+//! lane 2 (c=1):   ─wait────────wait────────wait────  change(settled)
 //! ```
+//!
+//! **So the grid carries one change, of one lane, per tick.** Every other lane is literally
+//! static — exactly what the model's rim copy predicts for free — and the io says outright
+//! which lane is moving (its `acting` column) and which of its slots (the `change` one-hot).
+//! A cross-lane leak can then only *displace* a real event, never ride alongside one, which
+//! is the whole reason the lanes are serialized. It costs width: measured over the corpus,
+//! `Σ` against `max` is ~1.96× pooled and ~1.65× over the prefix a run actually reaches.
 //!
 //! The alignment is resolved **once** into [`AlignedGrid::locals`] — per global tick, which
 //! expanded tick each lane shows — and every per-tick view (io rows, the active flags, the
 //! collection masks, the clock) is then a pure gather off that one array, so they cannot
-//! drift out of lockstep.
+//! drift out of lockstep. The two columns that are a property of the *global* tick rather
+//! than of the gathered row — `acting`, and the now-global stack bit — are the sole
+//! exception: a waiting or frozen lane shows a row that named a change when it was current,
+//! so the grid recomputes both and overlays them (see [`RowOverlay`]).
 //!
-//! **The opening lead-in** ([`IoConfig::opening_lead_in`]) rides that same freeze. It is one
-//! synthetic musical step ahead of the song, `D(0) = LANES` ticks wide, in which lane `c`
-//! holds null until tick `c`, establishes its instrument there, and freezes for the rest:
+//! **The opening lead-in** ([`IoConfig::opening_lead_in`]) is no longer a special
+//! construction — it is this same rule applied to step 0. Every lane's expanded stream opens
+//! with a pre-turn null row and one instrument-establishing change, so `Σᵢ cᵢ(0) = LANES` and
+//! lane `c` establishes at global tick `c`:
 //!
 //! ```text
 //! lead-in:       |<--------- D(0) = 16 --------->|
 //! lane 0:         instr(settled) ─freeze─────────
-//! lane 1:         null   instr(settled) ─freeze──
-//! lane 15:        null   null   …   instr(settled)
+//! lane 1:         wait   instr(settled) ─freeze──
+//! lane 15:        wait   wait   …   instr(settled)
 //! ```
 //!
-//! So the 16 instrument choices become an autoregressive chain instead of 16 marginals drawn
+//! So the 16 instrument choices are an autoregressive chain instead of 16 marginals drawn
 //! independently from zero state. Global tick 0 is a *target* like every other tick — the
 //! model's start latents predict it (see
 //! [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents)),
@@ -44,12 +55,55 @@
 
 use crate::auto_regressive::model::LANES;
 use crate::song::io::IoConfig;
-use crate::song::note_sequence::{ChannelsNotes, SingleTickNotes, expand_lane};
+use crate::song::note_sequence::{ChannelsNotes, RowOverlay, SingleTickNotes, expand_lane};
+
+/// One lane's slice of one musical step, in its own expanded stream.
+///
+/// A lane contributes `changes` global ticks to the step and is **frozen** for the rest of
+/// it. The change ticks are the *last* `changes` of the slice: the lead-in's pre-turn null
+/// row sits ahead of them, and every later step's slice is all changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepSpan {
+    /// First expanded tick of the step.
+    pub(crate) start: usize,
+    /// How many expanded ticks the step spans in this lane's own stream.
+    pub(crate) len: usize,
+    /// How many of them **name a change** — `cᵢ(s)`, this lane's contribution to the global
+    /// step's width. `0` on a hold step, where the lane is frozen throughout and costs the
+    /// grid nothing.
+    pub(crate) changes: usize,
+}
+
+impl StepSpan {
+    /// The lane's settled tick — the full step, and what it freezes on once its turn is over.
+    pub(crate) const fn settled(&self) -> usize {
+        self.start + self.len - 1
+    }
+
+    /// The row the lane shows while **waiting** its turn: the tick before its first change.
+    /// For every step but the first that is the previous step's settled tick; at step 0 it
+    /// is the opening lead-in's pre-turn null row, which exists for exactly this reason. A
+    /// lane with no changes waits for nothing and reads its own settled tick.
+    ///
+    /// The saturation covers the one case with no predecessor at all — step 0 with the
+    /// lead-in *off* (its A/B control), where the lane degrades to showing its own first
+    /// tick early. There is nothing better to show: the construction that supplies the row
+    /// is the very thing that knob turns off.
+    pub(crate) const fn waiting(&self) -> usize {
+        self.change(0).saturating_sub(1)
+    }
+
+    /// This lane's `j`-th change tick (`j < changes`). The change ticks are the *last*
+    /// `changes` of the slice — everything before them is the lead-in's pre-turn row.
+    pub(crate) const fn change(&self, j: usize) -> usize {
+        self.start + self.len - self.changes + j
+    }
+}
 
 /// Segment a lane's **expanded** stream into musical steps: each step is the run
-/// `[stack_bit=true…, stack_bit=false]` terminated by the settled tick. Returns
-/// `(start, len)` per step; `len` = `cᵢ(s)`, the number of serialized changes.
-pub(crate) fn segment_steps(expanded: &[SingleTickNotes]) -> Vec<(usize, usize)> {
+/// `[stack_bit=true…, stack_bit=false]` terminated by the settled tick, and each step counts
+/// how many of its ticks name a change (see [`StepSpan`]).
+pub(crate) fn segment_steps(expanded: &[SingleTickNotes]) -> Vec<StepSpan> {
     let mut steps = Vec::new();
     let mut i = 0;
     while i < expanded.len() {
@@ -62,7 +116,12 @@ pub(crate) fn segment_steps(expanded: &[SingleTickNotes]) -> Vec<(usize, usize)>
         if i < expanded.len() {
             i += 1; // consume the settled (bit=0) tick that ends the step
         }
-        steps.push((start, i - start));
+        let changes = expanded[start..i].iter().filter(|t| t.change.is_some()).count();
+        steps.push(StepSpan {
+            start,
+            len: i - start,
+            changes,
+        });
     }
     steps
 }
@@ -72,8 +131,8 @@ pub(crate) fn segment_steps(expanded: &[SingleTickNotes]) -> Vec<(usize, usize)>
 pub(crate) struct ArGridPlan {
     /// Per lane, the stack-expanded tick stream.
     pub(crate) expanded: Vec<Vec<SingleTickNotes>>,
-    /// Per lane, `(start, len)` per musical step (see [`segment_steps`]).
-    pub(crate) steps: Vec<Vec<(usize, usize)>>,
+    /// Per lane, its slice of each musical step (see [`segment_steps`]).
+    pub(crate) steps: Vec<Vec<StepSpan>>,
     /// Per lane, per expanded tick, the settled-collection pitch-class bitmask (bit `p` =
     /// pitch class `p` is in the lane's running collection). **Metric-only** — it feeds the
     /// in-mask-mass readout and never the io or the loss (the standing V3 io principle:
@@ -86,10 +145,11 @@ impl ArGridPlan {
     /// Expand + segment every lane. All 16 lanes must agree on the musical-step count (they
     /// are the same song's timeline).
     pub(crate) fn new(song: &ChannelsNotes, io: &IoConfig) -> Self {
-        // `Some(c)` gives lane `c` its slice of the opening lead-in, which the alignment
-        // below turns into "lane `c` establishes its instrument at global tick `c`".
+        // Every lane gets the same two-tick lead-in slice; the alignment below is what turns
+        // it into "lane `c` establishes its instrument at global tick `c`", by serializing
+        // the 16 establishments one per global tick like any other step's changes.
         let expanded: Vec<Vec<SingleTickNotes>> = (0..LANES)
-            .map(|c| expand_lane(&song.channels[c].notes, io, io.opening_lead_in.then_some(c)))
+            .map(|c| expand_lane(&song.channels[c].notes, io, io.opening_lead_in))
             .collect();
         let tick_masks: Vec<Vec<u16>> = (0..LANES)
             .map(|c| {
@@ -106,7 +166,7 @@ impl ArGridPlan {
                 step_masks_to_ticks(&expanded[c], &step_masks)
             })
             .collect();
-        let steps: Vec<Vec<(usize, usize)>> = expanded.iter().map(|e| segment_steps(e)).collect();
+        let steps: Vec<Vec<StepSpan>> = expanded.iter().map(|e| segment_steps(e)).collect();
         let n_steps = steps[0].len();
         for lane in &steps[1..] {
             assert_eq!(n_steps, lane.len(), "lanes disagree on musical-step count");
@@ -132,13 +192,17 @@ impl ArGridPlan {
         }
     }
 
-    /// `D(s)` — the grid's width at musical step `s`: the max serialized-change count over
-    /// the 16 lanes (at least 1).
+    /// `D(s)` — the grid's width at musical step `s`: the **sum** of the 16 lanes'
+    /// serialized-change counts (at least 1, so a step where nothing changes still occupies
+    /// one tick and carries its duration).
+    ///
+    /// The sum, not the max, is what makes the grammar global: a tick holds at most one
+    /// change of one lane. A step where nothing changes costs one tick either way, so the
+    /// widening lands entirely on event steps.
     pub(crate) fn d_of(&self, s: usize) -> usize {
         (0..LANES)
-            .map(|c| self.steps[c][s].1)
-            .max()
-            .unwrap_or(1)
+            .map(|c| self.steps[c][s].changes)
+            .sum::<usize>()
             .max(1)
     }
 
@@ -155,31 +219,56 @@ impl ArGridPlan {
         (needed_steps, acc)
     }
 
-    /// Resolve the freeze/alignment recurrence into a flat per-(tick, lane) index.
+    /// Resolve the freeze/alignment recurrence into a flat per-(tick, lane) index, plus the
+    /// two columns the gather cannot supply (see [`RowOverlay`]).
+    ///
+    /// Within a step the lanes take their turns in **ascending lane index**, the same order
+    /// the fingers already take inside a lane. A lane holds its waiting row until its turn,
+    /// lays down its changes one per global tick, then freezes on its settled tick.
+    /// `LaneOrder::Random` redraws the channel→lane map per parse, so ascending index is a
+    /// fresh musical order every pass and nothing can be read off the position.
     pub(crate) fn align(&self, budget: usize) -> AlignedGrid {
         let (needed_steps, ticks) = self.ticks_for(budget);
         let mut locals: Vec<u32> = Vec::with_capacity(ticks * LANES);
         let mut clock_positions: Vec<usize> = Vec::with_capacity(ticks);
+        let mut acting: Vec<Option<u8>> = Vec::with_capacity(ticks);
+        let mut step_more: Vec<bool> = Vec::with_capacity(ticks);
         for s in 0..needed_steps {
             let d = self.d_of(s);
+            // where each lane's turn starts inside the step: the running sum of the earlier
+            // lanes' change counts.
+            let mut offsets = [0usize; LANES];
+            let mut acc = 0usize;
+            for (c, offset) in offsets.iter_mut().enumerate() {
+                *offset = acc;
+                acc += self.steps[c][s].changes;
+            }
             for dd in 0..d {
                 clock_positions.push(s);
-                for c in 0..LANES {
-                    let (start, len) = self.steps[c][s];
-                    // serialize this lane's changes, then repeat its settled tick.
-                    let local = if dd < len {
-                        start + dd
+                step_more.push(dd + 1 < d);
+                let mut actor = None;
+                for (c, &offset) in offsets.iter().enumerate() {
+                    let span = self.steps[c][s];
+                    let changes = span.changes;
+                    let local = if dd < offset {
+                        span.waiting() // still waiting its turn
+                    } else if dd < offset + changes {
+                        actor = Some(c as u8);
+                        span.change(dd - offset) // its turn: one named change per tick
                     } else {
-                        start + len - 1
+                        span.settled() // done, frozen for the rest of the step
                     };
                     locals.push(local as u32);
                 }
+                acting.push(actor);
             }
         }
         AlignedGrid {
             t_global: ticks,
             locals,
             clock_positions,
+            acting,
+            step_more,
         }
     }
 }
@@ -209,6 +298,23 @@ pub(crate) struct AlignedGrid {
     /// `[t_global]` — the musical-step index of each global tick (the frozen clock value:
     /// every tick of a step shares it).
     pub(crate) clock_positions: Vec<usize>,
+    /// `[t_global]` — which lane changes at this tick, `None` on a step where nothing
+    /// changes anywhere. The io's `acting` one-hot across the lanes, and the 17th outcome.
+    pub(crate) acting: Vec<Option<u8>>,
+    /// `[t_global]` — the **global** stack bit: do more ticks of this musical step follow?
+    /// Overlaid onto every lane's stack column (see [`RowOverlay`]).
+    pub(crate) step_more: Vec<bool>,
+}
+
+impl AlignedGrid {
+    /// The overlay for one `(tick, lane)` — the two columns that are a property of the
+    /// global tick rather than of the gathered row.
+    pub(crate) fn overlay(&self, t: usize, c: usize) -> RowOverlay {
+        RowOverlay {
+            acting: self.acting[t] == Some(c as u8),
+            stack_bit: self.step_more[t],
+        }
+    }
 }
 
 /// A song's plan plus its resolved grid — everything the trainer needs to slice windows.
@@ -258,10 +364,11 @@ impl AlignedSong {
         for t in 0..len {
             for c in 0..LANES {
                 let at = (t * LANES + c) * io_dim;
-                self.tick_at(start + t, c).write_io_row(
+                self.tick_at(start + t, c).write_io_row_with(
                     &mut out[at..at + io_dim],
                     io,
                     c == crate::song::instruments::DRUM_LANE,
+                    self.grid.overlay(start + t, c),
                 );
             }
         }

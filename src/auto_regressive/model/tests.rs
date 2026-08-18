@@ -138,6 +138,8 @@ fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
         io.note_on_fingers,
         io.note_on_finger_width(),
         io.stack_width(),
+        io.acting_width(),
+        io.change_bins(),
     );
     let v: Vec<f32> = view.into_data().iter::<f32>().collect();
     // finger 0: rest sentinel 1 → gate −1; its coordinate columns stay 0.
@@ -182,8 +184,8 @@ fn structural_copy_decodes_back_to_its_own_input_tick() {
 
     let logits = copy.clone().unsqueeze_dim::<3>(0);
     let targets = x.unsqueeze_dim::<3>(0);
-    let [on_l, _re_l, g_l, m_l, _st_l] = io.split(logits);
-    let [on_t, _re_t, g_t, m_t, _st_t] = io.split(targets);
+    let [on_l, _re_l, g_l, m_l, _st_l, _ac_l, _ch_l] = io.split(logits);
+    let [on_t, _re_t, g_t, m_t, _st_t, _ac_t, _ch_t] = io.split(targets);
     let layout = crate::loss::gate_key::KeyLayout {
         fingers: io.note_on_fingers,
         pc_bins: io.key_pc_bins,
@@ -634,13 +636,17 @@ fn the_veto_subtracts_a_flat_softplus_from_the_sigmoid_columns_and_nothing_else(
     let io_dim = io.io_dim();
     let (f, fw) = (io.note_on_fingers, io.note_on_finger_width());
     let restrike_at = io.note_on_width();
-    let stack_at = io_dim - io.stack_width();
+    // the row's tail is `[… | stack | acting | change]`; only the stack bit takes a veto
+    // slot — `acting` is one column of a categorical read ACROSS the lanes and `change` is a
+    // shift-invariant softmax, so both stay exactly zero like the other softmax segments.
+    let stack_at = io_dim - io.change_bins() - io.acting_width() - io.stack_width();
     assert!(!delta.is_empty());
     for (i, &d) in delta.iter().enumerate() {
         let col = i % io_dim;
         let is_gate = col < restrike_at && col.is_multiple_of(fw);
         let is_restrike = (restrike_at..restrike_at + f).contains(&col);
-        let want = if is_gate || is_restrike || col >= stack_at {
+        let is_stack = (stack_at..stack_at + io.stack_width()).contains(&col);
+        let want = if is_gate || is_restrike || is_stack {
             expected
         } else {
             0.0
@@ -817,8 +823,9 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
     // and nothing outside the octave sub-segments moved.
     let gate_and_pc = &out[0..1 + pc_bins];
     assert_eq!(vec![0.0; 1 + pc_bins], gate_and_pc.to_vec());
-    let tail_at = LANES * io.io_dim() - 1;
-    assert_eq!(0.0, out[tail_at], "the stack bit is untouched");
+    let stack_at = io.io_dim() - io.change_bins() - io.acting_width() - io.stack_width();
+    assert_eq!(0.0, out[stack_at], "the stack bit is untouched");
+    assert_eq!(0.0, out[stack_at + 1], "the acting column is untouched");
 }
 
 #[test]
@@ -1083,7 +1090,7 @@ fn the_query_gate_is_one_readout_shared_across_the_lanes() {
     let device = Device::default();
     let io = tiny_io();
     let d_q = 3;
-    let slots = io.note_on_fingers + 2;
+    let slots = io.note_on_fingers + 4;
     let cfg = tiny_config(&io)
         .with_lane_factor_dim(Some(d_q))
         .with_lane_out_dim(Some(d_q))

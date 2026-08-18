@@ -29,8 +29,11 @@ fn default_widths_and_io_dim_are_consistent() {
     assert_eq!(1 + 114 + 7, c.instrument_bins);
     assert_eq!(c.instrument_bins, c.bins_dim());
     assert_eq!(129, c.note_on_bins);
-    // single look-ahead stack bit.
+    // single look-ahead stack bit, and the scheduler pair beside it: one `acting` column per
+    // lane (a one-hot ACROSS the 16) and the slot it names.
     assert_eq!(1, c.stack_width());
+    assert_eq!(1, c.acting_width());
+    assert_eq!(1 + c.note_on_fingers, c.change_bins());
 
     // io_lengths is the ordered segmentation; io_dim is its sum.
     assert_eq!(
@@ -39,13 +42,15 @@ fn default_widths_and_io_dim_are_consistent() {
             c.restrike_width(),
             c.instrument_group_bins,
             c.instrument_member_bins,
-            c.stack_width()
+            c.stack_width(),
+            c.acting_width(),
+            c.change_bins(),
         ],
         c.io_lengths()
     );
     assert_eq!(c.io_lengths().iter().sum::<usize>(), c.io_dim());
-    assert_eq!(8 * 89 + 8 + 18 + 8 + 1, c.io_dim());
-    assert_eq!(747, c.io_dim());
+    assert_eq!(8 * 89 + 8 + 18 + 8 + 1 + 1 + 9, c.io_dim());
+    assert_eq!(757, c.io_dim());
 }
 
 #[test]
@@ -85,7 +90,7 @@ fn split_cuts_at_the_io_lengths_boundaries() {
     }
     let input = Tensor::<1>::from_floats(data.as_slice(), &device).reshape([b, s, io]);
 
-    let [notes_on, restrike, groups, members, stack] = c.split(input);
+    let [notes_on, restrike, groups, members, stack, _acting, _change] = c.split(input);
     assert_eq!([b, s, c.note_on_width()], notes_on.dims());
     assert_eq!([b, s, c.restrike_width()], restrike.dims());
     assert_eq!([b, s, c.instrument_group_bins], groups.dims());

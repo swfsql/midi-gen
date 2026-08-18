@@ -20,6 +20,67 @@ pub struct ChannelsNotes {
     pub song_id: u64,
 }
 
+/// Which slot of a lane's io row one tick changes — the atomic command of the stacked
+/// representation (see [`SingleTickNotes::change`]).
+///
+/// Apply order inside a musical step is exactly this enum's order: the instrument first
+/// (the notes depend on it), then the changed fingers ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeSlot {
+    /// The lane's instrument — **both** io axes, since `group` and `member` name one event.
+    Instrument,
+    /// One note-on finger: a strike, a relocation, a release or a re-articulation.
+    Finger(usize),
+}
+
+impl ChangeSlot {
+    /// This slot's column in the io's `change` one-hot: the instrument first, then the
+    /// fingers ascending (see [`IoConfig::change_bins`]).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Instrument => 0,
+            Self::Finger(f) => 1 + f,
+        }
+    }
+
+    /// The inverse of [`Self::index`]; `None` for a column outside the segment.
+    pub const fn from_index(index: usize, fingers: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Instrument),
+            i if i <= fingers => Some(Self::Finger(i - 1)),
+            _ => None,
+        }
+    }
+}
+
+/// The two io columns the **aligned grid** owns rather than the gathered tick: whether this
+/// lane is the one acting at this global tick, and whether the musical step continues past
+/// it (see [`SingleTickNotes::write_io_row_with`]).
+///
+/// Every other per-tick view is a pure gather off `AlignedGrid::locals`, and these two
+/// cannot be: a lane waiting its turn — or already settled while another lane still moves —
+/// shows a row that *did* name a change when it was current, and the stack bit is one global
+/// answer rather than sixteen. So the grid recomputes both per `(tick, lane)` and hands them
+/// here, upstream of the row writer, which is where the loss and the metrics read them from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowOverlay {
+    /// Is this lane the one changing at this global tick?
+    pub acting: bool,
+    /// Do more ticks of this musical step follow?
+    pub stack_bit: bool,
+}
+
+impl RowOverlay {
+    /// The tick's own bookkeeping, for the ragged (un-aligned) uses: a tick acts iff it
+    /// names a change. [`SingleTickNotes::write_io_row`] is exactly this.
+    pub fn of(tick: &SingleTickNotes) -> Self {
+        Self {
+            acting: tick.change.is_some(),
+            stack_bit: tick.stack_bit,
+        }
+    }
+}
+
 /// Overall note information of a single quantized tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SingleTickNotes {
@@ -69,15 +130,38 @@ pub struct SingleTickNotes {
     /// pre-Phase-B behavior).
     pub note_on_finger_held: Option<Vec<usize>>,
 
-    /// **Stack bit** (look-ahead): `1` iff **more stack ticks follow** this one (this is
-    /// NOT the settled/last tick of a serialized `c≥2` multi-finger change — a "stack");
-    /// `false` on the **last** stacked tick and on normal single ticks. An input feature
-    /// *and* a reconstructed output head (see [`IoConfig::stack_width`]). Drives the
-    /// positional clock ([`crate::song::clock::ClockCursor::positions_ticks`]): the
-    /// clock advances at a tick iff the PREVIOUS tick's stack bit was `0` (so a stack is
-    /// known at its first tick — no circularity — and a lane's `0` marks it settled ⇒
-    /// freezable at generation). Set by the stack-expansion pass; `false` on
-    /// parse/seed/AR ticks (no stacks there).
+    /// **Which slot this tick changes** — the atomic command the tick carries, written to
+    /// the io as the `acting` column plus the `change` one-hot (see
+    /// [`IoConfig::change_bins`]).
+    ///
+    /// The stacked representation's whole premise is that a tick applies **one** change;
+    /// this names it outright instead of leaving the model to recover it by diffing the row
+    /// against the previous one. `None` = this tick changes nothing — a hold, a rest, or a
+    /// lane waiting its turn / already settled inside a globally serialized musical step.
+    /// The io then writes a `0` acting column and an **all-zero** `change` segment, exactly
+    /// the way a `none` instrument group leaves its member segment empty (and the change
+    /// loss is masked there for the same reason: there is nothing to name).
+    ///
+    /// Set by the stack-expansion pass ([`expand_lane`]) and by the generation re-encode;
+    /// `None` on parse / seed ticks, which carry no stack grammar.
+    pub change: Option<ChangeSlot>,
+
+    /// **Stack bit** (look-ahead): `1` iff **more stack ticks follow** this one — i.e. this
+    /// is NOT the settled/last tick of a serialized multi-change step (a "stack"); `false`
+    /// on the last tick of a step and on normal single ticks. An input feature *and* a
+    /// sigmoid output head (see [`IoConfig::stack_width`]). Drives the positional clock
+    /// ([`crate::song::clock::ClockCursor::positions_ticks`]): the clock advances at a tick
+    /// iff the PREVIOUS tick's stack bit was `0`, so a stack is known at its first tick and
+    /// there is no circularity.
+    ///
+    /// **Per-lane on an expanded lane, GLOBAL on the aligned grid.** [`expand_lane`] sets it
+    /// per lane (that lane's own serialized run), which is what
+    /// [`segment_steps`](crate::auto_regressive::train::aligned::segment_steps) reads to cut
+    /// a lane into musical steps. The grid then serializes the *lanes* too, so a musical
+    /// step spans `Σᵢ cᵢ` ticks and the question "does this step continue?" is one global
+    /// answer: the aligned row writer overlays it onto **every** lane's column (see
+    /// [`RowOverlay`]), and the model predicts one shared value. `false` on parse/seed ticks
+    /// (no stacks there).
     pub stack_bit: bool,
 }
 
@@ -673,6 +757,13 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 ///   finger-index order); at stack tick `j` the first `j` changes are applied and the
 ///   rest stay at their previous-step state. The last tick (`j = c`) is the full step.
 ///
+/// Every emitted tick **names** the change it applies in [`SingleTickNotes::change`] — the
+/// `Instrument` slot or one `Finger` — so the model reads the command rather than having to
+/// recover it by diffing consecutive rows. A `c = 0` step emits its one hold tick with
+/// `None`, and so does the lead-in's pre-turn row. That count `c` — the number of ticks a
+/// lane actually *names* a change on — is also what the aligned grid sums over the 16 lanes
+/// to size a global step, so a lane holding still costs the grid nothing.
+///
 /// The per-tick [`SingleTickNotes::stack_bit`] is `true` on the frozen continuation ticks
 /// (`j ≥ 2`) and `false` on first-of-stack / normal ticks, so the clock advances once per
 /// musical step then holds across the stack (see
@@ -688,30 +779,34 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 ///
 /// # Opening lead-in
 ///
-/// `lead_in` = `Some(lane_index)` prepends this lane's slice of the **opening lead-in**
-/// (see [`IoConfig::opening_lead_in`]) as one extra synthetic musical step ahead of the
-/// song: `lane_index` all-null continuation ticks, then this lane's instrument-only
-/// tick (the first step's instrument, notes cleared) as the step's settled tick. Since
-/// [`crate::auto_regressive::train::aligned`] widens a step to `D = maxᵢ cᵢ` and freezes
-/// each lane after it settles, lane `c` therefore establishes its instrument at **global
-/// tick `c`** and holds still for the rest of the step — the 16 establishments serialized
-/// one per tick, the whole step `LANES` ticks wide.
+/// `lead_in` prepends this lane's slice of the **opening lead-in** (see
+/// [`IoConfig::opening_lead_in`]) as one extra synthetic musical step ahead of the song: a
+/// **pre-turn null row**, then this lane's instrument-only tick (the first step's
+/// instrument, notes cleared) as the step's single named change and settled tick. Two ticks
+/// per lane, whatever the lane index — the *grid* is what spreads them out: it serializes
+/// the lanes, so the 16 establishments take one global tick each and lane `c` establishes at
+/// **global tick `c`**, the whole step `LANES` ticks wide, exactly as before.
 ///
-/// There is deliberately **no leading all-null tick**: the model's own start latents open
-/// the sequence (see
+/// The lead-in is no longer a special construction, just the general rule applied to step 0:
+/// a lane waiting its turn shows *the tick before its first change*, and at step 0 there is
+/// no earlier step to supply one. That is what the null row is for, and it is the only thing
+/// it is for.
+///
+/// There is deliberately **no leading all-null global tick**: the model's own start latents
+/// open the sequence (see
 /// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents))
 /// and their prediction is global tick `0`, so every grid tick is a supervised target and
 /// nothing has to be handed to a seedless rollout.
 ///
 /// `prev` then starts already carrying that instrument, so the song's first step no longer
 /// re-emits the establishment as a change: the lead-in **consumes** it rather than
-/// duplicating it. A lane whose first instrument is `none` (never sounds) emits a lead-in
-/// tick identical to the null tick — deliberately, since "this lane is unused" is itself
-/// part of the opening arrangement the model has to choose.
+/// duplicating it. A lane whose first instrument is `none` (never sounds) still takes its
+/// turn, emitting a change tick whose content is identical to the null row — deliberately,
+/// since "this lane is unused" is itself part of the opening arrangement the model chooses.
 pub fn expand_lane(
     lane: &[SingleTickNotes],
     config: &IoConfig,
-    lead_in: Option<usize>,
+    lead_in: bool,
 ) -> Vec<SingleTickNotes> {
     let fingers = config.note_on_fingers;
     let bins = config.note_on_bins;
@@ -722,17 +817,24 @@ pub fn expand_lane(
     let mut lead_in_ticks: Vec<SingleTickNotes> = Vec::new();
     // The lead-in step, built before the main loop so `prev` can absorb its instrument.
     // Skipped on an empty lane (nothing to establish, and the grid has no steps to align).
-    if let Some(lane_index) = lead_in.filter(|_| !lane.is_empty()) {
+    if lead_in && !lane.is_empty() {
         let mut null = SingleTickNotes::new(config);
         null.note_on_finger_slots = Some(vec![0usize; fingers]);
         null.note_on_finger_held = Some(vec![0usize; fingers]);
-        // continuation ticks: this lane is still waiting for its turn in the step. Lane 0
-        // waits for nobody and establishes at the very first tick.
+        // The **pre-turn row**: this lane before it has done anything. Every lane emits
+        // exactly one of these, and the grid shows it for as long as the lane is waiting
+        // its turn in the opening step — the general alignment rule is "a waiting lane
+        // holds the tick before its first change", and at step 0 there is no earlier step
+        // to supply one. Its stack bit is per-lane bookkeeping only; the grid overlays the
+        // global one.
         null.stack_bit = true;
-        lead_in_ticks.extend(std::iter::repeat_n(null.clone(), lane_index));
-        // the settled tick: the instrument established, no notes yet.
+        lead_in_ticks.push(null.clone());
+        // the settled tick: the instrument established, no notes yet. It is a change even
+        // when the instrument is `none` — "this lane is unused" is itself part of the
+        // opening arrangement, so every lane takes its turn and the step is `LANES` wide.
         let mut instrument_tick = null.clone();
         instrument_tick.stack_bit = false;
+        instrument_tick.change = Some(ChangeSlot::Instrument);
         instrument_tick.set_instrument(lane[0].get_instrument());
         lead_in_ticks.push(instrument_tick.clone());
         // the song's first step now sees the instrument as already set.
@@ -842,6 +944,16 @@ pub fn expand_lane(
             t.note_on_finger_slots = Some(slots);
             t.note_on_finger_held = Some(held.clone());
             t.stack_bit = stack_bit;
+            // Name the one change this tick applies (`j = 0` is the degenerate `c == 0`
+            // tick: a hold, which changes nothing). The apply order is the instrument
+            // first, then `ordered_fingers` ascending, so tick `j` carries change `j`.
+            t.change = (j >= 1).then(|| {
+                if applied_instr && j == 1 {
+                    ChangeSlot::Instrument
+                } else {
+                    ChangeSlot::Finger(ordered_fingers[j - 1 - instr_offset])
+                }
+            });
             out.push(t);
         }
 
@@ -864,6 +976,7 @@ impl SingleTickNotes {
             instrument: vec![0.; config.instrument_bins],
             note_on_finger_slots: None,
             note_on_finger_held: None,
+            change: None,
             stack_bit: false,
         };
         _self.note_on[0] = 1.;
@@ -1047,6 +1160,21 @@ impl SingleTickNotes {
     /// [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. It is the lane's identity
     /// (channel 9), which is also the only thing the parse path uses to decide drum-ness.
     pub fn write_io_row(&self, tensor: &mut [f32], config: &IoConfig, drum_lane: bool) {
+        self.write_io_row_with(tensor, config, drum_lane, RowOverlay::of(self));
+    }
+
+    /// [`Self::write_io_row`] with the two **grid-level** columns supplied from outside (see
+    /// [`RowOverlay`]). The aligned grid gathers a lane's row from its own expanded stream,
+    /// but "is this lane the one acting right now" and "does this musical step continue" are
+    /// properties of the *global* tick, not of the gathered row — a lane waiting its turn or
+    /// already settled shows a tick that named a change when it was current.
+    pub fn write_io_row_with(
+        &self,
+        tensor: &mut [f32],
+        config: &IoConfig,
+        drum_lane: bool,
+        overlay: RowOverlay,
+    ) {
         self.check_config(config);
         assert_eq!(config.io_dim(), tensor.len());
         let mut skip = 0;
@@ -1123,10 +1251,24 @@ impl SingleTickNotes {
             tensor[skip + member] = 1.;
         }
         skip += config.instrument_member_bins;
-        // stack bit: 1.0 iff this tick freezes the previous clock value (a stack
-        // continuation). A single sigmoid feature/head (see `IoConfig::stack_width`).
-        tensor[skip] = if self.stack_bit { 1. } else { 0. };
+        // stack bit: 1.0 iff more ticks of this musical step follow. A single sigmoid
+        // feature/head (see `IoConfig::stack_width`).
+        tensor[skip] = if overlay.stack_bit { 1. } else { 0. };
         skip += config.stack_width();
+        // acting: 1.0 iff THIS lane is the one changing at this global tick. Read across the
+        // 16 lanes it is a one-hot, and the loss reads it as exactly that — one 17-way
+        // categorical (16 lanes + "no lane acts"), so at most one lane can move per tick.
+        tensor[skip] = if overlay.acting { 1. } else { 0. };
+        skip += config.acting_width();
+        // change: WHICH slot this lane is changing — `[instrument | finger 0 .. finger F-1]`.
+        // All-zero on a lane that is not acting, the same way a `none` instrument group
+        // leaves its member segment empty; the change loss is masked there.
+        if overlay.acting && let Some(change) = self.change {
+            let index = change.index();
+            debug_assert!(index < config.change_bins());
+            tensor[skip + index] = 1.;
+        }
+        skip += config.change_bins();
         assert_eq!(skip, config.io_dim());
     }
 

@@ -122,6 +122,10 @@ pub struct IoArConfig {
     pub instrument_member_bins: usize,
     #[config(default = 1)]
     pub stack_bins: usize,
+    #[config(default = 1)]
+    pub acting_bins: usize,
+    #[config(default = 9)]
+    pub change_bins: usize,
 
     /// Synthetic positional clock concatenated onto the per-tick input (adds
     /// [`ClockConfig::dim`] columns to `in_proj`). The clock advances once per musical
@@ -427,6 +431,8 @@ impl IoArConfig {
             .with_instrument_group_bins(io.instrument_group_bins)
             .with_instrument_member_bins(io.instrument_member_bins)
             .with_stack_bins(io.stack_width())
+            .with_acting_bins(io.acting_width())
+            .with_change_bins(io.change_bins())
             .with_opening_lead_in(io.opening_lead_in)
     }
 
@@ -443,22 +449,21 @@ impl IoArConfig {
     }
 
     /// One lane's io width: `[note_on (fingers·block) | restrike (fingers) |
-    /// instrument group | instrument member | stack]`. Must equal [`IoConfig::io_dim`].
+    /// instrument group | instrument member | stack | acting | change]`. Must equal
+    /// [`IoConfig::io_dim`].
     pub const fn io_dim(&self) -> usize {
-        self.note_on_fingers * self.note_on_finger_width()
-            + self.note_on_fingers
-            + self.instrument_group_bins
-            + self.instrument_member_bins
-            + self.stack_bins
+        self.note_on_fingers * self.note_on_finger_width() + self.tail_dim()
     }
 
-    /// The row after the note-on segment — `restrike | group | member | stack` — which the
-    /// finger alphabet passes through untouched.
+    /// The row after the note-on segment — `restrike | group | member | stack | acting |
+    /// change` — which the finger alphabet passes through untouched.
     pub const fn tail_dim(&self) -> usize {
         self.note_on_fingers
             + self.instrument_group_bins
             + self.instrument_member_bins
             + self.stack_bins
+            + self.acting_bins
+            + self.change_bins
     }
 
     /// One lane's width in the **factored** view: per finger `1 (gate) + d_f` instead of the
@@ -493,9 +498,15 @@ impl IoArConfig {
 
     /// How many gate slots one lane needs: one per finger (broadcast over its key block and
     /// its restrike bit) + one for the instrument (both axes together — they move as one
-    /// event) + one for the stack bit.
+    /// event) + one for the stack bit + one for the `acting` column + one for the `change`
+    /// one-hot.
+    ///
+    /// `acting` and `change` name one event too, but they get **separate** slots: `acting`
+    /// is one column read jointly across the lanes and `change` is a per-lane softmax
+    /// segment, so their copy scales `β` want to differ (the copy is informative for a lane
+    /// mid-run of its own changes and near-useless the tick its turn ends).
     pub const fn gate_slots(&self) -> usize {
-        self.note_on_fingers + 2
+        self.note_on_fingers + 4
     }
 
     /// What `in_proj` reads for the lanes, **before** the clock columns: the 16 per-lane codes
@@ -703,7 +714,7 @@ pub struct ChainInputs {
     pub octave: Option<Tensor<2>>,
     /// Context code for the instrument member head, `[rows, r]`.
     pub member: Option<Tensor<2>>,
-    /// The temporal path's per-slot gate `[rows, fingers + 2]`. A correction is temporal
+    /// The temporal path's per-slot gate `[rows, gate_slots]`. A correction is temporal
     /// content, so it rides this gate and vanishes wherever the rim defers to the structural
     /// copy. `None` when the rim copy is off (the temporal path is then the whole output).
     pub temporal_gate: Option<Tensor<2>>,
@@ -817,6 +828,8 @@ pub struct IoAr {
     pub instrument_group_bins: usize,
     pub instrument_member_bins: usize,
     pub stack_bins: usize,
+    pub acting_bins: usize,
+    pub change_bins: usize,
     /// Per-lane query width `d_q` — also the context width the chained heads and (under
     /// [`IoArConfig::gate_from_query`]) the path gates read.
     pub lane_query_dim: usize,
@@ -999,6 +1012,8 @@ impl IoArConfig {
             instrument_group_bins: self.instrument_group_bins,
             instrument_member_bins: self.instrument_member_bins,
             stack_bins: self.stack_bins,
+            acting_bins: self.acting_bins,
+            change_bins: self.change_bins,
             lane_query_dim: d_q,
             rim_in_width: rim_in,
             gate_from_query: self.gate_from_query,
@@ -1214,16 +1229,19 @@ impl IoAr {
             + self.instrument_group_bins
             + self.instrument_member_bins
             + self.stack_bins
+            + self.acting_bins
+            + self.change_bins
     }
 
     /// Broadcast one lane's `[rows, gate_slots]` gate vector to its full io width: each
     /// finger's scalar over its key block **and** its restrike bit, then one scalar over
-    /// **both** instrument axes (group and member name one event, so they share a gate) and
-    /// one over the stack bit — the io layout order.
+    /// **both** instrument axes (group and member name one event, so they share a gate), one
+    /// over the stack bit, one over the `acting` column and one over the `change` one-hot —
+    /// the io layout order.
     fn gate_slice_rows(&self, g: Tensor<2>) -> Tensor<2> {
         let [rows, slots] = g.dims();
         let f = self.fingers;
-        assert_eq!(f + 2, slots);
+        assert_eq!(f + 4, slots);
         let gf = g.clone().narrow(1, 0, f);
         let note_on = gf
             .clone()
@@ -1234,8 +1252,13 @@ impl IoAr {
             rows,
             self.instrument_group_bins + self.instrument_member_bins,
         ]);
-        let stack = g.narrow(1, f + 1, 1).expand([rows, self.stack_bins]);
-        Tensor::cat(vec![note_on, gf, instr, stack], 1)
+        let stack = g.clone().narrow(1, f + 1, 1).expand([rows, self.stack_bins]);
+        let acting = g
+            .clone()
+            .narrow(1, f + 2, 1)
+            .expand([rows, self.acting_bins]);
+        let change = g.narrow(1, f + 3, 1).expand([rows, self.change_bins]);
+        Tensor::cat(vec![note_on, gf, instr, stack, acting, change], 1)
     }
 
     /// The **rectified veto** scattered to full io width (see [`IoArConfig::silence_veto`]),
@@ -1267,8 +1290,16 @@ impl IoAr {
         .reshape([rows, f * self.finger_width]);
         let restrike = v.clone().narrow(1, f, f);
         let instr = zeros(self.instrument_group_bins + self.instrument_member_bins);
-        let stack = v.narrow(1, 2 * f, self.stack_bins);
-        Some(Tensor::cat(vec![note_on, restrike, instr, stack], 1))
+        let stack = v.clone().narrow(1, 2 * f, self.stack_bins);
+        // `acting` and `change` are the scheduler, not a silence decision: `acting` is one
+        // column of a categorical read ACROSS the lanes (a per-lane push-down is a genuine
+        // re-weighting there, not a veto), and `change` is a shift-invariant softmax. Both
+        // stay exactly zero, like the other softmax segments.
+        let tail = zeros(self.acting_bins + self.change_bins);
+        Some(Tensor::cat(
+            vec![note_on, restrike, instr, stack, tail],
+            1,
+        ))
     }
 
     /// The **structural copy** logits: the input io tick reinterpreted as "predict this
@@ -1278,7 +1309,14 @@ impl IoAr {
             .copy_scale
             .as_ref()
             .expect("the copy path requires copy_scale (prev_copy)");
-        let view = logit_view(io, self.fingers, self.finger_width, self.stack_bins);
+        let view = logit_view(
+            io,
+            self.fingers,
+            self.finger_width,
+            self.stack_bins,
+            self.acting_bins,
+            self.change_bins,
+        );
         let beta = self.gate_slice_rows(scale.val().unsqueeze_dim::<2>(0)); // [1, io]
         view * beta
     }
@@ -1442,7 +1480,7 @@ impl IoAr {
     ) -> (Tensor<3>, ChainInputs, Option<Tensor<1>>) {
         let [b, seq, _d_model] = x.dims();
         let io_dim = self.io_dim();
-        let slots = self.fingers + 2;
+        let slots = self.fingers + 4;
 
         // temporal content: per-lane query → shared lane map → shared finger expansion. The
         // pre-`lane_out` query is also the context the chained heads condition on, and (under
@@ -1558,8 +1596,11 @@ impl IoAr {
         // `none` = instrument group 0 with an all-zero member segment, as the row writer
         // spells it (there is no member to name).
         row[self.fingers * self.finger_width + self.fingers] = 1.0;
+        // The pre-song row acts on no lane and names no change, so `acting` stays 0 and the
+        // `change` segment all-zero — exactly what the row writer emits for a lane that is
+        // not the one moving.
         if self.stack_bins > 0 && self.opening_lead_in {
-            row[io_dim - self.stack_bins] = 1.0;
+            row[io_dim - self.stack_bins - self.acting_bins - self.change_bins] = 1.0;
         }
         let host: Vec<f32> = row
             .iter()
@@ -1644,10 +1685,15 @@ impl IoAr {
 /// The io row and the logits row have the same layout, but two segments read inverted:
 /// - per finger, column 0 is the **rest sentinel** in io (`1` = resting) and the **ON-gate**
 ///   in the logits, so it maps `x ↦ 1 − 2x` (rest → −1, active → +1);
-/// - every categorical segment — the finger's pitch class, octave and drum key, and the
-///   instrument's group and member — feeds a *softmax*, which is shift-invariant, so a
-///   one-hot passes through unchanged (`x ↦ x`);
-/// - restrike and stack are sigmoid bits, so they map `x ↦ 2x − 1`.
+/// - every categorical segment — the finger's pitch class, octave and drum key, the
+///   instrument's group and member, and the `change` one-hot — feeds a *softmax*, which is
+///   shift-invariant, so a one-hot passes through unchanged (`x ↦ x`);
+/// - stack and `acting` are single centered columns, so they map `x ↦ 2x − 1`;
+/// - **restrike is conditional**: the bits are per-musical-step, cleared whenever a new step
+///   opens, so the copy predicts them only while the step continues —
+///   `x ↦ 2·stack·x − 1`. The gate is the row's own stack bit, which says exactly whether
+///   the tick being predicted still belongs to this step, so the map stays a fixed,
+///   parameter-free function of the input row.
 ///
 /// Scaled by `β` this is an exact "hold" predictor, which is why the temporal path never
 /// has to learn identity. Pure elementwise arithmetic on the input — no parameters.
@@ -1657,27 +1703,52 @@ impl IoAr {
 /// erode the copy.
 ///
 /// # Shapes
-///   - io `[rows, fingers·finger_width + fingers + groups + members + stack_bins]`
+///   - io `[rows, fingers·finger_width + fingers + groups + members + stack + acting +
+///     change]`
 ///   - output: same
 pub fn logit_view(
     io: Tensor<2>,
     fingers: usize,
     finger_width: usize,
     stack_bins: usize,
+    acting_bins: usize,
+    change_bins: usize,
 ) -> Tensor<2> {
     let [rows, width] = io.dims();
     let note_on_w = fingers * finger_width;
-    let instrument_w = width - note_on_w - fingers - stack_bins;
+    let tail_w = fingers + stack_bins + acting_bins + change_bins;
+    let instrument_w = width - note_on_w - tail_w;
     assert!(
-        note_on_w + fingers + stack_bins <= width,
+        note_on_w + tail_w <= width,
         "logit_view: the io layout must tile the row"
     );
-    let mut parts = io.split_with_sizes(vec![note_on_w, fingers, instrument_w, stack_bins], 1);
+    assert_eq!(1, stack_bins, "the conditional restrike view reads one bit");
+    let mut parts = io.split_with_sizes(
+        vec![
+            note_on_w,
+            fingers,
+            instrument_w,
+            stack_bins,
+            acting_bins,
+            change_bins,
+        ],
+        1,
+    );
+    let change = parts.pop().unwrap();
+    let acting = parts.pop().unwrap();
     let stack = parts.pop().unwrap();
     // group and member are adjacent softmax segments and both pass through, so the two are
     // handled as one slice.
     let instrument = parts.pop().unwrap();
-    let restrike = parts.pop().unwrap();
+    // Restrike bits accumulate across a musical step and reset when the next one opens, so
+    // "repeat this row" means repeating them only while `stack` says the step continues:
+    // `stack·(2r − 1) + (1 − stack)·(−1)` = `2·stack·r − 1`.
+    let restrike = parts
+        .pop()
+        .unwrap()
+        .mul(stack.clone().expand([rows, fingers]))
+        .mul_scalar(2.0)
+        .add_scalar(-1.0);
     let note_on = parts.pop().unwrap().reshape([rows * fingers, finger_width]);
     // rest sentinel → ON-gate logit sign; the key coordinates pass through (each is a
     // softmax, which is shift-invariant).
@@ -1691,9 +1762,11 @@ pub fn logit_view(
     Tensor::cat(
         vec![
             note_on,
-            restrike.mul_scalar(2.0).add_scalar(-1.0),
+            restrike,
             instrument,
             stack.mul_scalar(2.0).add_scalar(-1.0),
+            acting.mul_scalar(2.0).add_scalar(-1.0),
+            change,
         ],
         1,
     )
@@ -1955,6 +2028,7 @@ impl IoAr {
             collection.map(|c| fold_lanes(c, 12)),
             frontier_mask.map(|f| fold_lanes(f, 1)),
             Some(drum_mask),
+            LANES,
             config,
         );
         output.path_gate_means = gate_means;

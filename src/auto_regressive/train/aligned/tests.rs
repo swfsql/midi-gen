@@ -43,65 +43,110 @@ fn song(io: &IoConfig, lanes: &[Vec<Vec<u8>>]) -> ChannelsNotes {
 }
 
 #[test]
-fn segment_steps_splits_on_the_settled_tick() {
+fn segment_steps_splits_on_the_settled_tick_and_counts_its_changes() {
     let io = tiny_io();
     let mut a = SingleTickNotes::new(&io);
     a.stack_bit = true;
+    a.change = Some(crate::song::note_sequence::ChangeSlot::Instrument);
     let mut b = SingleTickNotes::new(&io);
     b.stack_bit = true;
-    let settled = SingleTickNotes::new(&io); // stack_bit = false
-    // [more, more, settled, settled] = one 3-tick step then one 1-tick step.
-    let ticks = vec![a, b, settled.clone(), settled];
-    assert_eq!(vec![(0, 3), (3, 1)], segment_steps(&ticks));
+    b.change = Some(crate::song::note_sequence::ChangeSlot::Finger(0));
+    let mut settled = SingleTickNotes::new(&io); // stack_bit = false
+    settled.change = Some(crate::song::note_sequence::ChangeSlot::Finger(1));
+    let hold = SingleTickNotes::new(&io); // no change at all
+    // [more, more, settled, hold] = one 3-tick step (3 changes) then one 1-tick hold step.
+    let ticks = vec![a, b, settled, hold];
+    assert_eq!(
+        vec![
+            StepSpan {
+                start: 0,
+                len: 3,
+                changes: 3
+            },
+            StepSpan {
+                start: 3,
+                len: 1,
+                changes: 0
+            },
+        ],
+        segment_steps(&ticks)
+    );
 }
 
 #[test]
-fn a_lane_that_settles_early_freezes_on_its_settled_tick() {
+fn a_step_is_as_wide_as_the_sum_of_its_lanes_changes() {
     let io = tiny_io();
-    // lane 0 strikes two keys at step 1 (2 serialized changes + it already holds an
-    // instrument); lane 1 strikes one. The step is as wide as the widest lane, so lane 1
-    // must repeat its settled tick for the remainder.
+    // lane 0 strikes two keys at step 1 (2 serialized changes); lane 1 strikes one. With the
+    // lanes serialized the step is their SUM, not their max.
     let s = song(&io, &[vec![vec![], vec![60, 64]], vec![vec![], vec![48]]]);
     let aligned = AlignedSong::new(&s, &io, usize::MAX);
     let plan = &aligned.plan;
     // the synthetic opening lead-in step ahead of the song's own 2 musical steps.
     assert_eq!(1 + 2, plan.n_steps);
+    // the lead-in: every lane establishes exactly once, so it is LANES ticks wide.
+    assert_eq!(LANES, plan.d_of(0));
 
     for st in 0..plan.n_steps {
-        let d = plan.d_of(st);
-        for c in 0..LANES {
-            let (_start, len) = plan.steps[c][st];
-            assert!(len >= 1, "every lane must emit at least one tick per step");
-            assert!(len <= d);
-        }
+        let want: usize = (0..LANES).map(|c| plan.steps[c][st].changes).sum();
+        assert_eq!(want.max(1), plan.d_of(st), "step {st}");
     }
-    // every lane's last tick of a step is its settled one, and it is what a frozen lane
-    // repeats for the rest of the step.
+}
+
+#[test]
+fn exactly_one_lane_changes_per_global_tick() {
+    let io = tiny_io();
+    let s = song(
+        &io,
+        &[
+            vec![vec![60], vec![60, 64], vec![62]],
+            vec![vec![], vec![48], vec![48]],
+            vec![vec![72], vec![], vec![74, 76]],
+        ],
+    );
+    let aligned = AlignedSong::new(&s, &io, usize::MAX);
+    let plan = &aligned.plan;
     let mut t = 0usize;
     for st in 0..plan.n_steps {
         let d = plan.d_of(st);
+        // per lane, where its turn starts inside the step.
+        let mut offsets = [0usize; LANES];
+        let mut acc = 0usize;
+        for (c, off) in offsets.iter_mut().enumerate() {
+            *off = acc;
+            acc += plan.steps[c][st].changes;
+        }
         for dd in 0..d {
+            // at most one lane acts, and the grid says who.
+            let actors: Vec<usize> = (0..LANES)
+                .filter(|&c| {
+                    let n = plan.steps[c][st].changes;
+                    dd >= offsets[c] && dd < offsets[c] + n
+                })
+                .collect();
+            assert!(actors.len() <= 1, "step {st} offset {dd}: {actors:?}");
+            assert_eq!(
+                actors.first().map(|&c| c as u8),
+                aligned.grid.acting[t],
+                "step {st} offset {dd}"
+            );
             for c in 0..LANES {
-                let (start, len) = plan.steps[c][st];
-                let want = if dd < len {
-                    start + dd
-                } else {
-                    start + len - 1
-                };
-                assert_eq!(
-                    want as u32,
-                    aligned.grid.locals[t * LANES + c],
-                    "step {st} offset {dd} lane {c}"
-                );
-                if dd >= len {
+                let span = plan.steps[c][st];
+                let local = aligned.grid.locals[t * LANES + c] as usize;
+                let overlay = aligned.grid.overlay(t, c);
+                assert_eq!(actors.first() == Some(&c), overlay.acting);
+                // a lane that is not acting shows a row it is HOLDING: either the tick
+                // before its turn, or its settled tick once its turn is over.
+                if !overlay.acting {
                     assert!(
-                        !plan.expanded[c][want].stack_bit,
-                        "a frozen lane must repeat a SETTLED tick"
+                        local == span.waiting() || local == span.settled(),
+                        "step {st} offset {dd} lane {c}: local {local} is neither"
                     );
                 }
             }
-            // the clock is frozen across the whole step.
+            // the clock is frozen across the whole step, and the global stack bit counts it
+            // down: set on every tick but the last.
             assert_eq!(st, aligned.grid.clock_positions[t]);
+            assert_eq!(dd + 1 < d, aligned.grid.step_more[t]);
             t += 1;
         }
     }
@@ -109,10 +154,28 @@ fn a_lane_that_settles_early_freezes_on_its_settled_tick() {
 }
 
 #[test]
+fn the_lead_in_establishes_one_lane_per_global_tick() {
+    let io = tiny_io();
+    let s = song(&io, &[vec![vec![60]], vec![vec![48]]]);
+    let aligned = AlignedSong::new(&s, &io, usize::MAX);
+    // lane `c` takes its turn at global tick `c` — the general serialization rule, not a
+    // special construction any more.
+    for c in 0..LANES {
+        assert_eq!(Some(c as u8), aligned.grid.acting[c], "tick {c}");
+        assert_eq!(
+            Some(crate::song::note_sequence::ChangeSlot::Instrument),
+            aligned.plan.expanded[c][aligned.grid.locals[c * LANES + c] as usize].change,
+            "lane {c} must establish its instrument on its turn"
+        );
+    }
+    assert_eq!(LANES, aligned.plan.lead_in_ticks(&io));
+}
+
+#[test]
 fn window_io_matches_a_tick_by_tick_to_tensor_reference() {
     // The host row writer feeding one big upload must agree, float for float, with the
     // per-tick device path every other caller (seeds, generation) uses.
-    let device = Device::default();
+    let _device = Device::default();
     let io = tiny_io();
     let s = song(
         &io,
@@ -131,11 +194,13 @@ fn window_io_matches_a_tick_by_tick_to_tensor_reference() {
     for t in 0..len {
         for c in 0..LANES {
             let local = aligned.grid.locals[(start + t) * LANES + c] as usize;
-            let want: Vec<f32> = aligned.plan.expanded[c][local]
-                .to_tensor(&device, &io, false)
-                .into_data()
-                .iter::<f32>()
-                .collect();
+            let mut want = vec![0.0f32; io_dim];
+            aligned.plan.expanded[c][local].write_io_row_with(
+                &mut want,
+                &io,
+                false,
+                aligned.grid.overlay(start + t, c),
+            );
             let at = (t * LANES + c) * io_dim;
             assert_eq!(&want[..], &host[at..at + io_dim], "tick {t} lane {c}");
         }

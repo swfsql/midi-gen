@@ -81,7 +81,7 @@ pub const MARKER_KEY_END: u8 = 60; // C4 (middle C)
 
 /// Which timing/feedback protocol [`SmfState::clean_decoded_latents`] runs.
 #[derive(Clone, Copy, Debug)]
-pub enum CleanMode<'a> {
+pub enum CleanMode {
     /// V1 / AE reconstruction: the caller feeds pre-collapsed settled ticks, timing
     /// advances one quantization per tick, and the transparent null-block
     /// instrument-(re)set protocol applies (see `insert_instrument_change_ticks`).
@@ -89,29 +89,36 @@ pub enum CleanMode<'a> {
     /// **V2 AR rollout**: the generated stream still has stacks, so timing is driven
     /// by the decoded **stack bit** (advance one quantization at each new musical
     /// step's first tick; continuation ticks add no duration), the null-block protocol
-    /// is skipped, and the re-encoded feedback carries Phase-B held keys + the
-    /// per-channel stack bit (matching the aligned training input).
-    Generation {
-        /// Per `(batch, channel)` frozen flag (`batch_size * 16`): a frozen lane is
-        /// settled while another lane still stacks — it emits nothing here (the caller
-        /// repeats its stored `z`, and its enc/dec caches are not advanced).
-        frozen: &'a [bool],
-    },
+    /// is skipped, and the re-encoded feedback carries Phase-B held keys + the global
+    /// stack bit (matching the aligned training input).
+    ///
+    /// **Which lanes are frozen is no longer the caller's to say.** The lanes are
+    /// serialized, so exactly one may move per tick and the tick's own `acting` head names
+    /// it: the freeze is *every other lane*, decoded here and reported back in
+    /// [`TickSchedule`]. The caller repeats those lanes' stored rows.
+    Generation,
 }
 
-impl CleanMode<'_> {
+impl CleanMode {
     fn is_generation(&self) -> bool {
-        matches!(self, Self::Generation { .. })
+        matches!(self, Self::Generation)
     }
+}
 
-    /// Whether lane `ibatch * 16 + ichannel` is frozen. Reconstruction (and a missing
-    /// entry) is never frozen.
-    fn frozen(&self, lane: usize) -> bool {
-        match self {
-            Self::Reconstruction => false,
-            Self::Generation { frozen } => frozen.get(lane).copied().unwrap_or(false),
-        }
-    }
+/// What one decode's tick resolved to under the serialized grammar: who moved, in which
+/// slot, and whether the musical step continues.
+///
+/// Returned by [`SmfState::clean_decoded_latents`] per batch row, because all three are
+/// *decoded* — the caller cannot know them before the draw, and it needs all three to pin
+/// the frozen lanes' rows for the next input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickSchedule {
+    /// The lane that changed, `None` if the step changes nothing anywhere.
+    pub actor: Option<usize>,
+    /// The slot it changed. `None` exactly when `actor` is.
+    pub change: Option<crate::song::note_sequence::ChangeSlot>,
+    /// The global stack bit: do more ticks of this musical step follow?
+    pub more: bool,
 }
 
 pub struct SmfState<'a> {
@@ -276,9 +283,15 @@ struct TickHeads {
     restrike: Vec<bool>,
     /// Per-channel decoded instrument class, `[16]` (`0` = none).
     instr: Vec<usize>,
-    /// Per-channel decoded stack bit, `[16]`; only meaningful under
-    /// [`CleanMode::Generation`] (drives timing + the re-encoded feedback feature).
-    stack_bits: Vec<bool>,
+    /// The tick's decoded **global** stack bit ("more ticks of this musical step follow").
+    /// One value: the lanes are serialized, so the question has one answer, and the 16
+    /// per-lane columns are collapsed by their mean logit.
+    stack_bit: bool,
+    /// Which lane changes at this tick, drawn from the 17-way acting categorical; `None`
+    /// when the step changes nothing anywhere. Every other lane is frozen.
+    actor: Option<usize>,
+    /// Which slot the acting lane changes. `None` exactly when `actor` is.
+    change: Option<crate::song::note_sequence::ChangeSlot>,
     /// The decode's own per-finger slot assignment, `[16 * note_on_fingers]` (class
     /// indices, `0` = rest) — the finger identity that `notes_on`/`restrike` collapse
     /// away, kept so the re-encoded feedback can reproduce the model's layout instead of
@@ -313,6 +326,8 @@ fn decode_tick_heads(
         channels_groups,
         channels_members,
         channels_stack,
+        channels_acting,
+        channels_change,
     ] = io.split(single_batch_decoded_tick);
     assert_eq!([16, 1, io.note_on_width()], channels_notes_on.dims());
     assert_eq!([16, 1, io.restrike_width()], channels_restrike.dims());
@@ -325,9 +340,16 @@ fn decode_tick_heads(
     // added before it is normalized, which happens host-side once the group is known.
     let group_p = channels_groups.reshape([16, io.instrument_group_bins]);
     let member_p = channels_members.reshape([16, io.instrument_member_bins]);
-    // per-channel stack bit (sigmoid of the 1-wide head); only meaningful in the
-    // generation path (drives timing + the re-encoded feedback feature).
-    let stack_p = burn::tensor::activation::sigmoid(channels_stack.reshape([16]));
+    // The stack bit is GLOBAL now: the 16 lanes carry one shared answer, so their columns
+    // are averaged before the sigmoid. On real io they are identical and the mean is exact;
+    // on a sampled decode it is the natural collapse of 16 opinions about one quantity.
+    let stack_p =
+        burn::tensor::activation::sigmoid(channels_stack.reshape([16]).mean().reshape([1]));
+    // The acting columns stay RAW: they are one categorical ACROSS the lanes (plus a
+    // constant `none`), collapsed host-side; likewise the change segments, of which only
+    // the drawn lane's is read.
+    let acting_p = channels_acting.reshape([16]);
+    let change_p = channels_change.reshape([16 * io.change_bins()]);
     assert!(
         !on_p.device().is_autodiff(),
         "uses into_data, autodiff device is not allowed"
@@ -339,7 +361,9 @@ fn decode_tick_heads(
         .register(restrike_p)
         .register(group_p)
         .register(member_p)
-        .register(stack_p);
+        .register(stack_p)
+        .register(acting_p)
+        .register(change_p);
     if let Some(cond) = cond {
         tx = tx
             .register(cond.octave.clone())
@@ -353,6 +377,8 @@ fn decode_tick_heads(
     let group_flat = next().try_to_vec::<f32>().unwrap();
     let member_flat = next().try_to_vec::<f32>().unwrap();
     let d_stack = next();
+    let acting_flat = next().try_to_vec::<f32>().unwrap();
+    let change_flat = next().try_to_vec::<f32>().unwrap();
     let (octave_cond, member_cond) = match cond {
         Some(_) => (
             Some(next().try_to_vec::<f32>().unwrap()),
@@ -360,16 +386,19 @@ fn decode_tick_heads(
         ),
         None => (None, None),
     };
-    // per-channel stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1
-    // io, where a settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode
-    // as "settled" (a `≥` froze the clock for the whole seed — no time advance, all
-    // notes piling onto one step).
-    let stack_bits: Vec<bool> = d_stack
-        .try_to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|&v| v > 0.5)
-        .collect();
+    // global stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1 io, where a
+    // settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode as "settled" (a
+    // `≥` froze the clock for the whole seed — no time advance, all notes piling onto one
+    // step).
+    let stack_bit = d_stack.try_to_vec::<f32>().unwrap()[0] > 0.5;
+    let (actor, change) = crate::sampling::schedule::collapse_schedule_host(
+        &acting_flat,
+        &change_flat,
+        16,
+        io,
+        source,
+        rng,
+    );
     let (notes_on, restrike, slots) = crate::sampling::fingers::collapse_on_and_restrike_host(
         &on_flat,
         &restrike_flat,
@@ -392,7 +421,9 @@ fn decode_tick_heads(
         notes_on,
         restrike,
         instr,
-        stack_bits,
+        stack_bit,
+        actor,
+        change,
         slots,
     }
 }
@@ -575,7 +606,7 @@ impl<'a> SmfState<'a> {
         instr: usize,
         stack_bit: bool,
         note_clean: &mut SingleTickNotes,
-        mode: CleanMode<'_>,
+        mode: CleanMode,
         io: &IoConfig,
     ) {
         // Genuine note-ends and re-strikes are both handled in the note-on
@@ -757,17 +788,27 @@ impl<'a> SmfState<'a> {
         // decoded in index order, and a greedy row draws nothing, so a sampled row's rng
         // stream is unaffected by the greedy rows sharing the call.
         sources: &[DecodeSource],
-        mode: CleanMode<'_>,
+        mode: CleanMode,
         batch_size: usize,
         io: &IoConfig,
         quantization: usize,
         rng: &mut ChaCha8Rng,
-    ) -> Tensor<3> {
+    ) -> (Tensor<3>, Vec<TickSchedule>) {
         assert_eq!(
             batch_size,
             sources.len(),
             "every batch row names how its logits collapse"
         );
+        // Per batch row, what this tick resolved to. Only the generation path fills it in
+        // (reconstruction has no scheduler); the default is "nothing moved".
+        let mut schedules = vec![
+            TickSchedule {
+                actor: None,
+                change: None,
+                more: false,
+            };
+            batch_size
+        ];
         // sequence length is read from the tensor: `patch_dim` for a multi-tick decode,
         // `1` for the per-tick generation rollout.
         let [_, seq, _io] = decoded_latents.dims();
@@ -812,7 +853,9 @@ impl<'a> SmfState<'a> {
                     notes_on: channels_notes_on,
                     restrike: channels_restrike,
                     instr: channels_instr,
-                    stack_bits: channels_stack_bit,
+                    stack_bit,
+                    actor,
+                    change,
                     slots: channels_slots,
                 } = decode_tick_heads(
                     single_batch_decoded_tick,
@@ -845,11 +888,14 @@ impl<'a> SmfState<'a> {
                         self.inc_delta(ibatch, quantization as f64);
                     }
                     self.seen_first[ibatch] = true;
-                    // this tick's global "more coming" = any NON-frozen lane still stacking;
-                    // stored for the next tick's advance decision (set after the channel loop).
-                    let more =
-                        (0..16).any(|c| !mode.frozen(ibatch * 16 + c) && channels_stack_bit[c]);
-                    self.prev_more[ibatch] = more;
+                    // the step's continuation is one decoded global bit now, not a vote
+                    // across the lanes; stored for the next tick's advance decision.
+                    self.prev_more[ibatch] = stack_bit;
+                    schedules[ibatch] = TickSchedule {
+                        actor,
+                        change,
+                        more: stack_bit,
+                    };
                 }
 
                 // The tick right after a (forced) all-null tick is the INSTRUMENT TICK of
@@ -919,37 +965,100 @@ impl<'a> SmfState<'a> {
                     continue;
                 }
 
-                // loop over the channel sequence
-                for (ichannel, (((notes_on, restrike), decoded_slots), instr)) in channels_notes_on
-                    .chunks_exact(io.note_on_bins)
-                    .zip(channels_restrike.chunks_exact(io.note_on_bins))
-                    .zip(channels_slots.chunks_exact(io.note_on_fingers))
-                    .zip(channels_instr)
-                    .enumerate()
-                {
-                    assert_eq!(io.note_on_bins, notes_on.len());
-                    assert_eq!(io.note_on_bins, restrike.len());
-                    assert_eq!(io.note_on_fingers, decoded_slots.len());
-                    // V2 generation: a frozen lane is settled (nothing new) while another
-                    // lane stacks — it emits nothing and the caller repeats its stored `z`,
-                    // so skip its emission + re-encode entirely.
-                    if mode.frozen(ibatch * 16 + ichannel) {
-                        continue;
-                    }
+                // ---- the channel pass ----
+                //
+                // Under `CleanMode::Generation` the lanes are serialized, so this is the
+                // grammar's **legality projection**: at most one lane moves, and it moves in
+                // exactly the one slot the change head named. Every other lane — and every
+                // other slot of the acting lane — is its previous value, copied. That is
+                // what makes a spurious event have to *displace* a real one: there is no
+                // room in a tick for both.
+                //
+                // Reconstruction keeps the old all-lanes pass (it feeds pre-collapsed
+                // settled ticks and has no scheduler).
+                let acting_lanes: Vec<usize> = if mode.is_generation() {
+                    actor.into_iter().collect()
+                } else {
+                    (0..16).collect()
+                };
+                for ichannel in acting_lanes {
+                    let bins = io.note_on_bins;
+                    let fingers = io.note_on_fingers;
+                    let notes_on = &channels_notes_on[ichannel * bins..(ichannel + 1) * bins];
+                    let restrike = &channels_restrike[ichannel * bins..(ichannel + 1) * bins];
+                    let decoded_slots =
+                        &channels_slots[ichannel * fingers..(ichannel + 1) * fingers];
+                    let instr = channels_instr[ichannel];
                     // TODO: consider optimizing the layout to [itick][ibatch][ichannel]
                     let note_clean = &mut decoded_clean[ibatch][ichannel][itick];
+                    if !mode.is_generation() {
+                        self.emit_channel_tick(
+                            ibatch,
+                            ichannel,
+                            notes_on,
+                            restrike,
+                            decoded_slots,
+                            instr,
+                            stack_bit,
+                            note_clean,
+                            mode,
+                            io,
+                        );
+                        continue;
+                    }
+                    // Project the decode onto "previous row + the one named change". The
+                    // previous per-finger slots are the lane's own cleaned history, so the
+                    // copy is exact rather than re-decoded.
+                    let prev = self
+                        .prev_slots
+                        .get(&(ibatch, ichannel))
+                        .cloned()
+                        .unwrap_or_else(|| vec![0usize; fingers]);
+                    let mut slots = prev;
+                    // Restrike is a **pulse**: it belongs to the tick that names it and is
+                    // gone by the next one, so a projected row never carries an inherited
+                    // one. The structural copy reads the same rule (see `logit_view`).
+                    let mut restrike_f = vec![false; fingers];
+                    let mut instr_now = 0usize;
+                    match change {
+                        Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
+                            instr_now = instr;
+                        }
+                        Some(crate::song::note_sequence::ChangeSlot::Finger(f)) if f < fingers => {
+                            let key = decoded_slots[f];
+                            slots[f] = key;
+                            // the decoded restrike is key-aligned; read it at the key this
+                            // finger just took (a released finger carries none).
+                            restrike_f[f] = key != 0 && restrike.get(key).copied().unwrap_or(false);
+                        }
+                        // A change one-hot that named a finger outside the layout is a
+                        // sampled stray; the lane holds still rather than inventing an event.
+                        _ => {}
+                    }
+                    let mut proj_on = vec![false; bins];
+                    let mut proj_re = vec![false; bins];
+                    proj_on[0] = true; // the unused rest slot, as the collapse emits it
+                    for (f, &key) in slots.iter().enumerate() {
+                        if key != 0 && key < bins {
+                            proj_on[key] = true;
+                            if restrike_f[f] {
+                                proj_re[key] = true;
+                            }
+                        }
+                    }
                     self.emit_channel_tick(
                         ibatch,
                         ichannel,
-                        notes_on,
-                        restrike,
-                        decoded_slots,
-                        instr,
-                        channels_stack_bit[ichannel],
+                        &proj_on,
+                        &proj_re,
+                        &slots,
+                        instr_now,
+                        stack_bit,
                         note_clean,
                         mode,
                         io,
                     );
+                    note_clean.change = change;
                 } // channel loop
             } // batch loop
 
@@ -993,11 +1102,12 @@ impl<'a> SmfState<'a> {
                 }
             }
         }
-        Tensor::<3>::from_data(
+        let clean = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(host, [batch_size * 16, seq, io_dim]),
             &device,
         )
-        .cast(crate::PRECISION_D_TYPE)
+        .cast(crate::PRECISION_D_TYPE);
+        (clean, schedules)
     }
 }
 
@@ -1192,19 +1302,28 @@ struct GridTiming {
 /// (`last_clean_info` is unreachable while `feed_real >= total`). The model does see a
 /// stack-open followed immediately by the next step — out of distribution, but only in the
 /// render's MIDI, never in anything it conditions on.
-fn real_grid_timing(real_ticks: &[Tensor<3>], total: usize, stack_idx: usize) -> GridTiming {
+fn real_grid_timing(
+    real_ticks: &[Tensor<3>],
+    total: usize,
+    stack_idx: usize,
+    acting_idx: usize,
+) -> GridTiming {
     assert!(
         real_ticks.len() >= total,
         "grid timing needs a real tick per rollout tick"
     );
-    // one sync for the whole span: `[LANES, total, 1]` → lane-major host slice.
-    let stack_host: Vec<f32> = Tensor::cat(real_ticks[..total].to_vec(), 1)
-        .narrow(2, stack_idx, 1)
-        .reshape([LANES * total])
-        .into_data()
-        .iter::<f32>()
-        .collect();
-    let stacking = |t: usize, l: usize| stack_host[l * total + t] > 0.5;
+    // one sync for the whole span, both columns at once: `[LANES, total, 2]` → lane-major.
+    let span = Tensor::cat(real_ticks[..total].to_vec(), 1);
+    let read = |idx: usize| -> Vec<f32> {
+        span.clone()
+            .narrow(2, idx, 1)
+            .reshape([LANES * total])
+            .into_data()
+            .iter::<f32>()
+            .collect()
+    };
+    let stack_host = read(stack_idx);
+    let acting_host = read(acting_idx);
 
     let mut out = GridTiming {
         step_pos: Vec::with_capacity(total),
@@ -1213,11 +1332,10 @@ fn real_grid_timing(real_ticks: &[Tensor<3>], total: usize, stack_idx: usize) ->
         more: Vec::with_capacity(total),
     };
     let (mut prev_more, mut seen_first) = (false, false);
-    let (mut settled, mut step_pos, mut pos_in_step) = ([false; LANES], 0usize, 0usize);
+    let (mut step_pos, mut pos_in_step) = (0usize, 0usize);
     for t in 0..total {
         let new_step = !prev_more;
         if new_step {
-            settled = [false; LANES];
             pos_in_step = 0;
         } else {
             pos_in_step += 1;
@@ -1225,20 +1343,86 @@ fn real_grid_timing(real_ticks: &[Tensor<3>], total: usize, stack_idx: usize) ->
         if seen_first && new_step {
             step_pos += 1;
         }
-        let frozen_t: Vec<bool> = (0..LANES).map(|l| prev_more && settled[l]).collect();
+        seen_first = true;
+        // The grid carries one shared stack bit and one acting lane per tick, so both read
+        // straight off the row — there is no per-lane recurrence left to run. The freeze is
+        // simply "everyone but the actor", and a tick where nothing moves freezes all 16.
+        prev_more = stack_host[t] > 0.5; // lane 0's column; all 16 agree by construction
+        out.more.push(prev_more);
         out.step_pos.push(step_pos);
         out.pos_in_step.push(pos_in_step);
-        seen_first = true;
-        prev_more = (0..LANES).any(|l| !frozen_t[l] && stacking(t, l));
-        out.more.push(prev_more);
-        for l in 0..LANES {
-            if !frozen_t[l] && !stacking(t, l) {
-                settled[l] = true;
-            }
-        }
-        out.frozen.extend(frozen_t);
+        let actor = (0..LANES).find(|&l| acting_host[l * total + t] > 0.5);
+        out.frozen
+            .extend((0..LANES).map(|l| Some(l) != actor));
     }
     out
+}
+
+/// Overlay the **scheduler columns** (and the restrike pulse) onto a rollout's carried io.
+///
+/// A frozen lane re-feeds its stored row, and three of that row's columns are properties of
+/// the *global* tick rather than of the lane: `acting` says who is moving **now**, `change`
+/// names that lane's slot, and the stack bit counts down the shared musical step. A stored
+/// row carries whatever they were when it was written, which is exactly wrong. Restrike goes
+/// with them — it is a one-tick pulse, so a carried-over bit would re-articulate a note that
+/// was struck ticks ago and would drift the fed-back row out of the training distribution.
+///
+/// The acting row's own values already agree with the overlay (its `SingleTickNotes` named
+/// the change), so applying it to all 16 lanes is uniform rather than conditional.
+///
+/// This is the generation-side twin of
+/// [`RowOverlay`](crate::song::note_sequence::RowOverlay), which does the same job when the
+/// aligned grid writes a training row.
+fn pin_schedule_columns(
+    io: Tensor<3>,
+    schedules: &[TickSchedule],
+    frozen: &[bool],
+    decodes: usize,
+    cfg: &IoConfig,
+    device: &Device,
+) -> Tensor<3> {
+    let rows = decodes * LANES;
+    let (fingers, change_bins) = (cfg.note_on_fingers, cfg.change_bins());
+    let restrike_at = cfg.note_on_width();
+    let instrument_w = cfg.instrument_group_bins + cfg.instrument_member_bins;
+    let dtype = io.dtype();
+
+    let mut keep_restrike = vec![0.0f32; rows];
+    let mut stack_col = vec![0.0f32; rows];
+    let mut acting_col = vec![0.0f32; rows];
+    let mut change_seg = vec![0.0f32; rows * change_bins];
+    for (b, sched) in schedules.iter().enumerate() {
+        for l in 0..LANES {
+            let row = b * LANES + l;
+            stack_col[row] = if sched.more { 1.0 } else { 0.0 };
+            if frozen[row] {
+                continue;
+            }
+            keep_restrike[row] = 1.0;
+            acting_col[row] = 1.0;
+            if let Some(change) = sched.change {
+                change_seg[row * change_bins + change.index()] = 1.0;
+            }
+        }
+    }
+    let col = |v: Vec<f32>, w: usize| -> Tensor<3> {
+        Tensor::<1>::from_floats(v.as_slice(), device)
+            .reshape([rows, 1, w])
+            .cast(dtype)
+    };
+    let restrike = io.clone().narrow(2, restrike_at, fingers) * col(keep_restrike, 1);
+    Tensor::cat(
+        vec![
+            io.clone().narrow(2, 0, restrike_at),
+            restrike,
+            io.narrow(2, restrike_at + fingers, instrument_w),
+            col(stack_col, 1),
+            col(acting_col, 1),
+            col(change_seg, change_bins),
+        ],
+        2,
+    )
+    .cast(dtype)
 }
 
 /// Resolve a whole span's predictions in **one chunked forward** — the same call training
@@ -1400,7 +1584,10 @@ pub(crate) fn rollout(
         }
 
         let io_dim = config.io.io_dim();
-        let stack_idx = io_dim - config.io.stack_width();
+        // the row's scheduler tail, `[… | stack | acting | change]`.
+        let change_idx = io_dim - config.io.change_bins();
+        let acting_idx = change_idx - config.io.acting_width();
+        let stack_idx = acting_idx - config.io.stack_width();
         let clock_cfg = config.model.clock.clone();
         // FALLBACK opening tick, for a model with no start latents to prime (there is then
         // nothing to predict tick 0 from, so one has to be handed over — the pre-latent
@@ -1429,25 +1616,33 @@ pub(crate) fn rollout(
 
         // The previous CLEANED io tick per lane — the model's input, and the freeze store:
         // a frozen lane keeps its slice pinned at its settled tick.
-        let mut last_clean_info: Tensor<3> = Tensor::zeros([decodes * LANES, 1, io_dim], device);
-        let mut settled = vec![[false; LANES]; decodes];
+        // The carried io, seeded with the **pre-song row** rather than zeros. With the lanes
+        // serialized this store is built up one lane at a time — a tick writes only the acting
+        // lane and every other row carries over — so a lane that has not taken a turn yet must
+        // start from something in-distribution. All zeros is not: it has no rest sentinels and
+        // no instrument group, a row the data can never produce.
+        let mut last_clean_info: Tensor<3> = null_io.clone();
         let mut step_pos = vec![0usize; decodes]; // musical-step clock, per decode
-        // Stack-runaway guard: by data construction a lane's step serializes at most one
-        // instrument change + one change per finger, so a step never spans more than
-        // `1 + note_on_fingers` ticks. A free-run that keeps sampling stack bit 1 would
-        // otherwise never settle — nothing renders and the clock stays frozen for the rest
-        // of the rollout. At the cap the stack column is forced to "settled" for ALL lanes.
-        // The **opening lead-in** is the one legitimately wider step (`LANES` ticks: one
-        // instrument establishment per lane), and it is exactly the ticks at `step_pos == 0`,
-        // so the cap is widened there and nowhere else.
-        let max_stack_ticks = 1 + config.io.note_on_fingers;
+        // Stack-runaway guard: by data construction a step serializes at most one instrument
+        // change plus one change per finger, **per lane** — so with the lanes serialized the
+        // bound is `LANES · (1 + fingers)` global ticks, not `1 + fingers`. A free-run that
+        // keeps sampling stack bit 1 would otherwise never settle: nothing renders and the
+        // clock stays frozen for the rest of the rollout. At the cap the stack column is
+        // forced to "settled".
+        //
+        // Serializing the lanes makes this guard ~16× looser, and that is a real cost of the
+        // change: under `Σ` **any** lane's spurious bit stalls the whole global step, where
+        // under `max` one lane's was bounded by the step's widest. The measured widest step
+        // over the corpus is 35 ticks, so the theoretical cap is far above anything the data
+        // produces and the guard is a backstop rather than a live constraint.
+        let max_stack_ticks = LANES * (1 + config.io.note_on_fingers);
         let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES);
         let mut pos_in_step = vec![0usize; decodes];
 
         // ---- timing, and (when it comes from the grid) the whole span in ONE forward ----
         let grid_timing = mode
             .timing_from_real_grid()
-            .then(|| real_grid_timing(mode.real_ticks, mode.total, stack_idx));
+            .then(|| real_grid_timing(mode.real_ticks, mode.total, stack_idx, acting_idx));
         // With grid timing every model input — the io AND the clock — is known upfront and is
         // the same for every decode, so this is exactly the call training makes over a window:
         // one chunked pass yielding all `total` predictions (the primed row supplies tick 0),
@@ -1484,8 +1679,12 @@ pub(crate) fn rollout(
                     );
                 }
             }
-            // ---- clock + freeze for tick t ----
-            let mut frozen = vec![false; decodes * LANES];
+            // ---- clock for tick t ----
+            //
+            // The freeze is NOT decided here any more: with the lanes serialized, which lane
+            // may move is the tick's own `acting` draw, which happens inside the cleaning
+            // below. Only the musical-step clock is knowable in advance, and it needs
+            // nothing but the previous tick's "more coming".
             match &grid_timing {
                 // The truth drives it, so every decode shares one timeline and the render
                 // stays tick-aligned with the reference `.mid`.
@@ -1493,17 +1692,14 @@ pub(crate) fn rollout(
                     for b in 0..decodes {
                         step_pos[b] = timing.step_pos[t];
                         pos_in_step[b] = timing.pos_in_step[t];
-                        frozen[b * LANES..(b + 1) * LANES]
-                            .copy_from_slice(&timing.frozen[t * LANES..(t + 1) * LANES]);
                     }
                 }
-                // Free run: each decode settles its lanes on its OWN decoded stack bits, so
-                // their freezes and musical-step clocks diverge as soon as those bits do.
+                // Free run: each decode runs its own musical-step clock off its OWN decoded
+                // stack bits, so the decodes diverge as soon as those bits do.
                 None => {
                     for b in 0..decodes {
                         let new_step = !smfs.prev_more[b];
                         if new_step {
-                            settled[b] = [false; LANES];
                             pos_in_step[b] = 0;
                         } else {
                             pos_in_step[b] += 1;
@@ -1511,20 +1707,9 @@ pub(crate) fn rollout(
                         if smfs.seen_first[b] && new_step {
                             step_pos[b] += 1;
                         }
-                        for l in 0..LANES {
-                            frozen[b * LANES + l] = smfs.prev_more[b] && settled[b][l];
-                        }
                     }
                 }
             }
-            let keep_old = Tensor::<1>::from_floats(
-                frozen
-                    .iter()
-                    .map(|&b| if b { 1.0f32 } else { 0.0 })
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                device,
-            );
 
             // ---- model predict + this tick's io, with the chained heads' correction tables
             // when the tick is a prediction rather than real io ----
@@ -1696,55 +1881,70 @@ pub(crate) fn rollout(
                 cap.predicted.push(if is_real { 0.0 } else { 1.0 });
             }
             let sources_now: &[DecodeSource] = if is_real { &real_sources } else { &sources };
-            let clean_info = smfs.clean_decoded_latents(
+            let (clean_info, schedules) = smfs.clean_decoded_latents(
                 io,
                 // real io names its own coordinates; only a logits decode needs the chain
                 cond.as_ref().filter(|_| !is_real),
                 sources_now,
-                CleanMode::Generation { frozen: &frozen },
+                CleanMode::Generation,
                 decodes,
                 &config.io,
                 config.note_sequence_config.quantization,
                 rng,
             );
 
-            // ---- settled + freeze-store update (non-frozen lanes) ----
+            // ---- the freeze, now that the actor is known ----
+            // The truth overrides the decode wherever it drives the timing: a prediction that
+            // opens a stack the grid closes immediately must not stretch the render's
+            // timeline, and the grid's own actor is who really moved. Nothing else reads the
+            // decoded values there — `last_clean_info` is unreachable while every input is
+            // real.
+            let mut frozen = vec![true; decodes * LANES];
             match &grid_timing {
-                // The truth already knows what settles and when. `clean_decoded_latents` just
-                // stored the DECODED "more coming" in `prev_more` (it is what drives the next
-                // tick's time advance) — overwrite it, so a prediction that opens a stack the
-                // grid closes immediately cannot stretch the render's timeline. Nothing else
-                // reads the decoded bit here: `settled` is re-read from `timing` next tick and
-                // `last_clean_info` is unreachable while every input is real.
                 Some(timing) => {
                     for b in 0..decodes {
                         smfs.prev_more[b] = timing.more[t];
                     }
+                    for b in 0..decodes {
+                        frozen[b * LANES..(b + 1) * LANES]
+                            .copy_from_slice(&timing.frozen[t * LANES..(t + 1) * LANES]);
+                    }
                 }
-                // Free run: a lane emitting stack bit 0 ("no more coming") has settled.
                 None => {
-                    let stack_col = clean_info
-                        .clone()
-                        .narrow(2, stack_idx, 1)
-                        .reshape([decodes * LANES])
-                        .into_data()
-                        .iter::<f32>()
-                        .collect::<Vec<_>>();
-                    for (b, lanes) in settled.iter_mut().enumerate() {
-                        for (l, lane_settled) in lanes.iter_mut().enumerate() {
-                            let row = b * LANES + l;
-                            if !frozen[row] && stack_col[row] < 0.5 {
-                                *lane_settled = true;
-                            }
+                    for (b, sched) in schedules.iter().enumerate() {
+                        if let Some(actor) = sched.actor {
+                            frozen[b * LANES + actor] = false;
                         }
                     }
                 }
             }
-            // Next tick's input = this tick's cleaned io; a frozen lane keeps its stored
-            // settled tick (exactly the freeze the aligned training grid shows).
-            let mask3 = keep_old.reshape([decodes * LANES, 1, 1]);
+            // Next tick's input = this tick's cleaned io; a frozen lane keeps its stored row
+            // (exactly the freeze the aligned training grid shows).
+            let keep_old = Tensor::<1>::from_floats(
+                frozen
+                    .iter()
+                    .map(|&b| if b { 1.0f32 } else { 0.0 })
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                device,
+            );
+            let mask3 = keep_old.reshape([decodes * LANES, 1, 1]).cast(clean_info.dtype());
             last_clean_info =
                 last_clean_info.clone() * mask3.clone() + clean_info * (mask3.neg() + 1.);
+            // …then pin the three columns a frozen row cannot carry over. They are properties
+            // of the GLOBAL tick, not of the row that was stored: `acting` names whoever is
+            // moving now, `change` its slot, the stack bit counts down the shared step — and
+            // restrike is a one-tick pulse, so an inherited one would re-articulate a note
+            // that was struck ticks ago. This is the io side of the same overlay the aligned
+            // grid applies when it writes a training row (`RowOverlay`).
+            last_clean_info = pin_schedule_columns(
+                last_clean_info,
+                &schedules,
+                &frozen,
+                decodes,
+                &config.io,
+                device,
+            );
 
             // …and the committed tick, AFTER the freeze store folds in: a frozen lane's slice
             // is its stored settled tick, which is what the model will actually read next.

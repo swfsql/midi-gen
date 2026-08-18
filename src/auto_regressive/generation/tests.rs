@@ -257,47 +257,62 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
 
 /// A `[LANES, 1, io_dim]` real tick: every lane resting, `stacking` naming the lanes whose
 /// stack bit is set ("more coming").
-fn timing_tick(io: &IoConfig, stacking: &[usize], device: &Device) -> Tensor<3> {
+fn timing_tick(io: &IoConfig, more: bool, actor: Option<usize>, device: &Device) -> Tensor<3> {
     let io_dim = io.io_dim();
     let rows: Vec<Tensor<1>> = (0..LANES)
         .map(|l| {
             let mut tick = SingleTickNotes::new(io);
-            tick.stack_bit = stacking.contains(&l);
-            tick.to_tensor(device, io, l == crate::song::instruments::DRUM_LANE)
+            // the acting lane names a change; the grid's overlay supplies both columns.
+            tick.change = Some(crate::song::note_sequence::ChangeSlot::Finger(0));
+            let mut row = vec![0.0f32; io_dim];
+            tick.write_io_row_with(
+                &mut row,
+                io,
+                l == crate::song::instruments::DRUM_LANE,
+                crate::song::note_sequence::RowOverlay {
+                    acting: actor == Some(l),
+                    stack_bit: more,
+                },
+            );
+            Tensor::<1>::from_floats(row.as_slice(), device)
         })
         .collect();
     Tensor::stack::<2>(rows, 0).reshape([LANES, 1, io_dim])
 }
 
 #[test]
-fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_stack_bits() {
-    // Hand-derived against the documented stack grammar. Lane 0 opens a 2-tick step, every
-    // other lane settles at once and is therefore FROZEN for the rest of it:
+fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_grid_columns() {
+    // Hand-derived against the documented grammar. The stack bit is GLOBAL and the acting
+    // column names the one lane allowed to move, so the freeze is simply "everyone else":
     //
-    //   tick 0: lane 0 "more coming", the other 15 settle   -> step 0, nothing frozen yet
-    //   tick 1: lane 0 settles                              -> still step 0, lanes 1..15 frozen
-    //   tick 2: a fresh one-tick step                       -> step 1, nothing frozen
+    //   tick 0: step continues, lane 0 acts   -> step 0, every lane but 0 frozen
+    //   tick 1: step ends,      lane 3 acts   -> still step 0, every lane but 3 frozen
+    //   tick 2: a fresh one-tick step, nobody -> step 1, all 16 frozen
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let ticks = vec![
-        timing_tick(&io, &[0], &device),
-        timing_tick(&io, &[], &device),
-        timing_tick(&io, &[], &device),
+        timing_tick(&io, true, Some(0), &device),
+        timing_tick(&io, false, Some(3), &device),
+        timing_tick(&io, false, None, &device),
     ];
-    let stack_idx = io.io_dim() - io.stack_width();
-    let t = real_grid_timing(&ticks, 3, stack_idx);
+    let change_idx = io.io_dim() - io.change_bins();
+    let acting_idx = change_idx - io.acting_width();
+    let t = real_grid_timing(&ticks, 3, acting_idx - io.stack_width(), acting_idx);
 
     // the musical-step clock freezes for the whole of the stacked step, then advances once.
     assert_eq!(vec![0, 0, 1], t.step_pos);
     assert_eq!(vec![0, 1, 0], t.pos_in_step);
-    // "some non-frozen lane is still stacking" — only tick 0.
     assert_eq!(vec![true, false, false], t.more);
-    // freeze: nothing on the step's first tick, the 15 settled lanes on its second, nothing
-    // once the next step opens.
-    assert!(t.frozen[0..LANES].iter().all(|&f| !f));
-    assert!(!t.frozen[LANES]); // lane 0 is still working
-    assert!(t.frozen[LANES + 1..2 * LANES].iter().all(|&f| f));
-    assert!(t.frozen[2 * LANES..].iter().all(|&f| !f));
+    let frozen_at = |tick: usize| -> Vec<bool> { t.frozen[tick * LANES..(tick + 1) * LANES].to_vec() };
+    assert_eq!(
+        (0..LANES).map(|l| l != 0).collect::<Vec<_>>(),
+        frozen_at(0)
+    );
+    assert_eq!(
+        (0..LANES).map(|l| l != 3).collect::<Vec<_>>(),
+        frozen_at(1)
+    );
+    assert!(frozen_at(2).iter().all(|&f| f), "a step nothing moves in freezes every lane");
 }
 
 #[test]
@@ -333,13 +348,21 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
     let config = GenerationConfig::new(model_cfg, NoteSequenceConfig::new(), io.clone());
 
     // a span whose steps have different widths, so `step_pos` is not just `0, 1, 2, …`.
-    let ticks: Vec<Tensor<3>> = [vec![0usize], vec![], vec![], vec![3], vec![], vec![]]
-        .iter()
-        .map(|s| timing_tick(&io, s, &device))
-        .collect();
+    let ticks: Vec<Tensor<3>> = [
+        (true, Some(0usize)),
+        (false, Some(1)),
+        (false, None),
+        (true, Some(3)),
+        (false, Some(4)),
+        (false, None),
+    ]
+    .iter()
+    .map(|&(more, actor)| timing_tick(&io, more, actor, &device))
+    .collect();
     let total = ticks.len();
-    let stack_idx = io.io_dim() - io.stack_width();
-    let timing = real_grid_timing(&ticks, total, stack_idx);
+    let change_idx = io.io_dim() - io.change_bins();
+    let acting_idx = change_idx - io.acting_width();
+    let timing = real_grid_timing(&ticks, total, acting_idx - io.stack_width(), acting_idx);
 
     let (chunked, _chain) = chunked_span(
         &model,
@@ -421,9 +444,9 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         .with_batch_size(1)
         .with_items(1);
 
-    let seed: Vec<Tensor<3>> = [vec![0usize], vec![], vec![3]]
+    let seed: Vec<Tensor<3>> = [(true, Some(0usize)), (false, Some(1)), (false, Some(3))]
         .iter()
-        .map(|s| timing_tick(&io, s, &device))
+        .map(|&(more, actor)| timing_tick(&io, more, actor, &device))
         .collect();
     let total = seed.len() + 4; // 3 teacher-forced seed ticks, then 4 free-run
     let outputs = [(DecodeSource::Sampled, "generation")];
@@ -513,5 +536,19 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
             capture.decoded[t * width..(t + 1) * width].to_vec(),
             "seed tick {t} was not reproduced in the capture"
         );
+    }
+
+    // THE claim of the serialized grammar, checked on the free run rather than on the grid:
+    // every committed tick moves at most one lane. It holds by construction — the acting head
+    // is one draw over the 16 lanes plus "nothing moves", and the rollout copies every lane it
+    // does not name — so a spurious event can only DISPLACE a real one, never ride alongside
+    // it. If the freeze or the draw ever stopped being exclusive this is where it would show.
+    let io_dim = io.io_dim();
+    let acting_at = io_dim - io.change_bins() - io.acting_width();
+    for t in 0..total {
+        let actors: Vec<usize> = (0..LANES)
+            .filter(|&l| capture.decoded[t * width + l * io_dim + acting_at] > 0.5)
+            .collect();
+        assert!(actors.len() <= 1, "tick {t} moved {actors:?}");
     }
 }

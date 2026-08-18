@@ -694,11 +694,13 @@ mod numeric {
 ///
 /// What they pin:
 /// - **Bug (still live):** `argmax(..).float()` / `bool.float()` on a tensor *derived from* an
-///   autodiff source **re-promotes** the result back onto the autodiff backend, even though the
-///   Int/Bool intermediate reports `is_autodiff() == false` (it silently inherits a
-///   `checkpointing` marker). See `*_relifts_to_autodiff`.
+///   autodiff source **re-promotes** the result back onto the autodiff backend. As of the burn
+///   bump at `3f3018a` the Int/Bool intermediate now reports `is_autodiff() == true` outright
+///   rather than hiding the inherited `checkpointing` marker behind a `false` — the cast's
+///   outcome is unchanged, only its visibility. See `*_relifts_to_autodiff`.
 /// - **Mitigation:** the current burn's `.inner()` clears that marker, so stripping with
-///   `.inner()` BEFORE the cast keeps the result plain. See `*_inner`.
+///   `.inner()` BEFORE the cast keeps the result plain. See `*_inner`. This is the rule the
+///   codebase follows, and it is unaffected by the visibility change above.
 /// - **Control:** a plain-origin tensor (never autodiff) never re-promotes.
 ///
 /// If burn fixes the cast, the `*_relifts_to_autodiff` tests go red — at which point flip their
@@ -719,9 +721,11 @@ mod autodiff_implicit_recast {
         let x = sample(&ad_device()); // (autodiff)
         assert!(x.device().is_autodiff()); // ok (autodiff)
         let x_idx = x.argmax(1); // float->int
-        assert!(!x_idx.device().is_autodiff()); // ok (plain — Int drops the autodiff kind)
+        // since `3f3018a`'s burn bump the Int intermediate REPORTS the autodiff kind it always
+        // carried; before, this read `false` and the promotion only surfaced after the cast.
+        assert!(x_idx.device().is_autodiff());
         let x_idx = x_idx.float(); // int->float
-        // BUG: re-promoted to autodiff via the inherited `checkpointing` marker.
+        // BUG: still on the autodiff backend.
         assert!(
             x_idx.device().is_autodiff(),
             "expected int->float to re-promote (current burn bug)"
@@ -745,9 +749,10 @@ mod autodiff_implicit_recast {
         let x = sample(&ad_device()); // (autodiff)
         assert!(x.device().is_autodiff()); // ok (autodiff)
         let x_mask = x.greater_equal_elem(1.0); // float->bool
-        assert!(!x_mask.device().is_autodiff()); // ok (plain — Bool drops the autodiff kind)
+        // as above: the Bool intermediate now reports the autodiff kind outright.
+        assert!(x_mask.device().is_autodiff());
         let x_mask = x_mask.float(); // bool->float
-        // BUG: re-promoted to autodiff via the inherited `checkpointing` marker.
+        // BUG: still on the autodiff backend.
         assert!(
             x_mask.device().is_autodiff(),
             "expected bool->float to re-promote (current burn bug)"

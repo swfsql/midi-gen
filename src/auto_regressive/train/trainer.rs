@@ -80,6 +80,8 @@ struct StepMetrics {
     loss_restrike: f32,
     loss_stack: f32,
     loss_instrument: f32,
+    /// The scheduler head's combined `acting + change` term.
+    loss_schedule: f32,
     /// `(value, count)` pairs — a `count` of 0 means the population was empty this window and
     /// the value is a vacuous 1.0, so it is not logged.
     note_on_active: (f32, f32),
@@ -121,6 +123,12 @@ struct StepMetrics {
     /// The chained instrument head's two links, read apart from their joint.
     instrument_group_acc: f32,
     instrument_member: (f32, f32),
+    /// The serialized grammar's scheduler: which lane moves (over every tick, and over the
+    /// ticks that actually move — the honest one, since `none` is the majority class), and
+    /// which slot it moves, over the acting lane-ticks.
+    acting_acc: f32,
+    acting_acc_moving: (f32, f32),
+    change_acc: (f32, f32),
     /// `[mean g_tmp, mean g_copy]` — the rim-gate engagement diagnostic.
     gates: Option<(f32, f32)>,
 }
@@ -181,7 +189,13 @@ impl StepMetrics {
             .register(output.instrument.acc.clone())
             .register(output.instrument.group_acc.clone())
             .register(output.instrument.member_acc.clone())
-            .register(output.instrument.member_count.clone());
+            .register(output.instrument.member_count.clone())
+            .register(output.schedule.loss.clone())
+            .register(output.schedule.acting_acc.clone())
+            .register(output.schedule.acting_acc_moving.clone())
+            .register(output.schedule.acting_moving_count.clone())
+            .register(output.schedule.change_acc.clone())
+            .register(output.schedule.change_count.clone());
         if let Some(g) = &output.path_gate_means {
             tx = tx.register(g.clone());
         }
@@ -229,6 +243,9 @@ impl StepMetrics {
         // iterator; the transaction order is acc, group_acc, then the member pair.
         let (instrument_acc, instrument_group_acc) = pair();
         let instrument_member = pair();
+        let (loss_schedule, acting_acc) = pair();
+        let acting_acc_moving = pair();
+        let change_acc = pair();
         // `pair` is dead from here on, so their borrow of `it` ends and the tail
         // below can read the iterator directly.
         let gates = output.path_gate_means.as_ref().map(|_| {
@@ -258,6 +275,7 @@ impl StepMetrics {
             loss_restrike,
             loss_stack,
             loss_instrument,
+            loss_schedule,
             note_on_active,
             gate_specificity,
             gate_specificity_voiced,
@@ -284,6 +302,9 @@ impl StepMetrics {
             instrument_acc,
             instrument_group_acc,
             instrument_member,
+            acting_acc,
+            acting_acc_moving,
+            change_acc,
             gates,
         }
     }
@@ -323,6 +344,7 @@ impl StepMetrics {
                 plane(&[
                     ("note_on", self.loss_note_on),
                     ("instrument", self.loss_instrument),
+                    ("schedule", self.loss_schedule),
                 ]),
             ),
             // per-bit BCE (chance ≈ ln 2 ≈ 0.69 nats) — an order below the NLLs.
@@ -422,6 +444,19 @@ impl StepMetrics {
                 let mut series = counted(&[("member", self.instrument_member)]);
                 series.insert("argmax".into(), self.instrument_acc * 100.);
                 series.insert("group".into(), self.instrument_group_acc * 100.);
+                series
+            }),
+            // The scheduler of the serialized grammar. `moving` is the one to read: `none`
+            // is the majority outcome (most musical steps change nothing anywhere), so `all`
+            // sits near the ceiling for free. A miss on `moving` is not a wrong column — it
+            // hands the tick to the wrong lane, and every other lane is copied verbatim.
+            // `change` is the slot within that lane, scored over the acting lane-ticks.
+            ("schedule/acc", {
+                let mut series = counted(&[
+                    ("moving", self.acting_acc_moving),
+                    ("change", self.change_acc),
+                ]);
+                series.insert("all".into(), self.acting_acc * 100.);
                 series
             }),
             // the curriculum's decision variable: the PRODUCT of the two transition-masked

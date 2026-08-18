@@ -57,6 +57,8 @@ fn oracle_logits(targets_folded: Tensor<3>, io: &IoConfig) -> Tensor<3> {
         io.note_on_fingers,
         io.note_on_finger_width(),
         io.stack_width(),
+        io.acting_width(),
+        io.change_bins(),
     )
     .reshape([rows, seq, width])
     .mul_scalar(8.0)
@@ -120,17 +122,22 @@ fn scored(io: &IoConfig, corrupt: Option<(usize, usize)>) -> crate::auto_regress
         None,
         Some(fold_lanes(frontier_mask(targets_count, primed, &device), 1)),
         Some(drum_rows(&device)),
+        LANES,
         io,
     )
 }
 
-/// Host-side `(tick, lane, releases_to_silence)` of every target lane-tick in the
-/// **changed & isolated** population past the lead-in — the population the curriculum gates
-/// on and the one a stalled run pins one short. The flag marks the ticks whose target has no
-/// active finger at all: the release the structural copy argues against and the loss weighs
-/// least (`active_channel_loss_weight` keys off the target bearing a note), so it is the
-/// coverage this file most needs to keep.
-fn isolated_targets(io: &IoConfig) -> Vec<(usize, usize, bool)> {
+/// Host-side `(tick, lane, releases_to_silence, isolated)` of every **changed** target
+/// lane-tick past the lead-in — the transition-masked population the curriculum gates on, and
+/// the one a stalled run pins one short.
+///
+/// `releases_to_silence` marks the ticks whose target has no active finger at all: the release
+/// the structural copy argues against and the loss weighs least (`active_channel_loss_weight`
+/// keys off the target bearing a note), so it is the coverage this file most needs to keep.
+/// `isolated` is the frontier's stack split — with the lanes serialized it means "this musical
+/// step is one global tick wide", i.e. exactly one change anywhere in the arrangement, which
+/// is much rarer than it was when the split was per-lane.
+fn changed_targets(io: &IoConfig) -> Vec<(usize, usize, bool, bool)> {
     let device = Device::default();
     let a = aligned(mixed_song(), io);
     let (io_dim, t) = (io.io_dim(), a.t_global());
@@ -142,7 +149,9 @@ fn isolated_targets(io: &IoConfig) -> Vec<(usize, usize, bool)> {
         let at = (tick * LANES + lane) * io_dim;
         &host[at..at + io_dim]
     };
-    let stack = |tick: usize, lane: usize| row(tick, lane)[io_dim - 1] > 0.5;
+    // the row's tail is `[… | stack | acting | change]`.
+    let stack_at = io_dim - io.change_bins() - io.acting_width() - io.stack_width();
+    let stack = |tick: usize, lane: usize| row(tick, lane)[stack_at] > 0.5;
     // column 0 of each finger block is the REST sentinel, so "all fingers rest" = all set.
     let silent = |tick: usize, lane: usize| {
         (0..io.note_on_fingers).all(|f| row(tick, lane)[f * io.note_on_finger_width()] > 0.5)
@@ -150,9 +159,13 @@ fn isolated_targets(io: &IoConfig) -> Vec<(usize, usize, bool)> {
     let mut out = vec![];
     for tick in LANES..t {
         for lane in 0..LANES {
-            let changed = row(tick, lane) != row(tick - 1, lane);
-            if changed && !stack(tick, lane) && !stack(tick - 1, lane) {
-                out.push((tick, lane, silent(tick, lane)));
+            // "changed" is asked of the musical CONTENT only, exactly as the loss asks it
+            // (`regression::content_width`): the scheduler tail moves on every lane at every
+            // tick by construction, so comparing whole rows would mark everything changed.
+            let changed = row(tick, lane)[..stack_at] != row(tick - 1, lane)[..stack_at];
+            if changed {
+                let isolated = !stack(tick, lane) && !stack(tick - 1, lane);
+                out.push((tick, lane, silent(tick, lane), isolated));
             }
         }
     }
@@ -190,17 +203,24 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
     // The coverage the assertions above are worth only if the gated population really
     // contains the hard shapes: a drum lane-tick (scored against the flat percussion head,
     // not pitch class × octave) and a release to full silence.
-    let isolated = isolated_targets(&io);
+    let changed = changed_targets(&io);
     assert!(
-        isolated
+        changed
             .iter()
-            .any(|(_, lane, _)| *lane == crate::song::instruments::DRUM_LANE),
+            .any(|(_, lane, _, _)| *lane == crate::song::instruments::DRUM_LANE),
         "the gated population must include a drum lane-tick"
     );
     assert!(
-        isolated.iter().any(|(_, _, silent)| *silent),
+        changed.iter().any(|(_, _, silent, _)| *silent),
         "the gated population must include a release to full silence"
     );
+    // Both gated splits must be non-empty, or the frontier product silently degenerates into
+    // one of them (an empty population reads a vacuous 1.0). Serializing the lanes made
+    // `isolated` much the rarer of the two: the global stack bit is set on every tick of a
+    // multi-change step, so a tick counts as isolated only when its whole musical step —
+    // across all 16 lanes — is one tick wide.
+    assert!(changed.iter().any(|(_, _, _, isolated)| *isolated));
+    assert!(changed.iter().any(|(_, _, _, isolated)| !*isolated));
 }
 
 #[test]
@@ -211,9 +231,9 @@ fn one_corrupted_lane_tick_costs_its_population_exactly_one_count() {
     // while the stacked one — and the loss's own accounting — stay put.
     let io = io_tiny();
     // pick a release to full silence — the exact shape a stalled run leaves unlearned.
-    let (tick, lane, _) = *isolated_targets(&io)
+    let (tick, lane, _, _) = *changed_targets(&io)
         .iter()
-        .find(|(_, _, silent)| *silent)
+        .find(|(_, _, silent, isolated)| *silent && *isolated)
         .expect("the test song must contain an isolated release to silence");
     let base = scored(&io, None);
     // the frontier mask shifts target index by the primed row: global tick t ⇒ target t.
@@ -232,4 +252,37 @@ fn one_corrupted_lane_tick_costs_its_population_exactly_one_count() {
         "corrupting a prediction must not move the population itself"
     );
     assert_eq!(1.0, n(&hurt.joint.lead_in_acc), "the lead-in was not touched");
+}
+
+#[test]
+fn the_scheduler_head_scores_one_actor_per_tick_and_its_slot() {
+    // The scheduler is the one head that is NOT per-lane: the 16 `acting` columns are read as
+    // ONE categorical with a 17th "nothing moves" outcome, and the change slot chains off it,
+    // masked to the acting lane. Two things have to hold for it to mean what it says.
+    //
+    //   1. its `change` population is exactly the acting lane-ticks — one per moving tick,
+    //      not sixteen;
+    //   2. the oracle scores both at 100%. If the grid ever produced two acting lanes in one
+    //      tick, or an acting lane naming no slot, the target would not be a valid one-hot
+    //      over the 17 (resp. the `1 + fingers`) and even a perfect predictor would miss.
+    let io = io_tiny();
+    let out = scored(&io, None);
+    let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
+    let s = &out.schedule;
+
+    assert!(
+        n(&s.acting_moving_count) > 0.0,
+        "the window must move some lane"
+    );
+    assert_eq!(
+        n(&s.acting_moving_count),
+        n(&s.change_count),
+        "a moving tick names exactly one lane, and that lane names exactly one slot"
+    );
+    // and it is one lane-tick per moving tick, not one per lane.
+    assert!(n(&s.change_count) < (LANES as f32) * n(&s.acting_moving_count));
+
+    assert_eq!(1.0, n(&s.acting_acc));
+    assert_eq!(1.0, n(&s.acting_acc_moving));
+    assert_eq!(1.0, n(&s.change_acc));
 }

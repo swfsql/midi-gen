@@ -7,6 +7,8 @@
 //! and same-key collapse must be pinned.
 
 use super::*;
+use crate::song::io::IoConfig;
+use crate::song::note_sequence::ChangeSlot;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -387,4 +389,110 @@ fn an_impossible_group_member_cell_decodes_as_no_selection() {
     assert_eq!(expected.0 + 1, pick(11, 4));
     // group 0 is no-instrument whatever the member says.
     assert_eq!(0, pick(GROUP_NONE, 3));
+}
+
+// --------------------------------------------------------------------------------------
+// the scheduler collapse: one lane per tick, and the slot it names
+// --------------------------------------------------------------------------------------
+
+/// A `[lanes · change_bins]` change block with one lane's slot set.
+fn change_block(io: &IoConfig, lanes: usize, lane: usize, slot: usize) -> Vec<f32> {
+    let mut v = vec![0f32; lanes * io.change_bins()];
+    v[lane * io.change_bins() + slot] = 1.0;
+    v
+}
+
+#[test]
+fn a_real_io_acting_row_names_its_lane_by_the_column_not_by_a_ranking() {
+    // Real io is hard 0/1 and the 17th ("nothing moves") logit is a constant 0, so an argmax
+    // over the 16 columns plus that reference would resolve an ALL-ZERO row — a step where
+    // nothing changes — to lane 0 on the tie. The real-io branch must test the column.
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let lanes = 16;
+    let mut acting = vec![0f32; lanes];
+    let (actor, change) = schedule::collapse_schedule_host(
+        &acting,
+        &change_block(&io, lanes, 0, 0),
+        lanes,
+        &io,
+        DecodeSource::RealIo,
+        &mut rng(),
+    );
+    assert_eq!(None, actor, "an all-zero acting row moves no lane");
+    assert_eq!(None, change);
+
+    // …and a row that does name a lane reads that lane, with its slot.
+    acting[5] = 1.0;
+    let (actor, change) = schedule::collapse_schedule_host(
+        &acting,
+        &change_block(&io, lanes, 5, 2),
+        lanes,
+        &io,
+        DecodeSource::RealIo,
+        &mut rng(),
+    );
+    assert_eq!(Some(5), actor);
+    assert_eq!(Some(ChangeSlot::Finger(1)), change); // slot 2 = instrument, finger0, finger1
+}
+
+#[test]
+fn the_acting_draw_is_one_categorical_across_the_lanes() {
+    // The whole point of serializing the lanes: the 16 columns are ONE distribution, so a
+    // draw returns at most one lane however many of them are confident. Two lanes at +20
+    // each would both fire under independent sigmoids.
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let lanes = 16;
+    let mut acting = vec![-20f32; lanes];
+    acting[2] = 20.0;
+    acting[7] = 20.0;
+    let change = change_block(&io, lanes, 2, 1);
+    let mut seen = std::collections::HashSet::new();
+    for seed in 0..64u64 {
+        let (actor, _) = schedule::collapse_schedule_host(
+            &acting,
+            &change,
+            lanes,
+            &io,
+            DecodeSource::Sampled,
+            &mut rand_chacha::ChaCha8Rng::seed_from_u64(seed),
+        );
+        seen.insert(actor.expect("one of the two confident lanes must win"));
+    }
+    // both are reachable — it is a draw, not an argmax — but never together.
+    assert_eq!(std::collections::HashSet::from([2usize, 7]), seen);
+
+    // and the `none` outcome is reachable when no lane is confident.
+    let quiet = vec![-2f32; lanes];
+    assert!(
+        (0..64u64).any(|seed| {
+            schedule::collapse_schedule_host(
+                &quiet,
+                &change,
+                lanes,
+                &io,
+                DecodeSource::Sampled,
+                &mut rand_chacha::ChaCha8Rng::seed_from_u64(seed),
+            )
+            .0
+            .is_none()
+        }),
+        "the 17th outcome must be drawable"
+    );
+}
+
+#[test]
+fn a_change_column_outside_the_layout_names_no_slot() {
+    // `change_bins` is `1 + fingers`, so every column maps — but the decode is shared with
+    // toy layouts and a stray index must degrade to "nothing" rather than index a finger
+    // that does not exist.
+    let io = IoConfig::new().with_note_on_fingers(2);
+    assert_eq!(None, ChangeSlot::from_index(io.change_bins(), io.note_on_fingers));
+    assert_eq!(
+        Some(ChangeSlot::Instrument),
+        ChangeSlot::from_index(0, io.note_on_fingers)
+    );
+    assert_eq!(
+        Some(ChangeSlot::Finger(1)),
+        ChangeSlot::from_index(2, io.note_on_fingers)
+    );
 }

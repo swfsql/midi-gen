@@ -37,8 +37,8 @@ pub enum FingerLayout {
 /// The **io layout** of one lane's tick — the widths every head, sampler and cleaner
 /// reads — plus the per-head loss weights. One `.mid` channel's tick serializes as
 /// `[note_on (fingers·`[`Self::note_on_finger_width`]`) | restrike (fingers) |
-/// instrument_group | instrument_member | stack (1)]`; see [`Self::io_lengths`] /
-/// [`Self::split`].
+/// instrument_group | instrument_member | stack (1) | acting (1) | change (1 + fingers)]`;
+/// see [`Self::io_lengths`] / [`Self::split`].
 ///
 /// **Two alphabets, deliberately kept apart.** [`Self::note_on_bins`] (129) and
 /// [`Self::instrument_bins`] (122) are the *class* spaces — what
@@ -240,6 +240,23 @@ pub struct IoConfig {
     #[config(default = 1.0)]
     pub stack_loss_weight: f32,
 
+    /// Scale of the **acting-lane** NLL — the 17-way "which lane changes at the next tick"
+    /// categorical read across the 16 lanes' `acting` columns plus a `none` reference (see
+    /// [`Self::acting_width`]).
+    ///
+    /// This is the scheduler of the whole serialized grammar: generation reads it to decide
+    /// which lane is allowed to move, and every other lane is copied verbatim. A head that
+    /// under-trains here does not merely mispredict a column, it hands the tick to the wrong
+    /// lane — so it carries the same `1.0` the instrument group does rather than a fraction.
+    #[config(default = 1.0)]
+    pub acting_loss_weight: f32,
+
+    /// Scale of the **change-slot** NLL — the `1 + fingers`-way "which slot does the acting
+    /// lane change" categorical, chained on the acting lane and masked to it (see
+    /// [`Self::change_bins`]).
+    #[config(default = 1.0)]
+    pub change_loss_weight: f32,
+
     /// Scale of the instrument **member** NLL relative to the **group** NLL (which carries
     /// the total's implicit `1.0`). The member term is masked where the target group is
     /// no-instrument — a very common state, since a lane that never sounds holds it for the
@@ -248,17 +265,20 @@ pub struct IoConfig {
     pub instrument_member_loss_weight: f32,
 
     /// **Transition-weighted loss**: per-tick loss weight on **transition**
-    /// ticks — ticks whose io content differs from the previous tick in the window
-    /// (onset / release / restrike / stack sub-change / instrument change) — with hold
+    /// ticks — ticks whose io CONTENT differs from the previous tick in the window
+    /// (onset / release / relocation / restrike / instrument change) — with hold
     /// ticks (sustains / rests) staying at `1.0`. Most ticks are holds whose
     /// prediction the structural rim copy reproduces for free, so a uniform per-tick mean
     /// gives the rare events that actually move the model only a few percent of the
     /// gradient. The weight folds into every head's *weighted mean* (gate, key, restrike,
     /// instrument, stack), so the total loss scale barely changes — only the per-tick
     /// shares shift (same mechanism as the `*_pos_weight`s, on the time axis).
-    /// The first tick of each patch window counts as a transition (no previous tick to
-    /// compare; it is also where the detached SSM state is coldest). `1.0` disables
-    /// (byte-identical unweighted path).
+    /// "Content" excludes the scheduler tail (`stack | acting | change`) — see
+    /// `regression::content_width`. Those three move on every lane at every tick by
+    /// construction, so comparing whole rows would mark everything changed and flatten this
+    /// weight into a no-op. The first tick of each patch window counts as a transition (no
+    /// previous tick to compare; it is also where the detached SSM state is coldest). `1.0`
+    /// disables (byte-identical unweighted path).
     #[config(default = 1.0)]
     pub transition_loss_weight: f32,
 }
@@ -323,12 +343,37 @@ impl IoConfig {
         self.note_on_fingers
     }
 
-    /// Width of the **stack-bit** segment: a single sigmoid bit per tick, `1` iff this
-    /// tick holds the previous tick's clock value (the frozen continuation of a
-    /// serialized multi-finger change). Always `1`. See the stack-expansion pass in
+    /// Width of the **stack-bit** segment: a single sigmoid bit per tick, `1` iff more ticks
+    /// of this musical step follow. Always `1`. See the stack-expansion pass in
     /// [`crate::song::note_sequence`].
+    ///
+    /// On the aligned grid the bit is **global** — the lanes are serialized too, so "does
+    /// this step continue?" has one answer and every lane's column carries it.
     pub const fn stack_width(&self) -> usize {
         1
+    }
+
+    /// Width of the **acting** segment: one sigmoid-shaped column per lane, `1` iff this
+    /// lane is the one changing at this global tick. Always `1`.
+    ///
+    /// Across the 16 lanes it is a **one-hot**, and the loss reads it as one — a single
+    /// 17-way categorical over `{lane 0 … lane 15, no lane acts}` rather than 16 independent
+    /// bits (see `loss::acting`). That is the point of serializing the lanes: a sampled tick
+    /// can move at most one lane, so a cross-lane leak has to *displace* a real event
+    /// instead of riding alongside it.
+    pub const fn acting_width(&self) -> usize {
+        1
+    }
+
+    /// Width of the **change** segment: which slot the acting lane is changing,
+    /// `[instrument | finger 0 … finger F-1]` (see
+    /// [`ChangeSlot`](crate::song::note_sequence::ChangeSlot)).
+    ///
+    /// Chained on [`Self::acting_width`] exactly as the member is chained on the group:
+    /// `P(which lane) · P(which slot | that lane)`. All-zero — and loss-masked — on a lane
+    /// that is not acting, because there is no slot to name.
+    pub const fn change_bins(&self) -> usize {
+        1 + self.note_on_fingers
     }
 
     /// The input/output ordered lengths.
@@ -346,6 +391,8 @@ impl IoConfig {
             self.instrument_group_bins,  // classification
             self.instrument_member_bins, // classification | group
             self.stack_width(),          // single sigmoid bit
+            self.acting_width(),         // single column; a one-hot ACROSS the lanes
+            self.change_bins(),          // classification | acting
         ]
     }
 
@@ -356,15 +403,19 @@ impl IoConfig {
     ///   - Output.2 instrument group `[batch_size, sequence, `[Self::instrument_group_bins]`]`.
     ///   - Output.3 instrument member `[batch_size, sequence, `[Self::instrument_member_bins]`]`.
     ///   - Output.4 stack `[batch_size, sequence, `[Self::stack_width]`]`.
+    ///   - Output.5 acting `[batch_size, sequence, `[Self::acting_width]`]`.
+    ///   - Output.6 change `[batch_size, sequence, `[Self::change_bins]`]`.
     ///
     /// See [`Self::io_lengths`] for more info.
-    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 5] {
+    pub fn split(&self, input: Tensor<3>) -> [Tensor<3>; 7] {
         let mut targets_split = input.split_with_sizes(self.io_lengths(), 2).into_iter();
         let notes_on = targets_split.next().unwrap();
         let restrike = targets_split.next().unwrap();
         let instrument_group = targets_split.next().unwrap();
         let instrument_member = targets_split.next().unwrap();
         let stack = targets_split.next().unwrap();
+        let acting = targets_split.next().unwrap();
+        let change = targets_split.next().unwrap();
         assert!(targets_split.next().is_none());
         [
             notes_on,
@@ -372,6 +423,8 @@ impl IoConfig {
             instrument_group,
             instrument_member,
             stack,
+            acting,
+            change,
         ]
     }
 }
