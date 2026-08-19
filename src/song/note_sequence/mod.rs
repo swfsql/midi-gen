@@ -53,30 +53,47 @@ impl ChangeSlot {
     }
 }
 
-/// The two io columns the **aligned grid** owns rather than the gathered tick: whether this
-/// lane is the one acting at this global tick, and whether the musical step continues past
-/// it (see [`SingleTickNotes::write_io_row_with`]).
+/// The io columns the **aligned grid** owns rather than the gathered tick: whether this lane
+/// is the one acting at this global tick, whether the musical step continues past it, and
+/// whether the row's restrike **pulse** has expired (see
+/// [`SingleTickNotes::write_io_row_with`]).
 ///
-/// Every other per-tick view is a pure gather off `AlignedGrid::locals`, and these two
-/// cannot be: a lane waiting its turn — or already settled while another lane still moves —
-/// shows a row that *did* name a change when it was current, and the stack bit is one global
-/// answer rather than sixteen. So the grid recomputes both per `(tick, lane)` and hands them
-/// here, upstream of the row writer, which is where the loss and the metrics read them from.
+/// Every other per-tick view is a pure gather off `AlignedGrid::locals`, and these cannot be:
+/// a lane waiting its turn — or already settled while another lane still moves — shows a row
+/// that *did* name a change when it was current, and the stack bit is one global answer
+/// rather than sixteen. So the grid recomputes them per `(tick, lane)` and hands them here,
+/// upstream of the row writer, which is where the loss and the metrics read them from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowOverlay {
     /// Is this lane the one changing at this global tick?
     pub acting: bool,
     /// Do more ticks of this musical step follow?
     pub stack_bit: bool,
+    /// Is this lane **waiting** its turn — showing a row from an EARLIER musical step?
+    ///
+    /// Then its restrike bits are stale and must be dropped. A restrike is a one-tick pulse
+    /// belonging to the tick that names it, and that is the rule the structural copy reads
+    /// (`logit_view` repeats a restrike only while the row's own stack bit says the step
+    /// continues, and clears it at the boundary). Without this the copy is *wrong* on a real
+    /// recurring pattern — a lane that re-articulates and then waits out the next step keeps
+    /// asserting the pulse for as many ticks as the wait lasts — and generation's carried row,
+    /// which drops it, would disagree with the grid it is supposed to reproduce.
+    ///
+    /// A lane that already acted **in this step** is not waiting: its settled row belongs to
+    /// the current step and its pulse is still live, which is what makes a stack of changes
+    /// inside one lane read as one articulation.
+    pub waiting: bool,
 }
 
 impl RowOverlay {
     /// The tick's own bookkeeping, for the ragged (un-aligned) uses: a tick acts iff it
-    /// names a change. [`SingleTickNotes::write_io_row`] is exactly this.
+    /// names a change, and nothing is waiting outside the aligned grid.
+    /// [`SingleTickNotes::write_io_row`] is exactly this.
     pub fn of(tick: &SingleTickNotes) -> Self {
         Self {
             acting: tick.change.is_some(),
             stack_bit: tick.stack_bit,
+            waiting: false,
         }
     }
 }
@@ -1226,8 +1243,11 @@ impl SingleTickNotes {
         // the note in this finger is being re-articulated *now*. Rest fingers stay 0.
         {
             let restrike = &mut tensor[skip..skip + config.restrike_width()];
+            // …unless the row is stale: a WAITING lane is showing a tick from an earlier
+            // musical step, and a restrike is a pulse that belongs to the tick naming it (see
+            // `RowOverlay::waiting`).
             for (f, &k) in slots.iter().enumerate() {
-                if sounding[f] && self.note_off_after[k] != 0. {
+                if !overlay.waiting && sounding[f] && self.note_off_after[k] != 0. {
                     restrike[f] = 1.;
                 }
             }

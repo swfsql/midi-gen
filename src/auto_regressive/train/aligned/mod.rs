@@ -233,6 +233,7 @@ impl ArGridPlan {
         let mut clock_positions: Vec<usize> = Vec::with_capacity(ticks);
         let mut acting: Vec<Option<u8>> = Vec::with_capacity(ticks);
         let mut step_more: Vec<bool> = Vec::with_capacity(ticks);
+        let mut waiting: Vec<bool> = Vec::with_capacity(ticks * LANES);
         for s in 0..needed_steps {
             let d = self.d_of(s);
             // where each lane's turn starts inside the step: the running sum of the earlier
@@ -250,6 +251,7 @@ impl ArGridPlan {
                 for (c, &offset) in offsets.iter().enumerate() {
                     let span = self.steps[c][s];
                     let changes = span.changes;
+                    waiting.push(dd < offset);
                     let local = if dd < offset {
                         span.waiting() // still waiting its turn
                     } else if dd < offset + changes {
@@ -269,6 +271,7 @@ impl ArGridPlan {
             clock_positions,
             acting,
             step_more,
+            waiting,
         }
     }
 }
@@ -304,6 +307,10 @@ pub(crate) struct AlignedGrid {
     /// `[t_global]` — the **global** stack bit: do more ticks of this musical step follow?
     /// Overlaid onto every lane's stack column (see [`RowOverlay`]).
     pub(crate) step_more: Vec<bool>,
+    /// `[t_global * 16]`, lane-major — is this lane still WAITING its turn, i.e. showing a row
+    /// from an earlier musical step? Its restrike pulse is then stale (see
+    /// [`RowOverlay::waiting`]).
+    pub(crate) waiting: Vec<bool>,
 }
 
 impl AlignedGrid {
@@ -313,6 +320,7 @@ impl AlignedGrid {
         RowOverlay {
             acting: self.acting[t] == Some(c as u8),
             stack_bit: self.step_more[t],
+            waiting: self.waiting[t * LANES + c],
         }
     }
 }
