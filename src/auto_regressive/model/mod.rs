@@ -1390,7 +1390,9 @@ impl IoAr {
         let tail_len = tail.dims()[1];
         let pre = tail.clone().narrow(1, 0, f + groups); // restrike | group
         let member = tail.clone().narrow(1, f + groups, members) + d_member;
-        let post = tail.narrow(1, f + groups + members, tail_len - f - groups - members); // stack
+        // everything after the member segment: stack | acting | change. Sized from what is
+        // LEFT rather than named, so a new tail segment cannot be silently dropped here.
+        let post = tail.narrow(1, f + groups + members, tail_len - f - groups - members);
         Tensor::cat(vec![note_on, pre, member, post], 1)
     }
 

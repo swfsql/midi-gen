@@ -552,3 +552,42 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         assert!(actors.len() <= 1, "tick {t} moved {actors:?}");
     }
 }
+
+#[test]
+fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
+    // The guard replaces ONE column of the row. It used to rebuild the row as
+    // `head ++ forced`, which was the whole row back when the stack bit was last — with
+    // `acting` and `change` after it that silently returned a row 10 floats short, and the
+    // failure surfaced far away, as a width mismatch inside the cleaning stage. So this pins
+    // the two things that matter: the width survives, and only the stack column moves.
+    let device = Device::default();
+    let io = IoConfig::new().with_note_on_fingers(2);
+    let io_dim = io.io_dim();
+    let stack_idx = io_dim - io.change_bins() - io.acting_width() - io.stack_width();
+    let rows = 2 * LANES;
+
+    // a row whose every column is distinct, so a dropped or reordered one cannot hide.
+    let host: Vec<f32> = (0..rows * io_dim).map(|i| i as f32 + 1.0).collect();
+    let before = Tensor::<3>::from_data(
+        burn::tensor::TensorData::new(host.clone(), [rows, 1, io_dim]),
+        &device,
+    );
+    // force the second decode's lanes only.
+    let force: Vec<f32> = (0..rows)
+        .map(|r| if r >= LANES { 1.0 } else { 0.0 })
+        .collect();
+    let after = force_settled(before, &force, stack_idx, &device);
+
+    assert_eq!([rows, 1, io_dim], after.dims(), "the row must keep its width");
+    let got: Vec<f32> = after.into_data().iter::<f32>().collect();
+    for (r, &forced) in force.iter().enumerate() {
+        for c in 0..io_dim {
+            let i = r * io_dim + c;
+            if c == stack_idx && forced > 0.5 {
+                assert_eq!(-30.0, got[i], "row {r} must be forced settled");
+            } else {
+                assert_eq!(host[i], got[i], "row {r} column {c} must be untouched");
+            }
+        }
+    }
+}

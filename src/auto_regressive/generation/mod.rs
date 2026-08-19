@@ -1358,6 +1358,40 @@ fn real_grid_timing(
     out
 }
 
+/// Blend a hard "no more coming" into the **stack column** of the rows the runaway guard
+/// flagged, leaving every other column of every row exactly as it was.
+///
+/// `force` is one flag per row (`decodes · LANES`), and the write is a blend rather than an
+/// overwrite so a decode that has not hit its cap keeps its own predicted column.
+///
+/// **The row is rebuilt as head ++ forced ++ TAIL.** The stack bit used to be the last thing
+/// in the io row, so there was no tail and dropping it was invisible; `acting` and `change`
+/// now follow it, and a rebuild that stops at the stack column silently returns a row 10
+/// floats short — which surfaces much later, as a width mismatch in the cleaning stage.
+fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device) -> Tensor<3> {
+    if !force.iter().any(|&f| f > 0.5) {
+        return io;
+    }
+    let [rows, seq, io_dim] = io.dims();
+    assert_eq!(rows, force.len());
+    assert!(stack_idx < io_dim);
+    let f = Tensor::<1>::from_floats(force, device)
+        .reshape([rows, 1, 1])
+        .cast(io.dtype());
+    let stack = io.clone().narrow(2, stack_idx, 1);
+    let forced = stack * (f.clone().neg() + 1.) + f * -30.0;
+    let out = Tensor::cat(
+        vec![
+            io.clone().narrow(2, 0, stack_idx),
+            forced,
+            io.narrow(2, stack_idx + 1, io_dim - stack_idx - 1),
+        ],
+        2,
+    );
+    assert_eq!([rows, seq, io_dim], out.dims(), "the guard must preserve the row");
+    out
+}
+
 /// Overlay the **scheduler columns** (and the restrike pulse) onto a rollout's carried io.
 ///
 /// A frozen lane re-feeds its stored row, and three of that row's columns are properties of
@@ -1850,16 +1884,7 @@ pub(crate) fn rollout(
                     std::iter::repeat_n(if hit { 1.0f32 } else { 0.0 }, LANES)
                 })
                 .collect();
-            let io = if force.iter().any(|&f| f > 0.5) {
-                let f = Tensor::<1>::from_floats(force.as_slice(), device)
-                    .reshape([decodes * LANES, 1, 1])
-                    .cast(io.dtype());
-                let stack = io.clone().narrow(2, stack_idx, 1);
-                let forced = stack * (f.clone().neg() + 1.) + f * -30.0;
-                Tensor::cat(vec![io.narrow(2, 0, stack_idx), forced], 2)
-            } else {
-                io
-            };
+            let io = force_settled(io, &force, stack_idx, device);
 
             // ---- clean + emit (frozen lanes skipped) ----
             // Real ticks are REAL 0/1 io, reproduced exactly; predicted ticks are logits,
