@@ -766,6 +766,92 @@ fn the_named_slots_decode_reads_its_scheduler_correction() {
     assert_eq!(raw_pc, held_pc(&clean, &io), "the marginal alone decodes the raw row");
 }
 
+#[test]
+fn a_lanes_opening_turn_reads_its_scheduler_correction_too() {
+    // The lead-in is the one place the instrument marginal is actively misleading, and the
+    // one place the correction was originally skipped. A quarter of the corpus's lane slots
+    // never sound, so "what does this lane hold" answers `none` for everybody — and reading
+    // that marginal on a lane's OPENING turn establishes nothing, on any lane, ever. HAR-037's
+    // teacher-forced renders came out with zero `ProgramChange` events and therefore zero
+    // notes, while its free run (which teacher-forces the lead-in from real io) looked fine.
+    //
+    // So the correction applies on the first turn as well; only the "must differ from what
+    // you hold" exclusion is withheld there, because a lane whose opening choice is `none` is
+    // making a real choice.
+    let io = io_tiny();
+    let device = Device::default();
+    let io_dim = io.io_dim();
+    let group_at = io.note_on_width() + io.note_on_fingers;
+
+    // lane 3's opening turn. The raw row wants `none` — the marginal — by a wide margin.
+    let est = logit_tick(&io, 3, 0, false);
+    assert_eq!(
+        9.0, est[3 * io_dim + group_at + crate::song::instruments::GROUP_NONE],
+        "the fixture's raw row must prefer `none`, or this test proves nothing"
+    );
+
+    // …and the correction says: you are establishing NOW, take group 1.
+    let mut delta = vec![0.0f32; 16 * io_dim];
+    delta[3 * io_dim + group_at + 1] = 20.0;
+    let cond = |named: bool| CondTables {
+        octave: Tensor::<4>::zeros(
+            [16, io.note_on_fingers, io.key_pc_bins, io.key_octave_bins],
+            &device,
+        ),
+        member: Tensor::<3>::zeros(
+            [16, io.instrument_group_bins, io.instrument_member_bins],
+            &device,
+        ),
+        named: named.then(|| {
+            Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(delta.clone(), [16, 1, io_dim]),
+                &device,
+            )
+            .reshape([16, io_dim])
+        }),
+    };
+
+    let establish = |cond: &CondTables| -> Vec<midly::TrackEvent<'static>> {
+        let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        state.clean_decoded_latents(
+            logit_tensor(&est, &io, &device),
+            Some(cond),
+            &[DecodeSource::Greedy],
+            CleanMode::Generation,
+            1,
+            &io,
+            NoteSequenceConfig::new().quantization,
+            &mut rng,
+        );
+        state.smfs[0].tracks[0].clone()
+    };
+    let programs = |track: &[midly::TrackEvent<'static>]| -> Vec<u8> {
+        track
+            .iter()
+            .filter_map(|e| match e.kind {
+                TrackEventKind::Midi {
+                    message: midly::MidiMessage::ProgramChange { program },
+                    ..
+                } => Some(program.as_int()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        1,
+        programs(&establish(&cond(true))).len(),
+        "with the correction the lane establishes an instrument on its opening turn"
+    );
+    // …and without it the marginal wins and the lane is `none` for the rest of the song,
+    // which is what silenced the render.
+    assert!(
+        programs(&establish(&cond(false))).is_empty(),
+        "the raw row alone establishes nothing — that is the failure being pinned"
+    );
+}
+
 // --------------------------------------------------------------------------------------
 // the rollout's feedback against the grid it was trained on
 // --------------------------------------------------------------------------------------

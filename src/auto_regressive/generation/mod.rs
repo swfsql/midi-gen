@@ -390,7 +390,7 @@ impl TickRaw {
     fn named_instrument<R: rand::Rng + ?Sized>(
         &self,
         lane: usize,
-        held_class: usize,
+        held_class: Option<usize>,
         settle: impl Fn(usize) -> usize,
         io: &IoConfig,
         greedy: bool,
@@ -1233,14 +1233,24 @@ impl<'a> SmfState<'a> {
                         Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
                             instrument_named = true;
                             instr_now = instr;
-                            // `instrument → other instrument` is the one instrument
-                            // transition the corpus demonstrates (87 events); `none →
-                            // instrument` and `instrument → none` occur zero times in 4902
-                            // sounding lanes. So a lane that holds nothing yet keeps the
-                            // unconstrained draw — its lead-in `none` is a legitimate
-                            // outcome — and only a lane that already holds one is pushed off
-                            // its current value.
-                            if !source.is_real_io() && held.is_some() {
+                            // The named slot is re-decoded here whether or not the lane holds
+                            // anything yet, because the correction is the point: the base
+                            // group/member logits are the MARGINAL over "what does this lane
+                            // hold", and on a corpus where a quarter of the lane slots never
+                            // sound that marginal answers `none` for everybody. Reading it on
+                            // a lane's OPENING turn establishes nothing, on any lane, ever —
+                            // which emptied HAR-037's teacher-forced renders outright (zero
+                            // `ProgramChange` events, so `emit_channel_tick` dropped every
+                            // note that followed).
+                            //
+                            // What IS conditional is the exclusion. `instrument → other
+                            // instrument` is the one transition the corpus demonstrates (87
+                            // events); `none → instrument` and `instrument → none` occur zero
+                            // times in 4902 sounding lanes. So only a lane that already holds
+                            // an instrument is pushed off its current value; on its first turn
+                            // every outcome moves it, `none` included — "this lane is unused"
+                            // is part of the opening arrangement the model chooses.
+                            if !source.is_real_io() {
                                 let settle = |class: usize| {
                                     match resolve_decoded_instrument(class, ichannel) {
                                         Some(i) => i.0 + 1,
@@ -1248,7 +1258,12 @@ impl<'a> SmfState<'a> {
                                     }
                                 };
                                 match raw.named_instrument(
-                                    ichannel, held_class, settle, io, greedy, rng,
+                                    ichannel,
+                                    held.is_some().then_some(held_class),
+                                    settle,
+                                    io,
+                                    greedy,
+                                    rng,
                                 ) {
                                     Some(class) => instr_now = class,
                                     // nothing the lane could move to; it holds instead.

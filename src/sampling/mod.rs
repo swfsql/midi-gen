@@ -266,6 +266,13 @@ pub mod instrument {
     /// [`super::fingers::collapse_named_finger_host`], and it exists for the same reason: the
     /// scheduler named the slot, so the grammar guarantees the slot moves.
     ///
+    /// `held_class` is what the lane holds now, and `None` means it holds nothing YET — its
+    /// opening turn, where every outcome moves it (including `none`: "this lane is unused" is
+    /// part of the arrangement the model chooses). Nothing is excluded there, but the
+    /// correction is still applied — which is the whole point, since the base logits are the
+    /// marginal over "what does this lane hold", and on a corpus where most lanes hold nothing
+    /// that marginal says `none` for everybody.
+    ///
     /// `settle` maps a decoded class to the class the lane would actually end up holding —
     /// the caller owns that policy (channel 9 upgrades to a kit, a drum program on a melodic
     /// lane is ignored, and a `none` decode holds the previous instrument), and folding it in
@@ -286,7 +293,7 @@ pub mod instrument {
         group_logits: &[f32],
         member_logits: &[f32],
         member_cond: Option<&[f32]>,
-        held_class: usize,
+        held_class: Option<usize>,
         settle: impl Fn(usize) -> usize,
         io: &IoConfig,
         greedy: bool,
@@ -324,9 +331,11 @@ pub mod instrument {
                 atoms.push((class, pg * pm));
             }
         }
-        for (class, w) in atoms.iter_mut() {
-            if settle(*class) == held_class {
-                *w = 0.; // holds what it already holds — the no-op
+        if let Some(held) = held_class {
+            for (class, w) in atoms.iter_mut() {
+                if settle(*class) == held {
+                    *w = 0.; // holds what it already holds — the no-op
+                }
             }
         }
         let weights: Vec<f64> = atoms.iter().map(|&(_, w)| w).collect();

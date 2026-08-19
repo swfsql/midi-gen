@@ -461,11 +461,34 @@ fn a_named_instrument_leaves_the_one_the_lane_already_holds() {
     // `none` settles back onto the held instrument, and so does re-picking it.
     let settle = |class: usize| if class == 0 { held_class } else { class };
     let got = instrument::collapse_named_instrument_host(
-        &group_logits, &member_logits, None, held_class, settle, &io, true, &mut rng(),
+        &group_logits, &member_logits, None, Some(held_class), settle, &io, true, &mut rng(),
     );
     let got = got.expect("some other program must remain");
     assert_ne!(0, got, "`none` settles back onto the held instrument — a no-op");
     assert_ne!(held_class, got, "and so does the instrument it already holds");
+}
+
+#[test]
+fn a_lane_holding_nothing_yet_excludes_no_instrument_at_all() {
+    // The opening turn. `None` = "this lane holds nothing", where every outcome moves it —
+    // `none` included, since "this lane is unused" is a real choice the arrangement makes.
+    // The correction still applies (the caller adds it to these logits); only the exclusion
+    // is withheld, so the model's own preference survives intact.
+    let io = crate::song::io::IoConfig::new();
+    let mut group_logits = vec![0.0f32; io.instrument_group_bins];
+    group_logits[crate::song::instruments::GROUP_NONE] = 9.0;
+    let member_logits = vec![0.0f32; io.instrument_member_bins];
+    let got = instrument::collapse_named_instrument_host(
+        &group_logits,
+        &member_logits,
+        None,
+        None, // no held instrument yet
+        |_| panic!("`settle` is only consulted when there is something to exclude"),
+        &io,
+        true,
+        &mut rng(),
+    );
+    assert_eq!(Some(0), got, "the model wanted `none`, and on turn one it may have it");
 }
 
 #[test]
@@ -476,7 +499,7 @@ fn a_named_instrument_with_nowhere_to_go_reports_nothing() {
     let group_logits = vec![0.0f32; io.instrument_group_bins];
     let member_logits = vec![0.0f32; io.instrument_member_bins];
     let got = instrument::collapse_named_instrument_host(
-        &group_logits, &member_logits, None, 7, |_| 7, &io, true, &mut rng(),
+        &group_logits, &member_logits, None, Some(7), |_| 7, &io, true, &mut rng(),
     );
     assert_eq!(None, got);
 }
