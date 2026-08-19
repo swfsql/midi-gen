@@ -147,6 +147,16 @@ fn exactly_one_lane_changes_per_global_tick() {
             // down: set on every tick but the last.
             assert_eq!(st, aligned.grid.clock_positions[t]);
             assert_eq!(dd + 1 < d, aligned.grid.step_more[t]);
+            // **No actor ⟹ the step is settled.** A step's change ticks tile it completely,
+            // so a tick with no actor can only be a step that changes nothing anywhere, which
+            // is one tick wide. (The converse does NOT hold: a step's last change-tick has an
+            // actor and is settled.) Generation relies on this direction: a decoded change
+            // that turns out to apply nothing is projected onto a hold, and the step has to
+            // settle with it or the fed-back row asserts a continuation no grid tick shows.
+            assert!(
+                aligned.grid.acting[t].is_some() || !aligned.grid.step_more[t],
+                "step {st} offset {dd}: no actor must mean a settled step"
+            );
             t += 1;
         }
     }

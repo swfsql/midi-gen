@@ -11,11 +11,13 @@
 //! byte-identical tensor twice.
 
 use super::*;
-use crate::auto_regressive::generation::{CleanMode, SmfState};
+use crate::auto_regressive::generation::{CleanMode, SmfState, TickSchedule};
 use crate::sampling::DecodeSource;
+use crate::song::instruments::InstrumentIndex;
 use crate::song::note_sequence::{
-    NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
+    ChangeSlot, NoteSequenceConfig, SingleTickNotes, expand_lane, notes_sequence,
 };
+use midly::num::u7;
 use midly::TrackEventKind;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -362,4 +364,176 @@ fn the_projection_reproduces_the_expansion_tick_for_tick() {
         );
     }
     assert!(acted >= 2, "the song must exercise more than one change");
+}
+
+// --------------------------------------------------------------------------------------
+// a named change that moves nothing
+// --------------------------------------------------------------------------------------
+
+/// One global tick of hard io: `[16, 1, io_dim]`, lane `actor` acting on `change`, every
+/// lane's content taken from `rows`.
+fn sched_tick(
+    io: &IoConfig,
+    rows: &[SingleTickNotes],
+    actor: Option<usize>,
+    change: Option<crate::song::note_sequence::ChangeSlot>,
+    more: bool,
+    device: &Device,
+) -> Tensor<3> {
+    let io_dim = io.io_dim();
+    let mut host = vec![0.0f32; 16 * io_dim];
+    for lane in 0..16 {
+        let mut tick = rows[lane].clone();
+        tick.change = change.filter(|_| actor == Some(lane));
+        tick.write_io_row_with(
+            &mut host[lane * io_dim..(lane + 1) * io_dim],
+            io,
+            lane == crate::song::instruments::DRUM_LANE,
+            crate::song::note_sequence::RowOverlay {
+                acting: actor == Some(lane),
+                stack_bit: more,
+            },
+        );
+    }
+    Tensor::<3>::from_data(
+        burn::tensor::TensorData::new(host, [16, 1, io_dim]),
+        device,
+    )
+}
+
+/// Feed a sequence of hard-io ticks through the generation cleaner, returning each tick's
+/// resolved schedule.
+fn schedules_of(io: &IoConfig, ticks: &[Tensor<3>]) -> Vec<TickSchedule> {
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    ticks
+        .iter()
+        .map(|t| {
+            state
+                .clean_decoded_latents(
+                    t.clone(),
+                    None,
+                    &[DecodeSource::RealIo],
+                    CleanMode::Generation,
+                    1,
+                    io,
+                    NoteSequenceConfig::new().quantization,
+                    &mut rng,
+                )
+                .1[0]
+        })
+        .collect()
+}
+
+/// Lane rows for the scenarios below: lane 3 instrumented, optionally sounding key 60.
+fn lane3_rows(io: &IoConfig, sounding: bool) -> Vec<SingleTickNotes> {
+    (0..16)
+        .map(|lane| {
+            let mut t = SingleTickNotes::new(io);
+            t.note_on_finger_slots = Some(vec![0usize; io.note_on_fingers]);
+            t.note_on_finger_held = Some(vec![0usize; io.note_on_fingers]);
+            if lane == 3 {
+                t.set_instrument(Some(InstrumentIndex(0)));
+                if sounding {
+                    t.set_on(u7::new(60));
+                    t.note_on_finger_slots = Some(
+                        (0..io.note_on_fingers)
+                            .map(|f| if f == 0 { 61 } else { 0 })
+                            .collect(),
+                    );
+                }
+            }
+            t
+        })
+        .collect()
+}
+
+#[test]
+fn a_named_change_that_moves_nothing_is_reported_as_a_hold() {
+    // The scheduler names a slot and that slot\'s own heads name a value, and nothing stops
+    // the second draw landing on the value the slot already holds. `expand_lane` never emits
+    // such a tick — a finger is only named when its key moves or it restrikes — so feeding
+    // one back would put the model on a row the corpus does not contain.
+    //
+    // In the data\'s terms a tick that moves nothing IS a hold, and holds are exactly the
+    // ticks with no actor. So the cleaner must report `actor: None`, whatever was drawn.
+    let io = io_tiny();
+    let device = Device::default();
+    let silent = lane3_rows(&io, false);
+    let sounding = lane3_rows(&io, true);
+
+    let ticks = vec![
+        // 1. lane 3 takes its opening turn and establishes an instrument — a real change.
+        sched_tick(&io, &silent, Some(3), Some(ChangeSlot::Instrument), false, &device),
+        // 2. lane 3 strikes key 60 on finger 0 — a real change.
+        sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), false, &device),
+        // 3. lane 3 is named on finger 0 again, but finger 0 already holds key 60 and does
+        //    not restrike: the named change applies nothing.
+        sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), false, &device),
+    ];
+    let got = schedules_of(&io, &ticks);
+
+    assert_eq!(Some(3), got[0].actor, "the opening establishment is a real change");
+    assert_eq!(Some(3), got[1].actor, "the strike is a real change");
+    assert_eq!(None, got[2].actor, "a change that applies nothing is a hold");
+    assert_eq!(None, got[2].change);
+}
+
+#[test]
+fn a_no_op_change_mid_stack_settles_the_step_instead_of_holding_inside_it() {
+    // The dangerous half. Downgrading a no-op to a hold while the decoded stack bit still
+    // says "more coming" would emit `acting = none` WITH `stack = 1` — and on the grid those
+    // two never co-occur: `align` tiles a step completely with its `Σᵢ cᵢ` change-ticks, so a
+    // tick with no actor is always a one-tick step. Keeping the step open is no better: a run
+    // of no-ops would freeze the musical clock until the runaway guard trips, rendering
+    // nothing the whole time.
+    //
+    // So the step SETTLES with the downgrade. Musical time advances and the next step gets a
+    // fresh try — and the invariant the model reads back is preserved exactly.
+    let io = io_tiny();
+    let device = Device::default();
+    let silent = lane3_rows(&io, false);
+    let sounding = lane3_rows(&io, true);
+
+    let ticks = vec![
+        sched_tick(&io, &silent, Some(3), Some(ChangeSlot::Instrument), false, &device),
+        // open a stack: this tick really changes something AND says more is coming.
+        sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), true, &device),
+        // …and the continuation moves nothing, while still claiming `more`.
+        sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), true, &device),
+    ];
+    let got = schedules_of(&io, &ticks);
+
+    assert!(got[1].more, "the stack really was open");
+    assert_eq!(Some(3), got[1].actor);
+    assert_eq!(None, got[2].actor, "the no-op is a hold");
+    assert!(
+        !got[2].more,
+        "a hold tick must settle its step — `acting = none` with `stack = 1` is a \
+         combination the aligned grid never produces"
+    );
+}
+
+#[test]
+fn an_unused_lane_may_still_establish_none_on_its_opening_turn() {
+    // The one no-content change the corpus DOES contain, and the exception the downgrade
+    // above must not swallow: a lane whose instrument is `none` still takes its lead-in turn,
+    // because "this lane is unused" is part of the opening arrangement the model chooses.
+    // Its row is identical to the pre-turn null row, so a naive "did anything move?" test
+    // reads it as a no-op.
+    let io = io_tiny();
+    let device = Device::default();
+    let silent = lane3_rows(&io, false);
+
+    let got = schedules_of(
+        &io,
+        &[
+            // lane 5 never sounds and establishes `none` — a real decision, not a hold.
+            sched_tick(&io, &silent, Some(5), Some(ChangeSlot::Instrument), true, &device),
+            // …but naming it AGAIN, once its turn is spent, moves nothing.
+            sched_tick(&io, &silent, Some(5), Some(ChangeSlot::Instrument), true, &device),
+        ],
+    );
+    assert_eq!(Some(5), got[0].actor, "the opening turn is a change even when it is `none`");
+    assert_eq!(None, got[1].actor, "a second establishment moves nothing");
 }

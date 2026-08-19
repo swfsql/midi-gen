@@ -1009,12 +1009,12 @@ impl<'a> SmfState<'a> {
                     // Project the decode onto "previous row + the one named change". The
                     // previous per-finger slots are the lane's own cleaned history, so the
                     // copy is exact rather than re-decoded.
-                    let prev = self
+                    let prev_slots = self
                         .prev_slots
                         .get(&(ibatch, ichannel))
                         .cloned()
                         .unwrap_or_else(|| vec![0usize; fingers]);
-                    let mut slots = prev;
+                    let mut slots = prev_slots.clone();
                     // Restrike is a **pulse**: it belongs to the tick that names it and is
                     // gone by the next one, so a projected row never carries an inherited
                     // one. The structural copy reads the same rule (see `logit_view`).
@@ -1034,6 +1034,62 @@ impl<'a> SmfState<'a> {
                         // A change one-hot that named a finger outside the layout is a
                         // sampled stray; the lane holds still rather than inventing an event.
                         _ => {}
+                    }
+                    // ---- did the named change actually move anything? ----
+                    //
+                    // The two draws are independent: the scheduler names a slot, then that
+                    // slot's own heads name a value, and nothing stops the second from landing
+                    // on the value the slot already holds. The training data never contains
+                    // that tick — `expand_lane` only names a finger whose key moves or which
+                    // restrikes, and only names the instrument when it really changes — so
+                    // feeding one back would put the model on a row it has never seen.
+                    //
+                    // In the data's own terms a tick that moves nothing is a HOLD, and holds
+                    // are exactly the ticks with no actor. `align` makes that structural: a
+                    // step's `Σᵢ cᵢ` change-ticks tile it completely, so a tick with no actor
+                    // can only be a step that changes nothing anywhere — which is one tick
+                    // wide and settled. **No actor ⟹ `stack = 0`.** So the projection is not
+                    // just "drop the actor": the step has to settle with it, or the fed-back
+                    // row asserts a continuation no grid tick ever shows.
+                    //
+                    // Settling is also the behaviour that cannot get stuck. Keeping the step
+                    // open lets a run of no-ops freeze the clock until the runaway guard trips
+                    // (now `LANES · (1 + fingers)` ticks away), rendering nothing the whole
+                    // time; ending it advances musical time and lets the next step try again.
+                    let instr_key = (ibatch, u4::new(ichannel as u8));
+                    // A lane with NO ENTRY has not taken its opening turn yet. That first
+                    // establishment is the one legitimate no-content change in the corpus: a
+                    // lane whose instrument is `none` still takes its lead-in turn, because
+                    // "this lane is unused" is part of the arrangement the model chooses.
+                    let first_turn = !self.active_instruments.contains_key(&instr_key);
+                    let held = self.active_instruments.get(&instr_key).copied().flatten();
+                    let instrument_moves = match change {
+                        Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
+                            // mirrors `emit_channel_tick`'s lock: once set, an instrument is
+                            // held, so a re-set decodes to the value it already has.
+                            let resolved = if held.is_some() {
+                                held
+                            } else {
+                                resolve_decoded_instrument(instr, ichannel)
+                            };
+                            first_turn || resolved != held
+                        }
+                        _ => false,
+                    };
+                    let moves = instrument_moves
+                        || slots != prev_slots
+                        || restrike_f.iter().any(|&r| r);
+                    if !moves {
+                        // Nothing moved: report the tick as the hold it is, settle the step,
+                        // and touch no per-lane state. Every lane is then frozen, so the
+                        // caller re-feeds all sixteen stored rows unchanged.
+                        schedules[ibatch] = TickSchedule {
+                            actor: None,
+                            change: None,
+                            more: false,
+                        };
+                        self.prev_more[ibatch] = false;
+                        continue;
                     }
                     let mut proj_on = vec![false; bins];
                     let mut proj_re = vec![false; bins];

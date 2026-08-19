@@ -257,13 +257,34 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
 
 /// A `[LANES, 1, io_dim]` real tick: every lane resting, `stacking` naming the lanes whose
 /// stack bit is set ("more coming").
-fn timing_tick(io: &IoConfig, more: bool, actor: Option<usize>, device: &Device) -> Tensor<3> {
+/// One global tick of hard io. `established` names the lanes that have taken their opening
+/// turn by the END of this tick, and `actor` the lane whose change this tick applies.
+///
+/// The change is always an **instrument establishment** — the opening lead-in's own shape,
+/// and the simplest change that is unambiguously real: `none → some` moves the row, needs no
+/// prior state, and is what the grammar requires before a lane may sound at all.
+///
+/// **The stream a caller builds has to be a valid one.** A tick that names a change but
+/// leaves the row identical is not something `expand_lane` can emit, and the cleaner projects
+/// it back onto a hold — so a seed built from no-op changes would be feeding the rollout a
+/// grammar the corpus does not contain. Hence `established` accumulates.
+fn timing_tick(
+    io: &IoConfig,
+    more: bool,
+    actor: Option<usize>,
+    established: &[usize],
+    device: &Device,
+) -> Tensor<3> {
     let io_dim = io.io_dim();
     let rows: Vec<Tensor<1>> = (0..LANES)
         .map(|l| {
             let mut tick = SingleTickNotes::new(io);
-            // the acting lane names a change; the grid's overlay supplies both columns.
-            tick.change = Some(crate::song::note_sequence::ChangeSlot::Finger(0));
+            tick.note_on_finger_slots = Some(vec![0usize; io.note_on_fingers]);
+            tick.note_on_finger_held = Some(vec![0usize; io.note_on_fingers]);
+            if established.contains(&l) {
+                tick.set_instrument(Some(crate::song::instruments::InstrumentIndex(0)));
+            }
+            tick.change = Some(crate::song::note_sequence::ChangeSlot::Instrument);
             let mut row = vec![0.0f32; io_dim];
             tick.write_io_row_with(
                 &mut row,
@@ -291,9 +312,9 @@ fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_grid_columns() {
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let ticks = vec![
-        timing_tick(&io, true, Some(0), &device),
-        timing_tick(&io, false, Some(3), &device),
-        timing_tick(&io, false, None, &device),
+        timing_tick(&io, true, Some(0), &[], &device),
+        timing_tick(&io, false, Some(3), &[], &device),
+        timing_tick(&io, false, None, &[], &device),
     ];
     let change_idx = io.io_dim() - io.change_bins();
     let acting_idx = change_idx - io.acting_width();
@@ -357,7 +378,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         (false, None),
     ]
     .iter()
-    .map(|&(more, actor)| timing_tick(&io, more, actor, &device))
+    .map(|&(more, actor)| timing_tick(&io, more, actor, &[], &device))
     .collect();
     let total = ticks.len();
     let change_idx = io.io_dim() - io.change_bins();
@@ -444,10 +465,18 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         .with_batch_size(1)
         .with_items(1);
 
-    let seed: Vec<Tensor<3>> = [(true, Some(0usize)), (false, Some(1)), (false, Some(3))]
-        .iter()
-        .map(|&(more, actor)| timing_tick(&io, more, actor, &device))
-        .collect();
+    // Each tick strikes ONE new lane, keeping the earlier ones sounding — a stream whose
+    // every named change really changes something, as the grid's own output is.
+    // Each tick establishes ONE more lane, exactly as the opening lead-in does — a stream
+    // whose every named change really changes something, as the grid's own output is.
+    let seed: Vec<Tensor<3>> = [
+        (true, 0usize, vec![0usize]),
+        (true, 1, vec![0, 1]),
+        (false, 3, vec![0, 1, 3]),
+    ]
+    .iter()
+    .map(|(more, actor, done)| timing_tick(&io, *more, Some(*actor), done, &device))
+    .collect();
     let total = seed.len() + 4; // 3 teacher-forced seed ticks, then 4 free-run
     let outputs = [(DecodeSource::Sampled, "generation")];
     let dir = std::env::temp_dir().join("midi_gen_rollout_capture_test");

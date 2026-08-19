@@ -249,7 +249,12 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   **legality projection** onto the grammar, not a free row: the acting draw names one lane,
   every other lane re-feeds its stored row and emits nothing, and the named lane's next row is
   its previous row with ONLY the named slot re-decoded (restrike pulses clear either way). So a
-  spurious event has to *displace* a real one rather than ride alongside it. Freezing is purely
+  spurious event has to *displace* a real one rather than ride alongside it. A draw whose named
+  slot lands on the value it already holds **moves nothing**, which the data spells as a hold —
+  no actor — so the tick is reported that way and its musical step **settles**: no grid tick
+  ever carries `acting = none` with the stack bit set, and settling is also what stops a run of
+  such draws freezing the clock until the runaway guard trips. The lead-in's `none`
+  establishment is the one no-content change the corpus does contain and is exempt. Freezing is purely
   an io-level operation — the SSM state is joint over all 16 lanes and a frozen lane is
   *supposed* to look static to it.
 

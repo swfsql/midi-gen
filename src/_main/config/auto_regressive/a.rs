@@ -195,7 +195,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
-        .with_window_ticks(256 + 0)
+        .with_window_ticks(512 + 0)
         .with_max_consecutive_windows(60)
         .with_frontier_gate(0.95)
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
