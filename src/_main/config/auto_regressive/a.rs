@@ -163,11 +163,11 @@ pub fn model_config() -> IoArConfig {
         // control, which leaves the decode-time legality projection carrying it alone.
         .with_named_cond(true)
         .with_prev_to_out(false)
-        // The seedless bootstrap: 2 learnable `d_model` rows opening every sequence, below
+        // The seedless bootstrap: 4 learnable `d_model` rows opening every sequence, below
         // `in_proj`. The last one's output predicts grid tick 0, so the song's opening is a
         // supervised target instead of a handed-over null tick, and a free-run starts from
         // exactly what training's first window starts from. `0` is the A/B control.
-        .with_start_latents(2)
+        .with_start_latents(4)
         // Per-layer SwiGLU feed-forward sub-block (burn-mamba's `GatedMlp`), off by default:
         // the mixer-only stack is what every result so far was measured on, so this is its own
         // A/B. `Some(d_ff)` costs `3 · d_model · d_ff` params per layer — at 12 layers /
@@ -204,9 +204,9 @@ pub fn training_config() -> TrainingConfig {
                 .with_max_runtime_secs(Some(7200)) // 2h
                 .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
         )
-        .with_window_ticks(512 + 0)
+        .with_window_ticks(512)
         .with_max_consecutive_windows(60)
-        .with_frontier_gate(0.95)
+        .with_frontier_gate(0.90)
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
         // trained, just not dominant).
         .with_active_channel_loss_weight(1.)
