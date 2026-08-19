@@ -1686,14 +1686,27 @@ fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device
     out
 }
 
-/// Overlay the **scheduler columns** (and the restrike pulse) onto a rollout's carried io.
+/// Overlay the **scheduler columns** (and the expired restrike pulse) onto a rollout's
+/// carried io.
 ///
 /// A frozen lane re-feeds its stored row, and three of that row's columns are properties of
 /// the *global* tick rather than of the lane: `acting` says who is moving **now**, `change`
 /// names that lane's slot, and the stack bit counts down the shared musical step. A stored
-/// row carries whatever they were when it was written, which is exactly wrong. Restrike goes
-/// with them — it is a one-tick pulse, so a carried-over bit would re-articulate a note that
-/// was struck ticks ago and would drift the fed-back row out of the training distribution.
+/// row carries whatever they were when it was written, which is exactly wrong.
+///
+/// Restrike goes with them, but on its own schedule. It is a **pulse**, and the pulse's life
+/// is the musical STEP, not the tick: `logit_view` repeats a restrike while the row's own
+/// stack bit says the step continues and clears it at the boundary, and the aligned grid says
+/// the same thing from the other side — a lane keeps its bit on the settled row it froze on,
+/// and drops it once it is merely *waiting* out a later step
+/// ([`RowOverlay::waiting`](crate::song::note_sequence::RowOverlay::waiting)). So the pulse is
+/// cleared on the non-acting lanes at the **first tick of a musical step** and left alone
+/// inside one; that is exactly "clear every lane that has not acted since this step began",
+/// because a lane that does act overwrites its whole row on the tick it acts.
+///
+/// Clearing on every frozen tick instead — the obvious reading of "one-tick pulse" — throws
+/// away a live articulation the moment another lane takes its turn, which is most of them
+/// once the lanes are serialized.
 ///
 /// The acting row's own values already agree with the overlay (its `SingleTickNotes` named
 /// the change), so applying it to all 16 lanes is uniform rather than conditional.
@@ -1701,10 +1714,13 @@ fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device
 /// This is the generation-side twin of
 /// [`RowOverlay`](crate::song::note_sequence::RowOverlay), which does the same job when the
 /// aligned grid writes a training row.
+///
+/// `new_step` is one flag per decode: is this tick the first of a musical step?
 pub(crate) fn pin_schedule_columns(
     io: Tensor<3>,
     schedules: &[TickSchedule],
     frozen: &[bool],
+    new_step: &[bool],
     decodes: usize,
     cfg: &IoConfig,
     device: &Device,
@@ -1715,6 +1731,8 @@ pub(crate) fn pin_schedule_columns(
     let instrument_w = cfg.instrument_group_bins + cfg.instrument_member_bins;
     let dtype = io.dtype();
 
+    assert_eq!(decodes, schedules.len());
+    assert_eq!(decodes, new_step.len());
     let mut keep_restrike = vec![0.0f32; rows];
     let mut stack_col = vec![0.0f32; rows];
     let mut acting_col = vec![0.0f32; rows];
@@ -1724,6 +1742,8 @@ pub(crate) fn pin_schedule_columns(
             let row = b * LANES + l;
             stack_col[row] = if sched.more { 1.0 } else { 0.0 };
             if frozen[row] {
+                // a pulse survives the rest of the step it was struck in, and no longer.
+                keep_restrike[row] = if new_step[b] { 0.0 } else { 1.0 };
                 continue;
             }
             keep_restrike[row] = 1.0;
@@ -2272,10 +2292,15 @@ pub(crate) fn rollout(
             // restrike is a one-tick pulse, so an inherited one would re-articulate a note
             // that was struck ticks ago. This is the io side of the same overlay the aligned
             // grid applies when it writes a training row (`RowOverlay`).
+            // `pos_in_step` was set at the top of this tick by whichever timing branch runs,
+            // and `0` is exactly "this tick opens a musical step" — which is when a frozen
+            // lane's restrike pulse expires.
+            let new_step: Vec<bool> = pos_in_step.iter().map(|&p| p == 0).collect();
             last_clean_info = pin_schedule_columns(
                 last_clean_info,
                 &schedules,
                 &frozen,
+                &new_step,
                 decodes,
                 &config.io,
                 device,

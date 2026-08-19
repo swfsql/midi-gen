@@ -9,7 +9,8 @@ autoregressor that reads a whole globally-aligned tick of an **event-serialized
 ("stacked") note representation** — all 16 MIDI channels at once — and predicts the
 **next** tick's io, supervised by a factored head stack (gate + chained pitch class ×
 octave note-on, restrike, chained instrument group × member, stack bit, and the chained
-scheduler naming which lane changes and in which slot). The serialization is **global**: a
+scheduler naming which lane changes and in which slot — which the named slot's own content
+then chains off in turn). The serialization is **global**: a
 tick carries at most one change, of one lane. The sequence opens
 on **learnable start latents** whose readout predicts the song's first tick, so generation
 bootstraps seedlessly from the model itself. The SSM core comes from the sibling crate
@@ -84,8 +85,9 @@ src/
 ├─ song/                 # the MIDI data representation (parse → tensor), shared by everything
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane
 │  │                     #   (stack) → to_tensor / write_io_row (the host row writer);
-│  │                     #   ChangeSlot = the command a tick names; RowOverlay = the two
-│  │                     #   columns the aligned grid owns rather than the gathered tick
+│  │                     #   ChangeSlot = the command a tick names; RowOverlay = what the
+│  │                     #   aligned grid owns rather than the gathered tick (acting, the
+│  │                     #   global stack bit, and the restrike pulse's expiry)
 │  ├─ io                 # IoConfig: io layout (5-way split) + per-head loss weights
 │  ├─ instruments        # program ↔ class-index tables (114 non-drum + 7 drum); the io's
 │  │                     #   group × member axes; DRUM_KEYS + DRUM_LANE
@@ -231,9 +233,13 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   turn, laying down its `cᵢ` change-ticks one per global tick, then **freezing** on its settled
   tick. `batch_size = 1`: one song's grid is its own length, so songs cannot be batched. Step 0
   is the **opening lead-in** (below) — no longer a special construction, just this rule applied
-  to a step in which every lane changes exactly once. Two columns cannot be a gather off
+  to a step in which every lane changes exactly once. Three things cannot be a gather off
   `locals` and are overlaid per `(tick, lane)` (`song::note_sequence::RowOverlay`): `acting`,
-  and the global stack bit.
+  the global stack bit, and the **expiry of the restrike pulse** — a lane still *waiting* its
+  turn is showing a row from an earlier musical step, so its restrike bits are stale and get
+  dropped. A lane that already acted **in this step** keeps them: the pulse's life is the
+  musical step, not the tick, which is exactly what `logit_view` reads (`2·stack·r − 1`) and
+  what generation's `pin_schedule_columns` reproduces from the other side.
 - **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` rows
   (burn-mamba `ClassLatent::Start`, which owns their param) open every sequence **below
   `in_proj`** — they are not io ticks and carry no io semantics, only state. The **last**
@@ -391,8 +397,9 @@ instead: one `r`-wide bottleneck all lanes write into and read out of, lane iden
 only the address. `r < d_model` is asserted (at `r = d_model` the shared write is invertible).
 Every one of these changes the param set ⇒ **fresh `name--NNN` dir**.
 
-**Chained heads** (`ChainCond`) — each split's second factor is finished only once the first
-is known, which is what lets two narrow softmaxes lose nothing to one wide one:
+**Chained heads** (`ChainCond`, plus the scheduler chain below) — each split's second factor
+is finished only once the first is known, which is what lets two narrow softmaxes lose nothing
+to one wide one:
 
 ```text
 Δoct[f] = (code(q)·U_oct)[pc_f] + A_oct[pc_f]     code(q) = V·q (rank r) or q (full)
@@ -411,6 +418,40 @@ fails), so training never needs a second pass. `r` caps how many correction patt
 keeps — full is `min(d_q, G·M)` = 132 / 144, of which `G + M − 1` directions are invisible
 under the softmax or already covered by the base logits.
 
+**The scheduler → content chain** (`IoArConfig::named_cond`, on; `false` = the control) is the
+same idiom one level up, and the one the serialized grammar made necessary:
+
+```text
+Δnamed = expand_fingers(named_out(q))            # zero-init Linear(d_q → f_io), io-wide
+y      += g_tmp ⊙ named_mask(acting, change) ⊙ Δnamed
+         # named_mask = this lane's `acting` column × its `change` one-hot, scattered to the
+         # named slot's columns ONLY: finger f's key block + its restrike bit, or BOTH
+         # instrument axes. The scheduler tail (stack | acting | change) takes nothing —
+         # conditioning the scheduler on its own draw is circular.
+```
+
+`acting × change` says which lane's which slot moves; the content heads say what every slot's
+value will be. The two were drawn off one logits row with nothing tying them together, so the
+content head answered a **marginal** ("will finger f sound next tick?" — whose honest answer
+is "it holds", because 15 lanes in 16 really are holding) where generation reads a
+**conditional** ("given finger f is the change, what does it change to?"). Measured on
+HAR-036, 88 of 248 teacher-forced change ticks decoded a named slot that moves *nothing* — 79
+of them missed onsets, and on every one of those the pitch-class head had already named the
+right class while only the gate refused, at a median logit of −1.22. In the free run that was
+134 of 176 named changes discarded, ~20 onsets against the grid's ~98, and 220 musical steps
+spent on 256 ticks against 131.
+
+So the base logits stay the marginal — which is what the structural copy is cheap at, what
+`joint/changed` scores, and what the other fifteen lanes need — and the zero-init correction,
+trained only on the ticks where the slot really is named, carries the difference. It is not a
+`ChainCond` table: the delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide row
+carries every outcome at once and the selector only has to mask it. That row rides
+`ChainInputs::named` to `condition_logits` (loss/metrics, selected by the target row) and to
+`cond_tables` (generation, selected by the drawn slot). The decode-time legality projection
+(§Generation) stays either way — removing an atom the grammar forbids is right whatever the
+model believes — but with the correction trained, that atom should carry little mass and the
+renormalization becomes a residual rather than the whole fix.
+
 **`logit_view`** — the io tick reinterpreted as the logits that re-emit it. The io row and
 the logits row share a layout, but two segments read inverted, so the map is fixed:
 
@@ -426,13 +467,24 @@ restrike          : x ↦ 2·stack·x − 1  # CONDITIONAL — see below
 Scaled by the learnable per-slot `β` this is an **exact hold predictor**, which is why the
 temporal path never has to learn identity, and why holds/freezes are correct from step 0.
 
-Restrike is the one conditional row, and it is still parameter-free. The bits are **pulses**:
-a restrike belongs to the tick that names it and is cleared by the next, so "repeat this row"
-means repeating them only while the row's own stack bit says the musical step continues —
-`stack·(2r − 1) + (1 − stack)·(−1)`, which collapses to the line above. That gate is a column
-of the input row, so the map stays a fixed elementwise function of it. Without the rule,
-`row_t = row_{t−1} + the named change` would not be an identity: a bit would survive a freeze
-it does not belong to, and generation's fed-back row would drift off-distribution from tick 1.
+Restrike is the one conditional row, and it is still parameter-free. The bits are **pulses**,
+and a pulse's life is the musical STEP: a restrike belongs to the step it is struck in and is
+cleared at the boundary, so "repeat this row" means repeating them only while the row's own
+stack bit says the step continues — `stack·(2r − 1) + (1 − stack)·(−1)`, which collapses to
+the line above. That gate is a column of the input row, so the map stays a fixed elementwise
+function of it. Without the rule, `row_t = row_{t−1} + the named change` would not be an
+identity: a bit would survive a freeze it does not belong to, and generation's fed-back row
+would drift off-distribution from tick 1.
+
+**All three places that write a restrike bit have to agree on that, and two of them used to be
+wrong in opposite directions.** The grid left a lane asserting its pulse for as long as it then
+sat *waiting* out a later step, which made the copy wrong on a recurring pattern; generation
+cleared it the moment any other lane took a turn, which threw away live articulations once the
+lanes were serialized. Both now expire it exactly at the step boundary (`RowOverlay::waiting`
+and `pin_schedule_columns`' `new_step`), and the round-trip test
+`integration::generation_clean::the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick`
+— real grid in, cleaner + freeze + overlay, diffed against the grid cell for cell — is red
+without either half.
 `acting` is centered rather than passed through because a per-lane shift is **not** invariant
 there — the 16 columns are one categorical across the lanes, not sixteen separate softmaxes.
 

@@ -6,7 +6,8 @@ tensors rather than a handful of scalars, which pure Python cannot carry.
 
 Reads the dump written by `midi-gen --lane-diag` (see
 `auto_regressive::generation::lane_diag`): `logits.npy`, `targets.npy`, `octave_cond.npy`,
-`member_cond.npy`, `meta.json`, all for one teacher-forced span of the fixed sample song.
+`member_cond.npy`, `named_cond.npy`, `meta.json`, all for one teacher-forced span of the fixed
+sample song.
 
 THE CHAIN CORRECTION IS NOT OPTIONAL. The rim emits the octave and member segments as the
 chain's first factor only; the second factor is finished by a correction selected by the
@@ -14,6 +15,13 @@ first factor's outcome (the target here, as in training). That correction is whe
 REGISTER decision lives — reading an octave argmax off the raw segment scores the octave
 marginal and reads ~53% where the model's real accuracy is 100%. Every decode below applies
 it, exactly as `regression_loss` and the sampler do.
+
+`named_cond.npy` is the third chain — the correction added to the slot the SCHEDULER named
+(`IoArConfig::named_cond`) — and the analysis below deliberately does not apply it. It cannot
+matter here: the leak measurement compares lanes whose input rows are identical (resting, no
+instrument), and such a lane is by definition not the actor, so its mask is zero and its
+correction with it. Any NEW analysis that reads an acting lane's logits must add it, or it is
+reading a marginal for exactly the slot it is asking about.
 
     scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag
     scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag --model /shared/artifacts/HAR-034/ar-model.bpk

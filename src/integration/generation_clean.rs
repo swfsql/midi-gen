@@ -11,7 +11,9 @@
 //! byte-identical tensor twice.
 
 use super::*;
-use crate::auto_regressive::generation::{CleanMode, SmfState, TickSchedule, pin_schedule_columns};
+use crate::auto_regressive::generation::{
+    CleanMode, CondTables, SmfState, TickSchedule, pin_schedule_columns,
+};
 use crate::sampling::DecodeSource;
 use crate::song::instruments::InstrumentIndex;
 use crate::song::note_sequence::{
@@ -677,6 +679,93 @@ fn a_named_change_that_cannot_move_holds_without_touching_the_clock() {
     );
 }
 
+#[test]
+fn the_named_slots_decode_reads_its_scheduler_correction() {
+    // The other end of the same chain. `output_logits` returns the MARGINAL — "what will this
+    // slot's value be", averaged over which slot the scheduler picks — and the correction that
+    // answers "given this slot is the one that changes" arrives separately, in `CondTables`.
+    // A decode that reads the raw row and forgets the correction is measuring a marginal,
+    // silently and plausibly; here the two disagree on purpose, and the correction must win.
+    let io = io_tiny();
+    let device = Device::default();
+    let io_dim = io.io_dim();
+    let (raw_pc, cond_pc) = (4usize, 9usize);
+
+    // lane 3 establishes an instrument, then its finger 0 is named. The raw row points the
+    // finger at `raw_pc`; the named correction points it at `cond_pc`, harder.
+    let mut est = logit_tick(&io, 3, 0, false);
+    let group_at = 3 * io_dim + io.note_on_width() + io.note_on_fingers;
+    est[group_at + crate::song::instruments::GROUP_NONE] = -9.0;
+    est[group_at + 1] = 9.0;
+    let mut strike = logit_tick(&io, 3, 1, false);
+    poke_finger(&mut strike, &io, 3, 0, -3.0, raw_pc);
+
+    // …and the correction, in the named finger's own columns of lane 3's row.
+    let mut delta = vec![0.0f32; 16 * io_dim];
+    delta[3 * io_dim + io.key_pc_offset() + cond_pc] = 20.0;
+    let cond = CondTables {
+        octave: Tensor::<4>::zeros(
+            [16, io.note_on_fingers, io.key_pc_bins, io.key_octave_bins],
+            &device,
+        ),
+        member: Tensor::<3>::zeros(
+            [16, io.instrument_group_bins, io.instrument_member_bins],
+            &device,
+        ),
+        named: Some(Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(delta, [16, 1, io_dim]),
+            &device,
+        )
+        .reshape([16, io_dim])),
+    };
+
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let mut run = |state: &mut SmfState, host: &[f32], cond: Option<&CondTables>| {
+        state.clean_decoded_latents(
+            logit_tensor(host, &io, &device),
+            cond,
+            &[DecodeSource::Greedy],
+            CleanMode::Generation,
+            1,
+            &io,
+            NoteSequenceConfig::new().quantization,
+            &mut rng,
+        )
+    };
+    // the pitch class of whatever lane 3's finger 0 ended up holding.
+    let held_pc = |clean: &Tensor<3>, io: &IoConfig| -> usize {
+        let block: Vec<f32> = clean
+            .clone()
+            .narrow(0, 3, 1)
+            .narrow(2, io.key_pc_offset(), io.key_pc_bins)
+            .into_data()
+            .iter::<f32>()
+            .collect();
+        block
+            .iter()
+            .position(|&v| v > 0.5)
+            .expect("the named finger must be sounding")
+    };
+
+    // with the correction: the harder pitch class wins.
+    run(&mut state, &est, Some(&cond));
+    let (clean, sched) = run(&mut state, &strike, Some(&cond));
+    assert_eq!(Some(3), sched[0].actor);
+    assert_eq!(cond_pc, held_pc(&clean, &io), "the correction decides the key");
+
+    // without it, the same logits decode the raw row's own preference — so the assertion
+    // above is really about the correction and not about the row.
+    let mut bare = SmfState::new(1, &NoteSequenceConfig::new());
+    let bare_cond = CondTables {
+        named: None,
+        ..cond
+    };
+    run(&mut bare, &est, Some(&bare_cond));
+    let (clean, _) = run(&mut bare, &strike, Some(&bare_cond));
+    assert_eq!(raw_pc, held_pc(&clean, &io), "the marginal alone decodes the raw row");
+}
+
 // --------------------------------------------------------------------------------------
 // the rollout's feedback against the grid it was trained on
 // --------------------------------------------------------------------------------------
@@ -694,17 +783,17 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
     // (`pin_schedule_columns`, the generation twin of `RowOverlay`), the opening lead-in, and
     // a step wide enough to serialize across lanes.
     //
-    // Known gap, deliberately not asserted away: a lane that RE-ARTICULATES keeps its
-    // restrike bit on the grid until its next change (the frozen row is its settled tick, and
-    // `expand_lane` leaves `note_off_after` set there), while `pin_schedule_columns` clears it
-    // on every frozen lane per the one-tick-pulse rule `logit_view` reads. The two disagree,
-    // and which one is right is a question about the representation rather than about this
-    // loop. Neither song below re-articulates, so the comparison stays exact.
+    // The restrike PULSE is in scope and `restruck_plus_single` is here for it: the grid keeps
+    // a lane's bit on the settled row it froze on and drops it once the lane is merely waiting
+    // out a later step, and `pin_schedule_columns` reproduces that from the other side by
+    // expiring the pulse at each musical-step boundary. Both readings used to be wrong in
+    // opposite directions and the disagreement was invisible to every other test.
     let device = Device::default();
     let io = io_tiny();
     for (name, song) in [
         ("two_note", two_note_song()),
         ("chord_plus_single", chord_plus_single_song()),
+        ("restruck_pair", restruck_pair_song()),
     ] {
         let song = aligned(song, &io);
         let len = song.t_global();
@@ -723,7 +812,12 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
 
         let mut state = SmfState::new(1, &NoteSequenceConfig::new());
         let mut rng = ChaCha8Rng::seed_from_u64(0);
+        // the rollout's musical-step clock, run off the grid's own stack bits.
+        let mut prev_more = false;
+        let mut restrikes = 0usize;
         for t in 0..len {
+            let new_step = [!prev_more];
+            prev_more = grid[t * LANES * io_dim + stack_at(&io)] > 0.5;
             let tick = Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(
                     grid[t * LANES * io_dim..(t + 1) * LANES * io_dim].to_vec(),
@@ -750,10 +844,20 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
                 &device,
             );
             let merged = stored * mask.clone() + clean * (mask.neg() + 1.);
-            let pinned = pin_schedule_columns(merged, &schedules, &frozen, 1, &io, &device);
+            let pinned =
+                pin_schedule_columns(merged, &schedules, &frozen, &new_step, 1, &io, &device);
             carried = pinned.into_data().iter::<f32>().collect();
 
             let want = &grid[t * LANES * io_dim..(t + 1) * LANES * io_dim];
+            restrikes += want
+                .chunks(io_dim)
+                .map(|row| {
+                    row[io.note_on_width()..io.note_on_width() + io.note_on_fingers]
+                        .iter()
+                        .filter(|&&v| v > 0.5)
+                        .count()
+                })
+                .sum::<usize>();
             for (i, (&got, &expected)) in carried.iter().zip(want).enumerate() {
                 assert_eq!(
                     expected, got,
@@ -764,5 +868,16 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
             }
         }
         assert!(len > LANES, "{name}: the span must reach past the opening lead-in");
+        assert_eq!(
+            name == "restruck_pair",
+            restrikes > 0,
+            "{name}: only the re-articulating song may carry a restrike bit — otherwise the \
+             pulse rule above is not being exercised at all"
+        );
     }
+}
+
+/// The io column index of a lane row's stack bit.
+fn stack_at(io: &IoConfig) -> usize {
+    io.io_dim() - io.change_bins() - io.acting_width() - io.stack_width()
 }

@@ -156,6 +156,40 @@ pub(super) fn chord_plus_single_song() -> Smf<'static> {
     }
 }
 
+/// A song that **re-articulates on both lanes at once**, which is what it takes to reach both
+/// halves of the restrike pulse's lifetime.
+///
+/// Two channels sound, re-strike on the same middle step (a note-off and a note-on at one
+/// quantized time — the restrike bit's definition), and release together. Lanes take their
+/// turns in ascending index, so that middle step serializes into two ticks and:
+///
+/// - channel 0 restrikes on the FIRST of them and is then **frozen** for the second, still
+///   inside the step it struck in — its pulse is live and must survive;
+/// - channel 1 restrikes on the second, and at the first tick of the release step it is
+///   **waiting** out channel 0's turn — showing the row it froze on, pulse and all, one step
+///   too late.
+///
+/// No other fixture in this file reaches either.
+pub(super) fn restruck_pair_song() -> Smf<'static> {
+    Smf {
+        header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
+        tracks: vec![vec![
+            ev(0, tempo(500_000)),
+            ev(0, note(0, 60, true)), // both sound through step 0
+            ev(0, note(1, 67, true)),
+            // step 1: each closes and reopens at the same quantized time — a RESTRIKE, on both
+            // lanes, so the step serializes into two ticks.
+            ev(192, note(0, 60, false)),
+            ev(0, note(0, 60, true)),
+            ev(0, note(1, 67, false)),
+            ev(0, note(1, 67, true)),
+            ev(192, note(0, 60, false)), // step 2: both release
+            ev(0, note(1, 67, false)),
+            ev(0, eot()),
+        ]],
+    }
+}
+
 /// The production (MovingHand) finger layout at a **small** width (`note_on_fingers = 2`), so
 /// `io_dim` stays modest while the note-on classes keep their real 129-key span.
 pub(super) fn io_tiny() -> IoConfig {

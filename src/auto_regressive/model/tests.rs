@@ -1294,3 +1294,181 @@ fn a_batched_step_keeps_its_rows_independent() {
         );
     }
 }
+
+// --------------------------------------------------------------------------------------
+// the scheduler → content chain (`IoArConfig::named_cond`)
+// --------------------------------------------------------------------------------------
+
+/// Mark a row as the acting lane, changing slot `slot` (`0` = instrument, `1 + f` = finger `f`).
+fn name_slot(row: &mut [f32], io: &IoConfig, slot: usize) {
+    let change_at = io.io_dim() - io.change_bins();
+    row[change_at - io.acting_width()] = 1.0;
+    row[change_at + slot] = 1.0;
+}
+
+#[test]
+fn the_named_slot_correction_is_a_no_op_at_init() {
+    // Zero-init, so the model opens at the plain marginal and pays weight decay for every
+    // departure from it. The existing zero-init check never named a slot, so the mask alone
+    // would have hidden a nonzero readout; here lane 3 really is the actor.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io);
+    let model = cfg.init(&device);
+    let rows: Vec<Vec<f32>> = (0..LANES)
+        .map(|lane| {
+            let mut row = io_row(
+                &io,
+                lane == crate::song::instruments::DRUM_LANE,
+                &[1, 3],
+                &[0.0, 0.0],
+                1,
+                Some(0),
+                0.0,
+            );
+            if lane == 3 {
+                name_slot(&mut row, &io, 2); // finger 1
+            }
+            row
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
+    let (y, _c, chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(1),
+    );
+    assert!(
+        chain.named.is_some(),
+        "the knob is on by default, so the forward must produce the correction"
+    );
+    let diff = (model.condition_logits(y.clone(), x, &chain) - y)
+        .abs()
+        .max()
+        .into_scalar::<f32>();
+    assert_eq!(0.0, diff, "a zero-init named correction must be an exact no-op");
+}
+
+#[test]
+fn the_named_slot_correction_is_absent_when_the_knob_is_off() {
+    // The A/B control: no correction at all, and the decode-time legality projection then
+    // carries the conditional on its own.
+    let device = Device::default();
+    let io = tiny_io();
+    let cfg = tiny_config(&io).with_named_cond(false);
+    let model = cfg.init(&device);
+    let x = Tensor::<3>::zeros([1, 1, LANES * io.io_dim()], &device);
+    let (_y, _c, chain, _g) = model.forward_with_caches(
+        x,
+        None,
+        caches(&cfg, 1, &device),
+        &mut cursors_at_start(1),
+    );
+    assert!(chain.named.is_none());
+}
+
+#[test]
+fn the_named_slot_correction_reaches_only_the_slot_the_scheduler_named() {
+    // The mechanism, pinned exactly. `acting` × `change` picks ONE slot's columns out of an
+    // io-wide delta: the named finger's whole key block plus its restrike bit, or both
+    // instrument axes — and nothing else, on no other lane. Getting this wrong would leak a
+    // conditional correction into the marginal every other lane is read as.
+    let device = Device::default();
+    let io = tiny_io();
+    let model = tiny_config(&io).with_prev_copy(false).init(&device); // no gate to scale it
+    let io_dim = io.io_dim();
+    let width = io.note_on_finger_width();
+    let restrike_at = io.note_on_width();
+    let group_at = restrike_at + io.note_on_fingers;
+    let instr_w = io.instrument_group_bins + io.instrument_member_bins;
+
+    // a distinct nonzero value in every column of every lane, so a leak cannot cancel out.
+    let delta: Vec<f32> = (0..LANES * io_dim).map(|i| 1.0 + i as f32).collect();
+    let chain = ChainInputs {
+        octave: None,
+        member: None,
+        temporal_gate: None,
+        named: Some(
+            Tensor::<1>::from_floats(delta.as_slice(), &device).reshape([LANES, io_dim]),
+        ),
+    };
+
+    // `slot` names lane 3's change; every other lane is idle.
+    let run = |slot: usize| -> Vec<f32> {
+        let rows: Vec<Vec<f32>> = (0..LANES)
+            .map(|lane| {
+                let mut row = io_row(
+                    &io,
+                    lane == crate::song::instruments::DRUM_LANE,
+                    &[1, 3],
+                    &[0.0, 0.0],
+                    1,
+                    Some(0),
+                    0.0,
+                );
+                if lane == 3 {
+                    name_slot(&mut row, &io, slot);
+                }
+                if lane == 7 {
+                    // a STALE change one-hot with no `acting`: the shape a frozen row would
+                    // carry if the scheduler overlay ever stopped clearing it. The `acting`
+                    // factor is what must reject it.
+                    row[io_dim - io.change_bins() + slot] = 1.0;
+                }
+                row
+            })
+            .collect();
+        let sel = rows_tensor(rows, io_dim, &device).reshape([1, 1, LANES * io_dim]);
+        let zeros = Tensor::<3>::zeros([1, 1, LANES * io_dim], &device);
+        model
+            .condition_logits(zeros, sel, &chain)
+            .into_data()
+            .iter::<f32>()
+            .collect()
+    };
+    let at = |lane: usize, col: usize| lane * io_dim + col;
+
+    // ---- finger 1 named ----
+    let out = run(2);
+    for c in 0..width {
+        assert_eq!(
+            delta[at(3, width + c)],
+            out[at(3, width + c)],
+            "the named finger's whole key block takes the correction (column {c})"
+        );
+    }
+    assert_eq!(
+        delta[at(3, restrike_at + 1)],
+        out[at(3, restrike_at + 1)],
+        "…and its restrike bit with it — one articulation, one slot"
+    );
+    for c in 0..width {
+        assert_eq!(0.0, out[at(3, c)], "the OTHER finger is untouched");
+    }
+    assert_eq!(0.0, out[at(3, restrike_at)]);
+    for c in 0..instr_w {
+        assert_eq!(0.0, out[at(3, group_at + c)], "the instrument is untouched");
+    }
+    // stack | acting | change: the scheduler is never conditioned on its own draw.
+    for c in group_at + instr_w..io_dim {
+        assert_eq!(0.0, out[at(3, c)], "the scheduler tail is untouched (column {c})");
+    }
+    for lane in (0..LANES).filter(|&l| l != 3) {
+        let leaked = (0..io_dim).filter(|&c| out[at(lane, c)] != 0.0).count();
+        assert_eq!(0, leaked, "lane {lane} is not acting and must take nothing");
+    }
+
+    // ---- the instrument named ----
+    let out = run(0);
+    for c in 0..instr_w {
+        assert_eq!(
+            delta[at(3, group_at + c)],
+            out[at(3, group_at + c)],
+            "group and member move as ONE event, so the slot owns both (column {c})"
+        );
+    }
+    for c in 0..restrike_at + io.note_on_fingers {
+        assert_eq!(0.0, out[at(3, c)], "no finger is named here (column {c})");
+    }
+}
