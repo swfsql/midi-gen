@@ -152,7 +152,11 @@ pub fn lane_diag(
     // measured at 53% against a true 100%, because the correction is where the register
     // decision actually lives. So the whole correction table ships with the dump and the
     // analysis applies it, exactly as the loss and the sampler do.
-    let (oct_tbl, mem_tbl) = model.cond_tables(&chain, total * LANES);
+    // The same applies to the scheduler → content chain (`IoArConfig::named_cond`): the raw row
+    // carries only the marginal, and the delta that answers "given this slot is the one that
+    // changes" is a separate term. It ships too — masked to nothing here, since the slot it
+    // belongs to is whichever one the analysis is asking about.
+    let (oct_tbl, mem_tbl, named_tbl) = model.cond_tables(&chain, total * LANES);
     let (f, pc, oct) = (io.note_on_fingers, io.key_pc_bins, io.key_octave_bins);
     let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
 
@@ -175,6 +179,13 @@ pub fn lane_diag(
         mem_tbl.reshape([total * LANES * groups * members]),
         &[total, LANES, groups, members],
     )?;
+    if let Some(named) = named_tbl {
+        write_npy(
+            &out_dir.join("named_cond.npy"),
+            named.reshape([total * LANES * io_dim]),
+            &[total, LANES, io_dim],
+        )?;
+    }
     write_meta(&out_dir, &io, total, song_path, "teacher-forced")?;
     log::info!("lane-diag: wrote {out_dir:?}");
 

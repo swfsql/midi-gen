@@ -779,6 +779,7 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
         octave: None,
         member: None,
         temporal_gate: None,
+        named: None,
     };
 
     // finger0 names pitch class 0 (key class 1), finger1 pitch class 2 (key class 3);
@@ -844,8 +845,9 @@ fn the_generation_tables_are_total_even_for_a_bias_only_head() {
         octave: None,
         member: None,
         temporal_gate: None,
+        named: None,
     };
-    let (octave, member) = model.cond_tables(&chain, LANES);
+    let (octave, member, _named) = model.cond_tables(&chain, LANES);
     assert_eq!(
         [
             LANES,

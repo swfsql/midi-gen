@@ -324,6 +324,13 @@ struct TickRaw {
     /// and `[16, groups, members]`.
     octave_cond: Option<Vec<f32>>,
     member_cond: Option<Vec<f32>>,
+    /// The **named-slot** correction, `[16, io_dim]` — the model's own "given this slot is the
+    /// one that changes, here is the difference" (see
+    /// [`IoArConfig::named_cond`](crate::auto_regressive::model::IoArConfig::named_cond)). It
+    /// is added to the named slot's logits before they are drawn from, and only there: the
+    /// unconstrained collapse above reads the MARGINAL, which is what the frozen lanes and the
+    /// reconstruction path want. `None` on real io and when the knob is off.
+    named_cond: Option<Vec<f32>>,
 }
 
 impl TickRaw {
@@ -341,9 +348,24 @@ impl TickRaw {
         let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
         let row = lane * fingers + f;
         let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
+        // the scheduler → content correction, added to this finger's own columns.
+        let (block, restrike) = match self.named_slice(lane, io) {
+            Some(d) => (
+                self.on[row * width..(row + 1) * width]
+                    .iter()
+                    .zip(&d[f * width..(f + 1) * width])
+                    .map(|(l, c)| l + c)
+                    .collect::<Vec<f32>>(),
+                self.restrike[row] + d[io.note_on_width() + f],
+            ),
+            None => (
+                self.on[row * width..(row + 1) * width].to_vec(),
+                self.restrike[row],
+            ),
+        };
         crate::sampling::fingers::collapse_named_finger_host(
-            &self.on[row * width..(row + 1) * width],
-            self.restrike[row],
+            &block,
+            restrike,
             self.octave_cond
                 .as_deref()
                 .map(|c| &c[row * pc_bins * oct_bins..(row + 1) * pc_bins * oct_bins]),
@@ -353,6 +375,13 @@ impl TickRaw {
             greedy,
             rng,
         )
+    }
+
+    /// This lane's named-slot correction row, `[io_dim]`, or `None` when there is none.
+    fn named_slice<'a>(&'a self, lane: usize, io: &IoConfig) -> Option<&'a [f32]> {
+        let d = self.named_cond.as_deref()?;
+        let io_dim = io.io_dim();
+        Some(&d[lane * io_dim..(lane + 1) * io_dim])
     }
 
     /// Re-decode lane `lane`'s instrument under "the named instrument moves". `settle` is the
@@ -368,9 +397,24 @@ impl TickRaw {
         rng: &mut R,
     ) -> Option<usize> {
         let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+        // the scheduler → content correction, added to both instrument axes (they name one
+        // event, and the named slot owns them together).
+        let at = io.note_on_width() + io.note_on_fingers;
+        let add = |base: &[f32], off: usize| -> Vec<f32> {
+            match self.named_slice(lane, io) {
+                Some(d) => base
+                    .iter()
+                    .zip(&d[at + off..at + off + base.len()])
+                    .map(|(l, c)| l + c)
+                    .collect(),
+                None => base.to_vec(),
+            }
+        };
+        let group = add(&self.group[lane * groups..(lane + 1) * groups], 0);
+        let member = add(&self.member[lane * members..(lane + 1) * members], groups);
         crate::sampling::instrument::collapse_named_instrument_host(
-            &self.group[lane * groups..(lane + 1) * groups],
-            &self.member[lane * members..(lane + 1) * members],
+            &group,
+            &member,
             self.member_cond
                 .as_deref()
                 .map(|c| &c[lane * groups * members..(lane + 1) * groups * members]),
@@ -452,6 +496,9 @@ fn decode_tick_heads(
         tx = tx
             .register(cond.octave.clone())
             .register(cond.member.clone());
+        if let Some(named) = &cond.named {
+            tx = tx.register(named.clone());
+        }
     }
     let data = tx.execute();
     let mut it = data.into_iter();
@@ -470,6 +517,10 @@ fn decode_tick_heads(
         ),
         None => (None, None),
     };
+    // registered last, and only when the knob is on — so it is read last too.
+    let named_cond = cond
+        .filter(|c| c.named.is_some())
+        .map(|_| next().try_to_vec::<f32>().unwrap());
     // global stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1 io, where a
     // settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode as "settled" (a
     // `≥` froze the clock for the whole seed — no time advance, all notes piling onto one
@@ -516,6 +567,7 @@ fn decode_tick_heads(
             member: member_flat,
             octave_cond,
             member_cond,
+            named_cond,
         },
     }
 }
@@ -529,6 +581,11 @@ pub struct CondTables {
     pub octave: Tensor<4>,
     /// `[batch · 16, groups, members]`.
     pub member: Tensor<3>,
+    /// The named-slot correction, `[batch · 16, io_dim]` (see [`IoArConfig::named_cond`]).
+    /// Not a per-outcome table: the delta for a slot lives in that slot's own columns, so the
+    /// decode reads the columns of whichever slot the scheduler named. `None` when the knob is
+    /// off.
+    pub named: Option<Tensor<2>>,
 }
 
 impl CondTables {
@@ -538,6 +595,7 @@ impl CondTables {
         Self {
             octave: self.octave.clone().narrow(0, ibatch * 16, 16),
             member: self.member.clone().narrow(0, ibatch * 16, 16),
+            named: self.named.clone().map(|n| n.narrow(0, ibatch * 16, 16)),
         }
     }
 }
@@ -2009,8 +2067,9 @@ pub(crate) fn rollout(
                             .temporal_gate
                             .clone()
                             .map(|g| g.narrow(0, t * LANES, LANES)),
+                        named: chain.named.clone().map(|n| n.narrow(0, t * LANES, LANES)),
                     };
-                    let (octave, member) = model.cond_tables(&chain_t, LANES);
+                    let (octave, member, named) = model.cond_tables(&chain_t, LANES);
                     let fan4 = |x: Tensor<4>| match decodes {
                         1 => x,
                         _ => Tensor::cat(vec![x; decodes], 0),
@@ -2019,11 +2078,16 @@ pub(crate) fn rollout(
                         1 => x,
                         _ => Tensor::cat(vec![x; decodes], 0),
                     };
+                    let fan2 = |x: Tensor<2>| match decodes {
+                        1 => x,
+                        _ => Tensor::cat(vec![x; decodes], 0),
+                    };
                     (
                         fan_out(&row),
                         Some(CondTables {
                             octave: fan4(octave),
                             member: fan3(member),
+                            named: named.map(&fan2),
                         }),
                     )
                 });
@@ -2048,10 +2112,15 @@ pub(crate) fn rollout(
                     // but priming still had to run so the state opens the same way.
                     Some((logits, chain)) => {
                         let model = model.expect("a primed rollout has a model");
-                        let (octave, member) = model.cond_tables(&chain, decodes * LANES);
+                        let (octave, member, named) =
+                            model.cond_tables(&chain, decodes * LANES);
                         (
                             logits.reshape([decodes * LANES, 1, io_dim]),
-                            Some(CondTables { octave, member }),
+                            Some(CondTables {
+                                octave,
+                                member,
+                                named,
+                            }),
                         )
                     }
                     None => (
@@ -2092,10 +2161,15 @@ pub(crate) fn rollout(
                         } else {
                             // The chained heads finish host-side, once each first factor is
                             // drawn; these tables carry every outcome's correction.
-                            let (octave, member) = model.cond_tables(&chain, decodes * LANES);
+                            let (octave, member, named) =
+                                model.cond_tables(&chain, decodes * LANES);
                             (
                                 logits.reshape([decodes * LANES, 1, io_dim]),
-                                Some(CondTables { octave, member }),
+                                Some(CondTables {
+                                    octave,
+                                    member,
+                                    named,
+                                }),
                             )
                         }
                     }

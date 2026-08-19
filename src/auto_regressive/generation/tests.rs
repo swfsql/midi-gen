@@ -293,6 +293,7 @@ fn timing_tick(
                 crate::song::note_sequence::RowOverlay {
                     acting: actor == Some(l),
                     stack_bit: more,
+                    waiting: false,
                 },
             );
             Tensor::<1>::from_floats(row.as_slice(), device)

@@ -153,6 +153,15 @@ pub fn model_config() -> IoArConfig {
         // Memoryless per-finger veto read from the input tick (the analogue of the AE
         // decoder's `z`-driven silence gate).
         .with_silence_veto(true)
+        // The scheduler → content chain: a zero-init correction added to the io row of the ONE
+        // slot `acting` × `change` names. The scheduler and the content heads are drawn off one
+        // logits row with nothing tying them together, so the content head answered a marginal
+        // ("will finger f sound next tick?" — "it holds", 15 lanes in 16) where generation reads
+        // a conditional ("given finger f is the change, what does it change to?"). HAR-036
+        // measured 88 of 248 teacher-forced change ticks decoding a named slot that moves
+        // nothing. Same idiom as the octave / member chains, one level up; `false` is the A/B
+        // control, which leaves the decode-time legality projection carrying it alone.
+        .with_named_cond(true)
         .with_prev_to_out(false)
         // The seedless bootstrap: 2 learnable `d_model` rows opening every sequence, below
         // `in_proj`. The last one's output predicts grid tick 0, so the song's opening is a

@@ -392,6 +392,7 @@ fn sched_tick(
             crate::song::note_sequence::RowOverlay {
                 acting: actor == Some(lane),
                 stack_bit: more,
+                waiting: false,
             },
         );
     }

@@ -374,6 +374,43 @@ pub struct IoArConfig {
     #[config(default = true)]
     pub silence_veto: bool,
 
+    /// **The scheduler → content chain.** A zero-init `Linear(d_q → factored_io)` whose output,
+    /// expanded through the shared finger alphabet, is added to the io row **of the one slot the
+    /// scheduler named** — that lane's `acting` column times its `change` one-hot. Everything
+    /// else in the row is untouched.
+    ///
+    /// It closes the gap the serialized grammar opened. `acting` × `change` says which lane's
+    /// which slot moves at this tick, and the content heads say what every slot's value will be —
+    /// but the two were drawn off one logits row with nothing tying them together, so the content
+    /// head answered a MARGINAL ("will finger f sound next tick?", whose honest answer is
+    /// "it holds", because 15 of 16 lanes really do) where generation reads a CONDITIONAL
+    /// ("given finger f is the one changing, what does it change to?"). Measured on HAR-036, 88 of
+    /// 248 teacher-forced change ticks decoded a named slot that moves nothing — 79 of them missed
+    /// onsets, and on every one of those the pitch-class head had already named the right class
+    /// while only the gate refused, at a median logit of −1.22.
+    ///
+    /// This is the same construction as [`Self::octave_cond_rank`] / [`Self::member_cond_rank`],
+    /// one level up: the base logits stay the marginal — which is what the structural copy is
+    /// cheap at, what `joint/changed` scores, and what the other fifteen lanes need — and a
+    /// **zero-init** correction, trained only on the ticks where the slot really is named, carries
+    /// "and given you are the change, here is the difference". Training therefore starts at the
+    /// plain independent product and pays weight decay for every departure from it.
+    ///
+    /// The selector is the target row in training and the drawn `(acting, change)` at generation,
+    /// exactly as the other two chains do it — and both are already columns of the io row, so no
+    /// new plumbing carries them. It is temporal CONTENT, so it rides `g_tmp` and vanishes
+    /// wherever the rim defers to the copy; the copy stays an exact hold predictor.
+    ///
+    /// The decode-time legality projection
+    /// ([`crate::sampling::fingers::collapse_named_finger_host`]) stays either way — removing an
+    /// atom the grammar forbids is right whatever the model believes — but with the correction
+    /// trained, that atom should carry little mass and the renormalization becomes a residual
+    /// rather than the whole fix.
+    ///
+    /// Inert under [`Self::bypass`] (there is no temporal query to read). `false` = the control.
+    #[config(default = true)]
+    pub named_cond: bool,
+
     /// Always-on bias-free `Linear(factored_io → io)` skip from the input tick straight to
     /// the logits, added outside the gates. Overlaps the copy path; default off.
     #[config(default = false)]
@@ -718,6 +755,13 @@ pub struct ChainInputs {
     /// content, so it rides this gate and vanishes wherever the rim defers to the structural
     /// copy. `None` when the rim copy is off (the temporal path is then the whole output).
     pub temporal_gate: Option<Tensor<2>>,
+    /// The **named-slot** correction, `[rows, io_dim]`, already expanded to the io row and
+    /// already gated by `g_tmp` (see [`IoArConfig::named_cond`]). Unlike the two `ChainCond`
+    /// tables this is a plain readout, not a per-outcome table: the delta for slot `s` lives in
+    /// slot `s`'s own columns, so ONE io-wide row carries every outcome at once and the
+    /// selector only has to mask it. `None` when the knob is off or under
+    /// [`IoArConfig::bypass`].
+    pub named: Option<Tensor<2>>,
 }
 
 /// The output side of a **tied pair**: `y = scale · (x · Wᵀ) + bias`, where `W` is the paired
@@ -813,6 +857,10 @@ pub struct IoAr {
     /// Optional zero-init learned delta on the copy path (see
     /// [`IoArConfig::copy_combiner`]).
     pub combiner: Option<Linear>,
+    /// Optional **named-slot** correction readout, `d_q → factored_io`, zero-init weight and
+    /// bias (see [`IoArConfig::named_cond`]). Its output is expanded through the shared finger
+    /// alphabet and masked to the slot the scheduler named.
+    pub named_out: Option<Linear>,
     /// Optional rectified veto readout, `d_q → 2·fingers + stack` (see
     /// [`IoArConfig::silence_veto`]). Zero-init weight, bias [`VETO_INIT_BIAS`].
     pub veto_proj: Option<Linear>,
@@ -929,6 +977,14 @@ impl IoArConfig {
                 .with_initializer(Initializer::Zeros)
                 .init(device)
         });
+        // The scheduler → content chain: a zero-init delta for whichever slot the `acting` ×
+        // `change` draw names. Zero at init, so the model starts at the plain marginal and pays
+        // weight decay for every departure from it (see `IoArConfig::named_cond`).
+        let named_out = self.named_cond.then(|| {
+            LinearConfig::new(d_q, f_io)
+                .with_initializer(Initializer::Zeros)
+                .init(device)
+        });
         // The rectified veto: one slot per SIGMOID logit in a lane's row — each finger's
         // on-gate, each finger's restrike bit, the stack bit. Zero weight so it carries no
         // structure at init, and a bias that keeps `softplus`'s derivative alive so the weight
@@ -1002,6 +1058,7 @@ impl IoArConfig {
             path_gate_proj,
             copy_scale,
             combiner,
+            named_out,
             veto_proj,
             prev_out,
             fingers: self.note_on_fingers,
@@ -1261,6 +1318,40 @@ impl IoAr {
         Tensor::cat(vec![note_on, gf, instr, stack, acting, change], 1)
     }
 
+    /// The io-column mask of the slot the scheduler **named**, read straight off a raw io row:
+    /// that lane's `acting` column times its `change` one-hot, scattered to the columns the
+    /// named slot owns. `[rows, io] → [rows, io]`, all zeros on every lane that is not acting.
+    ///
+    /// Slot `Instrument` owns the group **and** member segments (they name one event); slot
+    /// `Finger(f)` owns finger `f`'s key block **and** its restrike bit. The scheduler tail
+    /// itself — stack, `acting`, `change` — owns nothing: conditioning the scheduler on its own
+    /// draw is circular, and the stack bit is a property of the global tick rather than of the
+    /// slot.
+    fn named_mask_rows(&self, io_rows: Tensor<2>) -> Tensor<2> {
+        let [rows, _] = io_rows.dims();
+        let f = self.fingers;
+        let (groups, members) = (self.instrument_group_bins, self.instrument_member_bins);
+        let change_at = self.io_dim() - self.change_bins;
+        let acting_at = change_at - self.acting_bins;
+        // `acting` is one column; `change` is `[instrument | finger 0 .. finger F-1]`.
+        let acting = io_rows.clone().narrow(1, acting_at, self.acting_bins);
+        let sel = io_rows.narrow(1, change_at, self.change_bins) * acting.expand([rows, self.change_bins]);
+        let instr_slot = sel.clone().narrow(1, 0, 1);
+        let finger_slots = sel.narrow(1, 1, f);
+        let note_on = finger_slots
+            .clone()
+            .reshape([rows, f, 1])
+            .expand([rows, f, self.finger_width])
+            .reshape([rows, f * self.finger_width]);
+        let instr = instr_slot.expand([rows, groups + members]);
+        let tail = Tensor::<2>::zeros(
+            [rows, self.stack_bins + self.acting_bins + self.change_bins],
+            &note_on.device(),
+        )
+        .cast(note_on.dtype());
+        Tensor::cat(vec![note_on, finger_slots, instr, tail], 1)
+    }
+
     /// The **rectified veto** scattered to full io width (see [`IoArConfig::silence_veto`]),
     /// ready to be SUBTRACTED from the logits: `softplus(veto_proj(q))`'s `2·fingers + stack`
     /// slots land on each finger's on-gate column, each finger's restrike bit and the stack
@@ -1355,6 +1446,7 @@ impl IoAr {
     /// there is nothing to condition on and their loss is masked anyway.
     fn apply_chain_cond(&self, y: Tensor<2>, sel_io: Tensor<2>, chain: &ChainInputs) -> Tensor<2> {
         let [rows, io_dim] = y.dims();
+        let sel_io_named = sel_io.clone();
         let f = self.fingers;
         let (pc, oct) = (self.key_pc_bins, self.key_octave_bins);
         let (groups, members) = (self.instrument_group_bins, self.instrument_member_bins);
@@ -1393,7 +1485,15 @@ impl IoAr {
         // everything after the member segment: stack | acting | change. Sized from what is
         // LEFT rather than named, so a new tail segment cannot be silently dropped here.
         let post = tail.narrow(1, f + groups + members, tail_len - f - groups - members);
-        Tensor::cat(vec![note_on, pre, member, post], 1)
+        let y = Tensor::cat(vec![note_on, pre, member, post], 1);
+
+        // ---- the named slot | (acting, change) ----
+        // One io-wide delta masked to the slot the scheduler named. The gate has already been
+        // applied to it (see `ChainInputs::named`), so this is a pure add.
+        match &chain.named {
+            Some(d) => y + d.clone() * self.named_mask_rows(sel_io_named),
+            None => y,
+        }
     }
 
     /// Finish a logits row: add the octave and member corrections chosen by `selector_io`'s
@@ -1432,7 +1532,11 @@ impl IoAr {
     /// Every [`ChainInputs`] field can legitimately be `None` — a bias-only head under
     /// `Some(0)`, with the rim copy off — which is why the row count is passed in rather
     /// than recovered from whichever tensor happens to be present.
-    pub fn cond_tables(&self, chain: &ChainInputs, rows: usize) -> (Tensor<4>, Tensor<3>) {
+    pub fn cond_tables(
+        &self,
+        chain: &ChainInputs,
+        rows: usize,
+    ) -> (Tensor<4>, Tensor<3>, Option<Tensor<2>>) {
         let (f, pc, oct) = (self.fingers, self.key_pc_bins, self.key_octave_bins);
         let device = self.octave_cond.bias.device();
         let octave = self
@@ -1441,12 +1545,17 @@ impl IoAr {
             .reshape([rows, 1, pc, oct])
             .expand([rows, f, pc, oct]);
         let member = self.member_cond.table(chain.member.clone(), rows, &device);
+        // The named-slot delta needs no table: the correction for slot `s` lives in slot `s`'s
+        // own columns, so this one io-wide row already carries every outcome and the host reads
+        // the columns of whichever slot it drew. It arrives gated (see `ChainInputs::named`).
+        let named = chain.named.clone();
         match &chain.temporal_gate {
             Some(g) => (
                 octave * g.clone().narrow(1, 0, f).reshape([rows, f, 1, 1]),
                 member * g.clone().narrow(1, f, 1).reshape([rows, 1, 1]),
+                named,
             ),
-            None => (octave, member),
+            None => (octave, member, named),
         }
     }
 
@@ -1474,6 +1583,11 @@ impl IoAr {
     /// parameters alone. Any consumer that decodes, scores, or dumps these logits must apply
     /// [`Self::condition_logits`] (or ship [`Self::cond_tables`] alongside them, as
     /// `--lane-diag` does) or it is measuring a marginal, silently and plausibly.
+    ///
+    /// The same holds one level up for the scheduler → content chain
+    /// ([`IoArConfig::named_cond`]): these segments answer "what will this slot's value be",
+    /// marginalized over which slot the scheduler picks, and the correction that answers "given
+    /// this slot is the one that changes" is a separate [`ChainInputs`] term.
     fn output_logits(
         &self,
         x: Tensor<3>,
@@ -1503,6 +1617,7 @@ impl IoAr {
 
         let mut temporal_gate = None;
         let mut gate_means = None;
+        let mut g_tmp_io: Option<Tensor<2>> = None;
         if let Some(gate_proj) = &self.path_gate_proj {
             let (g_tmp_slots, g_copy_slots, means) = if self.gate_from_query {
                 // One readout shared across the 16 lanes, read off each lane's own query:
@@ -1551,8 +1666,26 @@ impl IoAr {
             if let Some(combiner) = &self.combiner {
                 copy = copy + self.expand_fingers_rows(combiner.forward(p_rows.clone()), false);
             }
+            g_tmp_io = Some(g_tmp.clone());
             y = y * g_tmp + copy * g_copy;
         }
+
+        // The named-slot correction (see `IoArConfig::named_cond`), gated with the rest of the
+        // temporal content so the copy stays an exact hold predictor. It is NOT added here: the
+        // selector that picks its slot is an outcome this forward does not have, so it rides
+        // `ChainInputs` to `condition_logits` / `cond_tables` exactly as the other two chains do.
+        // The bias is dropped in the expansion — the base logits already carry it once, and this
+        // is a delta on top.
+        let named = match (&self.named_out, &q_lane) {
+            (Some(proj), Some(q)) => {
+                let d = self.expand_fingers_rows(proj.forward(q.clone()), false);
+                Some(match &g_tmp_io {
+                    Some(g) => d * g.clone(),
+                    None => d,
+                })
+            }
+            _ => None,
+        };
         // The rectified veto, OUTSIDE both rim gates: this is the only term that can oppose a
         // wide-open `g_copy`. It touches sigmoid columns only, and `condition_logits` touches
         // the octave and member segments only, so the two are disjoint and their order is
@@ -1570,6 +1703,7 @@ impl IoAr {
             octave: chain_code.0,
             member: chain_code.1,
             temporal_gate,
+            named,
         };
         (unflatten_rows(y, b, seq, LANES), chain, gate_means)
     }
