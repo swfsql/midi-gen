@@ -297,6 +297,90 @@ struct TickHeads {
     /// away, kept so the re-encoded feedback can reproduce the model's layout instead of
     /// re-deriving one (see [`reconcile_finger_slots`]).
     slots: Vec<usize>,
+    /// The raw host rows the collapses above read, kept so the ONE slot the scheduler named
+    /// can be re-decoded under the grammar's "a named change moves something" guarantee
+    /// (see [`TickRaw`]). Materializing them costs nothing — they came off the same
+    /// [`burn::tensor::Transaction`].
+    raw: TickRaw,
+}
+
+/// The tick's raw head rows, host-side, exactly as [`decode_tick_heads`] read them.
+///
+/// Only the **named** slot is ever re-decoded from these: the scheduler and the content
+/// heads are independent draws off one logits row, and the content head's marginal is pinned
+/// to "hold" by the structural rim copy, so the two disagree often enough to cost most of a
+/// free run's events. Re-decoding the named slot with its no-op removed is the value half of
+/// the same legality projection the acting draw already applies to the structure (see
+/// [`crate::sampling::fingers::collapse_named_finger_host`]).
+struct TickRaw {
+    /// `[16 · fingers, io.note_on_finger_width()]` note-on logits, row-major.
+    on: Vec<f32>,
+    /// `[16 · fingers]` restrike logits.
+    restrike: Vec<f32>,
+    /// `[16, io.instrument_group_bins]` / `[16, io.instrument_member_bins]`.
+    group: Vec<f32>,
+    member: Vec<f32>,
+    /// The chained corrections, `None` on real io: `[16 · fingers, pc_bins, octave_bins]`
+    /// and `[16, groups, members]`.
+    octave_cond: Option<Vec<f32>>,
+    member_cond: Option<Vec<f32>>,
+}
+
+impl TickRaw {
+    /// Re-decode lane `lane`'s finger `f` under "the named finger moves", given the class it
+    /// currently holds. `None` = nothing left to pick, and the caller leaves the lane alone.
+    fn named_finger<R: rand::Rng + ?Sized>(
+        &self,
+        lane: usize,
+        f: usize,
+        prev_class: usize,
+        io: &IoConfig,
+        greedy: bool,
+        rng: &mut R,
+    ) -> Option<(usize, bool)> {
+        let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
+        let row = lane * fingers + f;
+        let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
+        crate::sampling::fingers::collapse_named_finger_host(
+            &self.on[row * width..(row + 1) * width],
+            self.restrike[row],
+            self.octave_cond
+                .as_deref()
+                .map(|c| &c[row * pc_bins * oct_bins..(row + 1) * pc_bins * oct_bins]),
+            prev_class,
+            lane == crate::song::instruments::DRUM_LANE,
+            io,
+            greedy,
+            rng,
+        )
+    }
+
+    /// Re-decode lane `lane`'s instrument under "the named instrument moves". `settle` is the
+    /// caller's "what would the lane end up holding" map — see
+    /// [`crate::sampling::instrument::collapse_named_instrument_host`].
+    fn named_instrument<R: rand::Rng + ?Sized>(
+        &self,
+        lane: usize,
+        held_class: usize,
+        settle: impl Fn(usize) -> usize,
+        io: &IoConfig,
+        greedy: bool,
+        rng: &mut R,
+    ) -> Option<usize> {
+        let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+        crate::sampling::instrument::collapse_named_instrument_host(
+            &self.group[lane * groups..(lane + 1) * groups],
+            &self.member[lane * members..(lane + 1) * members],
+            self.member_cond
+                .as_deref()
+                .map(|c| &c[lane * groups * members..(lane + 1) * groups * members]),
+            held_class,
+            settle,
+            io,
+            greedy,
+            rng,
+        )
+    }
 }
 
 /// Decode one batch element's single tick `[16, 1, io_dim]` into discrete events.
@@ -425,6 +509,14 @@ fn decode_tick_heads(
         actor,
         change,
         slots,
+        raw: TickRaw {
+            on: on_flat,
+            restrike: restrike_flat,
+            group: group_flat,
+            member: member_flat,
+            octave_cond,
+            member_cond,
+        },
     }
 }
 
@@ -604,6 +696,13 @@ impl<'a> SmfState<'a> {
         restrike: &[bool],
         decoded_slots: &[usize],
         instr: usize,
+        // Does this tick CARRY the lane's instrument change? Set only by the generation
+        // projection, and only when the scheduler named [`ChangeSlot::Instrument`] for this
+        // lane and the draw found somewhere to move to. It lifts the instrument lock below
+        // for exactly that lane-tick.
+        //
+        // [`ChangeSlot::Instrument`]: crate::song::note_sequence::ChangeSlot::Instrument
+        instrument_named: bool,
         stack_bit: bool,
         note_clean: &mut SingleTickNotes,
         mode: CleanMode,
@@ -627,10 +726,21 @@ impl<'a> SmfState<'a> {
         // locked once set; otherwise an initial set is accepted, while a null
         // or invalid (ignored) decode leaves it unset (notes then drop, since
         // the note-on loop needs an instrument).
-        let instr = if held.is_some() {
-            held
-        } else {
-            resolve_decoded_instrument(instr, ichannel)
+        //
+        // `instrument_named` is the one exception, and it is what the lock was always
+        // standing in for: under the serialized grammar the scheduler says outright that
+        // THIS lane-tick is an instrument change, so there is no longer any need to guess
+        // whether a differing decode is a real change or noise. Every lane the scheduler did
+        // not name is still locked — under the projection those lanes are not even decoded.
+        let instr = match resolve_decoded_instrument(instr, ichannel) {
+            Some(decoded) if instrument_named => Some(decoded),
+            resolved => {
+                if held.is_some() {
+                    held
+                } else {
+                    resolved
+                }
+            }
         };
         let previous = self.active_instruments.insert(instr_key, instr).flatten();
         // The re-encoded feedback carries the (held) instrument on EVERY tick,
@@ -639,8 +749,8 @@ impl<'a> SmfState<'a> {
         // current instrument.
         note_clean.set_instrument(instr);
         if previous != instr {
-            // only an initial set (None -> Some) reaches here (jumps are locked
-            // out above); emit its program change.
+            // an initial set (None -> Some), or a scheduler-named change; emit its
+            // program change.
             if let Some(instr) = instr {
                 let message = MidiMessage::ProgramChange {
                     program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
@@ -857,6 +967,7 @@ impl<'a> SmfState<'a> {
                     actor,
                     change,
                     slots: channels_slots,
+                    raw,
                 } = decode_tick_heads(
                     single_batch_decoded_tick,
                     // this batch element's 16 lanes out of the tick-wide tables
@@ -999,6 +1110,8 @@ impl<'a> SmfState<'a> {
                             restrike,
                             decoded_slots,
                             instr,
+                            // reconstruction has no scheduler, so the lock stands.
+                            false,
                             stack_bit,
                             note_clean,
                             mode,
@@ -1020,42 +1133,8 @@ impl<'a> SmfState<'a> {
                     // one. The structural copy reads the same rule (see `logit_view`).
                     let mut restrike_f = vec![false; fingers];
                     let mut instr_now = 0usize;
-                    match change {
-                        Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
-                            instr_now = instr;
-                        }
-                        Some(crate::song::note_sequence::ChangeSlot::Finger(f)) if f < fingers => {
-                            let key = decoded_slots[f];
-                            slots[f] = key;
-                            // the decoded restrike is key-aligned; read it at the key this
-                            // finger just took (a released finger carries none).
-                            restrike_f[f] = key != 0 && restrike.get(key).copied().unwrap_or(false);
-                        }
-                        // A change one-hot that named a finger outside the layout is a
-                        // sampled stray; the lane holds still rather than inventing an event.
-                        _ => {}
-                    }
-                    // ---- did the named change actually move anything? ----
-                    //
-                    // The two draws are independent: the scheduler names a slot, then that
-                    // slot's own heads name a value, and nothing stops the second from landing
-                    // on the value the slot already holds. The training data never contains
-                    // that tick — `expand_lane` only names a finger whose key moves or which
-                    // restrikes, and only names the instrument when it really changes — so
-                    // feeding one back would put the model on a row it has never seen.
-                    //
-                    // In the data's own terms a tick that moves nothing is a HOLD, and holds
-                    // are exactly the ticks with no actor. `align` makes that structural: a
-                    // step's `Σᵢ cᵢ` change-ticks tile it completely, so a tick with no actor
-                    // can only be a step that changes nothing anywhere — which is one tick
-                    // wide and settled. **No actor ⟹ `stack = 0`.** So the projection is not
-                    // just "drop the actor": the step has to settle with it, or the fed-back
-                    // row asserts a continuation no grid tick ever shows.
-                    //
-                    // Settling is also the behaviour that cannot get stuck. Keeping the step
-                    // open lets a run of no-ops freeze the clock until the runaway guard trips
-                    // (now `LANES · (1 + fingers)` ticks away), rendering nothing the whole
-                    // time; ending it advances musical time and lets the next step try again.
+                    let source = sources[ibatch];
+                    let greedy = source.is_greedy();
                     let instr_key = (ibatch, u4::new(ichannel as u8));
                     // A lane with NO ENTRY has not taken its opening turn yet. That first
                     // establishment is the one legitimate no-content change in the corpus: a
@@ -1063,14 +1142,118 @@ impl<'a> SmfState<'a> {
                     // "this lane is unused" is part of the arrangement the model chooses.
                     let first_turn = !self.active_instruments.contains_key(&instr_key);
                     let held = self.active_instruments.get(&instr_key).copied().flatten();
+                    let held_class = held.map_or(0, |i: InstrumentIndex| i.0 + 1);
+                    // Does this tick carry the lane's instrument change? Set where the
+                    // scheduler names the slot AND there is something to move to; it lifts
+                    // `emit_channel_tick`'s instrument lock for this one lane-tick.
+                    let mut instrument_named = false;
+
+                    // ---- the NAMED slot is decoded under "a named change moves something"
+                    //
+                    // The scheduler and the content heads are independent draws off one
+                    // logits row: the `change` head names a slot, and that slot's own heads
+                    // name a value, with nothing tying the two together. The content head's
+                    // marginal is pinned to "hold" by the structural rim copy — 15 of 16
+                    // lanes really are holding — so the two disagree constantly, and the
+                    // disagreement is not noise: on HAR-036, 88 of 248 teacher-forced change
+                    // ticks decoded a no-op (79 of them missed onsets), and on every one of
+                    // those the pitch-class head had already named the right class. Only the
+                    // gate refused, at a median logit of −1.22.
+                    //
+                    // `expand_lane` only names a finger whose key moves or which
+                    // re-articulates, and only names the instrument when it really changes,
+                    // so "the named slot moves" is a property of the GRAMMAR. Conditioning
+                    // the draw on it is the value half of the same legality projection the
+                    // acting draw already applies to the structure — the model's own
+                    // distribution with one impossible atom removed, not a thumb on the
+                    // scale. See `sampling::fingers::collapse_named_finger_host`.
+                    //
+                    // Real io is exempt: a hard row names its own coordinates and the grid
+                    // guarantees the named slot moves, so the plain read is already exact
+                    // (pinned by `the_projection_reproduces_the_expansion_tick_for_tick`).
+                    match change {
+                        Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
+                            instrument_named = true;
+                            instr_now = instr;
+                            // `instrument → other instrument` is the one instrument
+                            // transition the corpus demonstrates (87 events); `none →
+                            // instrument` and `instrument → none` occur zero times in 4902
+                            // sounding lanes. So a lane that holds nothing yet keeps the
+                            // unconstrained draw — its lead-in `none` is a legitimate
+                            // outcome — and only a lane that already holds one is pushed off
+                            // its current value.
+                            if !source.is_real_io() && held.is_some() {
+                                let settle = |class: usize| {
+                                    match resolve_decoded_instrument(class, ichannel) {
+                                        Some(i) => i.0 + 1,
+                                        None => held_class,
+                                    }
+                                };
+                                match raw.named_instrument(
+                                    ichannel, held_class, settle, io, greedy, rng,
+                                ) {
+                                    Some(class) => instr_now = class,
+                                    // nothing the lane could move to; it holds instead.
+                                    None => instrument_named = false,
+                                }
+                            }
+                        }
+                        Some(crate::song::note_sequence::ChangeSlot::Finger(f)) if f < fingers => {
+                            let (key, strike) = if source.is_real_io() {
+                                let k = decoded_slots[f];
+                                // the decoded restrike is key-aligned; read it at the key
+                                // this finger just took (a released finger carries none).
+                                (k, k != 0 && restrike.get(k).copied().unwrap_or(false))
+                            } else {
+                                raw.named_finger(ichannel, f, prev_slots[f], io, greedy, rng)
+                                    // nothing left to pick: hold, and let the no-op path below
+                                    // report the tick honestly.
+                                    .unwrap_or((prev_slots[f], false))
+                            };
+                            slots[f] = key;
+                            restrike_f[f] = key != 0 && strike;
+                        }
+                        // A change one-hot that named a finger outside the layout is a
+                        // sampled stray; the lane holds still rather than inventing an event.
+                        _ => {}
+                    }
+                    // ---- did the named change actually move anything? ----
+                    //
+                    // With the named slot drawn from its moving outcomes this is now the
+                    // residual: an instrument slot on a lane with nothing to move to, a
+                    // `change` column outside the layout, or a finger whose whole key
+                    // distribution names no MIDI key. `expand_lane` emits none of them, so
+                    // feeding one back would put the model on a row it has never seen.
+                    //
+                    // In the data's own terms a tick that moves nothing is a HOLD, and holds
+                    // are exactly the ticks with no actor — so the actor is dropped.
+                    //
+                    // **The musical step is NOT settled with it.** The grid does imply
+                    // `no actor ⟹ stack = 0` (a step's `Σᵢ cᵢ` change-ticks tile it
+                    // completely, so a tick with no actor is a step that changes nothing
+                    // anywhere, one tick wide), and settling therefore looks like the
+                    // in-distribution choice. It is the wrong trade: it lets a CONTENT miss
+                    // rewrite the CLOCK, which is what wrecked HAR-036's renders — the free
+                    // run spent 220 musical steps on 256 ticks against the grid's 131, so the
+                    // song raced past at ~1.6× with most of its events dropped. Both options
+                    // are off-distribution; this one keeps the model's own answer to "does
+                    // this step continue" and confines the damage to the tick that failed.
+                    //
+                    // A run of no-ops can then hold the clock, which is what the stack-runaway
+                    // guard already bounds (`LANES · (1 + fingers)` ticks). Under the
+                    // constrained draw above a repeat needs the *same* unmovable slot to be
+                    // named again, which no longer happens for the case that used to be
+                    // deterministic — the instrument lock.
                     let instrument_moves = match change {
                         Some(crate::song::note_sequence::ChangeSlot::Instrument) => {
-                            // mirrors `emit_channel_tick`'s lock: once set, an instrument is
-                            // held, so a re-set decodes to the value it already has.
-                            let resolved = if held.is_some() {
+                            // what `emit_channel_tick` will settle this lane on, under the
+                            // same lock/override rule it applies.
+                            let resolved = if instrument_named {
+                                resolve_decoded_instrument(instr_now, ichannel).or(held)
+                            } else if held.is_some() {
                                 held
                             } else {
-                                resolve_decoded_instrument(instr, ichannel)
+                                resolve_decoded_instrument(instr_now, ichannel)
                             };
                             first_turn || resolved != held
                         }
@@ -1080,15 +1263,11 @@ impl<'a> SmfState<'a> {
                         || slots != prev_slots
                         || restrike_f.iter().any(|&r| r);
                     if !moves {
-                        // Nothing moved: report the tick as the hold it is, settle the step,
-                        // and touch no per-lane state. Every lane is then frozen, so the
-                        // caller re-feeds all sixteen stored rows unchanged.
-                        schedules[ibatch] = TickSchedule {
-                            actor: None,
-                            change: None,
-                            more: false,
-                        };
-                        self.prev_more[ibatch] = false;
+                        // Report the tick as the hold it is and touch no per-lane state.
+                        // Every lane is then frozen, so the caller re-feeds all sixteen
+                        // stored rows unchanged — with this tick's stack bit, untouched.
+                        schedules[ibatch].actor = None;
+                        schedules[ibatch].change = None;
                         continue;
                     }
                     let mut proj_on = vec![false; bins];
@@ -1109,6 +1288,7 @@ impl<'a> SmfState<'a> {
                         &proj_re,
                         &slots,
                         instr_now,
+                        instrument_named,
                         stack_bit,
                         note_clean,
                         mode,
@@ -1463,7 +1643,7 @@ fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device
 /// This is the generation-side twin of
 /// [`RowOverlay`](crate::song::note_sequence::RowOverlay), which does the same job when the
 /// aligned grid writes a training row.
-fn pin_schedule_columns(
+pub(crate) fn pin_schedule_columns(
     io: Tensor<3>,
     schedules: &[TickSchedule],
     frozen: &[bool],

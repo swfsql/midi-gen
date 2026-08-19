@@ -11,7 +11,7 @@
 //! byte-identical tensor twice.
 
 use super::*;
-use crate::auto_regressive::generation::{CleanMode, SmfState, TickSchedule};
+use crate::auto_regressive::generation::{CleanMode, SmfState, TickSchedule, pin_schedule_columns};
 use crate::sampling::DecodeSource;
 use crate::song::instruments::InstrumentIndex;
 use crate::song::note_sequence::{
@@ -480,16 +480,17 @@ fn a_named_change_that_moves_nothing_is_reported_as_a_hold() {
 }
 
 #[test]
-fn a_no_op_change_mid_stack_settles_the_step_instead_of_holding_inside_it() {
-    // The dangerous half. Downgrading a no-op to a hold while the decoded stack bit still
-    // says "more coming" would emit `acting = none` WITH `stack = 1` — and on the grid those
-    // two never co-occur: `align` tiles a step completely with its `Σᵢ cᵢ` change-ticks, so a
-    // tick with no actor is always a one-tick step. Keeping the step open is no better: a run
-    // of no-ops would freeze the musical clock until the runaway guard trips, rendering
-    // nothing the whole time.
+fn a_no_op_change_mid_stack_holds_without_settling_the_step() {
+    // The dangerous half, and the one the fix inverts. Both readings of a mid-stack no-op are
+    // off-distribution: `acting = none` WITH `stack = 1` never co-occurs on the grid (`align`
+    // tiles a step completely with its `Σᵢ cᵢ` change-ticks, so a tick with no actor is always
+    // a one-tick step), and settling the step instead lets a CONTENT miss rewrite the CLOCK.
     //
-    // So the step SETTLES with the downgrade. Musical time advances and the next step gets a
-    // fresh try — and the invariant the model reads back is preserved exactly.
+    // The second is far more expensive, because content misses are not rare. HAR-036 settled,
+    // and its free run spent 220 musical steps on 256 ticks against the grid's 131 — the song
+    // raced past at ~1.6× with most of its events dropped. So the step keeps the model's own
+    // "more coming" and only the actor is dropped; the runaway guard still bounds a run of
+    // them.
     let io = io_tiny();
     let device = Device::default();
     let silent = lane3_rows(&io, false);
@@ -501,6 +502,8 @@ fn a_no_op_change_mid_stack_settles_the_step_instead_of_holding_inside_it() {
         sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), true, &device),
         // …and the continuation moves nothing, while still claiming `more`.
         sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), true, &device),
+        // a settled no-op stays settled — the bit is the model's either way.
+        sched_tick(&io, &sounding, Some(3), Some(ChangeSlot::Finger(0)), false, &device),
     ];
     let got = schedules_of(&io, &ticks);
 
@@ -508,10 +511,12 @@ fn a_no_op_change_mid_stack_settles_the_step_instead_of_holding_inside_it() {
     assert_eq!(Some(3), got[1].actor);
     assert_eq!(None, got[2].actor, "the no-op is a hold");
     assert!(
-        !got[2].more,
-        "a hold tick must settle its step — `acting = none` with `stack = 1` is a \
-         combination the aligned grid never produces"
+        got[2].more,
+        "a no-op must not settle the step: the stack bit is the model's answer about \
+         TIMING and the miss was about CONTENT"
     );
+    assert_eq!(None, got[3].actor);
+    assert!(!got[3].more, "…and a settled no-op stays settled");
 }
 
 #[test]
@@ -536,4 +541,227 @@ fn an_unused_lane_may_still_establish_none_on_its_opening_turn() {
     );
     assert_eq!(Some(5), got[0].actor, "the opening turn is a change even when it is `none`");
     assert_eq!(None, got[1].actor, "a second establishment moves nothing");
+}
+
+// --------------------------------------------------------------------------------------
+// the named slot is decoded under "a named change moves something"
+// --------------------------------------------------------------------------------------
+
+/// One global tick of hand-built **logits**, `[16, 1, io_dim]`. Every finger of every lane
+/// rests (a negative gate, no key named), no lane holds an instrument, and `actor`/`slot`
+/// name one lane's change. Returned as the host buffer so a test can poke the few columns
+/// its case is about; `logit_tensor` uploads it.
+fn logit_tick(io: &IoConfig, actor: usize, slot: usize, more: bool) -> Vec<f32> {
+    let io_dim = io.io_dim();
+    let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
+    let restrike_at = io.note_on_width();
+    let group_at = restrike_at + fingers;
+    let member_at = group_at + io.instrument_group_bins;
+    let stack_at = member_at + io.instrument_member_bins;
+    let mut host = vec![0.0f32; 16 * io_dim];
+    for lane in 0..16 {
+        let row = &mut host[lane * io_dim..(lane + 1) * io_dim];
+        for f in 0..fingers {
+            row[f * width] = -3.0; // gate: this finger rests
+            row[restrike_at + f] = -9.0;
+        }
+        row[group_at + crate::song::instruments::GROUP_NONE] = 9.0; // no instrument
+        row[stack_at] = if more { 9.0 } else { -9.0 };
+        // the acting categorical's 17th outcome is a constant 0, so ±9 names / rejects a lane
+        row[stack_at + 1] = if lane == actor { 9.0 } else { -9.0 };
+        if lane == actor {
+            row[stack_at + 2 + slot] = 9.0;
+        }
+    }
+    host
+}
+
+fn logit_tensor(host: &[f32], io: &IoConfig, device: &Device) -> Tensor<3> {
+    Tensor::<3>::from_data(
+        burn::tensor::TensorData::new(host.to_vec(), [16, 1, io.io_dim()]),
+        device,
+    )
+}
+
+/// Point one lane's finger at a pitch class, with an explicit gate logit.
+fn poke_finger(host: &mut [f32], io: &IoConfig, lane: usize, f: usize, gate: f32, pc: usize) {
+    let base = lane * io.io_dim() + f * io.note_on_finger_width();
+    host[base] = gate;
+    host[base + io.key_pc_offset() + pc] = 9.0;
+}
+
+#[test]
+fn a_named_finger_strikes_even_when_its_own_gate_would_have_rested() {
+    // The regression this whole change is about, end to end. The scheduler names lane 3's
+    // finger 0; that finger's gate prefers rest, which is what the structural rim copy pins
+    // every holding finger to and is why HAR-036 discarded three quarters of its own changes.
+    // The grammar says a named change moves, so the projection must decode the slot from its
+    // MOVING outcomes and the tick must come out as a real event.
+    let io = io_tiny();
+    let device = Device::default();
+
+    // 1. lane 3 takes its opening turn and establishes an instrument (change slot 0).
+    let mut est = logit_tick(&io, 3, 0, false);
+    let group_at = 3 * io.io_dim() + io.note_on_width() + io.note_on_fingers;
+    est[group_at + crate::song::instruments::GROUP_NONE] = -9.0;
+    est[group_at + 1] = 9.0; // some real group; member 0 is its first program
+
+    // 2. lane 3's finger 0 is named — with the gate still saying "rest".
+    let mut strike = logit_tick(&io, 3, 1, false);
+    poke_finger(&mut strike, &io, 3, 0, -3.0, 4); // pitch class 4, gate shut
+
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let mut run = |state: &mut SmfState, host: &[f32]| {
+        state.clean_decoded_latents(
+            logit_tensor(host, &io, &device),
+            None, // no chained tables: the octave head reads its own logits here
+            &[DecodeSource::Greedy],
+            CleanMode::Generation,
+            1,
+            &io,
+            NoteSequenceConfig::new().quantization,
+            &mut rng,
+        )
+    };
+    let (_, est_sched) = run(&mut state, &est);
+    assert_eq!(Some(3), est_sched[0].actor, "the establishment is a real change");
+
+    let (clean, sched) = run(&mut state, &strike);
+    assert_eq!(Some(3), sched[0].actor, "a named finger must move, so the tick acts");
+    assert_eq!(Some(ChangeSlot::Finger(0)), sched[0].change);
+
+    // …and the cleaned row really sounds: the io's column 0 is the REST sentinel, so an
+    // active finger leaves it at 0.
+    let gate = clean.narrow(0, 3, 1).narrow(2, 0, 1).into_scalar::<f32>();
+    assert_eq!(0.0, gate, "lane 3 finger 0 must be sounding on the fed-back row");
+}
+
+#[test]
+fn a_named_change_that_cannot_move_holds_without_touching_the_clock() {
+    // The residual, and the half of the fix that keeps a CONTENT miss from rewriting the
+    // CLOCK. Lane 5 established `none` on its opening turn, so naming its instrument slot
+    // again moves nothing — the tick is a hold. Its stack bit is the model's own answer about
+    // TIMING and must survive a miss about CONTENT.
+    let io = io_tiny();
+    let device = Device::default();
+    let est = logit_tick(&io, 5, 0, true); // lane 5's opening turn: `none`, "more coming"
+
+    let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let mut run = |state: &mut SmfState, host: &[f32]| {
+        state
+            .clean_decoded_latents(
+                logit_tensor(host, &io, &device),
+                None,
+                &[DecodeSource::Greedy],
+                CleanMode::Generation,
+                1,
+                &io,
+                NoteSequenceConfig::new().quantization,
+                &mut rng,
+            )
+            .1[0]
+    };
+    assert_eq!(
+        Some(5),
+        run(&mut state, &est).actor,
+        "establishing `none` is a real decision"
+    );
+    let got = run(&mut state, &est);
+    assert_eq!(None, got.actor, "a second establishment moves nothing — a hold");
+    assert!(
+        got.more,
+        "…and the hold must not settle the step: the model said more was coming"
+    );
+}
+
+// --------------------------------------------------------------------------------------
+// the rollout's feedback against the grid it was trained on
+// --------------------------------------------------------------------------------------
+
+#[test]
+fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
+    // The whole predict → clean → freeze → feed-back loop, run on REAL io so the model side
+    // is a perfect oracle: what comes back must be the grid, cell for cell. This is the
+    // contract that makes a free run in-distribution at all — the rollout never feeds the
+    // grid, it feeds what this loop rebuilds, so any column that drifts here is a column the
+    // model would see off-distribution from tick 1.
+    //
+    // It covers what the per-lane projection test cannot: the freeze store (only the acting
+    // lane's row is refreshed, the other fifteen carry over), the scheduler-column overlay
+    // (`pin_schedule_columns`, the generation twin of `RowOverlay`), the opening lead-in, and
+    // a step wide enough to serialize across lanes.
+    //
+    // Known gap, deliberately not asserted away: a lane that RE-ARTICULATES keeps its
+    // restrike bit on the grid until its next change (the frozen row is its settled tick, and
+    // `expand_lane` leaves `note_off_after` set there), while `pin_schedule_columns` clears it
+    // on every frozen lane per the one-tick-pulse rule `logit_view` reads. The two disagree,
+    // and which one is right is a question about the representation rather than about this
+    // loop. Neither song below re-articulates, so the comparison stays exact.
+    let device = Device::default();
+    let io = io_tiny();
+    for (name, song) in [
+        ("two_note", two_note_song()),
+        ("chord_plus_single", chord_plus_single_song()),
+    ] {
+        let song = aligned(song, &io);
+        let len = song.t_global();
+        let io_dim = io.io_dim();
+        let grid = song.window_io(0, len, &io); // [tick][lane][io]
+
+        // the rollout's carried store, seeded with the pre-song row exactly as `rollout` does
+        // (`null_io`): all-rest, no instrument, and the lead-in's stack bit.
+        let mut carried = {
+            let mut null = SingleTickNotes::new(&io);
+            null.stack_bit = io.opening_lead_in;
+            let mut row = vec![0.0f32; io_dim];
+            null.write_io_row(&mut row, &io, false);
+            row.repeat(LANES)
+        };
+
+        let mut state = SmfState::new(1, &NoteSequenceConfig::new());
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        for t in 0..len {
+            let tick = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(
+                    grid[t * LANES * io_dim..(t + 1) * LANES * io_dim].to_vec(),
+                    [LANES, 1, io_dim],
+                ),
+                &device,
+            );
+            let (clean, schedules) = state.clean_decoded_latents(
+                tick,
+                None,
+                &[DecodeSource::RealIo],
+                CleanMode::Generation,
+                1,
+                &io,
+                NoteSequenceConfig::new().quantization,
+                &mut rng,
+            );
+            // the freeze: everyone but this tick's actor re-feeds their stored row.
+            let frozen: Vec<bool> = (0..LANES).map(|l| schedules[0].actor != Some(l)).collect();
+            let keep: Vec<f32> = frozen.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+            let mask = Tensor::<1>::from_floats(keep.as_slice(), &device).reshape([LANES, 1, 1]);
+            let stored = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(carried.clone(), [LANES, 1, io_dim]),
+                &device,
+            );
+            let merged = stored * mask.clone() + clean * (mask.neg() + 1.);
+            let pinned = pin_schedule_columns(merged, &schedules, &frozen, 1, &io, &device);
+            carried = pinned.into_data().iter::<f32>().collect();
+
+            let want = &grid[t * LANES * io_dim..(t + 1) * LANES * io_dim];
+            for (i, (&got, &expected)) in carried.iter().zip(want).enumerate() {
+                assert_eq!(
+                    expected, got,
+                    "{name}: tick {t}, lane {}, io column {} — the fed-back row must BE the grid row",
+                    i / io_dim,
+                    i % io_dim,
+                );
+            }
+        }
+        assert!(len > LANES, "{name}: the span must reach past the opening lead-in");
+    }
 }

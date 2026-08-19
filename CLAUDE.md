@@ -116,7 +116,9 @@ src/
 ├─ cli                   # AppArgs (pico-args); checkpoint prune/load; model+optim records
 ├─ loss                  # bce / nll / gate_key / restrike heads + accuracy readouts
 ├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor decode;
-│                        #   schedule = the acting-lane × change-slot collapse
+│                        #   schedule = the acting-lane × change-slot collapse;
+│                        #   collapse_named_{finger,instrument}_host = the NAMED slot, drawn
+│                        #     with its no-op atom removed (§the legality projection)
 └─ train_harness         # run lifecycle: RunConfig + resume/checkpoint_due/save_checkpoint/
                          #   sentinel/runtime_capped over cli's primitives
 ```
@@ -249,12 +251,31 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   **legality projection** onto the grammar, not a free row: the acting draw names one lane,
   every other lane re-feeds its stored row and emits nothing, and the named lane's next row is
   its previous row with ONLY the named slot re-decoded (restrike pulses clear either way). So a
-  spurious event has to *displace* a real one rather than ride alongside it. A draw whose named
-  slot lands on the value it already holds **moves nothing**, which the data spells as a hold —
-  no actor — so the tick is reported that way and its musical step **settles**: no grid tick
-  ever carries `acting = none` with the stack bit set, and settling is also what stops a run of
-  such draws freezing the clock until the runaway guard trips. The lead-in's `none`
-  establishment is the one no-content change the corpus does contain and is exempt. Freezing is purely
+  spurious event has to *displace* a real one rather than ride alongside it.
+  **The projection covers the VALUE as well as the structure.** The scheduler and the content
+  heads are independent draws off one logits row, and the content head's marginal is pinned to
+  "hold" by the structural copy — 15 of 16 lanes really are holding — so the two disagree
+  constantly: measured on HAR-036, 88 of 248 teacher-forced change ticks decoded a slot that
+  moves nothing, 79 of them missed onsets, and on every one of those the pitch-class head had
+  already named the right class while only the gate refused (median logit −1.22). Since
+  `expand_lane` only names a slot that really changes, "the named slot moves" is a property of
+  the grammar, so the named slot is drawn from **the model's own distribution with its single
+  no-op atom removed** (`sampling::{fingers::collapse_named_finger_host,
+  instrument::collapse_named_instrument_host}`) — a resting named finger therefore strikes on
+  its own best key, and a sounding one releases, relocates or re-articulates. Real io is exempt
+  (a hard row names its own coordinates and the grid already guarantees the move). The
+  instrument's decode is constrained only where the lane already holds one, which is also the
+  one lane-tick that lifts the emitter's instrument lock: `instrument → other instrument` is
+  the only instrument transition the corpus demonstrates, and the scheduler naming the slot is
+  exactly the signal the lock used to stand in for.
+  What is left over — an instrument with nowhere to move, a finger whose whole key
+  distribution names no MIDI key — is reported as the **hold** it is (no actor), but the
+  musical step is *not* settled with it: the stack bit is the model's answer about TIMING and
+  the miss was about CONTENT. Settling instead is what wrecked HAR-036's renders (220 musical
+  steps on 256 ticks against the grid's 131 — the song raced past at ~1.6× with most of its
+  events dropped). Both readings are off-distribution — no grid tick carries `acting = none`
+  with the stack bit set — and this one confines the damage to the tick that failed; a run of
+  them is bounded by the stack-runaway guard. Freezing is purely
   an io-level operation — the SSM state is joint over all 16 lanes and a frozen lane is
   *supposed* to look static to it.
 

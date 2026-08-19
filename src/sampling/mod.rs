@@ -259,6 +259,79 @@ pub mod instrument {
             })
             .collect()
     }
+
+    /// Decode the **named** instrument — the [`ChangeSlot::Instrument`] tick — from the same
+    /// `P(group) · P(member | group)` joint, with every outcome that would leave the lane
+    /// holding what it already holds removed. The instrument twin of
+    /// [`super::fingers::collapse_named_finger_host`], and it exists for the same reason: the
+    /// scheduler named the slot, so the grammar guarantees the slot moves.
+    ///
+    /// `settle` maps a decoded class to the class the lane would actually end up holding —
+    /// the caller owns that policy (channel 9 upgrades to a kit, a drum program on a melodic
+    /// lane is ignored, and a `none` decode holds the previous instrument), and folding it in
+    /// here is what makes the exclusion exact: without it, the abundant `none` outcome would
+    /// resolve straight back to the held instrument and be a no-op all over again.
+    ///
+    /// Returns the **decoded** class (`0` = none), so the caller's own resolution is
+    /// unchanged, or `None` when no outcome moves the lane.
+    ///
+    /// # Shapes
+    ///   - `group_logits` `[io.instrument_group_bins]` raw, `member_logits`
+    ///     `[io.instrument_member_bins]` raw
+    ///   - `member_cond` `[groups · members]` — this lane's chained member correction
+    ///
+    /// [`ChangeSlot::Instrument`]: crate::song::note_sequence::ChangeSlot::Instrument
+    #[allow(clippy::too_many_arguments)]
+    pub fn collapse_named_instrument_host<R: Rng + ?Sized>(
+        group_logits: &[f32],
+        member_logits: &[f32],
+        member_cond: Option<&[f32]>,
+        held_class: usize,
+        settle: impl Fn(usize) -> usize,
+        io: &IoConfig,
+        greedy: bool,
+        rng: &mut R,
+    ) -> Option<usize> {
+        use super::fingers::{pick_weighted, softmax_host};
+        let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+        assert_eq!(groups, group_logits.len());
+        assert_eq!(members, member_logits.len());
+        let group_p = softmax_host(group_logits);
+        // in group order, then member order, so the greedy tie-break is deterministic.
+        let mut atoms: Vec<(usize, f64)> = Vec::with_capacity(groups * members);
+        for (group, pg) in group_p.into_iter().enumerate() {
+            if group == GROUP_NONE {
+                atoms.push((0, pg));
+                continue;
+            }
+            let member_p = match member_cond {
+                Some(cond) => {
+                    let at = group * members;
+                    let corrected: Vec<f32> = member_logits
+                        .iter()
+                        .zip(&cond[at..at + members])
+                        .map(|(l, d)| l + d)
+                        .collect();
+                    softmax_host(&corrected)
+                }
+                None => softmax_host(member_logits),
+            };
+            for (member, pm) in member_p.into_iter().enumerate() {
+                let class = match instrument_from_group_member(group, member) {
+                    InstrumentPick::Instrument(index) => index.0 + 1,
+                    InstrumentPick::NoInstrument | InstrumentPick::Impossible => 0,
+                };
+                atoms.push((class, pg * pm));
+            }
+        }
+        for (class, w) in atoms.iter_mut() {
+            if settle(*class) == held_class {
+                *w = 0.; // holds what it already holds — the no-op
+            }
+        }
+        let weights: Vec<f64> = atoms.iter().map(|&(_, w)| w).collect();
+        pick_weighted(&weights, greedy, rng).map(|i| atoms[i].0)
+    }
 }
 
 pub mod fingers {
@@ -269,6 +342,51 @@ pub mod fingers {
     /// Numerically-plain logistic sigmoid for a single host-side logit.
     fn sigmoid_f32(x: f32) -> f32 {
         1.0 / (1.0 + (-x).exp())
+    }
+
+    /// Softmax of raw logits, host-side (shifted by the max for numerical stability).
+    /// Empty ⇒ empty.
+    pub(super) fn softmax_host(logits: &[f32]) -> Vec<f64> {
+        let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            return vec![0.0; logits.len()];
+        }
+        let mut w: Vec<f64> = logits.iter().map(|&l| ((l - max) as f64).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        if sum > 0. {
+            for v in w.iter_mut() {
+                *v /= sum;
+            }
+        }
+        w
+    }
+
+    /// Pick one atom out of a weighted set: the heaviest when greedy (ties → first index,
+    /// matching [`argmax_first`]), else a weight-proportional draw. `None` when every
+    /// weight is zero — the constrained draws below use that to say "there is nothing left
+    /// to pick", rather than silently returning index 0.
+    pub(super) fn pick_weighted<R: Rng + ?Sized>(
+        weights: &[f64],
+        greedy: bool,
+        rng: &mut R,
+    ) -> Option<usize> {
+        if !weights.iter().any(|&w| w > 0.) {
+            return None;
+        }
+        if greedy {
+            let mut best = 0usize;
+            let mut best_w = f64::NEG_INFINITY;
+            for (i, &w) in weights.iter().enumerate() {
+                if w > best_w {
+                    best = i;
+                    best_w = w;
+                }
+            }
+            return Some(best);
+        }
+        rand::seq::index::sample_weighted(rng, weights.len(), |i| weights[i], 1)
+            .ok()
+            .and_then(|s| s.iter().next())
     }
 
     /// Pick one class from raw logits: argmax (ties → first index) when greedy, else a
@@ -433,6 +551,129 @@ pub mod fingers {
             }
         }
         (on, restrike, slots)
+    }
+
+    /// One finger's outcome as `(class, restrike)` — `class` `0` = rest, else `key + 1`.
+    /// The `bool` is the restrike bit that rides the strike.
+    pub type FingerOutcome = (usize, bool);
+
+    /// The per-finger key distribution as `(class, probability)` pairs, over the classes the
+    /// row can actually name. Melodic lanes enumerate the CHAIN's joint —
+    /// `P(pitch class) · P(octave | pitch class)`, each octave row corrected exactly as
+    /// [`collapse_on_and_restrike_host`] corrects it before drawing — and the drum lane its
+    /// flat vocabulary. Cells that name no MIDI key (the pitch-class × octave grid overruns
+    /// 128, and `DRUM_KEYS` is shorter than its segment) are **dropped** rather than folded
+    /// onto a neighbour, exactly as the unconstrained decode drops them.
+    fn key_distribution(
+        on_logits: &[f32],
+        octave_cond: Option<&[f32]>,
+        drum_lane: bool,
+        io: &IoConfig,
+    ) -> Vec<(usize, f64)> {
+        let classes = io.note_on_bins;
+        if drum_lane {
+            let seg = &on_logits[io.drum_key_offset()..io.note_on_finger_width()];
+            return softmax_host(seg)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, p)| drum_key(slot).map(|k| (k as usize + 1, p)))
+                .collect();
+        }
+        let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
+        let pc_p = softmax_host(&on_logits[io.key_pc_offset()..io.key_pc_offset() + pc_bins]);
+        let oct_base =
+            &on_logits[io.key_octave_offset()..io.key_octave_offset() + oct_bins];
+        let mut out = Vec::with_capacity(pc_bins * oct_bins);
+        for (pc, ppc) in pc_p.into_iter().enumerate() {
+            let corrected: Vec<f32> = match octave_cond {
+                Some(cond) => {
+                    let at = pc * oct_bins;
+                    oct_base
+                        .iter()
+                        .zip(&cond[at..at + oct_bins])
+                        .map(|(l, d)| l + d)
+                        .collect()
+                }
+                None => oct_base.to_vec(),
+            };
+            for (octave, poct) in softmax_host(&corrected).into_iter().enumerate() {
+                let key = octave * pc_bins + pc;
+                if key >= classes - 1 {
+                    continue; // names no MIDI key
+                }
+                out.push((key + 1, ppc * poct));
+            }
+        }
+        out
+    }
+
+    /// Decode the **named** finger — the one slot the scheduler said changes at this tick —
+    /// from the same distribution [`collapse_on_and_restrike_host`] uses, with the single
+    /// **no-op atom removed**.
+    ///
+    /// # Why this exists
+    ///
+    /// The scheduler and the content heads are drawn independently from one logits row, and
+    /// nothing in the model ties them together: the `change` head names a slot, and that
+    /// slot's own gate — whose marginal the structural rim copy pins to "hold", because
+    /// 15 of 16 lanes really are holding — routinely answers "no change". The projection then
+    /// has a tick that names a change and a row that does not contain one, which the corpus
+    /// never shows and which cost HAR-036 three quarters of its generated events (measured:
+    /// 88 of 248 teacher-forced change ticks were no-ops, 79 of them missed onsets, and on
+    /// every one of those the pitch-class head already named the right class).
+    ///
+    /// So the projection projects the **value** too, not just the structure. `expand_lane`
+    /// only names a finger whose key moves or which re-articulates, so "the named finger
+    /// moves" is a property of the grammar and conditioning on it is a legality projection
+    /// of exactly the kind the acting draw already is — not a thumb on the scale.
+    ///
+    /// # The outcome set
+    ///
+    /// A finger's next state is `rest` or `(key, restrike)`, with the model's own weights
+    /// `P(rest) = 1 − σ(gate)` and `P(key, r) = σ(gate) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`.
+    /// Exactly one atom is a no-op — `(prev_class, false)`, or `rest` when the finger is
+    /// already resting — and it is dropped before the draw. Everything else keeps its
+    /// relative weight, so greedy stays "the model's most likely *change*" and sampled stays
+    /// the model's own conditional. Dropped invalid keys lose their mass rather than
+    /// donating it to `rest`, which is what the unconstrained decode does too.
+    ///
+    /// Returns `None` when nothing is left to pick (every key cell invalid and the finger
+    /// already resting) — the caller then leaves the lane alone.
+    ///
+    /// # Shapes
+    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's row, raw, gate at 0
+    ///   - `restrike_logit` — this finger's raw sigmoid logit
+    ///   - `octave_cond` `[pc_bins · octave_bins]` — this finger's chained octave correction
+    #[allow(clippy::too_many_arguments)]
+    pub fn collapse_named_finger_host<R: Rng + ?Sized>(
+        on_logits: &[f32],
+        restrike_logit: f32,
+        octave_cond: Option<&[f32]>,
+        prev_class: usize,
+        drum_lane: bool,
+        io: &IoConfig,
+        greedy: bool,
+        rng: &mut R,
+    ) -> Option<FingerOutcome> {
+        assert_eq!(io.note_on_finger_width(), on_logits.len());
+        let p_on = f64::from(sigmoid_f32(on_logits[0]));
+        let p_re = f64::from(sigmoid_f32(restrike_logit));
+        let keys = key_distribution(on_logits, octave_cond, drum_lane, io);
+
+        // atoms, in a fixed order so the greedy tie-break is deterministic: rest first,
+        // then the keys in class order, each as (no restrike, restrike).
+        let mut atoms: Vec<(FingerOutcome, f64)> = Vec::with_capacity(1 + 2 * keys.len());
+        if prev_class != 0 {
+            atoms.push(((0, false), 1. - p_on)); // release — the no-op only when already resting
+        }
+        for (class, p) in keys {
+            if class != prev_class {
+                atoms.push(((class, false), p_on * p * (1. - p_re)));
+            }
+            atoms.push(((class, true), p_on * p * p_re));
+        }
+        let weights: Vec<f64> = atoms.iter().map(|&(_, w)| w).collect();
+        pick_weighted(&weights, greedy, rng).map(|i| atoms[i].0)
     }
 }
 

@@ -329,6 +329,158 @@ fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
     assert_eq!(vec![false; 4], on);
 }
 
+// --------------------------------------------------------------------------------------
+// the NAMED slot: the same distribution with its no-op removed
+// --------------------------------------------------------------------------------------
+
+#[test]
+fn a_named_resting_finger_strikes_even_when_its_gate_says_rest() {
+    // The failure the constrained draw exists for. The scheduler named this finger, so the
+    // grammar says it moves; its gate nevertheless prefers rest (σ(−1.5) ≈ 0.18), which is
+    // what the structural rim copy pins every holding finger to. Unconstrained the finger
+    // emits nothing; constrained, the only no-op atom (stay resting) is gone and the key
+    // head's own argmax is what is left.
+    let io = toy_io(1);
+    let on_logits = [-1.5f32, 0.0, 5.0, 0.0, 0.0]; // gate off, pitch class 1 → class 2
+    let restrike = -9.0f32;
+
+    let (_on, _re, slots) = fingers::collapse_on_and_restrike_host(
+        &on_logits, &[restrike], None, 1, &io, DecodeSource::Greedy, &mut rng(),
+    );
+    assert_eq!(vec![0], slots, "unconstrained, the gate wins and the finger rests");
+
+    let got = fingers::collapse_named_finger_host(
+        &on_logits, restrike, None, 0, false, &io, true, &mut rng(),
+    );
+    assert_eq!(Some((2, false)), got, "named ⇒ it must strike, on its own best key");
+}
+
+#[test]
+fn a_named_sounding_finger_never_re_decodes_the_key_it_already_holds() {
+    // The mirror case: the finger holds class 1, the gate is wide open (σ(5) ≈ 0.993) and the
+    // key head still prefers class 1. That combination IS the no-op, so it is removed —
+    // leaving the release, the relocations and the restrike to compete on the model's own
+    // weights.
+    let io = toy_io(1);
+    // gate +5; pitch classes [5, 0] ⇒ class 1 at ≈0.993, class 2 at ≈0.0067.
+    let peaked = [5.0f32, 5.0, 0.0, 0.0, 0.0];
+
+    // restrike at σ(0) = 0.5: re-articulating the held key is worth ≈0.993·0.993·0.5 ≈ 0.49,
+    // far above the release (≈0.0067) and the relocation (≈0.0033). Re-articulation is a
+    // legal move, and the only one that keeps the key.
+    assert_eq!(
+        Some((1, true)),
+        fingers::collapse_named_finger_host(&peaked, 0.0, None, 1, false, &io, true, &mut rng()),
+    );
+
+    // With the restrike head shut off, the no-op's whole mass is gone and whatever wins, it
+    // is not the state the finger is already in.
+    let got = fingers::collapse_named_finger_host(
+        &peaked, -30.0, None, 1, false, &io, true, &mut rng(),
+    );
+    assert_ne!(Some((1, false)), got, "the no-op atom must never be returned");
+
+    // …and when the key head itself points elsewhere, the move is the relocation:
+    // ≈0.993 · 0.993 ≈ 0.99 against a ≈0.0067 release.
+    let elsewhere = [5.0f32, 0.0, 5.0, 0.0, 0.0]; // pitch class 1 ⇒ class 2
+    assert_eq!(
+        Some((2, false)),
+        fingers::collapse_named_finger_host(
+            &elsewhere, -30.0, None, 1, false, &io, true, &mut rng()
+        ),
+    );
+}
+
+#[test]
+fn a_named_finger_whose_gate_is_shut_releases() {
+    // Nothing is forced ON: with the gate closed the release is the heaviest survivor, which
+    // is the whole point of removing only the no-op rather than only the rest.
+    let io = toy_io(1);
+    let on_logits = [-5.0f32, 5.0, 0.0, 0.0, 0.0]; // gate shut, key head still says class 1
+    let got = fingers::collapse_named_finger_host(
+        &on_logits, -9.0, None, 1, false, &io, true, &mut rng(),
+    );
+    assert_eq!(Some((0, false)), got, "the named change is the note ending");
+}
+
+#[test]
+fn the_named_finger_keeps_the_chain_its_pitch_class_selects() {
+    // The constrained draw enumerates the chain's JOINT, so the octave correction still
+    // decides the register — a product of marginals would not.
+    let io = crate::song::io::IoConfig::new()
+        .with_note_on_bins(5)
+        .with_note_on_fingers(1)
+        .with_key_pc_bins(2)
+        .with_key_octave_bins(2)
+        .with_drum_key_bins(1);
+    // gate off (so only the constraint makes it strike), pitch class 0, flat octaves.
+    let on_logits = [-2.0f32, 9.0, 0.0, 0.0, 0.0, 0.0];
+    let mut cond = vec![0.0f32; io.key_pc_bins * io.key_octave_bins];
+    cond[1] = 5.0; // pitch class 0 → octave 1 ⇒ key = 1·2 + 0 = 2 ⇒ class 3
+    let got = fingers::collapse_named_finger_host(
+        &on_logits, -9.0, Some(&cond), 0, false, &io, true, &mut rng(),
+    );
+    assert_eq!(Some((3, false)), got);
+}
+
+#[test]
+fn a_named_finger_with_no_valid_key_and_nothing_to_release_reports_nothing() {
+    // Degenerate, and the reason the return is an Option: every pitch-class × octave cell of
+    // this layout overruns the key space, and the finger is already resting — so the moving
+    // set is empty and the caller must be told rather than handed a silent no-op.
+    let io = crate::song::io::IoConfig::new()
+        .with_note_on_bins(1) // rest only: the grid addresses keys the space does not have
+        .with_note_on_fingers(1)
+        .with_key_pc_bins(2)
+        .with_key_octave_bins(2)
+        .with_drum_key_bins(1);
+    let on_logits = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let got = fingers::collapse_named_finger_host(
+        &on_logits, 0.0, None, 0, false, &io, true, &mut rng(),
+    );
+    assert_eq!(None, got);
+}
+
+#[test]
+fn a_named_instrument_leaves_the_one_the_lane_already_holds() {
+    // `settle` folds in the caller's resolution, so the abundant `none` outcome — which would
+    // resolve straight back to the held instrument — is excluded along with a literal re-pick
+    // of it. Group 0 is `none`; groups 1.. are real.
+    let io = crate::song::io::IoConfig::new();
+    let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
+    let mut group_logits = vec![0.0f32; groups];
+    group_logits[crate::song::instruments::GROUP_NONE] = 9.0; // the model wants `none`
+    group_logits[1] = 5.0; // …and group 1 is its best real alternative
+    let mut member_logits = vec![0.0f32; members];
+    member_logits[2] = 9.0;
+
+    let held_class = match crate::song::instruments::instrument_from_group_member(1, 2) {
+        crate::song::instruments::InstrumentPick::Instrument(i) => i.0 + 1,
+        other => panic!("group 1 member 2 must name a program, got {other:?}"),
+    };
+    // `none` settles back onto the held instrument, and so does re-picking it.
+    let settle = |class: usize| if class == 0 { held_class } else { class };
+    let got = instrument::collapse_named_instrument_host(
+        &group_logits, &member_logits, None, held_class, settle, &io, true, &mut rng(),
+    );
+    let got = got.expect("some other program must remain");
+    assert_ne!(0, got, "`none` settles back onto the held instrument — a no-op");
+    assert_ne!(held_class, got, "and so does the instrument it already holds");
+}
+
+#[test]
+fn a_named_instrument_with_nowhere_to_go_reports_nothing() {
+    // Every outcome settles back onto the held class, so there is no instrument change to
+    // make and the caller falls through to the hold path.
+    let io = crate::song::io::IoConfig::new();
+    let group_logits = vec![0.0f32; io.instrument_group_bins];
+    let member_logits = vec![0.0f32; io.instrument_member_bins];
+    let got = instrument::collapse_named_instrument_host(
+        &group_logits, &member_logits, None, 7, |_| 7, &io, true, &mut rng(),
+    );
+    assert_eq!(None, got);
+}
+
 #[test]
 fn the_drum_lane_decodes_its_vocabulary_slot_back_to_a_midi_key() {
     // Lane 9 reads the flat drum block; its slot maps through DRUM_KEYS, so the emitted
