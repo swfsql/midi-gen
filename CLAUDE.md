@@ -794,6 +794,19 @@ real tick, the same freeze the grid uses) with the padded targets zero-weighted 
 head, so song endings train. The window curriculum grows from 1 toward
 `max_consecutive_windows` as the transition-masked joint rates clear `frontier_gate`.
 
+**Consecutive windows OVERLAP BY ONE TICK** — the stride is `window_ticks − 1`, and all three
+sites that need it read `TrainingConfig::{window_start, song_windows, window_budget}`. A
+`t`-tick window feeds its first `t − 1` ticks and targets its last `t − 1`: the closing tick is
+a *target only* and the opening tick an *input only* (bar window 0, where the start latents
+predict it). So the next window has to open **on** that closing tick, or the fed stream skips
+it — which is what striding by the full `t` did: the carried SSM state jumped two grid ticks at
+every boundary where every trained transition is one tick wide, and the transition across the
+boundary was never scored (~60 such jumps per epoch at `window_ticks = 512`, cap 60). Pinned by
+`train::tests::windows_overlap_by_one_tick_so_the_fed_stream_is_contiguous` and, end to end, by
+`integration::ar_regression::consecutive_windows_prime_only_the_first`. Note the class-latent
+cursor assert is blind to the stride — it counts ticks *fed*, which is `t − 1` per window
+either way.
+
 **Windows, not whole songs.** The io is `16 × 747` floats per tick, so a whole ~11.5k-tick
 curriculum prefix would be ~550 MB host-side. `AlignedSong::window_io` materializes one
 window (~9 MB at 192 ticks) as a single host buffer for one upload; the alignment itself

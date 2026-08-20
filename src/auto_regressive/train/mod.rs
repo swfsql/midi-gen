@@ -139,6 +139,37 @@ pub struct TrainingConfig {
     pub lane_order: LaneOrder,
 }
 
+/// **The window stride, in one place.** A `window_ticks`-long window is `window_ticks - 1`
+/// INPUT ticks and `window_ticks - 1` targets: its closing tick is a target only (nothing in
+/// that window predicts *from* it) and its opening tick is an input only (nothing in that
+/// window predicts it — bar window 0, where the start latents do). So consecutive windows
+/// have to **overlap by one tick**: the closing tick of window `i` is the opening input of
+/// window `i + 1`. Striding by the full `window_ticks` instead skipped it — the carried SSM
+/// state jumped two grid ticks where every trained transition is one, and the transition
+/// across the boundary was never scored.
+///
+/// Three call sites read this arithmetic (the epoch loop's stop condition, the window's own
+/// slice, and the curriculum's window count), which is how they drifted apart in the first
+/// place; they all go through here now.
+impl TrainingConfig {
+    /// Grid tick that window `i` opens on.
+    pub const fn window_start(&self, i: usize) -> usize {
+        i * (self.window_ticks - 1)
+    }
+
+    /// How many windows a `t_global`-tick grid holds. A window is consumed while it still
+    /// covers ≥ 2 real ticks (⇒ ≥ 1 real target); the last one is hold-padded to shape.
+    pub const fn song_windows(&self, t_global: usize) -> usize {
+        t_global.saturating_sub(2) / (self.window_ticks - 1) + 1
+    }
+
+    /// Grid ticks the curriculum can ever reach — `max_consecutive_windows` windows at this
+    /// stride. Preparing a song past it is wasted host work.
+    pub const fn window_budget(&self) -> usize {
+        self.window_start(self.max_consecutive_windows) + 1
+    }
+}
+
 pub async fn train(
     training_config: TrainingConfig,
     model_config: IoArConfig,
@@ -190,7 +221,7 @@ pub async fn train(
     ));
 
     // The curriculum can never read past this, so preparing more would be wasted work.
-    let budget = config.window_ticks * config.max_consecutive_windows;
+    let budget = config.window_budget();
     let (prep_tx, prep_rx) = async_channel::bounded::<PreparedSong>(2);
     let prep_handle = tokio::spawn(prep_worker(config.io.clone(), budget, songs_rx, prep_tx));
 

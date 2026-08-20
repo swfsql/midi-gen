@@ -353,15 +353,27 @@ fn consecutive_windows_prime_only_the_first() {
     let latents = model.start_latents();
     assert!(latents > 0, "the default config carries the bootstrap");
 
-    // two whole windows out of the song's grid, the second starting where the first ended.
+    // Two whole windows out of the song's grid, at the trainer's own stride
+    // (`TrainingConfig::window_start`): `t - 1`, so they OVERLAP BY ONE TICK. A window's
+    // closing tick is a target only, so it has to open the next window as its first input or
+    // the fed stream skips it. (The cursor assertion below is blind to that — it counts ticks
+    // FED, which is `t - 1` per window at any stride — so the overlap is asserted directly.)
     let t = 3;
-    assert!(a.t_global() >= 2 * t, "need two whole windows");
+    assert!(a.t_global() >= 2 * t - 1, "need two whole windows");
     let window = |start: usize| {
         Tensor::<3>::from_data(
             burn::tensor::TensorData::new(a.window_io(start, t, &io), [1, t, LANES * io.io_dim()]),
             &device,
         )
     };
+
+    // The overlap, directly: window 0's last INPUT tick is `t - 2`, so window 1 must open on
+    // `t - 2 + 1` — i.e. window 0's closing tick, which it only ever saw as a target.
+    let diff = (window(0).narrow(1, t - 1, 1) - window(t - 1).narrow(1, 0, 1))
+        .abs()
+        .max()
+        .into_scalar::<f32>();
+    assert_eq!(0.0, diff, "the windows must overlap by exactly one grid tick");
 
     let mut cursors = ar_cursors(a.t_global());
     let mut caches = ar_caches(&cfg, 1, &device);
@@ -374,7 +386,7 @@ fn consecutive_windows_prime_only_the_first() {
             "window {i}: the trainer's closed-form offset"
         );
         let (out, caches_) = model.forward_regression(
-            window(i * t),
+            window(i * (t - 1)),
             None,
             1.0,
             None,

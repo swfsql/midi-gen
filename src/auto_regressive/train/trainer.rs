@@ -6,9 +6,10 @@
 //! threaded alongside the model, not struct fields.
 //!
 //! One **epoch = one song**. Its aligned grid is sliced into `window_ticks`-long windows that
-//! carry the SSM caches forward (truncated BPTT); the final partial window is hold-padded to
-//! the exact shape with its padded targets zero-weighted, so song endings train instead of
-//! being dropped.
+//! carry the SSM caches forward (truncated BPTT) and **overlap by one tick**, so the input
+//! stream stays contiguous across the boundaries (see [`Env::train_window`]); the final
+//! partial window is hold-padded to the exact shape with its padded targets zero-weighted, so
+//! song endings train instead of being dropped.
 
 use super::aligned::AlignedSong;
 use super::{PreparedSong, TrainingConfig};
@@ -676,9 +677,10 @@ impl<'a> Env<'a> {
         for i in 0.. {
             // The final window may be PARTIAL (the song's tail): it is consumed as long as it
             // holds ≥ 2 real ticks (⇒ ≥ 1 real target tick); `train_window` hold-pads it and
-            // masks the padding out of the loss.
+            // masks the padding out of the loss. Windows OVERLAP BY ONE TICK — the stride is
+            // `TrainingConfig::window_start`'s, not `window_ticks`.
             if i + 1 > max_window_index
-                || i * self.config.window_ticks + 2 > aligned.t_global()
+                || self.config.window_start(i) + 2 > aligned.t_global()
                 || i >= self.config.max_consecutive_windows
             {
                 break;
@@ -719,7 +721,11 @@ impl<'a> Env<'a> {
     ) -> (IoAr, Mamba3Caches, bool) {
         let io_cfg = &self.config.io;
         let t = self.config.window_ticks;
-        let start = i * t;
+        // **Windows overlap by one tick** ([`TrainingConfig::window_start`]): this window's
+        // closing tick is a target only and is handed to the next window as its opening
+        // input, so the fed stream is contiguous over the whole song and the target ticks
+        // partition it.
+        let start = self.config.window_start(i);
         let real = t.min(aligned.t_global() - start);
         // The class-latent cursor must be at the sequence start on the epoch's first window
         // and nowhere else — that is what makes the start latents fire exactly once per song.
@@ -870,9 +876,9 @@ impl<'a> Env<'a> {
         let curriculum = CurriculumStep {
             cap: *max_window_index,
             limit: self.config.max_consecutive_windows,
-            // the epoch loop consumes window `i` while `i · window_ticks + 2 ≤ t_global`
-            // (a window needs ≥ 2 real ticks to hold one real target tick).
-            song_windows: aligned.t_global().saturating_sub(2) / t + 1,
+            // the epoch loop consumes window `i` while `window_start(i) + 2 ≤ t_global` (a
+            // window needs ≥ 2 real ticks to hold one real target tick).
+            song_windows: self.config.song_windows(aligned.t_global()),
             gate: self.config.frontier_gate,
         };
         for (chart, series) in m.scalar_planes(lr, curriculum) {

@@ -90,3 +90,42 @@ fn a_no_op_weight_is_a_no_op_either_way() {
         assert!(w.iter().all(|v| *v == 1.0));
     }
 }
+
+#[test]
+fn windows_overlap_by_one_tick_so_the_fed_stream_is_contiguous() {
+    // The stride contract, hand-derived. A `t`-tick window feeds its first `t - 1` ticks and
+    // targets its last `t - 1`, so window `i + 1` has to OPEN on window `i`'s closing tick —
+    // the one that window only ever saw as a target. Striding by `t` skipped it, which put a
+    // two-tick jump in the carried SSM state at every boundary and left the transition across
+    // it unscored.
+    let cfg = TrainingConfig::new(
+        NoteSequenceConfig::new(),
+        crate::song::io::IoConfig::new(),
+        burn::optim::AdamWConfig::new(),
+    )
+    .with_window_ticks(4)
+    .with_max_consecutive_windows(3);
+
+    // stride `t - 1 = 3`, not `t = 4`.
+    assert_eq!([0, 3, 6, 9], std::array::from_fn(|i| cfg.window_start(i)));
+    // window i feeds ticks `[start, start + t - 1)` — so window 1 opens exactly where window
+    // 0's inputs stopped, and its first input is window 0's last TARGET.
+    for i in 0..3 {
+        let last_input = cfg.window_start(i) + cfg.window_ticks - 2;
+        assert_eq!(cfg.window_start(i + 1), last_input + 1);
+    }
+
+    // `w` windows reach `window_start(w) + 1` ticks: 3 windows of 4 at stride 3 = 10.
+    assert_eq!(10, cfg.window_budget());
+
+    // A grid is consumed while a window still covers ≥ 2 real ticks. At stride 3: ticks 0..=1
+    // are one window, 2..=4 add a second (window 1 opens at 3 and covers 3..=4), and so on.
+    for (t_global, want) in [(2, 1), (3, 1), (4, 1), (5, 2), (7, 2), (8, 3), (11, 4)] {
+        assert_eq!(want, cfg.song_windows(t_global), "t_global = {t_global}");
+    }
+    // and the count agrees with walking the epoch loop's own stop condition.
+    for t_global in 2..40 {
+        let walked = (0..).take_while(|i| cfg.window_start(*i) + 2 <= t_global).count();
+        assert_eq!(walked, cfg.song_windows(t_global), "t_global = {t_global}");
+    }
+}
