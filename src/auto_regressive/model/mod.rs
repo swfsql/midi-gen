@@ -455,6 +455,40 @@ pub struct IoArConfig {
     /// set ⇒ NOT record-compatible; needs a fresh `name--NNN` dir.
     #[config(default = "None")]
     pub mlp_dim: Option<usize>,
+
+    /// How the **inter-layer residual** is threaded through the [`Layers`] stack.
+    /// [`ResidualsConfig::Standard`] (the default, and the A/B control) is the plain additive
+    /// Pre-LN skip every run so far has used; [`ResidualsConfig::MultiGate`] replaces it with
+    /// burn-mamba's Multi-Gate Residuals — `n_stream` parallel residual streams that grow by
+    /// *accumulation* over the first `n_stream − 1` layers (stream 1 is the stack input,
+    /// then each layer's output is appended as a new stream) and are thereafter each lerped
+    /// towards the current layer output by their own sigmoid gate, before an attention pool
+    /// over the streams produces the next layer's input.
+    ///
+    /// **Why it might help here**: one additive stream makes depth a single running sum, so a
+    /// feature written by layer 2 and needed by layer 11 has to survive every intervening
+    /// layer's contribution. MGR keeps several streams with *different* gate biases, i.e.
+    /// several depth timescales at once — an early stream that barely updates carries the
+    /// stack input (the lane codes and the clock) up unchanged while a fast one does the
+    /// per-layer work. That is the same "inertia buys continuity" argument the structural rim
+    /// copy makes along *time*, applied along *depth*.
+    ///
+    /// **Cost**: `2 · d_model + n_stream` parameters per layer — negligible — but the streams
+    /// tensor is `[batch, sequence, n_stream, d_model]`, so activation memory over a window
+    /// scales with `n_stream`. Watch the 4.6 GB ceiling before raising it.
+    ///
+    /// **Output scale**: every MGR step is a convex combination, so the stack's output stays
+    /// `O(1)` where the additive skip grows it with depth. This model always runs `norm_f`
+    /// (an [`RmsNorm`]) before the output rim, so the two are interchangeable there and no
+    /// head has to be re-tuned for the switch — the caveat burn-mamba's module docs raise for
+    /// a norm-less latent head does not apply.
+    ///
+    /// Inert under [`Self::bypass`], which runs no layers to thread anything between. Changes
+    /// the param set ⇒ NOT record-compatible; needs a fresh `name--NNN` dir. Prefer
+    /// [`Self::with_multi_gate_streams`], which derives the carry bias from this config's own
+    /// depth rather than leaving it to be re-computed against the wrong `n_layer`.
+    #[config(default = "ResidualsConfig::Standard")]
+    pub residuals: ResidualsConfig,
 }
 
 impl IoArConfig {
@@ -471,6 +505,48 @@ impl IoArConfig {
             .with_acting_bins(io.acting_width())
             .with_change_bins(io.change_bins())
             .with_opening_lead_in(io.opening_lead_in)
+    }
+
+    /// Thread the stack's residuals through **Multi-Gate Residuals** over `n_stream` streams
+    /// (see [`Self::residuals`]), deriving both bias knobs from this config's own depth:
+    ///
+    /// - `init_bias` = burn-mamba's [`MultiGateResidualConfig::depth_init_bias`] over the
+    ///   layers that actually *mix* — `n_layer − (n_stream − 1)`, the stack minus the ones
+    ///   spent accumulating the streams. That is the Highway-Networks carry bias, scaled so a
+    ///   layer's increment stays `O(1)` at this depth; computing it against the wrong depth is
+    ///   the whole reason this is a method and not a literal at the experiment site.
+    /// - `init_bias_step` spreads the streams over that bias down to `0`, so they start on
+    ///   **different depth timescales** — a carry-biased stream that hands the stack input up
+    ///   nearly untouched, an update-biased one that tracks the current layer. The paper's
+    ///   uniform init (every stream equal) is the `init_bias_step = 0` control, reachable by
+    ///   setting [`Self::residuals`] directly.
+    ///
+    /// `per_virtual_layer` is set but moot: this model configures no virtual-layer schedule,
+    /// so virtual and real depth are the same `n_layer` either way.
+    ///
+    /// Panics when the stack is too shallow to carry `n_stream` streams (burn-mamba's own
+    /// assert — pick fewer streams, or set [`Self::residuals`] with an explicit bias).
+    pub fn with_multi_gate_streams(self, n_stream: usize) -> Self {
+        assert!(
+            n_stream >= 2,
+            "multi-gate residuals need at least 2 streams (1 stream is the standard skip,              which is `ResidualsConfig::Standard`)"
+        );
+        assert!(
+            self.n_layer > n_stream - 1,
+            "a {n_stream}-stream MGR spends {} of the {} layers accumulating, leaving none to              mix",
+            n_stream - 1,
+            self.n_layer,
+        );
+        let init_bias =
+            MultiGateResidualConfig::depth_init_bias(self.n_layer - (n_stream - 1), n_stream);
+        self.with_residuals(ResidualsConfig::MultiGate {
+            n_stream,
+            init_bias,
+            // stream `i` starts at `init_bias · (1 − i/(n−1))`: the first carry-biased, the
+            // last at `σ(0) = 0.5`.
+            init_bias_step: -init_bias / (n_stream - 1) as f64,
+            per_virtual_layer: true,
+        })
     }
 
     /// One note-on finger's block: `[rest/gate | pitch class | octave | drum key]`. Must
@@ -1049,6 +1125,8 @@ impl IoArConfig {
                         .with_multiple_of(1)
                         .with_has_proj_bias(self.mamba_block.has_proj_bias)
                 }))
+                // Plain additive skip, or Multi-Gate Residuals (see [`IoArConfig::residuals`]).
+                .with_residuals(self.residuals.clone())
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
             early_out_proj,

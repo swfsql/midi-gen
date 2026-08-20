@@ -1797,6 +1797,13 @@ pub(crate) fn pin_schedule_columns(
 /// output-aligned pairing training uses. Returns logits `[1, total, LANES · io_dim]` and the
 /// chain inputs, whose rows run `tick · LANES + lane`.
 ///
+/// **Output row `t` is grid tick `t` only because the start latents supply the leading
+/// prediction** ([`IoAr::primed_rows`]): the `total − 1` input ticks answer targets `1 ..
+/// total` and the primed row answers tick 0. Without latents due — `start_latents = 0`, or a
+/// cursor already past them — there is no row for tick 0 and every index below would be off
+/// by one, so the caller must not take this path (`rollout` falls back to stepping, which
+/// handles the missing opening tick explicitly).
+///
 /// Batch 1: with grid timing every decode of the span reads these same logits.
 fn chunked_span(
     model: &IoAr,
@@ -1823,6 +1830,12 @@ fn chunked_span(
     )
     .init(device)
     .into();
+    assert_eq!(
+        1,
+        model.primed_rows(cursors),
+        "a chunked span reads output row `t` as grid tick `t`, which holds only while the \
+         start latents still owe the leading prediction for tick 0"
+    );
     let (logits, _caches, chain, _gates) =
         model.forward_with_caches(Tensor::cat(inputs, 1), clock, caches, cursors);
     assert_eq!(
@@ -2012,9 +2025,12 @@ pub(crate) fn rollout(
         // instead of `total` recurrent steps. Batch 1: the decodes read the same logits.
         //
         // `total < 2` leaves no input tick at all (only the prime), which the chunked path
-        // cannot express — it falls back to stepping.
+        // cannot express — it falls back to stepping. So does a model with no start latents
+        // to prime: the chunked pass then answers ticks `1..total` and nothing answers tick
+        // 0, which only the recurrent path below expresses (it hands tick 0 over as truth).
+        let chunkable = model.is_some_and(|m| m.primed_rows(&cursors) == 1);
         let chunked: Option<(Tensor<3>, ChainInputs)> = match (&grid_timing, model) {
-            (Some(timing), Some(model)) if mode.total >= 2 => Some(chunked_span(
+            (Some(timing), Some(model)) if mode.total >= 2 && chunkable => Some(chunked_span(
                 model,
                 config,
                 mode.real_ticks,

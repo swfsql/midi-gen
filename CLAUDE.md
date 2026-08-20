@@ -615,6 +615,22 @@ the sequence ⇒ no state, and `forward`/`step`/`prime` parity is untouched (pin
 `3·d_model·d_ff` params **per layer**; passed unrounded (`multiple_of = 1` — nothing here has
 to match a reference checkpoint) with biases following `Mamba3Config::has_proj_bias`.
 
+**Optional Multi-Gate Residuals** (`IoArConfig::residuals`, default `ResidualsConfig::Standard`
+= the A/B control): `MultiGate { n_stream, .. }` replaces the stack's plain additive skip with
+burn-mamba's MGR — `n_stream` residual streams that grow by *accumulation* over the first
+`n_stream − 1` layers, then are each lerped towards the layer output by their own sigmoid gate
+and pooled back by a depth-wise softmax. Prefer `IoArConfig::with_multi_gate_streams(n)`, which
+derives the Highway carry bias from *this* config's depth (`depth_init_bias` over the
+`n_layer − (n − 1)` layers that actually mix) and ramps it across the streams so they start on
+different depth timescales. It is point-wise over `(batch, sequence)` — the streams evolve
+along **depth** only — so it carries no extra recurrent state and `forward`/`step`/`prime`
+parity is untouched, start latents included (pinned by
+`model::tests::the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity`).
+Costs `2·d_model + n_stream` params per layer, but the carried streams tensor is `n_stream ×`
+the residual activations over a window — check VRAM. MGR's output stays `O(1)` where the
+additive skip grows with depth; `norm_f` runs before the output rim either way, so no head has
+to be re-tuned for the switch.
+
 **`ClassCursors` is the caller's to carry.** burn-mamba owns the latents' param and their
 placement; midi-gen owns *one cursor set per sequence* and passes it to every `forward` /
 `step` / `prime` of that sequence, which is what makes the latents fire exactly once at its

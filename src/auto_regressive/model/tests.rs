@@ -471,6 +471,140 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
 }
 
 #[test]
+fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity() {
+    // `residuals` swaps the stack's plain additive skip for burn-mamba's Multi-Gate
+    // Residuals. Two claims are pinned here. First, the modules really are allocated — one
+    // per layer, `d_model`-wide queries, and the per-stream gate-bias RAMP, which is what
+    // gives the streams their different depth timescales. Second — and the load-bearing half
+    // — MGR is point-wise over `(batch, sequence)`: the streams evolve along *depth* only, so
+    // it cannot change what the chunked and recurrent paths compute relative to each other,
+    // start latents included. Those latents are spliced BETWEEN the levels MGR carries state
+    // across, so this is exactly where a residual scheme could desynchronise the bootstrap.
+    use burn_mamba::modules::Residuals;
+
+    let device = Device::default();
+    let io = tiny_io();
+    let (n_layer, n_stream, latents) = (3, 3, 2);
+    let (init_bias, init_bias_step) = (-1.5, 0.75);
+    let base = IoArConfig::new(n_layer, tiny_mamba3(2))
+        .with_io_layout(&io)
+        .with_start_latents(latents)
+        .with_finger_factor_dim(Some(4))
+        .with_lane_factor_dim(Some(3))
+        .with_lane_out_dim(Some(3));
+
+    // the control: the default knob threads the additive skip and allocates nothing.
+    assert!(matches!(
+        base.clone().init(&device).layers.residuals,
+        Residuals::Standard(_)
+    ));
+
+    // The bias is set directly rather than through `with_multi_gate_streams`: at 3 layers the
+    // paper's depth formula has no carry budget to distribute and asserts (see the sibling
+    // test, which checks the formula at a realistic depth).
+    let cfg = base.with_residuals(ResidualsConfig::MultiGate {
+        n_stream,
+        init_bias,
+        init_bias_step,
+        per_virtual_layer: true,
+    });
+    let model = cfg.clone().init(&device);
+    let Residuals::MultiGate(mg) = &model.layers.residuals else {
+        panic!("the knob asked for multi-gate residuals")
+    };
+    assert_eq!(n_stream, mg.n_stream);
+    assert_eq!(
+        n_layer,
+        mg.layers.len(),
+        "one MGR per layer (no virtual schedule ⇒ virtual depth = real depth)"
+    );
+    for r in &mg.layers {
+        assert_eq!([cfg.mamba_block.d_model], r.w_beta.dims());
+        assert_eq!([cfg.mamba_block.d_model], r.w_alpha.dims());
+        let biases: Vec<f32> = r.b_beta.val().into_data().iter::<f32>().collect();
+        assert_eq!(n_stream, biases.len());
+        for (i, b) in biases.iter().enumerate() {
+            let want = init_bias + i as f64 * init_bias_step;
+            assert!(
+                (*b as f64 - want).abs() < 1e-5,
+                "stream {i}: gate bias {b} is off the ramp's {want}"
+            );
+        }
+    }
+
+    // ---- forward / prime / step parity, row for row ----
+    let seq = 3;
+    let rows: Vec<Vec<f32>> = (0..seq * LANES)
+        .map(|i| {
+            io_row(
+                &io,
+                i % LANES == crate::song::instruments::DRUM_LANE,
+                &[i % 7, (i + 1) % 7],
+                &[1.0, 0.0],
+                i % 3,
+                Some(i % 2),
+                0.0,
+            )
+        })
+        .collect();
+    let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
+
+    let mut chunk_cursors = cursors_at_start(seq);
+    let (chunked, _c, _chain, _g) = model.forward_with_caches(
+        x.clone(),
+        None,
+        caches(&cfg, 1, &device),
+        &mut chunk_cursors,
+    );
+    assert_eq!([1, seq + 1, LANES * io.io_dim()], chunked.dims());
+    assert_eq!(latents + seq, chunk_cursors.stack);
+
+    let mut cursors = cursors_at_start(seq);
+    let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+    let (primed, _chain) = primed.expect("start latents were still due");
+    assert_eq!(latents, cursors.stack);
+    let row = |t: usize| chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+    let diff = (primed - row(0)).abs().max().into_scalar::<f32>();
+    assert!(diff < 1e-4, "prime and forward disagree by {diff}");
+    for t in 0..seq {
+        let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
+        let (y, c, _chain) = model.step(tick, None, cache, &mut cursors);
+        cache = c;
+        let diff = (y - row(t + 1)).abs().max().into_scalar::<f32>();
+        assert!(diff < 1e-4, "tick {t}: step and forward disagree by {diff}");
+    }
+}
+
+#[test]
+fn with_multi_gate_streams_derives_the_carry_bias_from_the_stack_depth() {
+    // The whole point of the helper: the paper's bias scales with the number of layers that
+    // actually MIX, which is the stack minus the `n − 1` spent accumulating the streams —
+    // computing it against `n_layer` itself would under-bias the gates. Hand-derived from
+    // `−ln( √(L/21)·(e³+1) − n )`, at the production depth.
+    let (n_layer, n_stream) = (12, 4);
+    let cfg = IoArConfig::new(n_layer, tiny_mamba3(2)).with_multi_gate_streams(n_stream);
+    let ResidualsConfig::MultiGate {
+        n_stream: n,
+        init_bias,
+        init_bias_step,
+        per_virtual_layer,
+    } = cfg.residuals
+    else {
+        panic!("the helper asks for multi-gate residuals")
+    };
+    assert_eq!(n_stream, n);
+    assert!(per_virtual_layer);
+    let mixing = (n_layer - (n_stream - 1)) as f64; // 9
+    let want = -((mixing / 21.0).sqrt() * (3f64.exp() + 1.0) - n_stream as f64).ln();
+    assert!(
+        (init_bias - want).abs() < 1e-12,
+        "{init_bias} is not the depth-adaptive carry bias {want}"
+    );
+    // The ramp spends the whole bias across the streams: the last one opens at `σ(0) = 0.5`.
+    assert!((init_bias + (n_stream - 1) as f64 * init_bias_step).abs() < 1e-12);
+}
+
+#[test]
 fn priming_a_model_without_start_latents_yields_nothing() {
     // `start_latents = 0` is the pre-bootstrap control: there is nothing to emit, so a rollout
     // must fall back to being handed an opening tick, and `forward` predicts one target fewer.

@@ -670,7 +670,7 @@ dependencies = [
 [[package]]
 name = "burn-mamba"
 version = "0.33.0"
-source = "git+https://github.com/swfsql/burn-mamba.git?rev=f9316784c2ca273f033f8d5787cf2f131aa48f92#f9316784c2ca273f033f8d5787cf2f131aa48f92"
+source = "git+https://github.com/swfsql/burn-mamba.git?rev=a484504cc8bdbe50ecc4771439091063e37f0d15#a484504cc8bdbe50ecc4771439091063e37f0d15"
 dependencies = [
  "burn",
  "burn-cubecl",
