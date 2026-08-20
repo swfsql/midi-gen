@@ -174,15 +174,8 @@ pub fn model_config() -> IoArConfig {
         // d_model 384 the conventional `2 · d_model` would be ~13M, so check VRAM before
         // enabling.
         .with_mlp_dim(Some(768))
-        // Inter-layer residual scheme. `Standard` — the plain additive Pre-LN skip — is what
-        // every run so far was measured on, so it is this knob's A/B control, stated here
-        // rather than left to the default. `.with_multi_gate_streams(n)` swaps in burn-mamba's
-        // Multi-Gate Residuals: `n` parallel streams on `n` different depth timescales,
-        // gate-mixed and attention-pooled per layer. It costs almost no parameters, but the
-        // carried streams tensor is `n×` the residual activations over a window — check VRAM
-        // against the 4.6 GB ceiling before enabling. At `n_layer = 12` the depth formula
-        // takes up to 6 streams.
-        .with_residuals(ResidualsConfig::Standard)
+        // .with_residuals(ResidualsConfig::Standard)
+        .with_multi_gate_streams(4)
         .with_clock(midi_gen::song::clock::ClockConfig::new().with_enabled(true))
 }
 

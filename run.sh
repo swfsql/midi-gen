@@ -27,9 +27,13 @@ cargo check --features "backend-cuda,fusion" \
 # cargo build --features "backend-cuda" \
 #   || { echo "build failed, stopping"; exit 1; }
 
-echo "building release (fusion) binary…"
-cargo build --release --features "backend-cuda,fusion" \
+echo "building release binary…"
+cargo build --release --features "backend-cuda" \
   || { echo "build failed, stopping"; exit 1; }
+
+# echo "building release (fusion) binary…"
+# cargo build --release --features "backend-cuda,fusion" \
+#   || { echo "build failed, stopping"; exit 1; }
  
 # echo "building release (fusion+autotune) binary…"
 # cargo build --release --features "backend-cuda,fusion,dev-autotune" \
