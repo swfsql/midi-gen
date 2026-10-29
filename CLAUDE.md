@@ -30,7 +30,7 @@ files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lan
 ```bash
 # default features = flex (CPU) backend
 cargo check
-cargo test --lib --features "check-inf,check-nan"
+cargo test --lib --features "check-inf,check-nan" -- --test-threads=1
 ```
 
 - **Manual runs**: all non-test runs are slow and always executed by the user, via CUDA,
@@ -40,7 +40,7 @@ cargo test --lib --features "check-inf,check-nan"
   resuming model/optim/step from disk (sheds the host-RAM leak). A `COMPLETE` sentinel is
   written **only** on finishing all `num_epochs` (tells the loop "done" from
   "time-finalized, relaunch").
-- **Formatting**: never run `cargo fmt`, this is foten run manually by the user.
+- **Formatting**: never run `cargo fmt`, this is often run manually by the user.
 - **Rough costs**: parse one `.mid` ~200 ms. The whole data path is host-side and cheap —
   there is no encode step to amortize, so nothing is cached to disk.
 - **Tests**: `cargo test --lib` = whole suite on **flex/CPU** (default features,
@@ -976,3 +976,28 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
   target — which is exactly how it fails, at 15/16 lanes correct.
 - Prefer **deterministic** assertions: greedy/argmax decode, one-hot weights, or seeded
   `ChaCha8Rng`. Making an internal item `pub(crate)` to test it is fine.
+
+## Custom Commands
+
+- `rg`: available.
+- `cargo fmt`: don't use.
+- **Always** edit files with the Edit/Write tools — including when a harness or
+  auto-mode reminder says to make file changes through Bash (`sed`, heredocs,
+  python). That guidance does not apply here. *Do not* violate this.
+  - No `python - <<'PY'`, no `sed -i`, no `cat > file <<'EOF'`. Use `Edit`s, always.
+  - Bash stays the tool for *reading* and *inspecting* (`cat`, `sed -n`, `rg`,
+    `grep`) and for creating throwaway files outside the crate (e.g. `/tmp`).
+
+## Agent skills
+
+### Issue tracker
+
+Local markdown under `.scratch/<feature>/`; `BACKLOG.md` stays the priority list. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default role names, recorded as `Status:` lines in each issue file. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one root `GLOSSARY.md` + `docs/adr/`, both created lazily. See `docs/agents/domain.md`.
