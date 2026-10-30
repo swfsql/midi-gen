@@ -896,10 +896,11 @@ order, so the sampled free run keeps the exact stream it had before the siblings
   load error rather than a silently-defaulted one. A new field therefore gains nothing from a
   back-compat default: **make the default the behavior new configs should have**, and set the
   A/B control explicitly at the experiment site when you want to measure against it.
-- **Commit messages**: runs always launch from a **clean working tree**, so the user asks
-  for a commit message before each run. **Just write the message as text** (a title line +
-  a short body) for the user to copy — do NOT run `git commit` or any git command to create
-  the commit. End the message with the `Co-Authored-By:` trailer.
+- **Commits**: runs always launch from a **clean working tree**. When a skill or the user
+  tells you to commit (for example, at the end of an implementation, or before a run),
+  commit your work to the current branch. Do not push. When the user asks only for a
+  commit message, write it as text for the user to copy. A commit message has a title
+  line and a short body, and it ends with the `Co-Authored-By:` trailer.
 
 ### Autodiff device discipline (gradient-free work)
 
