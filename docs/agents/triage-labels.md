@@ -1,15 +1,16 @@
 # Triage Labels
 
-The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in this repo's issue tracker. The tracker is local markdown (`issue-tracker.md`), so a "label" here is the value of the `Status:` line near the top of a `.scratch/` issue file, not a GitHub label.
+The skills use five canonical triage roles, plus one closed state. This file maps each role and the closed state to the label string of this repo. The tracker is local markdown, so a label is the value of the `Status:` line near the top of an issue file.
 
-| Label in mattpocock/skills | Label in our tracker | Meaning                                  |
-| -------------------------- | -------------------- | ---------------------------------------- |
-| `needs-triage`             | `needs-triage`       | Maintainer needs to evaluate this issue  |
-| `needs-info`               | `needs-info`         | Waiting on reporter for more information |
-| `ready-for-agent`          | `ready-for-agent`    | Fully specified, ready for an AFK agent  |
-| `ready-for-human`          | `ready-for-human`    | Requires human implementation            |
-| `wontfix`                  | `wontfix`            | Will not be actioned                     |
+| Label in mattpocock/skills | Label in our tracker | Meaning                                         |
+| -------------------------- | -------------------- | ----------------------------------------------- |
+| `needs-triage`             | `needs-triage`       | The maintainer must evaluate this issue         |
+| `needs-info`               | `needs-info`         | It waits for more information from the reporter |
+| `ready-for-agent`          | `ready-for-agent`    | It is fully specified, ready for an AFK agent   |
+| `ready-for-human`          | `ready-for-human`    | A human must implement it                       |
+| `wontfix`                  | `wontfix`            | No one will do it                               |
+| `resolved` (wayfinder)     | `resolved`           | It is complete, or its question has an answer   |
 
-When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
+When a skill names a role (for example, "apply the AFK-ready triage label"), use the string of that role from this table.
 
-Edit the "Label in our tracker" column to match whatever vocabulary you actually use.
+To use a different vocabulary, edit the "Label in our tracker" column.

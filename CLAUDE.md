@@ -993,12 +993,32 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
 
 ### Issue tracker
 
-Local markdown under `.scratch/<feature>/`; `BACKLOG.md` stays the priority list. See `docs/agents/issue-tracker.md`.
+Local markdown files under `.scratch/<feature-slug>/`. `BACKLOG.md` stays the priority
+list. See `docs/agents/issue-tracker.md`. It also covers a change that needs burn-mamba
+or burn-stack, and the burn-mamba pin.
 
 ### Triage labels
 
-The five default role names, recorded as `Status:` lines in each issue file. See `docs/agents/triage-labels.md`.
+The five default role strings plus `resolved`, as the `Status:` line of an issue file.
+See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Single-context: one root `GLOSSARY.md` + `docs/adr/`, both created lazily. See `docs/agents/domain.md`.
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, both created lazily.
+The skills also read the glossaries of burn-mamba and burn-stack. See
+`docs/agents/domain.md`.
+
+### Test seams
+
+The seams to propose for `/mattpocock-skills:to-spec` and `/mattpocock-skills:tdd`, and
+the run gates of a ticket. See `docs/agents/testing.md`.
+
+### Agent briefs
+
+The sections that a brief adds to the template of `/mattpocock-skills:triage`, for an
+implementer who starts cold. See `docs/agents/agent-brief.md`.
+
+### Code review
+
+What each `/mattpocock-skills:code-review` agent receives, and how to review before the
+last commit. See `docs/agents/code-review.md`.
