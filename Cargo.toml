@@ -34,7 +34,6 @@ temp-dir = "0.1.16"
 # caution
 tensorboard-rs = "=0.5.9" # non-popular crate, 408 LoC
 # conflicts
-unicode-width = "0.2.0"
 serde_json = "1.0.145"
 # hardware-specific
 cudarc = { version = "0.17.3", features = ["cuda-12020"], optional = true }
@@ -86,15 +85,6 @@ features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 # features = ["std"]
 # #features = ["std", "autotune"]
 # optional = true
-
-[dependencies.burn-store]
-## path = "../burn/crates/burn-store"
-## version = "0.22.0-pre.1"
-git = "https://github.com/tracel-ai/burn.git"
-rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
-default-features = false
-#features = ["autodiff", "dataset", "autotune", "std"]
-features = ["safetensors", "std"]
 
 # burnpack file format (same rev as burn). Used by the AR ẑ disk cache to read/write
 # device-free tensor blobs through the low-level `Reader`/`Writer`.

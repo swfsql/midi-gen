@@ -21,3 +21,5 @@ Spec: `.scratch/bump-burn-mamba-main/spec.md`
 - [ ] One commit on the current branch.
 
 ## Comments
+
+**2026-12-01, from ticket 01.** A bare `cargo update` can break the CUDA build: it can move `pliron-derive`, and add a `pliron`, to a 0.x minor above the one that `cubecl` uses. The cause is that pliron declares its in-family dependencies as `version = "0"`. The flex and `dev-f16` builds do not reach pliron, so only the CUDA build shows the break. If the pliron family of the lock splits, pin it back to the version of the `pliron` that `cubecl-core` resolves, with `cargo update -p pliron@<new> --precise <cubecl's>` and `cargo update -p pliron-derive --precise <cubecl's>`. Ticket 01's comments give the details.

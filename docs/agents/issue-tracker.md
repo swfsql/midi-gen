@@ -34,7 +34,7 @@ This tracker holds only the work of this repo. `../burn-mamba` and `../burn-stac
 
 `Cargo.toml` pins `burn-mamba` to a GitHub rev. This repo has no direct burn-stack dependency. burn-mamba pins burn-stack, so a burn-stack change arrives through a new burn-mamba pin.
 
-The `burn`, `burn-store` and `burn-pack` lines must give the same burn as the active `burn` line of `../burn-mamba` at the pinned rev. That is the same crates.io version, or the same git rev. Else cargo resolves two burn crates, and no types unify.
+The `burn` and `burn-pack` lines must give the same burn as the active `burn` line of `../burn-mamba` at the pinned rev. That is the same crates.io version, or the same git rev. Else cargo resolves two burn crates, and no types unify.
 
 Pin only a pushed commit. The working trees of `../burn-mamba` and `../burn-stack` can hold the unpushed work of another session. While the burn-mamba part is in progress, use one of these:
 
