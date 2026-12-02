@@ -1,5 +1,4 @@
 use super::*;
-use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig;
 
 /// A toy io layout: 2 fingers, each `[gate | 3 pitch classes | 2 octaves | 2 drum keys]`
 /// ⇒ a block of 8 and a 6-key melodic space; 3 instrument groups × 2 members; 1 stack bit
@@ -23,7 +22,7 @@ fn tiny_mamba3(d_model: usize) -> Mamba3Config {
         .with_per_head_dim(1)
         .with_ngroups(1)
         .with_mimo_rank(1)
-        .with_rope_fraction(1.0)
+        .with_rotation_fraction(1.0)
         .with_rotation(RotationKind::Complex2D)
 }
 
@@ -35,7 +34,9 @@ fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 /// 3 ticks are 2 chunks (one padded position), 3 start latents and 3 ticks are 3 chunks.
 fn tiny_config(io: &IoConfig) -> IoArConfig {
     IoArConfig::new(1, tiny_mamba3(2))
-        .with_chunk_len(Some(2))
+        .with_scan_options(
+            Mamba3ScanOptions::new(SsdPath::SerialRecalculated).with_chunk_len(Some(2)),
+        )
         .with_io_layout(io)
         .with_start_latents(0)
 }
@@ -66,10 +67,9 @@ fn cursors_at_start(ticks: usize) -> ClassCursors {
     ClassCursors::new(ticks)
 }
 
-fn caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
-    Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
-        .init(device)
-        .into()
+/// Fresh caches from the model's layer stack (one zero cache per layer).
+fn caches(model: &IoAr, batch: usize, device: &Device) -> Vec<Mamba3Cache> {
+    model.layers.zero_caches(batch, device)
 }
 
 /// One VALID io row: per finger a class in `0..note_on_bins` (`0` = the rest sentinel, else
@@ -266,7 +266,7 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
         let (y, _caches, _chain, gate_means) = model.forward_with_caches(
             x,
             None,
-            caches(&cfg, 1, &device),
+            caches(&model, 1, &device),
             &mut cursors_at_start(seq),
         );
         assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
@@ -312,11 +312,11 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
         let (chunked, _c, _chain, _g) = model.forward_with_caches(
             x.clone(),
             None,
-            caches(&cfg, 1, &device),
+            caches(&model, 1, &device),
             &mut cursors_at_start(seq),
         );
 
-        let mut cache = caches(&cfg, 1, &device);
+        let mut cache = caches(&model, 1, &device);
         let mut cursors = cursors_at_start(seq);
         for t in 0..seq {
             let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -334,7 +334,7 @@ fn step_matches_the_chunked_forward_tick_by_tick() {
 
 #[test]
 fn the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity() {
-    // `mlp_dim` adds burn-mamba's SwiGLU sub-block to every layer. It is point-wise in the
+    // `mlp_dim` adds burn-stack's SwiGLU sub-block to every layer. It is point-wise in the
     // sequence, so it cannot change what the chunked and recurrent paths compute relative to
     // each other — this pins both halves of that claim: the params really are allocated (at
     // the width configured, unrounded), and `step` still tracks `forward` with them in.
@@ -360,7 +360,7 @@ fn the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity() {
     let model = cfg.init(&device);
     for layer in &model.layers.real_layers {
         let mlp = layer.mlp.as_ref().expect("mlp_dim was set");
-        // `norm2` is the sub-block's pre-norm; burn-mamba allocates it alongside the mlp.
+        // `norm2` is the sub-block's pre-norm; burn-stack allocates it alongside the mlp.
         assert!(layer.norm2.is_some());
         assert_eq!(
             d_ff,
@@ -394,10 +394,10 @@ fn the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity() {
     let (chunked, _c, _chain, _g) = model.forward_with_caches(
         x.clone(),
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(seq),
     );
-    let mut cache = caches(&cfg, 1, &device);
+    let mut cache = caches(&model, 1, &device);
     let mut cursors = cursors_at_start(seq);
     for t in 0..seq {
         let tick = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -445,7 +445,7 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
         let (chunked, _c, _chain, _g) = model.forward_with_caches(
             x.clone(),
             None,
-            caches(&cfg, 1, &device),
+            caches(&model, 1, &device),
             &mut chunk_cursors,
         );
         // one row per tick, plus the primed one; the whole latent run is behind the cursor now.
@@ -454,7 +454,7 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
         assert_eq!(0, model.primed_rows(&chunk_cursors));
 
         let mut cursors = cursors_at_start(seq);
-        let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+        let (primed, mut cache) = model.prime(1, caches(&model, 1, &device), &mut cursors);
         let (primed, _chain) = primed.expect("start latents were still due");
         // `prime` consumed the latents and no user token, so the steps below resume in lockstep.
         assert_eq!(3, cursors.stack);
@@ -476,7 +476,7 @@ fn prime_then_step_matches_the_chunked_forward_under_start_latents() {
 
 #[test]
 fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity() {
-    // `residuals` swaps the stack's plain additive skip for burn-mamba's Multi-Gate
+    // `residuals` swaps the stack's plain additive skip for burn-stack's Multi-Gate
     // Residuals. Two claims are pinned here. First, the modules really are allocated — one
     // per layer, `d_model`-wide queries, and the per-stream gate-bias RAMP, which is what
     // gives the streams their different depth timescales. Second — and the load-bearing half
@@ -484,12 +484,10 @@ fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity
     // it cannot change what the chunked and recurrent paths compute relative to each other,
     // start latents included. Those latents are spliced BETWEEN the levels MGR carries state
     // across, so this is exactly where a residual scheme could desynchronise the bootstrap.
-    use burn_mamba::modules::Residuals;
-
     let device = Device::default();
     let io = tiny_io();
     let (n_layer, n_stream, latents) = (3, 3, 2);
-    let (init_bias, init_bias_step) = (-1.5, 0.75);
+    let (init_bias, init_bias_offset) = (-1.5, 0.75);
     let base = IoArConfig::new(n_layer, tiny_mamba3(2))
         .with_io_layout(&io)
         .with_start_latents(latents)
@@ -509,7 +507,7 @@ fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity
     let cfg = base.with_residuals(ResidualsConfig::MultiGate {
         n_stream,
         init_bias,
-        init_bias_step,
+        init_bias_offset,
         per_virtual_layer: true,
     });
     let model = cfg.clone().init(&device);
@@ -528,7 +526,7 @@ fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity
         let biases: Vec<f32> = r.b_beta.val().into_data().iter::<f32>().collect();
         assert_eq!(n_stream, biases.len());
         for (i, b) in biases.iter().enumerate() {
-            let want = init_bias + i as f64 * init_bias_step;
+            let want = init_bias + i as f64 * init_bias_offset;
             assert!(
                 (*b as f64 - want).abs() < 1e-5,
                 "stream {i}: gate bias {b} is off the ramp's {want}"
@@ -557,14 +555,14 @@ fn the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity
     let (chunked, _c, _chain, _g) = model.forward_with_caches(
         x.clone(),
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut chunk_cursors,
     );
     assert_eq!([1, seq + 1, LANES * io.io_dim()], chunked.dims());
     assert_eq!(latents + seq, chunk_cursors.stack);
 
     let mut cursors = cursors_at_start(seq);
-    let (primed, mut cache) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+    let (primed, mut cache) = model.prime(1, caches(&model, 1, &device), &mut cursors);
     let (primed, _chain) = primed.expect("start latents were still due");
     assert_eq!(latents, cursors.stack);
     let row = |t: usize| chunked.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -590,7 +588,7 @@ fn with_multi_gate_streams_derives_the_carry_bias_from_the_stack_depth() {
     let ResidualsConfig::MultiGate {
         n_stream: n,
         init_bias,
-        init_bias_step,
+        init_bias_offset,
         per_virtual_layer,
     } = cfg.residuals
     else {
@@ -605,7 +603,7 @@ fn with_multi_gate_streams_derives_the_carry_bias_from_the_stack_depth() {
         "{init_bias} is not the depth-adaptive carry bias {want}"
     );
     // The ramp spends the whole bias across the streams: the last one opens at `σ(0) = 0.5`.
-    assert!((init_bias + (n_stream - 1) as f64 * init_bias_step).abs() < 1e-12);
+    assert!((init_bias + (n_stream - 1) as f64 * init_bias_offset).abs() < 1e-12);
 }
 
 #[test]
@@ -618,7 +616,7 @@ fn priming_a_model_without_start_latents_yields_nothing() {
     let model = cfg.init(&device);
     let mut cursors = cursors_at_start(4);
     assert_eq!(0, model.primed_rows(&cursors));
-    let (primed, _caches) = model.prime(1, caches(&cfg, 1, &device), &mut cursors);
+    let (primed, _caches) = model.prime(1, caches(&model, 1, &device), &mut cursors);
     assert!(primed.is_none());
     assert_eq!(0, cursors.stack, "nothing was emitted, so nothing advanced");
 }
@@ -653,7 +651,7 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
         None,
         None,
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(seq),
         &io,
     );
@@ -664,8 +662,11 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
     let active = count(out.joint.active_count);
     let silent = count(out.joint.silent_count);
     assert_eq!((LANES * (seq - 1)) as f32, active + silent);
-    // the metrics must be off the autodiff device (they build no autograd graph).
-    crate::utils::debug_assert_inner(&out.joint.active_acc);
+    // the metrics must be plain (gradient-free work registers no graph step).
+    assert!(
+        !out.joint.active_acc.is_autodiff(),
+        "a metric of an autodiff forward must be a plain copy"
+    );
 
     let grads = out.loss.backward();
     let params = burn::optim::GradientsParams::from_grads(grads, &model);
@@ -713,7 +714,7 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
         None,
         None,
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(seq),
         &io,
     );
@@ -756,7 +757,7 @@ fn the_veto_subtracts_a_flat_softplus_from_the_sigmoid_columns_and_nothing_else(
         m.forward_with_caches(
             x.clone(),
             None,
-            caches(&cfg, 1, &device),
+            caches(&model, 1, &device),
             &mut cursors_at_start(seq),
         )
         .0
@@ -827,7 +828,7 @@ fn a_clock_enabled_model_consumes_its_clock() {
     let (y, _c, _chain, _g) = model.forward_with_caches(
         x,
         Some(clock),
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(seq),
     );
     assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
@@ -856,7 +857,7 @@ fn a_clock_enabled_model_rejects_a_missing_clock() {
         })
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
-    let _ = model.forward_with_caches(x, None, caches(&cfg, 1, &device), &mut cursors_at_start(1));
+    let _ = model.forward_with_caches(x, None, caches(&model, 1, &device), &mut cursors_at_start(1));
 }
 
 #[test]
@@ -885,7 +886,7 @@ fn the_chained_octave_correction_is_a_no_op_at_init() {
     let (y, _c, chain, _g) = model.forward_with_caches(
         x.clone(),
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(1),
     );
     let conditioned = model.condition_logits(y.clone(), x, &chain);
@@ -1268,7 +1269,7 @@ fn the_query_gate_is_one_readout_shared_across_the_lanes() {
         .collect();
     let x = rows_tensor(rows, io.io_dim(), &device).reshape([1, 1, LANES * io.io_dim()]);
     let (y, _c, _chain, means) =
-        model.forward_with_caches(x, None, caches(&cfg, 1, &device), &mut cursors_at_start(1));
+        model.forward_with_caches(x, None, caches(&model, 1, &device), &mut cursors_at_start(1));
     assert!(all_finite(&y));
     let g: Vec<f32> = means.unwrap().into_data().iter::<f32>().collect();
     assert_eq!(2, g.len());
@@ -1327,7 +1328,7 @@ fn the_lane_address_factorization_bottlenecks_both_rims() {
         let (y, _c, _chain, _g) = model.forward_with_caches(
             x.clone(),
             None,
-            caches(&cfg, 1, &device),
+            caches(&model, 1, &device),
             &mut cursors_at_start(seq),
         );
         assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
@@ -1408,9 +1409,9 @@ fn a_batched_step_keeps_its_rows_independent() {
     let a = make(0);
     let b = make(3);
 
-    let mut alone = caches(&cfg, 1, &device);
+    let mut alone = caches(&model, 1, &device);
     let mut alone_cursors = cursors_at_start(seq);
-    let mut together = caches(&cfg, 2, &device);
+    let mut together = caches(&model, 2, &device);
     let mut together_cursors = cursors_at_start(seq);
     for t in 0..seq {
         let ta = a.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -1474,7 +1475,7 @@ fn the_named_slot_correction_is_a_no_op_at_init() {
     let (y, _c, chain, _g) = model.forward_with_caches(
         x.clone(),
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(1),
     );
     assert!(
@@ -1500,7 +1501,7 @@ fn the_named_slot_correction_is_absent_when_the_knob_is_off() {
     let (_y, _c, chain, _g) = model.forward_with_caches(
         x,
         None,
-        caches(&cfg, 1, &device),
+        caches(&model, 1, &device),
         &mut cursors_at_start(1),
     );
     assert!(chain.named.is_none());

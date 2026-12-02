@@ -1,45 +1,38 @@
-//! Tests for the SSM cache blend/broadcast helpers used by the V2 generation flow.
+//! Tests for the SSM cache blend/broadcast helpers.
 //!
-//! We build **tiny** `SingleSsd` caches directly from
-//! [`Mamba3SingleSsdCacheConfig`] (no model — the smallest valid shapes: 1 head, 1
-//! per-head dim, state rank 2), fill each set with a constant so batch slices are
-//! distinguishable, then check that:
+//! We build **tiny** caches from the zero cache of a tiny Mamba-3 block (the smallest valid
+//! shapes: 1 head, 1 per-head dim, state rank 2, MIMO rank 1), fill each set with a constant
+//! so batch slices are distinguishable, then check that:
 //!   - `blend_caches` reverts exactly the `keep_old == 1` batch lanes (the per-lane
 //!     freeze), taking `new` elsewhere, across every cached tensor;
 //!   - `broadcast_batch` fans a batch-1 cache out to batch `n` without altering values.
 
 use super::*;
-use burn_mamba::mamba3::single_ssd::cache::{
-    Mamba3SingleSsdCache, Mamba3SingleSsdCacheConfig, Mamba3SingleSsdCaches,
-};
 
 /// A tiny cache set (one layer) with every tensor filled with `val`, batch `b`.
-fn filled(b: usize, val: f32) -> Mamba3Caches {
+fn filled(b: usize, val: f32) -> Vec<Mamba3Cache> {
+    struct Fill(f32);
+    impl TensorZip for Fill {
+        fn zip<const D: usize>(&mut self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
+            drop(b);
+            a.add_scalar(self.0)
+        }
+    }
     let device = Device::default();
-    // smallest valid shapes: nheads=1, num_rope_angles=1, state_rank=2, per_head_dim=1.
-    let cfg = Mamba3SingleSsdCacheConfig::new(b, 1, 1)
-        .with_state_rank(2)
+    // smallest valid shapes: d_inner = d_model = 1 ⇒ nheads = 1, per_head_dim = 1.
+    let block = Mamba3Config::new(1)
+        .with_expand(1)
         .with_per_head_dim(1)
-        .with_mimo_rank(1);
-    let zero = cfg.init(&device); // Complex2D ⇒ RotationState::Angle
-    let c = Mamba3SingleSsdCache {
-        ssm_bhpr: zero.ssm_bhpr.add_scalar(val),
-        k_state_bmhr: zero.k_state_bmhr.add_scalar(val),
-        v_state_bhp: zero.v_state_bhp.add_scalar(val),
-        rotation: match zero.rotation {
-            RotationState::Angle(t) => RotationState::Angle(t.add_scalar(val)),
-            RotationState::Quaternion(t) => RotationState::Quaternion(t.add_scalar(val)),
-        },
-    };
-    Mamba3Caches::SingleSsd(Mamba3SingleSsdCaches { caches: vec![c] })
+        .with_state_rank(2)
+        .with_mimo_rank(1)
+        .init(&device);
+    let zero = vec![block.zero_cache(b, &device)]; // Complex2D ⇒ RotationState::Angle
+    zero.clone().zip_tensors(zero, &mut Fill(val))
 }
 
 /// Every scalar in layer 0's `ssm_bhpr`, per batch row (batch is dim 0).
-fn ssm_rows(caches: &Mamba3Caches) -> Vec<Vec<f32>> {
-    let Mamba3Caches::SingleSsd(cs) = caches else {
-        panic!("expected SingleSsd");
-    };
-    let t = cs.caches[0].ssm_bhpr.clone();
+fn ssm_rows(caches: &[Mamba3Cache]) -> Vec<Vec<f32>> {
+    let t = caches[0].ssm_bhpr.clone();
     let b = t.dims()[0];
     (0..b)
         .map(|i| {
@@ -53,15 +46,28 @@ fn ssm_rows(caches: &Mamba3Caches) -> Vec<Vec<f32>> {
 }
 
 /// The rotation-angle tensor's first scalar of batch row `i` (checks blend touches
-/// the rotation state too, not just the three SSM tensors).
-fn rotation_first(caches: &Mamba3Caches, i: usize) -> f32 {
-    let Mamba3Caches::SingleSsd(cs) = caches else {
-        panic!("expected SingleSsd");
-    };
-    let RotationState::Angle(t) = &cs.caches[0].rotation else {
+/// the rotation state too, not just the SSM state).
+fn rotation_first(caches: &[Mamba3Cache], i: usize) -> f32 {
+    let RotationState::Angle(t) = &caches[0].frame.rotation else {
         panic!("expected Angle");
     };
     t.clone()
+        .narrow(0, i, 1)
+        .into_data()
+        .iter::<f32>()
+        .next()
+        .unwrap()
+}
+
+/// The tap FIFO's first `x` scalar of batch row `i` (the trapezoid's carried sample).
+fn tap_x_first(caches: &[Mamba3Cache], i: usize) -> f32 {
+    let fifo = caches[0]
+        .frame
+        .tap_fifo
+        .as_ref()
+        .expect("the lag-1 tap pattern keeps a tap FIFO");
+    fifo.x_buhp
+        .clone()
         .narrow(0, i, 1)
         .into_data()
         .iter::<f32>()
@@ -89,6 +95,9 @@ fn blend_caches_reverts_frozen_lanes_and_advances_the_rest() {
     // the rotation state is blended by the same rule.
     assert!((rotation_first(&blended, 0) - 1.0).abs() < 1e-6);
     assert!((rotation_first(&blended, 1) - 2.0).abs() < 1e-6);
+    // and so is the tap FIFO.
+    assert!((tap_x_first(&blended, 0) - 1.0).abs() < 1e-6);
+    assert!((tap_x_first(&blended, 1) - 2.0).abs() < 1e-6);
 }
 
 #[test]

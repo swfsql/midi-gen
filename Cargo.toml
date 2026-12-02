@@ -57,10 +57,13 @@ version = "0.1.0"
 
 # machine learning framework
 [dependencies.burn]
+### For the main branch. ###
+version = "0.22.1"
+### For a burn git revision. ###
+## git = "https://github.com/tracel-ai/burn.git"
+## rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
+### For local development. ###
 ## path = "../burn/crates/burn"
-## version = "0.22.0-pre.1"
-git = "https://github.com/tracel-ai/burn.git"
-rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
 default-features = false
 features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 
@@ -86,12 +89,16 @@ features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 # #features = ["std", "autotune"]
 # optional = true
 
-# burnpack file format (same rev as burn). Used by the AR ẑ disk cache to read/write
-# device-free tensor blobs through the low-level `Reader`/`Writer`.
+# burnpack file format (the same burn as above). The cli tests read a saved record
+# through its low-level `Reader`.
 [dependencies.burn-pack]
+### For the main branch. ###
+version = "0.22.1"
+### For a burn git revision. ###
+## git = "https://github.com/tracel-ai/burn.git"
+## rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
+### For local development. ###
 ## path = "../burn/crates/burn-pack"
-git = "https://github.com/tracel-ai/burn.git"
-rev = "1893b608d1c70d286e4de89f852308d56b3270ea"
 default-features = false
 features = ["std"]
 
@@ -99,7 +106,7 @@ features = ["std"]
 [dependencies.burn-mamba]
 # path = "../burn-mamba"
 git = "https://github.com/swfsql/burn-mamba.git"
-rev = "a484504cc8bdbe50ecc4771439091063e37f0d15"
+rev = "1ad0fba5a6c1ad960ee368d3ac7c7e2b3e235e98"
 default-features = false
 # features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]

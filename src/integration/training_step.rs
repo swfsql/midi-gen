@@ -10,12 +10,12 @@
 //! The carry test trains two consecutive windows of one song, and carries the SSM caches from
 //! the first to the second the way the trainer does.
 //!
-//! Every test here trains on [`balanced_device`], the device the binary trains on.
+//! Every test here trains on [`balanced_device`], the device the binary trains on, and builds
+//! its windows plain, as the trainer builds them.
 
 use super::*;
-use crate::utils::cache::unset_grad_and_detach;
-use burn::module::AutodiffModule;
 use burn::optim::{AdamWConfig, GradientsParams};
+use burn_mamba::burn_stack::modules::cache_detach;
 
 #[test]
 fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
@@ -25,9 +25,9 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
     let mut model = cfg.init(&device);
     let mut optim = AdamWConfig::new().init();
 
-    // one fixed real song, taught repeatedly.
+    // one fixed real song, taught repeatedly. The window is a plain constant, as in the trainer.
     let a = aligned(chord_plus_single_song(), &io);
-    let window = aligned_window(&a, &io, &device);
+    let window = aligned_window(&a, &io, &device.clone().inner());
 
     let mut losses = Vec::new();
     for _ in 0..20 {
@@ -39,12 +39,12 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
             None,
             None,
             None,
-            ar_caches(&cfg, 1, &device),
+            ar_caches(&model, 1, &device),
             // each iteration re-teaches the song from its start, so the latents fire every time
             &mut ar_cursors(a.t_global()),
             &io,
         );
-        // read the scalar off the inner backend (no autograd-graph retention for the log).
+        // read the scalar off a plain copy (the log adds no op to the graph).
         losses.push(out.loss.clone().inner().into_scalar::<f32>());
 
         let mut grads = out.loss.backward();
@@ -63,11 +63,11 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
 fn a_cache_carries_across_two_trained_windows() {
     // The trainer's window loop, cut down to two windows of one song: each window runs the
     // forward, a backward and an AdamW step, and the SSM caches go from the first window to the
-    // second through the trainer's carry, in the trainer's order (carry right after the
-    // forward, before the backward). The carry must take the graph off the cache without
-    // breaking its `Balanced` strategy: a carried cache with another strategy panics in the
-    // second forward, and one that still holds the first window's graph sends the second
-    // backward into a graph that the first backward already consumed.
+    // second through the trainer's carry (burn-stack's `cache_detach`), in the trainer's order
+    // (carry right after the forward, before the backward). The carry must take the graph off
+    // the cache without breaking its `Balanced` strategy: a carried cache with another
+    // strategy panics in the second forward, and one that still holds the first window's
+    // graph sends the second backward into a graph that the first backward already consumed.
     let device = balanced_device();
     let io = io_tiny();
     let cfg = tiny_io_ar_config(&io);
@@ -87,14 +87,14 @@ fn a_cache_carries_across_two_trained_windows() {
     let t = 12;
     assert_eq!(2 * t - 1, a.t_global());
 
+    let plain = device.clone().inner();
     let mut cursors = ar_cursors(a.t_global());
-    let mut caches = ar_caches(&cfg, 1, &device);
+    let mut caches = ar_caches(&model, 1, &device);
     for i in 0..2 {
         let start = i * (t - 1);
         // What the same model scores the second window at from a FRESH cache. This forward
         // only measures, so it runs on the plain device, through `valid()`.
         let fresh = (i == 1).then(|| {
-            let plain = device.clone().inner();
             let (out, _) = model.valid().forward_regression(
                 aligned_window_at(&a, start, t, &io, &plain),
                 None,
@@ -103,7 +103,7 @@ fn a_cache_carries_across_two_trained_windows() {
                 None,
                 None,
                 None,
-                ar_caches(&cfg, 1, &plain),
+                ar_caches(&model, 1, &plain),
                 &mut cursors.clone(),
                 &io,
             );
@@ -111,7 +111,7 @@ fn a_cache_carries_across_two_trained_windows() {
         });
 
         let (out, caches_) = model.forward_regression(
-            aligned_window_at(&a, start, t, &io, &device),
+            aligned_window_at(&a, start, t, &io, &plain),
             None,
             1.0,
             None,
@@ -122,7 +122,7 @@ fn a_cache_carries_across_two_trained_windows() {
             &mut cursors,
             &io,
         );
-        caches = unset_grad_and_detach(caches_);
+        caches = cache_detach(caches_);
         let loss = out.loss.clone().inner().into_scalar::<f32>();
         assert!(loss.is_finite(), "window {i}: loss {loss}");
         // The second window starts from the carried cache, not from a fresh one.

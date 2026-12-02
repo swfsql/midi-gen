@@ -128,7 +128,8 @@ pub mod categorical {
         };
         assert!(
             !probabilities.device().is_autodiff(),
-            "uses into_data, autodiff device is not allowed"
+            "a forward-only decode must not run on autodiff: no backward ever frees its graph \
+             steps, so they pile up tick after tick. Decode on `model.valid()`."
         );
         // materialize the whole batch to host once, then pick each row.
         let flat = probabilities.into_data().try_to_vec::<f32>().unwrap();
@@ -182,7 +183,8 @@ pub mod categorical {
         };
         assert!(
             !probabilities.device().is_autodiff(),
-            "uses into_data, autodiff device is not allowed"
+            "a forward-only decode must not run on autodiff: no backward ever frees its graph \
+             steps, so they pile up tick after tick. Decode on `model.valid()`."
         );
         let probabilities = probabilities.into_data().try_to_vec::<f32>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };

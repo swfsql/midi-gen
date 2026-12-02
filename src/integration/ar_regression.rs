@@ -21,14 +21,15 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
     let model = cfg.init(&device);
 
     let (out, _caches) = model.forward_regression(
-        aligned_window(&a, &io, &device),
+        // a plain constant, as the trainer builds a window
+        aligned_window(&a, &io, &device.clone().inner()),
         None,
         1.0,
         None,
         None,
         None,
         None,
-        ar_caches(&cfg, 1, &device),
+        ar_caches(&model, 1, &device),
         &mut ar_cursors(a.t_global()),
         &io,
     );
@@ -99,14 +100,15 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
     assert!(model.lane_addr_out.is_none());
 
     let (out, _caches) = model.forward_regression(
-        aligned_window(&a, &io, &device),
+        // a plain constant, as the trainer builds a window
+        aligned_window(&a, &io, &device.clone().inner()),
         None,
         1.0,
         None,
         None,
         None,
         None,
-        ar_caches(&cfg, 1, &device),
+        ar_caches(&model, 1, &device),
         &mut ar_cursors(a.t_global()),
         &io,
     );
@@ -177,7 +179,7 @@ fn the_metric_populations_partition_the_window() {
         None,
         None,
         None,
-        ar_caches(&cfg, 1, &device),
+        ar_caches(&model, 1, &device),
         &mut cursors,
         &io,
     );
@@ -249,7 +251,7 @@ fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
             None,
             None,
             mask,
-            ar_caches(&cfg, 1, &device),
+            ar_caches(&model, 1, &device),
             &mut ar_cursors(a.t_global()),
             &io,
         );
@@ -308,7 +310,7 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
             None,
             None,
             None,
-            ar_caches(&cfg, 1, &device),
+            ar_caches(&model, 1, &device),
             &mut ar_cursors(a.t_global()),
             &io,
         );
@@ -377,7 +379,7 @@ fn consecutive_windows_prime_only_the_first() {
     assert_eq!(0.0, diff, "the windows must overlap by exactly one grid tick");
 
     let mut cursors = ar_cursors(a.t_global());
-    let mut caches = ar_caches(&cfg, 1, &device);
+    let mut caches = ar_caches(&model, 1, &device);
     for i in 0..2 {
         let primed = model.primed_rows(&cursors);
         assert_eq!(usize::from(i == 0), primed, "window {i}");

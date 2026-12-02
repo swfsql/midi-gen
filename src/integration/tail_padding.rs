@@ -92,7 +92,7 @@ fn a_masked_padded_window_scores_exactly_like_its_unpadded_prefix() {
             None,
             None,
             None,
-            ar_caches(&cfg, 1, &device),
+            ar_caches(&model, 1, &device),
             &mut ar_cursors(len),
             &io,
         );
@@ -151,7 +151,7 @@ fn an_unmasked_padded_window_does_move_the_loss() {
             None,
             None,
             None,
-            ar_caches(&cfg, 1, &device),
+            ar_caches(&model, 1, &device),
             &mut ar_cursors(len),
             &io,
         );

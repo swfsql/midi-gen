@@ -18,7 +18,7 @@ use crate::cli::AppArgs;
 use burn::optim::ModuleOptimizer;
 use burn::prelude::*;
 use burn::train::metric::NumericEntry;
-use burn_mamba::utils::{ConstantLr, Lr};
+use burn_mamba::burn_stack::utils::{ConstantLr, Lr};
 use std::path::PathBuf;
 use tokio::time::Instant;
 

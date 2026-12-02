@@ -14,8 +14,11 @@ then chains off in turn). The serialization is **global**: a
 tick carries at most one change, of one lane. The sequence opens
 on **learnable start latents** whose readout predicts the song's first tick, so generation
 bootstraps seedlessly from the model itself. The SSM core comes from the sibling crate
-[`burn-mamba`](../burn-mamba/CLAUDE.md) (path dependency at `../burn-mamba`) on the
-[Burn](https://github.com/tracel-ai/burn/) framework. Test corpus = RuneScape `.mid`
+[`burn-mamba`](../burn-mamba/CLAUDE.md) (a git pin in `Cargo.toml`; its working tree is at
+`../burn-mamba`) on the [Burn](https://github.com/tracel-ai/burn/) framework. burn-mamba
+re-exports [`burn-stack`](../burn-stack/), which owns everything around the block: the layer
+stack, the residual schemes, the gated MLP, the class latents and their cursors, and the cache
+traversal. Test corpus = RuneScape `.mid`
 files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lanes** (a
 "lane" = one note-bearing MIDI channel of one song).
 
@@ -106,8 +109,8 @@ src/
 │                        #   lane_diag = `--lane-diag`: per-lane logits → .npy, teacher-
 │                        #     forced AND free-run (the latter via RolloutCapture)
 ├─ utils/
-│  ├─ cache              # SSM cache detach + broadcast_batch
-│  ├─ device             # runtime dtype (dev-f16); strip_if/.inner() autodiff discipline
+│  ├─ cache              # broadcast_batch + blend_caches over burn-stack's cache traversal
+│  ├─ device             # runtime dtype (dev-f16); tests pin the burn autodiff behaviour
 │  ├─ finger_bands       # `--stage sanity`: transition-rarity symbol/perplexity diagnostic
 │  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on
 │  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility; settled_step_masks =
@@ -241,7 +244,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   musical step, not the tick, which is exactly what `logit_view` reads (`2·stack·r − 1`) and
   what generation's `pin_schedule_columns` reproduces from the other side.
 - **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` rows
-  (burn-mamba `ClassLatent::Start`, which owns their param) open every sequence **below
+  (burn-stack `ClassLatent::Start`; its layer stack owns their param) open every sequence **below
   `in_proj`** — they are not io ticks and carry no io semantics, only state. The **last**
   one's output predicts grid tick 0, so the opening is a supervised target like any other
   tick and generation needs no handed-over input: `IoAr::prime` emits exactly those rows and
@@ -599,21 +602,25 @@ was 0, so a whole stacked step shares one position.
 
 ### Mamba-3 usage
 
-`Layers<Mamba3>` (via `LayersBuilder::<Mamba3Config>`) with
-`Mamba3SsdPath::SerialRecalculated(chunk_len)` and `RotationKind::Complex2D`. The chunk
-length is a model-config field, `IoArConfig::chunk_len` (96 in production; `None` = burn-mamba's
-optimum, a rule that can change upstream). It is a cost knob: every chunk length computes the
-same values and gradients, up to float rounding. The experiment config sets every
-`Mamba3Config` field, and the model sets every `LayersBuilder` knob it does not use to off,
-so no burn-mamba default decides the block or the layer stack of a run. `forward()` = chunked/parallel (training); `step()` = recurrent decode (generation);
+burn-stack's `Layers<Mamba3>` (via `LayersBuilder::<Mamba3Config>`) with
+`RotationKind::Complex2D` at `rotation_range` 2.0. The chunked forward reads the model-config
+field `IoArConfig::scan_options` (burn-mamba's `Mamba3ScanOptions`: the SSD path, the chunk
+length and the pathway; production = `SerialRecalculated`, 96, `SingleSsd`; a `None` chunk
+length = burn-mamba's optimum, a rule that can change upstream). It is a cost knob: every set
+of scan options computes the same values and gradients, up to float rounding. The experiment
+config sets every `Mamba3Config` field, and the model sets every `LayersBuilder` knob it does
+not use to off and gives the stack's forward no padding mask, so no burn-mamba or burn-stack
+default decides the block or the layer stack of a run. `forward()` = chunked/parallel (training); `step()` = recurrent decode (generation);
 `prime()` = the class latents alone, no user token (the bootstrap) — all three must agree
 tick for tick (pinned by `model::tests::step_matches_the_chunked_forward_tick_by_tick` and
 `prime_then_step_matches_the_chunked_forward_under_start_latents`; the tiny test configs use
 a chunk length of 2, so those tests cross chunk boundaries).
-Streaming state lives in `Mamba3Caches`; `utils/cache.rs` detaches caches between windows.
+Streaming state is a `Vec<Mamba3Cache>` (one cache per layer), fresh from
+`Layers::zero_caches`; the trainer carries it between windows with burn-stack's
+`cache_detach` (§Autodiff device discipline).
 
 **Optional per-layer MLP** (`IoArConfig::mlp_dim`, default `None` = the A/B control): with
-`Some(d_ff)` each layer runs burn-mamba's SwiGLU `GatedMlp` as a second Pre-LN residual
+`Some(d_ff)` each layer runs burn-stack's SwiGLU `GatedMlp` as a second Pre-LN residual
 sub-block after the mixer (`out = x + mixer(norm1(x)) + mlp(norm2(x + h₁))`). Point-wise in
 the sequence ⇒ no state, and `forward`/`step`/`prime` parity is untouched (pinned by
 `model::tests::the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity`). Costs
@@ -622,7 +629,7 @@ to match a reference checkpoint) with biases following `Mamba3Config::has_proj_b
 
 **Optional Multi-Gate Residuals** (`IoArConfig::residuals`, default `ResidualsConfig::Standard`
 = the A/B control): `MultiGate { n_stream, .. }` replaces the stack's plain additive skip with
-burn-mamba's MGR — `n_stream` residual streams that grow by *accumulation* over the first
+burn-stack's MGR — `n_stream` residual streams that grow by *accumulation* over the first
 `n_stream − 1` layers, then are each lerped towards the layer output by their own sigmoid gate
 and pooled back by a depth-wise softmax. Prefer `IoArConfig::with_multi_gate_streams(n)`, which
 derives the Highway carry bias from *this* config's depth (`depth_init_bias` over the
@@ -636,14 +643,15 @@ the residual activations over a window — check VRAM. MGR's output stays `O(1)`
 additive skip grows with depth; `norm_f` runs before the output rim either way, so no head has
 to be re-tuned for the switch.
 
-**`ClassCursors` is the caller's to carry.** burn-mamba owns the latents' param and their
-placement; midi-gen owns *one cursor set per sequence* and passes it to every `forward` /
+**`ClassCursors` is the caller's to carry.** burn-stack's layer stack owns the latents' param
+and their placement; midi-gen owns *one cursor set per sequence* and passes it to every `forward` /
 `step` / `prime` of that sequence, which is what makes the latents fire exactly once at its
 start. The trainer creates them per epoch (= per song, with the song's grid length as the
 `full_len` hint — free to state, inert for `Start`) and asserts the offset window by window;
 a rollout creates a `ClassCursors::stream()` per song. `IoAr::primed_rows(&cursors)` is the
 single source of truth for "does this call carry the extra leading prediction".
-See `../burn-mamba/CLAUDE.md` for SSM internals and `../burn/` for `burn` source.
+See `../burn-mamba/CLAUDE.md` for SSM internals, `../burn-stack/` for the layer stack, and
+`../burn/` for `burn` source.
 
 ### Data representation
 
@@ -909,40 +917,47 @@ order, so the sampled free run keeps the exact stream it had before the siblings
 
 ### Autodiff device discipline (gradient-free work)
 
-**Policy: the autodiff device is touched ONLY by the model forward, the loss terms feeding
-`loss.backward()`, and SSM cache carry. Everything gradient-free — metrics, logged-scalar
-copies, sanity checks — runs on the inner (plain) backend.** Stray gradient-free work on
-the autodiff device accumulates autograd nodes never backpropped (slower; a suspected
-host-RAM-leak contributor).
+The semantics are burn 0.22.1's, as burn-stack states them in
+`../burn-stack/docs/burn/autodiff-semantics.md` (at the rev burn-mamba pins). Read it before
+you touch a device, a cache carry or a metric. Its words, as used here:
 
-- **`.detach()` / `.set_require_grad(false)` do NOT move a tensor off the autodiff
-  device** — they only drop the grad graph; never rely on them to make a metric "plain."
-- **The strip is `.inner()`** (device-side, no host sync) — but it **panics if the tensor is
-  already off the autodiff backend**. `Device::inner()`/`Device::is_autodiff()` are safe
-  anywhere.
-- **Minimise the runtime check.** The only dual-topology fn is `regression_loss` (autodiff
-  training AND the forward-only phase probe): capture `let is_ad =
-  logits.device().is_autodiff();` once, strip via `crate::utils::strip_if(t, is_ad)`.
-  Everywhere else is statically autodiff → call `.inner()` directly.
-  `crate::utils::debug_assert_inner(&t)` audits "should be plain" in dev.
-- **`Transaction` must be homogeneous** — it dispatches on the FIRST registered tensor's
-  kind and unwraps the rest as that kind; mixing autodiff + plain panics. Register only
-  inner tensors (the trainer's `StepMetrics::read` is the big one).
-- **The only legitimate non-cache grad-strips**: the loss *target* constant
-  (`inputs.clone().detach()`, on the logits' device) and *frozen parameters* — which must be
-  `Param::from_tensor(t).no_grad()`: `Param::from_tensor` **re-enables grad tracking**,
-  silently undoing a pre-applied `set_require_grad(false)`.
-- **The checkpointing strategy is part of tensor identity**: binary ops panic on mixed
-  strategies (*"Autodiff strategy mismatch: Balanced vs None"*), and `Tensor::from_inner`
-  **preserves the source's strategy** — a from_inner-lifted tensor can never meet a
-  `.gradient_checkpointing()` model. Constants for the train device must be **created on
-  it** (`from_data`/`from_floats` with `&train_device`; host round-trip fine at startup).
+- A float tensor is **plain** or **autodiff**, and an autodiff tensor has a checkpointing
+  strategy: **`Disabled`** or **`Balanced`**. The binary trains on
+  `Device::default().autodiff().gradient_checkpointing()`, so the model, its caches and its
+  loss are autodiff with `Balanced`. An op with one autodiff input is autodiff, and a plain
+  input is a constant in it. Two autodiff inputs with different strategies panic.
+- **Take down** is `inner()` (an alias of `without_autodiff()`): it takes an autodiff tensor
+  down and returns a plain tensor unchanged. **Lift** is the way back onto autodiff with the
+  strategy of the device (burn-stack's `lift`). A bare `Tensor::from_inner` lifts with
+  `Disabled`, so midi-gen never calls it.
+- A **tracked** tensor is one that a gradient reaches; an **untracked** autodiff tensor
+  (a constant made on an autodiff device, a `detach`ed one) gets none. Both register a graph
+  step at each op, and only a backward frees it. `detach` starts a new lineage and leaves the
+  tensor on autodiff.
 
-**Live burn bug** (filed upstream; pinned in `loss/tests.rs::autodiff_implicit_recast`): an
-**Int/Bool → Float cast** (`argmax(..).float()`, `bool.float()`) **implicitly re-promotes**
-a tensor reporting `is_autodiff() == false` back onto the autodiff backend. Rule: **strip
-with `.inner()` BEFORE any `argmax/comparison → .float()` chain**. A *"tensors are not on
-the same backend"* panic in a metric = suspect this first.
+**The rule: gradient-free work runs on plain tensors.** Only the model forward, the loss terms
+that feed `loss.backward()` and the cache carry are autodiff. Metrics, logged copies and
+sanity checks run on copies taken down with an unconditional `inner()`. The reason is the
+doc's: an untracked op on autodiff still registers a graph step that only a backward frees,
+and a plain op costs no graph step.
+
+- **The constants of a training window** (io, validity, loss weights, clock, drum mask) are
+  built plain, on the device under the training device. They enter the tracked forward as
+  constants, so they need no `detach`.
+- **The cache carry** between windows is burn-stack's `cache_detach`: it takes each cache
+  tensor down and lifts it back with the strategy of its device. The next window starts a new
+  lineage, and the previous window's backward frees the graph behind it.
+- **Forward-only work runs on `model.valid()`** (the checkpoint renders and rollouts), which
+  removes autodiff and the strategies. The trainer keeps the original training model:
+  `valid()` then `train()` would lift every parameter with `Disabled`. A forward-only decode
+  on autodiff never frees its graph steps, so the decode asserts refuse it.
+- **Take a tensor down before an `argmax` or a comparison that a cast to float follows.** Int
+  and bool tensors carry the autodiff context by design, so the cast lands on autodiff
+  (pinned in `loss/tests.rs::int_and_bool_carry_the_autodiff_context`).
+- **A `Transaction` must be homogeneous** (the burn doc does not say this): it dispatches on
+  the kind of its FIRST registered tensor and unwraps the rest as that kind, so mixing
+  autodiff and plain panics. Register only plain tensors (the trainer's `StepMetrics::read`
+  is the big one; pinned in `utils/device/tests.rs`).
 
 ## Tests
 
@@ -960,7 +975,9 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
   convergence loop, and generation cleaning.
 
 **Hints.**
-- Flex tensors: `Device::default()` (plain); `.autodiff()` for `backward` tests. Read back
+- Flex tensors: `Device::default()` (plain); `.autodiff()` for `backward` tests, and
+  `integration::balanced_device()` (autodiff with `Balanced`, as the binary trains) for the
+  integration ones, with their windows built plain. Read back
   via `.into_data().iter::<f32>()` / `.into_scalar::<f32>()`.
 - **Hand-derive** every expected value from the documented formula (BCE@logit 0 = `ln 2`,
   uniform-`n` NLL = `ln n`) — never pin whatever the code returns.

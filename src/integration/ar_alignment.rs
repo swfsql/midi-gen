@@ -86,7 +86,7 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
         None,
         None,
         None,
-        ar_caches(&cfg, 1, &device),
+        ar_caches(&model, 1, &device),
         &mut cursors,
         &io,
     );

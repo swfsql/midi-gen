@@ -68,7 +68,7 @@ use crate::cli::AppArgs;
 use crate::song::corpus::{LaneOrder, smf_to_channels_notes};
 use crate::song::io::IoConfig;
 use burn::prelude::*;
-use burn_mamba::utils::ClassCursors;
+use burn_mamba::burn_stack::utils::ClassCursors;
 use midly::Smf;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;

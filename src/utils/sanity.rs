@@ -4,6 +4,10 @@
 //! [`crate::DENY_INF`] (both `false` by default).  When the flags are off the
 //! functions compile down to nothing — there is no runtime cost in release
 //! builds — so calls can be sprinkled liberally through the forward passes.
+//!
+//! A check is gradient-free work, so it runs on a plain copy taken down with `inner()`
+//! (`CLAUDE.md` §Autodiff device discipline): an op on an autodiff tensor would register a
+//! graph step even though no gradient ever flows through it.
 
 use crate::{DENY_INF, DENY_NAN};
 use burn::prelude::*;
@@ -17,6 +21,7 @@ pub fn sanity<const D: usize>(t: &Tensor<D>) {
 
     let mut has_nan = false;
     let mut has_inf = false;
+    let t = t.clone().inner();
 
     if DENY_NAN {
         has_nan = t.clone().is_nan().any().into_scalar::<bool>().to_bool();
@@ -25,7 +30,7 @@ pub fn sanity<const D: usize>(t: &Tensor<D>) {
         }
     }
     if DENY_INF {
-        has_inf = t.clone().is_inf().any().into_scalar::<bool>().to_bool();
+        has_inf = t.is_inf().any().into_scalar::<bool>().to_bool();
         if has_inf {
             eprintln!("got a INF");
         }
@@ -41,7 +46,7 @@ pub fn sanity_nan<const D: usize>(t: &Tensor<D>) {
     let mut has_nan = false;
 
     if DENY_NAN {
-        has_nan = t.clone().is_nan().any().into_scalar::<bool>().to_bool();
+        has_nan = t.clone().inner().is_nan().any().into_scalar::<bool>().to_bool();
         if has_nan {
             eprintln!("got a NaN");
         }

@@ -9,11 +9,10 @@
 //! hand-build songs rather than touching the filesystem.
 
 use burn::prelude::*;
-use burn_mamba::mamba3::single_ssd::cache::Mamba3SingleSsdCachesConfig;
+use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
-use burn_mamba::utils::ClassCursors;
 
-use crate::auto_regressive::model::{IoArConfig, LANES};
+use crate::auto_regressive::model::{IoAr, IoArConfig, LANES};
 use crate::auto_regressive::train::aligned::AlignedSong;
 use crate::song::io::{FingerLayout, IoConfig};
 use crate::song::note_sequence::{
@@ -39,7 +38,7 @@ pub(super) fn tiny_mamba3(d_model: usize) -> Mamba3Config {
         .with_per_head_dim(1) // d_inner = d_model, nheads = d_model
         .with_ngroups(1)
         .with_mimo_rank(1)
-        .with_rope_fraction(1.0)
+        .with_rotation_fraction(1.0)
         .with_rotation(RotationKind::Complex2D)
 }
 
@@ -49,7 +48,9 @@ pub(super) fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 /// crosses chunk boundaries and the scan's padding.
 pub(super) fn tiny_io_ar_config(io: &IoConfig) -> IoArConfig {
     IoArConfig::new(1, tiny_mamba3(2))
-        .with_chunk_len(Some(2))
+        .with_scan_options(
+            Mamba3ScanOptions::new(SsdPath::SerialRecalculated).with_chunk_len(Some(2)),
+        )
         .with_io_layout(io)
         .with_finger_factor_dim(Some(4))
         .with_lane_factor_dim(Some(3))
@@ -73,17 +74,17 @@ pub(super) fn tiny_io_ar_config_shared(io: &IoConfig) -> IoArConfig {
 }
 
 /// The device the binary trains on (`main.rs`): autodiff with gradient checkpointing, i.e. the
-/// `Balanced` strategy. A backward test builds every tensor of its forward on this one device,
-/// so a tensor that reaches the forward with another strategy panics here, as it would in a
-/// run.
+/// `Balanced` strategy. A backward test builds its model and caches on this device and its
+/// window plain (the device under it), as the trainer does. So an autodiff tensor that reaches
+/// the forward with another strategy panics here, as it would in a run.
 pub(super) fn balanced_device() -> Device {
     Device::default().autodiff().gradient_checkpointing()
 }
 
-pub(super) fn ar_caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
-    Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
-        .init(device)
-        .into()
+/// Fresh caches for `model`, from its layer stack's zero-cache constructor (one cache per
+/// layer), for `batch` rows on `device`.
+pub(super) fn ar_caches(model: &IoAr, batch: usize, device: &Device) -> Vec<Mamba3Cache> {
+    model.layers.zero_caches(batch, device)
 }
 
 /// Class-latent cursors at the start of a `ticks`-long sequence — what a song's FIRST

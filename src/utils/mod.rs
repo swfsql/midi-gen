@@ -7,8 +7,6 @@ pub mod quantization;
 pub mod sanity;
 pub mod stack_dump;
 
-pub use device::{debug_assert_inner, strip_if};
-
 use log::info;
 use std::path::{Path, PathBuf};
 

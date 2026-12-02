@@ -56,7 +56,7 @@ fn decoded_16ch(outer: &IoConfig, device: &Device) -> (Tensor<3>, usize) {
     let cfg = tiny_io_ar_config(outer);
     let model = cfg.init(device);
     // the rollout steps one tick at a time; stack the per-tick predictions back up.
-    let mut caches = ar_caches(&cfg, 1, device);
+    let mut caches = ar_caches(&model, 1, device);
     // the start latents are still due, so the first step emits them ahead of its tick (state
     // only — the logits are always the tick's); this is the `prime`-less half of a rollout.
     let mut cursors = ar_cursors(seq);

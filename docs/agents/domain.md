@@ -28,7 +28,7 @@ Until `GLOSSARY.md` resolves one of these words, make its sense clear each time 
 
 ## Before you write autodiff code
 
-Read `CLAUDE.md` §Autodiff device discipline and `../burn-stack/docs/burn/autodiff-semantics.md` before you strip, cast or detach a tensor, carry a cache, or freeze a parameter. The first gives the rules of this repo. The second gives the burn semantics under them.
+Read `CLAUDE.md` §Autodiff device discipline and `../burn-stack/docs/burn/autodiff-semantics.md` before you take down, cast or detach a tensor, carry a cache, or freeze a parameter. The first gives the rules of this repo. The second gives the burn semantics under them.
 
 ## File structure
 

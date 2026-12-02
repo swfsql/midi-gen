@@ -6,9 +6,8 @@ use crate::song::instruments::InstrumentIndex;
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::{ChannelsNotes, NoteSequenceConfig, SingleTickNotes};
 use burn::prelude::*;
-use burn_mamba::mamba3::single_ssd::cache;
+use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
-use burn_mamba::utils::ClassCursors;
 use core::time::Duration;
 use midly::num::*;
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
@@ -480,7 +479,8 @@ fn decode_tick_heads(
     let change_p = channels_change.reshape([16 * io.change_bins()]);
     assert!(
         !on_p.device().is_autodiff(),
-        "uses into_data, autodiff device is not allowed"
+        "a forward-only decode must not run on autodiff: no backward ever frees its graph \
+         steps, so they pile up tick after tick. Decode on `model.valid()`."
     );
     // ONE sync for the whole tick, chained corrections included — that is the point of
     // materializing the correction TABLES rather than re-running the head per draw.
@@ -1823,13 +1823,7 @@ fn chunked_span(
     let clock = config.model.clock.enabled.then(|| {
         crate::song::clock::clock_signals(&config.model.clock.periods, &step_pos[1..total], device)
     });
-    let caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-        config.model.n_layer,
-        1,
-        config.model.mamba_block.clone(),
-    )
-    .init(device)
-    .into();
+    let caches = model.layers.zero_caches(1, device);
     assert_eq!(
         1,
         model.primed_rows(cursors),
@@ -1929,14 +1923,10 @@ pub(crate) fn rollout(
         );
         let real_sources = vec![DecodeSource::RealIo; decodes];
 
-        // prepare cache (once per song batch)
-        let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-            config.model.n_layer,
-            decodes,
-            config.model.mamba_block.clone(),
-        )
-        .init(device)
-        .into();
+        // prepare cache (once per song batch). Empty without a model: nothing steps it.
+        let mut caches: Vec<Mamba3Cache> = model
+            .map(|model| model.layers.zero_caches(decodes, device))
+            .unwrap_or_default();
 
         // Class-latent placement for this rollout (once per song batch): the start latents
         // are due at the sequence start, `prime` emits them below, and every `step` after

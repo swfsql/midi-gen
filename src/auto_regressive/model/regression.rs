@@ -10,12 +10,12 @@
 //! the 16 lanes are scored by **folding the lane axis into the batch axis**
 //! ([`super::fold_lanes`]) — one call, no per-lane loop, no head changes.
 //!
-//! **Autodiff-strip discipline is local to each unit** (see CLAUDE.md §Autodiff device
-//! discipline): a unit's parameters name their topology explicitly — `logits`/`targets`
-//! ride the (possibly) autodiff device and feed only the loss term, the `*_m` twins are
-//! pre-stripped inner copies and feed only metrics — and the unit's single `strip_if` is the
-//! logged copy of its own loss term. [`joint_metrics`] takes only `*_m` inputs and so cannot
-//! touch the autodiff device by construction.
+//! **The plain/autodiff split is local to each unit** (see CLAUDE.md §Autodiff device
+//! discipline): a unit's parameters say which side they are on — `logits` are autodiff in
+//! training and feed only the loss term (the `targets` beside them are plain constants), the
+//! `*_m` twins are plain copies, taken down once, and feed only metrics — and the unit's
+//! single `inner()` is the logged copy of its own loss term. [`joint_metrics`] takes only
+//! `*_m` inputs and so cannot touch autodiff by construction.
 //!
 //! **Adding a head** (velocity, pitch-bend, CC — see the `song::io` TODOs) is mechanical:
 //! extend [`IoConfig::split`], write one `fn *_head(...) -> (Tensor<1>, NewHead)` following
@@ -25,7 +25,6 @@
 use crate::loss;
 use crate::song::io::IoConfig;
 use crate::utils::sanity::sanity as san;
-use crate::utils::strip_if;
 use burn::prelude::*;
 
 /// Gate×key note-on head output: logged loss + the soft metrics.
@@ -221,10 +220,9 @@ fn note_on_head(
     // in-mask-mass readout; `None` ⇒ the readout is skipped (count 0).
     collection_m: Option<Tensor<3>>,
     valid_m: Option<Tensor<2>>,
-    // Drum-lane flag per batch row, on each topology: the loss copy and the metric copy.
+    // Drum-lane flag per batch row, twice: the loss term's constant and the metrics' copy.
     drum_mask: Option<Tensor<2>>,
     drum_mask_m: Option<Tensor<2>>,
-    is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, NoteOnHead) {
     let [batch_size, sequence_len, _] = logits_m.dims();
@@ -293,7 +291,7 @@ fn note_on_head(
         drum_mask,
     );
     let head = NoteOnHead {
-        loss: strip_if(term.clone(), is_ad),
+        loss: term.clone().inner(),
         active_acc,
         factor_acc,
         active_count,
@@ -567,7 +565,6 @@ fn restrike_head(
     targets_m: Tensor<3>,
     tgt_on_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
-    is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, BitHead) {
     let [batch_size, sequence_len, _] = logits_m.dims();
@@ -593,8 +590,8 @@ fn restrike_head(
         active_mask,
         config.restrike_pos_weight,
     );
-    // Recall/specificity METRIC — all inner: the stripped head + target, and an inner active
-    // mask rebuilt from the stripped note-on target.
+    // Recall/specificity METRIC — all plain: the plain head + target copies, and a plain
+    // active mask rebuilt from the plain note-on target.
     let (recall, recall_count, specificity, specificity_count) = {
         let active_mask_m = {
             let f = config.note_on_fingers;
@@ -608,7 +605,7 @@ fn restrike_head(
         loss::restrike::recall_specificity(logits_m, targets_m, active_mask_m)
     };
     let head = BitHead {
-        loss: strip_if(term.clone(), is_ad),
+        loss: term.clone().inner(),
         recall,
         recall_count,
         specificity,
@@ -627,7 +624,6 @@ fn stack_head(
     logits_m: Tensor<3>,
     targets_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
-    is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, BitHead) {
     let [bsz, slen, stack_w] = logits.dims();
@@ -646,7 +642,7 @@ fn stack_head(
         loss::restrike::recall_specificity(logits_m, targets_m, ones_m)
     };
     let head = BitHead {
-        loss: strip_if(term.clone(), is_ad),
+        loss: term.clone().inner(),
         recall,
         recall_count,
         specificity,
@@ -694,7 +690,6 @@ fn instrument_head(
     members_m: Tensor<3>,
     tgt_member_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
-    is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, InstrumentHead, Tensor<2>) {
     let [batch_size, sequence_len, groups] = group_targets.dims();
@@ -730,7 +725,7 @@ fn instrument_head(
     );
     let term = group_term + member_term * config.instrument_member_loss_weight;
     let head = InstrumentHead {
-        loss: strip_if(term.clone(), is_ad),
+        loss: term.clone().inner(),
         acc,
         group_acc,
         member_acc,
@@ -770,7 +765,6 @@ fn schedule_head(
     tgt_change_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
     lanes: usize,
-    is_ad: bool,
     config: &IoConfig,
 ) -> (Tensor<1>, ScheduleHead) {
     let [rows, sequence_len, _] = acting_targets.dims();
@@ -828,7 +822,7 @@ fn schedule_head(
         loss::categorical::correct_per_tick(change_m, tgt_change_m) * acting_flag_m.clone();
     let change_count = acting_flag_m.sum();
     let head = ScheduleHead {
-        loss: strip_if(term.clone(), is_ad),
+        loss: term.clone().inner(),
         acting_acc: acting_ok.mean(),
         acting_acc_moving,
         acting_moving_count: moving_count,
@@ -842,10 +836,10 @@ fn schedule_head(
 /// the lane-folded view ([`super::fold_lanes`]), so `batch = b · 16`.
 ///
 /// `targets` are the hard 0/1 io of the ticks being predicted; `logits` the model's output
-/// for the same ticks. The preamble builds what every head shares — the 4-way io splits on
-/// both topologies (autodiff for the loss terms, `_m` inner copies for the metrics) and the
-/// per-tick weight — then each head is one unit fn and the weighted total is composed at the
-/// end.
+/// for the same ticks. The preamble builds what every head shares — the 4-way io splits twice
+/// (for the loss terms: the logits, autodiff in training, beside the plain targets; and the
+/// `_m` plain copies for the metrics) and the per-tick weight — then each head is one unit fn
+/// and the weighted total is composed at the end.
 ///
 /// - `valid_mask` `[b, seq, 1]`: `1.0` real / `0.0` on a hold-padded window-tail tick. Folded
 ///   into the per-tick weight (padding drops out of every head) **and** into the frontier
@@ -890,16 +884,16 @@ pub fn regression_loss(
     assert_eq!([batch_size, sequence_len, input_dim], logits.dims());
     san(&logits);
 
-    // One topology query for this dual-purpose fn: in training every tensor here rides the
-    // autodiff device; in the forward-only song sweep (`model.valid()`) they are all plain.
-    // Metrics must run OFF the autodiff device (no autograd-graph accumulation, no host
-    // round-trips), so the forward tensors are stripped to the inner backend ONCE via this
-    // bool and every metric derives from the `_m` copies.
-    let is_ad = logits.device().is_autodiff();
+    // In training the logits are autodiff; on a plain model (`model.valid()`, or a model built
+    // on a plain device) everything here is plain. Metrics are gradient-free work, so they
+    // run on plain copies: an untracked op on autodiff still registers a graph step that only
+    // a backward frees. The forward tensors are taken down ONCE (`inner()`, which leaves a
+    // plain tensor as it is) and every metric derives from the `_m` copies.
     // Transitions are asked of the musical content only — see `content_width`.
     let content_w = content_width(config);
 
-    // Targets for the LOSS: grad-free but on the logits' device (autodiff in training).
+    // Targets for the LOSS: plain constants (the caller builds a window's constants plain), so
+    // a loss term that mixes them with the autodiff logits treats them as constants.
     let [
         targets_notes_on,
         targets_restrike,
@@ -908,7 +902,7 @@ pub fn regression_loss(
         targets_stack,
         targets_acting,
         targets_change,
-    ] = config.split(targets_io.clone().detach());
+    ] = config.split(targets_io.clone());
     let [
         notes_on,
         restrike_logits,
@@ -922,37 +916,30 @@ pub fn regression_loss(
     // Per-tick **transition weight** `[b, seq, 1]`: a tick whose io content differs from the
     // previous tick weighs `transition_loss_weight`, a hold tick weighs 1.0 — most ticks are
     // holds the rim copy reproduces for free, so this re-concentrates the gradient on the
-    // rare events that actually move the model. A loss-only CONSTANT on the logits' device.
+    // rare events that actually move the model. A loss-only constant, derived from the targets.
     let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
-        let changed = changed_tick_mask(targets_io.clone().detach().narrow(2, 0, content_w)); // [b, seq]
+        let changed = changed_tick_mask(targets_io.clone().narrow(2, 0, content_w)); // [b, seq]
         let w = changed * (config.transition_loss_weight - 1.) + 1.;
         san(&w);
         w.reshape([batch_size, sequence_len, 1])
     });
     // Fold in the tail-padding validity mask and the caller's extra weighting; both are
-    // loss-only constants on the logits' device (like the targets).
-    let tick_weight: Option<Tensor<3>> = [
-        transition_weight,
-        valid_mask.clone().map(|v| v.detach()),
-        loss_weight.map(|w| w.detach()),
-    ]
-    .into_iter()
-    .flatten()
-    .reduce(|a, b| a * b);
-    // Inner `[b, seq]` copy of the validity mask for the frontier populations.
+    // loss-only constants (like the targets).
+    let tick_weight: Option<Tensor<3>> = [transition_weight, valid_mask.clone(), loss_weight]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| a * b);
+    // Plain `[b, seq]` copy of the validity mask for the frontier populations.
     let valid_m: Option<Tensor<2>> =
-        valid_mask.map(|v| strip_if(v, is_ad).reshape([batch_size, sequence_len]));
-    // Already inner (metric-only, like `collection_m`) — reshape, never strip.
-    let frontier_m: Option<Tensor<2>> = frontier_mask_m.map(|f| {
-        crate::utils::debug_assert_inner(&f);
-        f.reshape([batch_size, sequence_len])
-    });
+        valid_mask.map(|v| v.inner().reshape([batch_size, sequence_len]));
+    // Already plain (metric-only, like `collection_m`).
+    let frontier_m: Option<Tensor<2>> =
+        frontier_mask_m.map(|f| f.reshape([batch_size, sequence_len]));
 
-    // The drum-lane flag needs a copy on each topology: the loss terms ride the logits'
-    // device, the metrics the inner one.
-    let drum_mask_m = drum_mask.clone().map(|d| strip_if(d, is_ad));
+    // The drum-lane flag twice: the loss terms' constant, and the metrics' plain copy.
+    let drum_mask_m = drum_mask.clone().map(|d| d.inner());
 
-    // Inner (plain) copies for ALL metrics — each forward tensor stripped once, then split.
+    // Plain copies for ALL metrics — each forward tensor taken down once, then split.
     let [
         notes_on_m,
         restrike_m,
@@ -961,10 +948,10 @@ pub fn regression_loss(
         stack_m,
         acting_m,
         change_m,
-    ] = config.split(strip_if(logits, is_ad));
-    let targets_m = strip_if(targets_io, is_ad);
-    // Inner changed mask for the transition-masked joint populations (the same helper as the
-    // loss weight, on the metric topology; computed unconditionally — the metric exists even
+    ] = config.split(logits.inner());
+    let targets_m = targets_io.inner();
+    // Plain changed mask for the transition-masked joint populations (the same helper as the
+    // loss weight, on the metric copy; computed unconditionally — the metric exists even
     // at `transition_loss_weight` 1.0).
     let changed_m = changed_tick_mask(targets_m.clone().narrow(2, 0, content_w));
     let [
@@ -987,7 +974,6 @@ pub fn regression_loss(
         valid_m.clone(),
         drum_mask,
         drum_mask_m.clone(),
-        is_ad,
         config,
     );
     let (instrument_term, instrument, instr_ok) = instrument_head(
@@ -1000,7 +986,6 @@ pub fn regression_loss(
         members_m,
         tgt_member_m,
         tick_weight.clone(),
-        is_ad,
         config,
     );
     let joint = joint_metrics(
@@ -1024,7 +1009,6 @@ pub fn regression_loss(
         tgt_re_m,
         tgt_on_m,
         tick_weight.clone(),
-        is_ad,
         config,
     );
     let (stack_term, stack) = stack_head(
@@ -1033,7 +1017,6 @@ pub fn regression_loss(
         stack_m,
         tgt_stack_m,
         tick_weight.clone(),
-        is_ad,
         config,
     );
     let (schedule_term, schedule) = schedule_head(
@@ -1047,7 +1030,6 @@ pub fn regression_loss(
         tgt_change_m,
         tick_weight,
         lanes,
-        is_ad,
         config,
     );
 

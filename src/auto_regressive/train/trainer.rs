@@ -20,17 +20,15 @@ use crate::cli::AppArgs;
 use crate::sampling::DecodeSource;
 use crate::song::note_sequence::ChannelsNotes;
 use crate::train_harness::{self, EpochOutcome};
-use crate::utils::cache::unset_grad_and_detach;
-use burn::module::AutodiffModule;
 use burn::optim::ModuleOptimizer;
 use burn::prelude::*;
 use burn::{
     data::dataloader::Progress,
     train::metric::{IterationSpeedMetric, LossInput, LossMetric, Metric, MetricMetadata, Numeric},
 };
-use burn_mamba::mamba3::single_ssd::cache;
+use burn_mamba::burn_stack::modules::cache_detach;
+use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
-use burn_mamba::utils::ClassCursors;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,7 +41,7 @@ pub(super) struct Env<'a> {
     app_args: &'a AppArgs,
     /// Autodiff device (the training steps).
     train_device: Device,
-    /// Inner, non-autodiff device (metrics, samples).
+    /// The plain device under `train_device` (a window's constants, metrics, samples).
     inference_device: Device,
     clock_enabled: bool,
 }
@@ -72,8 +70,8 @@ pub(super) struct TrainerState {
     emitted_reference: bool,
 }
 
-/// The per-window numbers pulled off the device in ONE sync. Every field is already on the
-/// inner backend (each head stripped its own copy), so the transaction is homogeneous-inner —
+/// The per-window numbers pulled off the device in ONE sync. Every field is already plain
+/// (each head took its own copy down), so the transaction is homogeneous —
 /// mixing in an autodiff tensor would panic (see CLAUDE.md §Autodiff device discipline).
 struct StepMetrics {
     loss: f32,
@@ -136,7 +134,7 @@ struct StepMetrics {
 
 impl StepMetrics {
     fn read(output: &RegressionOutputIo) -> Self {
-        crate::utils::debug_assert_inner(&output.note_on.loss);
+        // A `Transaction` must be homogeneous, and every head copy below is already plain.
         let mut tx = burn::tensor::Transaction::default()
             .register(output.loss.clone().inner())
             .register(output.note_on.loss.clone())
@@ -657,13 +655,9 @@ impl<'a> Env<'a> {
             return (model, EpochOutcome::Continue);
         }
 
-        let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-            self.model_config.n_layer,
-            self.config.run.batch_size,
-            self.model_config.mamba_block.clone(),
-        )
-        .init(&self.train_device)
-        .into();
+        let mut caches: Vec<Mamba3Cache> = model
+            .layers
+            .zero_caches(self.config.run.batch_size, &self.train_device);
 
         // One cursor set per epoch = per song: the start latents open the song's FIRST window
         // and are behind the cursor for every later one, which is exactly what a rollout does
@@ -713,12 +707,12 @@ impl<'a> Env<'a> {
         &self,
         st: &mut TrainerState,
         mut model: IoAr,
-        caches: Mamba3Caches,
+        caches: Vec<Mamba3Cache>,
         aligned: &AlignedSong,
         i: usize,
         max_window_index: &mut usize,
         cursors: &mut ClassCursors,
-    ) -> (IoAr, Mamba3Caches, bool) {
+    ) -> (IoAr, Vec<Mamba3Cache>, bool) {
         let io_cfg = &self.config.io;
         let t = self.config.window_ticks;
         // **Windows overlap by one tick** ([`TrainingConfig::window_start`]): this window's
@@ -749,10 +743,13 @@ impl<'a> Env<'a> {
         let target_start = start + 1 - primed;
 
         // ---- the window's io, hold-padded to the exact shape, as ONE host upload ----
+        // Every constant of the window (the io, the validity, the loss weight, the clock) is
+        // built PLAIN, on the inner device under `train_device`: it enters the tracked forward
+        // as a constant, so it costs no graph step, and the targets need no `detach`.
         let host_io = aligned.window_io_padded(start, real, t, io_cfg);
         let io: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(host_io, [1, t, LANES * io_cfg.io_dim()]),
-            &self.train_device,
+            &self.inference_device,
         )
         .cast(crate::PRECISION_D_TYPE);
 
@@ -768,7 +765,7 @@ impl<'a> Env<'a> {
                 .collect();
             Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(data, [1, targets, LANES]),
-                &self.train_device,
+                &self.inference_device,
             )
             .cast(crate::PRECISION_D_TYPE)
         };
@@ -791,7 +788,7 @@ impl<'a> Env<'a> {
                 );
                 Tensor::<3>::from_data(
                     burn::tensor::TensorData::new(data, [1, targets, LANES]),
-                    &self.train_device,
+                    &self.inference_device,
                 )
                 .cast(crate::PRECISION_D_TYPE)
             });
@@ -827,7 +824,7 @@ impl<'a> Env<'a> {
             crate::song::clock::clock_signals(
                 &self.model_config.clock.periods,
                 &positions,
-                &self.train_device,
+                &self.inference_device,
             )
         });
 
@@ -846,7 +843,10 @@ impl<'a> Env<'a> {
             cursors,
             io_cfg,
         );
-        let caches = unset_grad_and_detach(caches_);
+        // Carry the state, not its graph: burn-stack's cache detach takes each tensor down and
+        // lifts it back with the strategy of its device, so the next window starts a new
+        // lineage and this window's backward frees the graph behind it.
+        let caches = cache_detach(caches_);
         let loss: Tensor<1> = output.loss.clone();
         assert_eq!([1], loss.dims());
 
@@ -890,9 +890,13 @@ impl<'a> Env<'a> {
         st.metric_meta.iteration = Some(st.total_batch_iterations + 1);
         st.metric_meta.lr = Some(lr.into());
         st.metric_meta.progress.items_processed += 1;
+        // A plain copy: the metric is gradient-free work, so it adds no op to the graph.
         st.loss_metric
-            .update(&LossInput::new(loss.clone()), &st.metric_meta);
-        st.iter_speed_metric.update(&(), &st.metric_meta);
+            .update(&LossInput::new(loss.clone().inner()), &st.metric_meta)
+            .expect("the loss metric must accept the window's loss");
+        st.iter_speed_metric
+            .update(&(), &st.metric_meta)
+            .expect("the iteration-speed metric must accept the step");
         let pc = |(acc, count): (f32, f32)| if count >= 0.5 { acc * 100. } else { f32::NAN };
         log::info!(
             "e {}/{}; it {}/{max_window_index}; loss {:0>7.4}; joint act {:0>5.1}% sil {:0>5.1}%; \

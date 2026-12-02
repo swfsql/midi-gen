@@ -71,10 +71,8 @@ use crate::utils::sanity::sanity as san;
 use burn::module::{Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
-use burn_mamba::modules::{GatedMlpConfig, LayersBuilder};
+use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
-use burn_mamba::utils::ClassCursors;
-use burn_mamba::utils::ClassLatent;
 
 pub mod regression;
 
@@ -106,23 +104,23 @@ pub struct IoArConfig {
     pub n_layer: usize,
     /// Configuration for each [`Mamba3`] block.
     pub mamba_block: Mamba3Config,
-    /// The **chunk length** of the chunked forward's SSD scan: burn-mamba's
-    /// `Mamba3SsdPath::SerialRecalculated(chunk_len)`. The training windows and the
+    /// The **scan options** of the chunked forward: burn-mamba's [`Mamba3ScanOptions`] — the
+    /// SSD path, the chunk length of the scan, and the pathway. The training windows and the
     /// teacher-forced span (`generation::chunked_span`) run that forward. The recurrent
     /// `step` and `prime` do not chunk, so they never read this.
     ///
     /// A cost knob, not a model knob: the scan pads the sequence up to a multiple of the
-    /// chunk length with positions that change nothing, and each chunk length computes the
-    /// same values and gradients up to float rounding. Only the shape of the work moves
+    /// chunk length with positions that change nothing, and each set of scan options computes
+    /// the same values and gradients up to float rounding. Only the shape of the work moves
     /// (speed, VRAM), and the param set does not change. It is still a config field, so a
     /// model config written before it existed does not load (`CLAUDE.md` §Conventions).
     ///
-    /// `None` hands the choice to burn-mamba's optimum (about `√(state_rank ·
-    /// per_head_dim)`), which is a rule that can change upstream, so a production config
-    /// sets a length. The tiny test configs set `Some(2)`, so the parity tests cross chunk
-    /// boundaries and the scan's padding.
-    #[config(default = "None")]
-    pub chunk_len: Option<usize>,
+    /// A chunk length of `None` hands the choice to burn-mamba's optimum (about
+    /// `√(state_rank · per_head_dim) / mimo_rank`), which is a rule that can change upstream,
+    /// so a production config sets a length. The tiny test configs set `Some(2)`, so the
+    /// parity tests cross chunk boundaries and the scan's padding.
+    #[config(default = "Mamba3ScanOptions::new(SsdPath::SerialRecalculated)")]
+    pub scan_options: Mamba3ScanOptions,
 
     // ---- per-lane io layout (mirrors `IoConfig`; set via [`Self::with_io_layout`]) ----
     #[config(default = 8)]
@@ -439,8 +437,8 @@ pub struct IoArConfig {
     #[config(default = false)]
     pub bypass: bool,
 
-    /// **Per-layer SwiGLU feed-forward sub-block** (burn-mamba's
-    /// [`GatedMlp`](burn_mamba::modules::GatedMlp)): with `Some(d_ff)` every Mamba layer runs
+    /// **Per-layer SwiGLU feed-forward sub-block** (burn-stack's
+    /// [`GatedMlp`](burn_mamba::burn_stack::modules::GatedMlp)): with `Some(d_ff)` every Mamba layer runs
     /// a second Pre-LN residual sub-block after its mixer,
     ///
     /// ```text
@@ -476,7 +474,7 @@ pub struct IoArConfig {
     /// How the **inter-layer residual** is threaded through the [`Layers`] stack.
     /// [`ResidualsConfig::Standard`] (the default, and the A/B control) is the plain additive
     /// Pre-LN skip every run so far has used; [`ResidualsConfig::MultiGate`] replaces it with
-    /// burn-mamba's Multi-Gate Residuals — `n_stream` parallel residual streams that grow by
+    /// burn-stack's Multi-Gate Residuals — `n_stream` parallel residual streams that grow by
     /// *accumulation* over the first `n_stream − 1` layers (stream 1 is the stack input,
     /// then each layer's output is appended as a new stream) and are thereafter each lerped
     /// towards the current layer output by their own sigmoid gate, before an attention pool
@@ -497,7 +495,7 @@ pub struct IoArConfig {
     /// **Output scale**: every MGR step is a convex combination, so the stack's output stays
     /// `O(1)` where the additive skip grows it with depth. This model always runs `norm_f`
     /// (an [`RmsNorm`]) before the output rim, so the two are interchangeable there and no
-    /// head has to be re-tuned for the switch — the caveat burn-mamba's module docs raise for
+    /// head has to be re-tuned for the switch — the caveat burn-stack's module docs raise for
     /// a norm-less latent head does not apply.
     ///
     /// Inert under [`Self::bypass`], which runs no layers to thread anything between. Changes
@@ -527,21 +525,21 @@ impl IoArConfig {
     /// Thread the stack's residuals through **Multi-Gate Residuals** over `n_stream` streams
     /// (see [`Self::residuals`]), deriving both bias knobs from this config's own depth:
     ///
-    /// - `init_bias` = burn-mamba's [`MultiGateResidualConfig::depth_init_bias`] over the
+    /// - `init_bias` = burn-stack's [`MultiGateResidualConfig::depth_init_bias`] over the
     ///   layers that actually *mix* — `n_layer − (n_stream − 1)`, the stack minus the ones
     ///   spent accumulating the streams. That is the Highway-Networks carry bias, scaled so a
     ///   layer's increment stays `O(1)` at this depth; computing it against the wrong depth is
     ///   the whole reason this is a method and not a literal at the experiment site.
-    /// - `init_bias_step` spreads the streams over that bias down to `0`, so they start on
+    /// - `init_bias_offset` spreads the streams over that bias down to `0`, so they start on
     ///   **different depth timescales** — a carry-biased stream that hands the stack input up
     ///   nearly untouched, an update-biased one that tracks the current layer. The paper's
-    ///   uniform init (every stream equal) is the `init_bias_step = 0` control, reachable by
+    ///   uniform init (every stream equal) is the `init_bias_offset = 0` control, reachable by
     ///   setting [`Self::residuals`] directly.
     ///
     /// `per_virtual_layer` is set but moot: this model configures no virtual-layer schedule,
     /// so virtual and real depth are the same `n_layer` either way.
     ///
-    /// Panics when the stack is too shallow to carry `n_stream` streams (burn-mamba's own
+    /// Panics when the stack is too shallow to carry `n_stream` streams (burn-stack's own
     /// assert — pick fewer streams, or set [`Self::residuals`] with an explicit bias).
     pub fn with_multi_gate_streams(self, n_stream: usize) -> Self {
         assert!(
@@ -561,7 +559,7 @@ impl IoArConfig {
             init_bias,
             // stream `i` starts at `init_bias · (1 − i/(n−1))`: the first carry-biased, the
             // last at `σ(0) = 0.5`.
-            init_bias_step: -init_bias / (n_stream - 1) as f64,
+            init_bias_offset: -init_bias / (n_stream - 1) as f64,
             per_virtual_layer: true,
         })
     }
@@ -982,8 +980,9 @@ pub struct IoAr {
     pub bypass: bool,
     /// Whether the data carries the opening lead-in — read only by [`IoAr::null_rim_io`].
     pub opening_lead_in: bool,
-    /// See [`IoArConfig::chunk_len`].
-    pub chunk_len: Option<usize>,
+    /// See [`IoArConfig::scan_options`]. A config, not a record: no param, nothing to save.
+    #[module(skip)]
+    pub scan_options: Mamba3ScanOptions,
 }
 
 impl IoArConfig {
@@ -1134,8 +1133,8 @@ impl IoArConfig {
                 .init(device),
             layers: LayersBuilder::<Mamba3Config>::new(self.n_layer, self.mamba_block.clone())
                 // The bootstrap: `k` learnable `d_model` rows opening the sequence, below
-                // `in_proj` (see [`IoArConfig::start_latents`]). burn-mamba owns their
-                // embedding param and their placement; midi-gen only carries the cursor.
+                // `in_proj` (see [`IoArConfig::start_latents`]). burn-stack's layer stack owns
+                // their embedding param and their placement; midi-gen only carries the cursor.
                 .with_class_latents(vec![ClassLatent::Start; self.start_latents])
                 // Optional per-layer SwiGLU sub-block (see [`IoArConfig::mlp_dim`]).
                 // Unrounded: nothing here has to match a reference checkpoint's shape.
@@ -1147,10 +1146,13 @@ impl IoArConfig {
                 // Plain additive skip, or Multi-Gate Residuals (see [`IoArConfig::residuals`]).
                 .with_residuals(self.residuals.clone())
                 // The knobs midi-gen does not use, off: each of the `n_layer` layers owns its
-                // own weights and runs once, and each keeps its residual.
+                // own weights and runs once, each keeps its residual, every layer
+                // back-propagates, and no layer parameter is held once per application.
                 .with_n_virtual_layers(None)
                 .with_ignore_first_residual(false)
                 .with_ignore_last_residual(false)
+                .with_grad_horizon(None)
+                .with_untied(Vec::new())
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
             early_out_proj,
@@ -1178,7 +1180,7 @@ impl IoArConfig {
             gate_from_query: self.gate_from_query,
             bypass: self.bypass,
             opening_lead_in: self.opening_lead_in,
-            chunk_len: self.chunk_len,
+            scan_options: self.scan_options.clone(),
         }
     }
 }
@@ -1729,7 +1731,7 @@ impl IoAr {
                     .clone()
                     .expect("gate_from_query reads the gates off the temporal query");
                 let g = burn::tensor::activation::sigmoid(gate_proj.forward(q));
-                let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
+                let g_m = g.clone().inner();
                 let means = Tensor::cat(
                     vec![
                         g_m.clone().narrow(1, 0, slots).mean(),
@@ -1745,7 +1747,7 @@ impl IoAr {
             } else {
                 // Per-lane columns off the shared state; halves: `[b, seq, 2, lanes, slots]`.
                 let g = burn::tensor::activation::sigmoid(gate_proj.forward(x));
-                let g_m = crate::utils::strip_if(g.clone(), g.device().is_autodiff());
+                let g_m = g.clone().inner();
                 let means = Tensor::cat(
                     vec![
                         g_m.clone().narrow(2, 0, LANES * slots).mean(),
@@ -2048,9 +2050,9 @@ impl IoAr {
         &self,
         io: Tensor<3>,
         clock: Option<Tensor<3>>,
-        caches: Mamba3Caches,
+        caches: Vec<Mamba3Cache>,
         cursors: &mut ClassCursors,
-    ) -> (Tensor<3>, Mamba3Caches, ChainInputs, Option<Tensor<1>>) {
+    ) -> (Tensor<3>, Vec<Mamba3Cache>, ChainInputs, Option<Tensor<1>>) {
         let [b, seq, _width] = io.dims();
         let primed = self.primed_rows(cursors);
         // The rim runs one tick ahead of the temporal path when the latents fire: its extra
@@ -2073,8 +2075,11 @@ impl IoAr {
             let (x, caches) = self.layers.forward(
                 x,
                 Some(caches),
-                Mamba3SsdPath::SerialRecalculated(self.chunk_len),
+                self.scan_options.clone(),
                 Some(cursors),
+                // No padding mask: the hold-padded tail of a window already has zero weight in
+                // the loss, and nothing reads the state after a song's last tick.
+                None,
             );
             // The cursor counts user tokens AND emitted latents, so the difference is what
             // this chunk spliced — all of them (`Start`, so they lead the output) or none.
@@ -2102,7 +2107,7 @@ impl IoAr {
     /// predict: the seedless bootstrap, and the recurrent twin of the leading prediction
     /// [`Self::forward_with_caches`] returns.
     ///
-    /// `prime` then `step` runs exactly the sequence a bare `step` would (burn-mamba's
+    /// `prime` then `step` runs exactly the sequence a bare `step` would (burn-stack's
     /// contract), so a rollout that primes once and steps thereafter is tick-for-tick what
     /// training's chunked window is.
     ///
@@ -2114,9 +2119,9 @@ impl IoAr {
     pub fn prime(
         &self,
         batch: usize,
-        caches: Mamba3Caches,
+        caches: Vec<Mamba3Cache>,
         cursors: &mut ClassCursors,
-    ) -> (Option<(Tensor<2>, ChainInputs)>, Mamba3Caches) {
+    ) -> (Option<(Tensor<2>, ChainInputs)>, Vec<Mamba3Cache>) {
         if self.bypass {
             return (None, caches);
         }
@@ -2150,9 +2155,9 @@ impl IoAr {
         &self,
         io: Tensor<2>,
         clock: Option<Tensor<2>>,
-        caches: Mamba3Caches,
+        caches: Vec<Mamba3Cache>,
         cursors: &mut ClassCursors,
-    ) -> (Tensor<2>, Mamba3Caches, ChainInputs) {
+    ) -> (Tensor<2>, Vec<Mamba3Cache>, ChainInputs) {
         let clock3 = clock.map(|c| c.unsqueeze_dim::<3>(1));
         let (x, p_rows, io_rows) = self.input_rim(io.unsqueeze_dim::<3>(1), &clock3, 0);
         let (x, caches) = if self.bypass {
@@ -2201,10 +2206,10 @@ impl IoAr {
         loss_weight: Option<Tensor<3>>,
         collection: Option<Tensor<3>>,
         frontier_mask: Option<Tensor<3>>,
-        caches: Mamba3Caches,
+        caches: Vec<Mamba3Cache>,
         cursors: &mut ClassCursors,
         config: &IoConfig,
-    ) -> (regression::RegressionOutputIo, Mamba3Caches) {
+    ) -> (regression::RegressionOutputIo, Vec<Mamba3Cache>) {
         let [b, sequence, _w] = io.dims();
         assert!(
             sequence > 1,
@@ -2240,12 +2245,12 @@ impl IoAr {
         // wants `P(octave | true pitch class)` by definition, and for argmax correctness the
         // target and predicted conditionings coincide whenever the first factor is right —
         // and when it is wrong the tick is already counted incorrect.
-        let logits = self.condition_logits(logits, targets.clone().detach(), &chain);
+        let logits = self.condition_logits(logits, targets.clone(), &chain);
         let io_dim = self.io_dim();
         // Which folded batch rows are the drum lane. `fold_lanes` lays rows out as
-        // `batch · LANES + lane`, so it is every 16th row. A loss-side constant, created on
-        // the logits' device (never lifted onto it — see CLAUDE.md §Autodiff device
-        // discipline); `regression_loss` strips its own metric copy.
+        // `batch · LANES + lane`, so it is every 16th row. A loss-side constant, built plain
+        // on the device under the logits' (see CLAUDE.md §Autodiff device discipline), so it
+        // costs the tracked loss no graph step.
         let drum_mask = {
             let rows = b * LANES;
             let flags: Vec<f32> = (0..rows)
@@ -2253,7 +2258,7 @@ impl IoAr {
                 .collect();
             Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(flags, [rows]),
-                &logits.device(),
+                &logits.device().inner(),
             )
             .reshape([rows, 1])
             .cast(logits.dtype())

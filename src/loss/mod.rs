@@ -1,5 +1,5 @@
 use burn::prelude::*;
-use burn_mamba::utils::div_eps;
+use burn_mamba::burn_stack::utils::div_eps;
 
 pub mod binary_cross_entropy {
     use super::*;
@@ -275,8 +275,8 @@ pub mod fingers {
         let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
         let active = (rest.neg() + 1.).reshape([batch_size, sequence, fingers]);
         // ≥1 active finger ⇒ the tick bears a note. (Like all the joint helpers this is a
-        // gradient-free metric; callers pass inner-backend tensors — stripped once via
-        // `crate::utils::strip_if` — so every op here runs off the autodiff device.)
+        // gradient-free metric; callers pass plain tensors — taken down once with `inner()`
+        // in `regression_loss` — so every op here runs off autodiff.)
         active
             .sum_dim(2)
             .reshape([batch_size, sequence])
@@ -300,8 +300,8 @@ pub mod fingers {
 /// target** is the active indicator `1 − class0` and the **key target** is the class
 /// `1..128` mass (all-zero, hence masked out, on rest fingers). Reuses
 /// [`fingers::split_fingers`] (finger-major reshape) and [`fingers::active_tick_mask`]
-/// (targets-only, unchanged). All metrics here are gradient-free: callers pass inner-backend
-/// tensors (stripped once via `crate::utils::strip_if`), so nothing here touches autodiff.
+/// (targets-only, unchanged). All metrics here are gradient-free: callers pass plain tensors
+/// (taken down once with `inner()` in `regression_loss`), so nothing here touches autodiff.
 pub mod gate_key {
     use super::*;
 

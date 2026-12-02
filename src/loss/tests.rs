@@ -688,24 +688,19 @@ mod numeric {
     }
 }
 
-/// Characterization of the **current burn behavior** around an Int/Bool → Float cast and the
-/// autodiff backend (see the "Autodiff device discipline" section of `CLAUDE.md`). These tests
-/// **all pass** and intentionally pin today's behavior — they are NOT failing/red TODOs.
+/// Pins of **intended** burn 0.22.1 behaviour around an Int/Bool → Float cast (see
+/// `CLAUDE.md` §Autodiff device discipline, and §2 of burn-stack's
+/// `docs/burn/autodiff-semantics.md`).
 ///
-/// What they pin:
-/// - **Bug (still live):** `argmax(..).float()` / `bool.float()` on a tensor *derived from* an
-///   autodiff source **re-promotes** the result back onto the autodiff backend. As of the burn
-///   bump at `3f3018a` the Int/Bool intermediate now reports `is_autodiff() == true` outright
-///   rather than hiding the inherited `checkpointing` marker behind a `false` — the cast's
-///   outcome is unchanged, only its visibility. See `*_relifts_to_autodiff`.
-/// - **Mitigation:** the current burn's `.inner()` clears that marker, so stripping with
-///   `.inner()` BEFORE the cast keeps the result plain. See `*_inner`. This is the rule the
-///   codebase follows, and it is unaffected by the visibility change above.
-/// - **Control:** a plain-origin tensor (never autodiff) never re-promotes.
-///
-/// If burn fixes the cast, the `*_relifts_to_autodiff` tests go red — at which point flip their
-/// final assertion to `!is_autodiff()` (the desired invariant) and drop this note.
-mod autodiff_implicit_recast {
+/// - **Int and bool tensors carry the autodiff context, by design.** An `argmax` or a
+///   comparison of an autodiff tensor gives an int/bool tensor that autodiff never tracks
+///   but that still holds the enabled context, so the cast back to float lands on autodiff.
+///   See `*_carries_the_autodiff_context`.
+/// - **The rule this pins:** take a tensor down with `inner()` BEFORE an argmax or a
+///   comparison that a cast to float follows, and the whole chain stays plain. See
+///   `taking_down_before_*`. Every metric chain in the codebase follows it.
+/// - **Control:** a plain-origin tensor stays plain through the cast.
+mod int_and_bool_carry_the_autodiff_context {
     use burn::prelude::*;
 
     fn ad_device() -> Device {
@@ -717,67 +712,62 @@ mod autodiff_implicit_recast {
     }
 
     #[test]
-    fn int_into_float_relifts_to_autodiff() {
+    fn an_argmax_carries_the_autodiff_context_so_its_float_cast_stays_on_autodiff() {
         let x = sample(&ad_device()); // (autodiff)
-        assert!(x.device().is_autodiff()); // ok (autodiff)
-        let x_idx = x.argmax(1); // float->int
-        // since `3f3018a`'s burn bump the Int intermediate REPORTS the autodiff kind it always
-        // carried; before, this read `false` and the promotion only surfaced after the cast.
+        assert!(x.is_autodiff());
+        let x_idx = x.argmax(1); // float->int: untracked, but it holds the enabled context
         assert!(x_idx.device().is_autodiff());
         let x_idx = x_idx.float(); // int->float
-        // BUG: still on the autodiff backend.
         assert!(
-            x_idx.device().is_autodiff(),
-            "expected int->float to re-promote (current burn bug)"
+            x_idx.is_autodiff(),
+            "an int tensor of autodiff origin carries the context into its float cast"
         );
     }
 
     #[test]
-    fn int_into_float_inner() {
+    fn taking_down_before_an_argmax_keeps_the_float_cast_plain() {
         let x = sample(&ad_device()); // (autodiff)
-        assert!(x.device().is_autodiff()); // ok (autodiff)
-        let x = x.inner(); // (plain — clears the checkpointing marker)
-        assert!(!x.device().is_autodiff()); // ok (plain)
+        assert!(x.is_autodiff());
+        let x = x.inner(); // taken down: plain
+        assert!(!x.is_autodiff());
         let x_idx = x.argmax(1); // float->int
-        assert!(!x_idx.device().is_autodiff()); // ok (plain)
+        assert!(!x_idx.device().is_autodiff());
         let x_idx = x_idx.float(); // int->float
-        assert!(!x_idx.device().is_autodiff()); // ok (plain — no marker to re-promote from)
+        assert!(!x_idx.is_autodiff()); // plain: there is no context to carry
     }
 
     #[test]
-    fn bool_into_float_relifts_to_autodiff() {
+    fn a_comparison_carries_the_autodiff_context_so_its_float_cast_stays_on_autodiff() {
         let x = sample(&ad_device()); // (autodiff)
-        assert!(x.device().is_autodiff()); // ok (autodiff)
-        let x_mask = x.greater_equal_elem(1.0); // float->bool
-        // as above: the Bool intermediate now reports the autodiff kind outright.
+        assert!(x.is_autodiff());
+        let x_mask = x.greater_equal_elem(1.0); // float->bool: untracked, enabled context
         assert!(x_mask.device().is_autodiff());
         let x_mask = x_mask.float(); // bool->float
-        // BUG: still on the autodiff backend.
         assert!(
-            x_mask.device().is_autodiff(),
-            "expected bool->float to re-promote (current burn bug)"
+            x_mask.is_autodiff(),
+            "a bool tensor of autodiff origin carries the context into its float cast"
         );
     }
 
     #[test]
-    fn bool_into_float_inner() {
+    fn taking_down_before_a_comparison_keeps_the_float_cast_plain() {
         let x = sample(&ad_device()); // (autodiff)
-        assert!(x.device().is_autodiff()); // ok (autodiff)
-        let x = x.inner(); // (plain — clears the checkpointing marker)
-        assert!(!x.device().is_autodiff()); // ok (plain)
+        assert!(x.is_autodiff());
+        let x = x.inner(); // taken down: plain
+        assert!(!x.is_autodiff());
         let x_mask = x.greater_equal_elem(1.0); // float->bool
-        assert!(!x_mask.device().is_autodiff()); // ok (plain)
+        assert!(!x_mask.device().is_autodiff());
         let x_mask = x_mask.float(); // bool->float
-        assert!(!x_mask.device().is_autodiff()); // ok (plain — no marker to re-promote from)
+        assert!(!x_mask.is_autodiff()); // plain: there is no context to carry
     }
 
     #[test]
-    fn plain_origin_does_not_lift() {
+    fn a_plain_origin_stays_plain_through_the_cast() {
         let x = sample(&Device::default()); // (plain)
-        assert!(!x.device().is_autodiff()); // ok (plain)
+        assert!(!x.is_autodiff());
         let x_idx = x.argmax(1); // float->int (plain)
-        assert!(!x_idx.device().is_autodiff()); // ok (plain)
+        assert!(!x_idx.device().is_autodiff());
         let x_idx = x_idx.float(); // int->float
-        assert!(!x_idx.device().is_autodiff()); // ok (plain)
+        assert!(!x_idx.is_autodiff());
     }
 }

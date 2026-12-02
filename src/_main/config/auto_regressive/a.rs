@@ -6,8 +6,8 @@
 //! fields are sourced from it at launch (`ar_launch`), so the two can never drift.
 
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
+use burn_mamba::burn_stack::utils::{CosineAnnealingLr, Lr};
 use burn_mamba::prelude::*;
-use burn_mamba::utils::{CosineAnnealingLr, Lr};
 use midi_gen::auto_regressive::model::IoArConfig;
 use midi_gen::auto_regressive::train::TrainingConfig;
 use midi_gen::song::corpus::LaneOrder;
@@ -40,6 +40,21 @@ pub fn block_config() -> Mamba3Config {
         .with_ngroups(1)
         // MIMO: 4 parallel B/C rank channels per head.
         .with_mimo_rank(4)
+        // One recurrence step per tick (stock Mamba-3). More micro-steps multiply the cost of
+        // the recurrence.
+        .with_micro_steps(1)
+        // The trapezoid's β tap reads the previous tick: the stock lag-1 rule. At one
+        // micro-step the other patterns either equal it or switch the trapezoid off.
+        .with_tap_pattern(TapPattern::HorizontalCarryOver)
+        // Each head's decay is projected from the tick (stock Mamba-3), not computed by a
+        // Kalman filter.
+        .with_gain(Gain::Projected)
+        // The initial κ of a Kalman gain. No effect here: the gain is `Projected`.
+        .with_kalman_kappa_init(1e-2)
+        // No tropical (max-plus) register beside the state.
+        .with_tropical(Tropical::None)
+        // Every parameter of a layer is held once: this stack applies each layer once.
+        .with_untied(Vec::new())
         // A ∈ (−∞, −a_floor]: A never reaches 0, so no head becomes a pure integrator.
         .with_a_floor(1e-4)
         // The initial Δ (step size) of each head is log-uniform in [dt_min, dt_max], so the
@@ -53,15 +68,17 @@ pub fn block_config() -> Mamba3Config {
         // A bias on the block's own in_proj and out_proj. The per-layer MLP follows this flag
         // too.
         .with_has_proj_bias(true)
-        // No learnable h₀: each sequence starts from the zero state, and the start latents
-        // (`IoArConfig::start_latents`) wind it up instead.
-        .with_has_learnable_init_state(false)
         // Rotate every B/C dimension of the state (full RoPE).
-        .with_rope_fraction(1.0)
+        .with_rotation_fraction(1.0)
         // A per-head gated RMSNorm before out_proj, in place of the plain SiLU gate.
         .with_has_outproj_norm(true)
         // The abelian 2-D rotation (the Mamba-3 RoPE). `Quaternion4D` is the non-abelian one.
         .with_rotation(RotationKind::Complex2D)
+        // One unit of Δ may turn a head's state by up to 2π (a full turn), so a half-turn
+        // sits inside tanh's range, where it still has a gradient. Taken on purpose: the code
+        // before the burn-mamba bump behaved as 1.0, which puts the half-turn on tanh's
+        // asymptote, and every run up to ALL-039 trained that way.
+        .with_rotation_range(2.0)
         // The SISO kernels. No effect at mimo_rank 4: only the general MIMO branch runs.
         .with_siso_specialization(true)
         .with_siso_specialization_decode(true)
@@ -124,11 +141,17 @@ pub fn io() -> IoConfig {
 /// The default model config.
 pub fn model_config() -> IoArConfig {
     IoArConfig::new(12, block_config())
-        // The chunk length of the training forward's SSD scan. 96 is what burn-mamba's
-        // optimum gave this block at the pin ALL-039 trained on (√(224 · 32) ≈ 84, rounded up
-        // to a multiple of 32), so runs keep that chunking. It moves speed and VRAM; the values
-        // and the gradients move only by float rounding.
-        .with_chunk_len(Some(96))
+        // The scan options of the training forward: the recomputing serial SSD path (it saves
+        // memory in the backward), on the single-SSD pathway (about half the training memory
+        // of double-SSD). The chunk length 96 is what burn-mamba's optimum gave this block at
+        // the pin ALL-039 trained on (√(224 · 32) ≈ 84, rounded up to a multiple of 32), so
+        // runs keep that chunking. These move speed and VRAM; the values and the gradients
+        // move only by float rounding.
+        .with_scan_options(
+            Mamba3ScanOptions::new(SsdPath::SerialRecalculated)
+                .with_chunk_len(Some(96))
+                .with_pathway(Pathway::SingleSsd),
+        )
         // the layout is re-sourced from `io()` at launch; this keeps the standalone config
         // valid before that.
         .with_io_layout(&io())
@@ -213,13 +236,13 @@ pub fn model_config() -> IoArConfig {
 /// The default training config.
 pub fn training_config() -> TrainingConfig {
     let warmup = 50;
-    // Learning-rate schedule: linear warmup → cosine decay. `total_steps` is in optimizer
-    // steps (one per window), a tunable decay horizon rather than an exact run length.
+    // Learning-rate schedule: linear warmup → cosine decay. `total_training_steps` is in
+    // optimizer steps (one per window), a tunable decay horizon rather than an exact run length.
     let lr = Lr::CosineAnnealing(
         CosineAnnealingLr::new(400_000)
             .with_max_lr(2e-4)
             .with_min_lr(4e-5)
-            .with_warmup_steps(warmup),
+            .with_warmup_training_steps(warmup),
     );
 
     TrainingConfig::new(NoteSequenceConfig::new(), io(), adam_w())

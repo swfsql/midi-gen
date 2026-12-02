@@ -357,10 +357,10 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
             .with_per_head_dim(1)
             .with_ngroups(1)
             .with_mimo_rank(1)
-            .with_rope_fraction(1.0)
+            .with_rotation_fraction(1.0)
             .with_rotation(RotationKind::Complex2D),
     )
-    .with_chunk_len(Some(2))
+    .with_scan_options(Mamba3ScanOptions::new(SsdPath::SerialRecalculated).with_chunk_len(Some(2)))
     .with_io_layout(&io)
     .with_finger_factor_dim(Some(4))
     .with_lane_factor_dim(Some(3))
@@ -399,13 +399,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
 
     // the recurrent path the rollout used to run: prime for tick 0, then one step per tick
     // carrying that tick's clock position.
-    let mut caches: Mamba3Caches = cache::Mamba3SingleSsdCachesConfig::new_from_block_config(
-        config.model.n_layer,
-        1,
-        config.model.mamba_block.clone(),
-    )
-    .init(&device)
-    .into();
+    let mut caches = model.layers.zero_caches(1, &device);
     let mut cursors = ClassCursors::stream();
     let width = LANES * io.io_dim();
     for t in 0..total {
@@ -454,7 +448,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
             .with_per_head_dim(1)
             .with_ngroups(1)
             .with_mimo_rank(1)
-            .with_rope_fraction(1.0)
+            .with_rotation_fraction(1.0)
             .with_rotation(RotationKind::Complex2D),
     )
     .with_io_layout(&io)
