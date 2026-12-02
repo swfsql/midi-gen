@@ -26,19 +26,45 @@ pub fn adam_w() -> AdamWConfig {
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
 }
 
+/// The Mamba-3 block. Every field is set here, so a change upstream cannot change what a
+/// run trains.
 pub fn block_config() -> Mamba3Config {
-    Mamba3Config::new(384) // d_model
+    Mamba3Config::new(384) // d_model: the residual stream width
+        // The width of each head's SSM state. Even, because the rotation pairs its dimensions.
         .with_state_rank(224)
+        // d_inner = expand · d_model = 384: no widening inside the block.
         .with_expand(1)
-        // d_inner = 384, per_head_dim = 32, nheads = 12
+        // nheads = d_inner / per_head_dim = 384 / 32 = 12.
         .with_per_head_dim(32)
+        // One B/C group, shared by all 12 heads.
         .with_ngroups(1)
+        // MIMO: 4 parallel B/C rank channels per head.
         .with_mimo_rank(4)
-        .with_rope_fraction(1.0)
-        .with_has_proj_bias(true)
-        .with_has_outproj_norm(true)
-        .with_rotation(RotationKind::Complex2D)
+        // A ∈ (−∞, −a_floor]: A never reaches 0, so no head becomes a pure integrator.
+        .with_a_floor(1e-4)
+        // The initial Δ (step size) of each head is log-uniform in [dt_min, dt_max], so the
+        // heads start on a spread of timescales…
+        .with_dt_min(1e-3)
+        .with_dt_max(0.1)
+        // …and a draw below this floor is raised to it. No effect here: dt_min is above it.
+        .with_dt_init_floor(1e-4)
+        // The runtime clamp of Δ after its softplus: one tick takes a step of at most 10.
         .with_dt_limit((0., 10.))
+        // A bias on the block's own in_proj and out_proj. The per-layer MLP follows this flag
+        // too.
+        .with_has_proj_bias(true)
+        // No learnable h₀: each sequence starts from the zero state, and the start latents
+        // (`IoArConfig::start_latents`) wind it up instead.
+        .with_has_learnable_init_state(false)
+        // Rotate every B/C dimension of the state (full RoPE).
+        .with_rope_fraction(1.0)
+        // A per-head gated RMSNorm before out_proj, in place of the plain SiLU gate.
+        .with_has_outproj_norm(true)
+        // The abelian 2-D rotation (the Mamba-3 RoPE). `Quaternion4D` is the non-abelian one.
+        .with_rotation(RotationKind::Complex2D)
+        // The SISO kernels. No effect at mimo_rank 4: only the general MIMO branch runs.
+        .with_siso_specialization(true)
+        .with_siso_specialization_decode(true)
 }
 
 /// The io layout + per-head loss weights — the data-side source of truth.
@@ -98,6 +124,11 @@ pub fn io() -> IoConfig {
 /// The default model config.
 pub fn model_config() -> IoArConfig {
     IoArConfig::new(12, block_config())
+        // The chunk length of the training forward's SSD scan. 96 is what burn-mamba's
+        // optimum gave this block at the pin ALL-039 trained on (√(224 · 32) ≈ 84, rounded up
+        // to a multiple of 32), so runs keep that chunking. It moves speed and VRAM; the values
+        // and the gradients move only by float rounding.
+        .with_chunk_len(Some(96))
         // the layout is re-sourced from `io()` at launch; this keeps the standalone config
         // valid before that.
         .with_io_layout(&io())

@@ -345,7 +345,8 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
     // ticks are fed as inputs, and which clock position each one is paired with.
     //
     // The clock is ENABLED here on purpose: with it off, an off-by-one in the pairing would
-    // pass unnoticed.
+    // pass unnoticed. The chunk length is 2 on purpose too: the 2 start latents and 5 input
+    // ticks are then 4 chunks, the last one padded, so the span crosses chunk boundaries.
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let model_cfg = IoArConfig::new(
@@ -359,6 +360,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
             .with_rope_fraction(1.0)
             .with_rotation(RotationKind::Complex2D),
     )
+    .with_chunk_len(Some(2))
     .with_io_layout(&io)
     .with_finger_factor_dim(Some(4))
     .with_lane_factor_dim(Some(3))

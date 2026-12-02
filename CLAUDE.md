@@ -600,11 +600,16 @@ was 0, so a whole stacked step shares one position.
 ### Mamba-3 usage
 
 `Layers<Mamba3>` (via `LayersBuilder::<Mamba3Config>`) with
-`Mamba3SsdPath::SerialRecalculated(None)` and `RotationKind::Complex2D`. `forward()` =
-chunked/parallel (training); `step()` = recurrent decode (generation); `prime()` = the class
-latents alone, no user token (the bootstrap) — all three must agree tick for tick (pinned by
-`model::tests::step_matches_the_chunked_forward_tick_by_tick` and
-`prime_then_step_matches_the_chunked_forward_under_start_latents`).
+`Mamba3SsdPath::SerialRecalculated(chunk_len)` and `RotationKind::Complex2D`. The chunk
+length is a model-config field, `IoArConfig::chunk_len` (96 in production; `None` = burn-mamba's
+optimum, a rule that can change upstream). It is a cost knob: every chunk length computes the
+same values and gradients, up to float rounding. The experiment config sets every
+`Mamba3Config` field, and the model sets every `LayersBuilder` knob it does not use to off,
+so no burn-mamba default decides the block or the layer stack of a run. `forward()` = chunked/parallel (training); `step()` = recurrent decode (generation);
+`prime()` = the class latents alone, no user token (the bootstrap) — all three must agree
+tick for tick (pinned by `model::tests::step_matches_the_chunked_forward_tick_by_tick` and
+`prime_then_step_matches_the_chunked_forward_under_start_latents`; the tiny test configs use
+a chunk length of 2, so those tests cross chunk boundaries).
 Streaming state lives in `Mamba3Caches`; `utils/cache.rs` detaches caches between windows.
 
 **Optional per-layer MLP** (`IoArConfig::mlp_dim`, default `None` = the A/B control): with

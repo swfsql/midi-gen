@@ -30,8 +30,12 @@ fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 /// The toy model. **No start latents** by default: they add one leading prediction (see
 /// [`IoAr::primed_rows`]) which would shift every hand-derived count below; the tests that are
 /// about the bootstrap opt back in with `with_start_latents`.
+///
+/// A chunk length of 2, so a few ticks already cross chunk boundaries and the scan's padding:
+/// 3 ticks are 2 chunks (one padded position), 3 start latents and 3 ticks are 3 chunks.
 fn tiny_config(io: &IoConfig) -> IoArConfig {
     IoArConfig::new(1, tiny_mamba3(2))
+        .with_chunk_len(Some(2))
         .with_io_layout(io)
         .with_start_latents(0)
 }

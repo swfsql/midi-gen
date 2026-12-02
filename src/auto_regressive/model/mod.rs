@@ -106,6 +106,23 @@ pub struct IoArConfig {
     pub n_layer: usize,
     /// Configuration for each [`Mamba3`] block.
     pub mamba_block: Mamba3Config,
+    /// The **chunk length** of the chunked forward's SSD scan: burn-mamba's
+    /// `Mamba3SsdPath::SerialRecalculated(chunk_len)`. The training windows and the
+    /// teacher-forced span (`generation::chunked_span`) run that forward. The recurrent
+    /// `step` and `prime` do not chunk, so they never read this.
+    ///
+    /// A cost knob, not a model knob: the scan pads the sequence up to a multiple of the
+    /// chunk length with positions that change nothing, and each chunk length computes the
+    /// same values and gradients up to float rounding. Only the shape of the work moves
+    /// (speed, VRAM), and the param set does not change. It is still a config field, so a
+    /// model config written before it existed does not load (`CLAUDE.md` §Conventions).
+    ///
+    /// `None` hands the choice to burn-mamba's optimum (about `√(state_rank ·
+    /// per_head_dim)`), which is a rule that can change upstream, so a production config
+    /// sets a length. The tiny test configs set `Some(2)`, so the parity tests cross chunk
+    /// boundaries and the scan's padding.
+    #[config(default = "None")]
+    pub chunk_len: Option<usize>,
 
     // ---- per-lane io layout (mirrors `IoConfig`; set via [`Self::with_io_layout`]) ----
     #[config(default = 8)]
@@ -965,6 +982,8 @@ pub struct IoAr {
     pub bypass: bool,
     /// Whether the data carries the opening lead-in — read only by [`IoAr::null_rim_io`].
     pub opening_lead_in: bool,
+    /// See [`IoArConfig::chunk_len`].
+    pub chunk_len: Option<usize>,
 }
 
 impl IoArConfig {
@@ -1127,6 +1146,11 @@ impl IoArConfig {
                 }))
                 // Plain additive skip, or Multi-Gate Residuals (see [`IoArConfig::residuals`]).
                 .with_residuals(self.residuals.clone())
+                // The knobs midi-gen does not use, off: each of the `n_layer` layers owns its
+                // own weights and runs once, and each keeps its residual.
+                .with_n_virtual_layers(None)
+                .with_ignore_first_residual(false)
+                .with_ignore_last_residual(false)
                 .init(device),
             norm_f: RmsNormConfig::new(d_model).init(device),
             early_out_proj,
@@ -1154,6 +1178,7 @@ impl IoArConfig {
             gate_from_query: self.gate_from_query,
             bypass: self.bypass,
             opening_lead_in: self.opening_lead_in,
+            chunk_len: self.chunk_len,
         }
     }
 }
@@ -2048,7 +2073,7 @@ impl IoAr {
             let (x, caches) = self.layers.forward(
                 x,
                 Some(caches),
-                Mamba3SsdPath::SerialRecalculated(None),
+                Mamba3SsdPath::SerialRecalculated(self.chunk_len),
                 Some(cursors),
             );
             // The cursor counts user tokens AND emitted latents, so the difference is what
