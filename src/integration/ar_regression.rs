@@ -6,14 +6,15 @@
 //! pinned here is the wiring the unit tests cannot see: that the loss backpropagates to both
 //! rims, that the shared alphabets carry gradient from every lane, that the metric
 //! populations partition the window exactly, and that a song's consecutive windows carry the
-//! class-latent cursor the way the trainer's loop assumes.
+//! class-latent cursor the way the trainer's loop assumes. The backward tests run on
+//! [`balanced_device`], the device the binary trains on.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
 
 #[test]
 fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
-    let device = Device::default().autodiff();
+    let device = balanced_device();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let cfg = tiny_io_ar_config(&io);
@@ -85,7 +86,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
     // What must survive all of that: the loss still reaches every remaining weight, including
     // the ones that are now doing double duty (a tied map gets gradient from BOTH rims) and
     // the per-readout scales that buy the output magnitude back.
-    let device = Device::default().autodiff();
+    let device = balanced_device();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let cfg = tiny_io_ar_config_shared(&io);

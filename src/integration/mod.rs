@@ -70,6 +70,14 @@ pub(super) fn tiny_io_ar_config_shared(io: &IoConfig) -> IoArConfig {
         .with_lane_address_rank(Some(1))
 }
 
+/// The device the binary trains on (`main.rs`): autodiff with gradient checkpointing, i.e. the
+/// `Balanced` strategy. A backward test builds every tensor of its forward on this one device,
+/// so a tensor that reaches the forward with another strategy panics here, as it would in a
+/// run.
+pub(super) fn balanced_device() -> Device {
+    Device::default().autodiff().gradient_checkpointing()
+}
+
 pub(super) fn ar_caches(cfg: &IoArConfig, batch: usize, device: &Device) -> Mamba3Caches {
     Mamba3SingleSsdCachesConfig::new_from_block_config(cfg.n_layer, batch, cfg.mamba_block.clone())
         .init(device)
@@ -210,9 +218,23 @@ pub(super) fn aligned(smf: Smf<'static>, io: &IoConfig) -> AlignedSong {
 
 /// A whole aligned song as the model's `[1, ticks, 16 · io_dim]` input.
 pub(super) fn aligned_window(aligned: &AlignedSong, io: &IoConfig, device: &Device) -> Tensor<3> {
-    let len = aligned.t_global();
+    aligned_window_at(aligned, 0, aligned.t_global(), io, device)
+}
+
+/// The `len` grid ticks from `start` of an aligned song, as the model's `[1, len, 16 · io_dim]`
+/// input: one training window.
+pub(super) fn aligned_window_at(
+    aligned: &AlignedSong,
+    start: usize,
+    len: usize,
+    io: &IoConfig,
+    device: &Device,
+) -> Tensor<3> {
     Tensor::<3>::from_data(
-        burn::tensor::TensorData::new(aligned.window_io(0, len, io), [1, len, LANES * io.io_dim()]),
+        burn::tensor::TensorData::new(
+            aligned.window_io(start, len, io),
+            [1, len, LANES * io.io_dim()],
+        ),
         device,
     )
 }
