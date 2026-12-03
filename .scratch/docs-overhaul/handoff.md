@@ -58,14 +58,11 @@ Read its C first:
 - Its `CLAUDE.md` after ticket 03 (219 lines): the target shape for a consumer
   repo.
 
-burn-mamba-example is the user's reference. Read its local HEAD: it can hold
-commits that are not pushed yet. Read **burn-mamba** and **burn-stack** only
-at `origin/main` (`git show origin/main:<path>`). Other sessions can have
-unpushed changes in their working trees.
+burn-mamba-example is the user's reference.
 
 ## 3. The primary sources (read them; do not trust this summary over them)
 
-**Siblings (at `origin/main`):**
+**Siblings:**
 
 - `CLAUDE.md` of burn-mamba (289 lines) and burn-stack (255 lines). Their
   sections: What This Project Is, Build & Test Commands, Rules (Code, Docs,

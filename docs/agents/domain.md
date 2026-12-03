@@ -14,17 +14,9 @@ If `GLOSSARY.md` or `docs/adr/` does not exist, **continue silently**. Do not re
 
 The two sibling glossaries describe the HEAD of their repos. The burn-mamba rev that `Cargo.toml` pins can be older, so the pinned API can use older names. Use the glossary terms in new prose. Keep each name of the pinned API as it is. The pin wins for what builds.
 
-### Words with two senses
+### Words that the sibling glossaries also define
 
-Some words have one sense in a sibling glossary and another sense in this repo:
-
-- **step**: the recurrent call in burn-stack. A slice of musical time here.
-- **row**: one sequence of a batch in burn-stack. One io tick of a lane here.
-- **slot**: one entry of a fixed-size buffer in burn-stack. A lane slot or a change slot here.
-- **head**: one recurrence of a plant in burn-mamba. An output head of the loss here.
-- **gate**: the SiLU output gate `z` in burn-mamba. A note gate or a rim gate here.
-
-Until `GLOSSARY.md` resolves one of these words, make its sense clear each time you use it.
+`GLOSSARY.md` uses each sibling term with the sibling meaning. Where this repo needs another sense of a sibling word, the glossary gives it a qualified term. The bare word then goes on an `_Avoid_` line. Examples: **musical step** (not "step"), **lane tick** (not "row"), **output head** (not "head"), and **note gate** or **rim gate** (not "gate").
 
 ## Before you write autodiff code
 
