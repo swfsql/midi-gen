@@ -1,5 +1,3 @@
-#![allow(warnings)]
-
 use burn::prelude::*;
 use log::info;
 use midi_gen::auto_regressive;

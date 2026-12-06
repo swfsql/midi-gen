@@ -119,8 +119,8 @@ box list and `tmp/`), and the commit of this note (the rest).
 - **The binary.** `src/main.rs` has `#![allow(warnings)]`, so a warning of the
   binary does not reach the check. With `--force-warn` on `unused`,
   `dead_code`, `deprecated` and `unused_must_use`, the binary gave no warning.
-  This ticket keeps the attribute. A note for ticket 07: it can delete the
-  attribute.
+  After the review, the maintainer asked to delete the attribute. Without it,
+  the three `cargo check` steps gave no warning on the binary.
 - **The corpus flag.** `AppArgs::parse_from` reads the arguments after the
   executable path, so a test can parse them. `--training`, `--lane-diag` and
   `--stage sanity` read songs. `--inference` alone reads no song, because
