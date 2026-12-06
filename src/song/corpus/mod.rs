@@ -64,7 +64,7 @@ pub fn song_hash(filename: &str) -> u64 {
     h.finish()
 }
 
-/// Emits [`SingleSong`]s.
+/// Sends each song as a [`ChannelsNotes`].
 ///
 /// `lane_order` picks where each channel lands (see [`LaneOrder`]); under
 /// [`LaneOrder::Random`] the permutation is redrawn from `rng` on every visit to a song, so

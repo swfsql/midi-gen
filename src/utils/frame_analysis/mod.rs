@@ -29,7 +29,7 @@
 //!   an *unused* frame position is absorbed as a per-finger alteration instead of
 //!   triggering an event (`p−1` preferred, deterministic). The **audit** classifies
 //!   each absorption against the lane's **core pc-set** (smallest pc set covering
-//!   ≥ [`CORE_COVERAGE`] of the lane's onset mass): in-core = the hatch is eating scale
+//!   ≥ `CORE_COVERAGE` of the lane's onset mass): in-core = the hatch is eating scale
 //!   material (⇒ must be first-class io or dropped), out-of-core = the intended
 //!   chromatic escape.
 //! - **Overflow**: more simultaneous onsets than `F` at a move drops the highest
@@ -71,8 +71,8 @@
 //! D-E-F-G-A are different set classes — so low T/rot/inv shares here argue the group
 //! coordinates belong to the COLLECTION level). (2) **Running-collection probe**: the
 //! same analyzer re-run on pc space — collection = ≤K pitch classes, extend vs move
-//! (= MODULATION) events, lookahead fill — at K ∈ [`COLLECTION_CAPS`], reporting
-//! modulation rarity and the collection-class vocabulary. The K=[`CANONICAL_COLLECTION_CAP`]
+//! (= MODULATION) events, lookahead fill — at K ∈ `COLLECTION_CAPS`, reporting
+//! modulation rarity and the collection-class vocabulary. The K=`CANONICAL_COLLECTION_CAP`
 //! tracker's per-step masks feed the per-variant **two-level probe**: the fraction of
 //! alterations and frame-stressing out-pitches that are in-collection — the mass that
 //! degree-indexed presses over a collection would absorb without chromatic machinery.
@@ -82,7 +82,7 @@
 //!
 //! **Iteration 5** re-expresses the window machinery in **DEGREE SPACE**: each pitch
 //! maps to `octave·|C| + rank(pc in C) + 1`, where `C` is the lane's SETTLED segment
-//! collection — the K=[`CANONICAL_COLLECTION_CAP`] tracker's segment-final mask (a
+//! collection — the K=`CANONICAL_COLLECTION_CAP` tracker's segment-final mask (a
 //! backward pass replaces each accretion stage with its segment's fully-grown
 //! collection, so only real modulations (~1/lane) cause remapping; the ~2–3% chromatic
 //! residue sits inside the K=9 slack and simply becomes extra degrees). The same

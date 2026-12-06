@@ -935,15 +935,15 @@ impl<'a> SmfState<'a> {
 
     /// Turn a decoded chunk into the canonical, re-encodable "clean" tick stream,
     /// emitting the corresponding MIDI events into the carried state. Per tick:
-    /// decode the four heads to discrete events ([`decode_tick_heads`], with `source`
+    /// decode the four heads to discrete events (`decode_tick_heads`, with `source`
     /// selecting the logits/real-io domain and greedy/sampled collapse), run the
     /// timing + null-block protocol selected by `mode` ([`CleanMode`]), then clean +
-    /// emit each channel ([`Self::emit_channel_tick`]) and re-encode the cleaned
+    /// emit each channel (`Self::emit_channel_tick`) and re-encode the cleaned
     /// ticks back to a tensor.
     ///
     /// # Shapes
-    ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
-    ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, [`IoConfig::patch_dim`], [`IoConfig::io_dim`]].
+    ///   - Input decoded_latents: [[`GenerationConfig::batch_size`] * 16, `IoConfig::patch_dim`, [`IoConfig::io_dim`]].
+    ///   - Output decoded_latents_clean: [[`GenerationConfig::batch_size`] * 16, `IoConfig::patch_dim`, [`IoConfig::io_dim`]].
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn clean_decoded_latents(
@@ -1853,7 +1853,7 @@ pub(crate) fn decode_stem(base: &str, decode: DecodeSource) -> String {
 }
 
 /// Per-tick record of a rollout's **first decode**, for `--lane-diag` (see
-/// [`lane_diag`](super::generation::lane_diag)). Diagnostic only: nothing in the render path
+/// [`lane_diag`]). Diagnostic only: nothing in the render path
 /// reads it, and `rollout` fills it exactly when a caller asks for one.
 ///
 /// The point of capturing it *inside* the rollout rather than re-running the loop is the rule

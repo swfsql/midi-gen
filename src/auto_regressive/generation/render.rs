@@ -3,7 +3,7 @@
 //!
 //! A free-run sample answers "what does the model invent?", which conflates two failures:
 //! a bad next-tick distribution, and drift compounding over a rollout. These two renders
-//! separate them, and both go through the *same* [`super::rollout`] loop as generation, so
+//! separate them, and both go through the *same* `super::rollout` loop as generation, so
 //! they cannot disagree with it on timing, cleaning or freeze semantics:
 //!
 //! - [`render_teacher_forced`] feeds the song's REAL aligned grid at every tick and renders

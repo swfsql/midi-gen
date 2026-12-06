@@ -47,14 +47,14 @@
 //! D4 puts equal mass on the phantoms C4 and D2. The chain rule is an identity, so the pair
 //! represents exactly what one wide softmax does. Lane 9 is exempt from the key split — a GM
 //! drum number names a sound, not a pitch — and keeps a flat softmax over
-//! [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS).
+//! [`DRUM_KEYS`].
 //!
 //! **The sequence opens on the start latents, not on a null tick.** `k` learnable `d_model`
 //! rows ([`IoArConfig::start_latents`]) are spliced in below `in_proj`, and the **last** one's
 //! output predicts grid tick 0 — so the song's opening is a supervised target like every other
 //! tick, and generation bootstraps by emitting those same rows ([`IoAr::prime`]) instead of
 //! being handed a synthetic input. The rim, being a function of *the previous tick*, reads the
-//! pre-song row there ([`IoAr::null_rim_io`]).
+//! pre-song row there (`IoAr::null_rim_io`).
 //!
 //! **The rim copy is load-bearing, not an optimization.** One `d_model` vector must serve
 //! all 16 lanes; it can only do so because holds and freezes cost nothing. The io tick is a
@@ -348,7 +348,7 @@ pub struct IoArConfig {
     /// silence: on a resting finger sitting at the copy's `ℓ ≈ −9` it *raised* the on-probability
     /// by ~4000×, and the best it could ever win on a false positive was a coin flip. Worse, on
     /// the softmax segments `×g` is a **temperature** (closing made the key more random), and it
-    /// landed before [`Self::condition_logits`], so a closing gate flattened the octave/member
+    /// landed before [`IoAr::condition_logits`], so a closing gate flattened the octave/member
     /// *base* while leaving the zero-init chain correction at full size — desynchronising the two
     /// factors of a chained head. The optimizer pinned it open in every run, which was the
     /// correct response to the shape rather than a verdict on the idea.
@@ -438,7 +438,7 @@ pub struct IoArConfig {
     pub bypass: bool,
 
     /// **Per-layer SwiGLU feed-forward sub-block** (burn-stack's
-    /// [`GatedMlp`](burn_mamba::burn_stack::modules::GatedMlp)): with `Some(d_ff)` every Mamba layer runs
+    /// [`GatedMlp`]): with `Some(d_ff)` every Mamba layer runs
     /// a second Pre-LN residual sub-block after its mixer,
     ///
     /// ```text
@@ -953,7 +953,7 @@ pub struct IoAr {
     /// alphabet and masked to the slot the scheduler named.
     pub named_out: Option<Linear>,
     /// Optional rectified veto readout, `d_q → 2·fingers + stack` (see
-    /// [`IoArConfig::silence_veto`]). Zero-init weight, bias [`VETO_INIT_BIAS`].
+    /// [`IoArConfig::silence_veto`]). Zero-init weight, bias `VETO_INIT_BIAS`.
     pub veto_proj: Option<Linear>,
     /// Optional always-on input→logits skip (see [`IoArConfig::prev_to_out`]).
     pub prev_out: Option<Linear>,
@@ -978,7 +978,7 @@ pub struct IoAr {
     /// See [`IoArConfig::gate_from_query`].
     pub gate_from_query: bool,
     pub bypass: bool,
-    /// Whether the data carries the opening lead-in — read only by [`IoAr::null_rim_io`].
+    /// Whether the data carries the opening lead-in — read only by `IoAr::null_rim_io`.
     pub opening_lead_in: bool,
     /// See [`IoArConfig::scan_options`]. A config, not a record: no param, nothing to save.
     #[module(skip)]
@@ -1602,7 +1602,7 @@ impl IoAr {
     }
 
     /// Finish a logits row: add the octave and member corrections chosen by `selector_io`'s
-    /// first factors. See [`Self::apply_chain_cond`] for why passing the **target** row here
+    /// first factors. See `Self::apply_chain_cond` for why passing the **target** row here
     /// is exact for the loss and for every argmax metric.
     ///
     /// # Shapes
@@ -1940,7 +1940,7 @@ impl IoAr {
 /// has to learn identity. Pure elementwise arithmetic on the input — no parameters.
 ///
 /// The chained corrections never touch it: they are temporal content gated by `g_tmp` (see
-/// [`IoAr::apply_chain_cond`]), so no interaction the octave or member head learns can
+/// `IoAr::apply_chain_cond`), so no interaction the octave or member head learns can
 /// erode the copy.
 ///
 /// # Shapes

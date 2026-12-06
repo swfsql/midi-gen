@@ -30,7 +30,7 @@
 //! Exactly the span the periodic renders use — `sample_seed_ticks + sample_max_steps` ticks of
 //! actual song, on the fixed sample song at `LaneOrder::Sorted` — so the dump explains the
 //! `.mid` files already scored by `scripts/midi_stat.py`. It is one chunked forward
-//! ([`super::chunked_span`]), the same call training makes over a window, with the timing taken
+//! (`super::chunked_span`), the same call training makes over a window, with the timing taken
 //! from the real grid: every input tick is real, so no decode is involved anywhere.
 //!
 //! **Teacher-forcing bounds what this can see, but not as tightly as it first appears.** The
@@ -45,7 +45,7 @@
 //!
 //! The **free-run dump** closes the gap and is written alongside it, into `lane-diag-free/`.
 //! It is the same rollout the `generation-*.mid` renders use — captured from inside that loop
-//! ([`super::RolloutCapture`]) rather than re-run, so it cannot disagree with them on timing,
+//! ([`super::RolloutCapture`](crate::auto_regressive::generation::RolloutCapture)) rather than re-run, so it cannot disagree with them on timing,
 //! cleaning or the per-lane freeze. Its `targets.npy` is not the song: it holds the model's own
 //! **committed** tick, which is what later ticks were actually conditioned on. Every question
 //! the teacher-forced analysis asks then re-asks itself against the model's own timeline —
@@ -54,7 +54,7 @@
 //! # The chain tables ship with it
 //!
 //! The rim's octave and member segments are the chain's FIRST factor only
-//! ([`IoAr::output_logits`] returns them unconditioned); the correction that finishes them is
+//! (`IoAr::output_logits` returns them unconditioned); the correction that finishes them is
 //! selected by an outcome the forward does not have. That correction is not a rounding term —
 //! it is where the REGISTER decision lives, so an octave argmax read off the raw segment
 //! scores the octave *marginal* (measured at 53% against a true 100%). The whole correction

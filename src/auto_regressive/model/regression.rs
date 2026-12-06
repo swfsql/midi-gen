@@ -14,7 +14,7 @@
 //! discipline): a unit's parameters say which side they are on — `logits` are autodiff in
 //! training and feed only the loss term (the `targets` beside them are plain constants), the
 //! `*_m` twins are plain copies, taken down once, and feed only metrics — and the unit's
-//! single `inner()` is the logged copy of its own loss term. [`joint_metrics`] takes only
+//! single `inner()` is the logged copy of its own loss term. `joint_metrics` takes only
 //! `*_m` inputs and so cannot touch autodiff by construction.
 //!
 //! **Adding a head** (velocity, pitch-bend, CC — see the `song::io` TODOs) is mechanical:

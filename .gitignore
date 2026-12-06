@@ -6,3 +6,4 @@ bacon.toml
 info/
 rust-toolchain.toml.off
 scripts/__pycache__/
+tmp/

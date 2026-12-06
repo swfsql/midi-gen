@@ -14,7 +14,7 @@ pub struct ChannelsNotes {
 
     /// Canonical per-song id (filename hash), stamped by `midi_reader_worker` so the
     /// AE's lane-by-lane training can key per-lane loss scores by `(song, channel)`
-    /// (see [`crate::auto_encoder::lane_score::LaneId`]). Defaults to `0` at the
+    /// (see `crate::auto_encoder::lane_score::LaneId`). Defaults to `0` at the
     /// content-only construction sites (reconstruction / sanity dumps) that never
     /// score lanes; only the training reader sets the real hash.
     pub song_id: u64,
@@ -173,7 +173,7 @@ pub struct SingleTickNotes {
     ///
     /// **Per-lane on an expanded lane, GLOBAL on the aligned grid.** [`expand_lane`] sets it
     /// per lane (that lane's own serialized run), which is what
-    /// [`segment_steps`](crate::auto_regressive::train::aligned::segment_steps) reads to cut
+    /// `segment_steps` reads to cut
     /// a lane into musical steps. The grid then serializes the *lanes* too, so a musical
     /// step spans `Σᵢ cᵢ` ticks and the question "does this step continue?" is one global
     /// answer: the aligned row writer overlays it onto **every** lane's column (see
@@ -700,8 +700,8 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
 /// Assigns the **moving-hand** note-on finger slots across a lane's ticks, in place (the
 /// movement-minimising, full-lookahead counterpart of [`assign_sticky_fingers`]; selected
 /// per [`crate::song::io::FingerLayout`]). Three steps: Phase-1 overflow drop
-/// ([`moving_hand_kept_keys`]) → interval extraction ([`moving_hand_intervals`]) → greedy
-/// min-movement assignment over an 8-finger pool ([`moving_hand_assign`]) → a one-shot
+/// (`moving_hand_kept_keys`) → interval extraction (`moving_hand_intervals`) → greedy
+/// min-movement assignment over an 8-finger pool (`moving_hand_assign`) → a one-shot
 /// **register relabel** (finger index ordered by the median played pitch) so each finger's
 /// key distribution is a narrow band and the labeling is forced toward sorted order at
 /// saturation ticks. Offline / non-causal (needs the whole lane), which is fine: this only

@@ -1,0 +1,5 @@
+# The directories next to this repo that its docs name. ../burn-stack/scripts/setup-box.sh reads this list, and its header gives the format.
+# dir	kind	origin	version	aliases	note
+burn-mamba	git	https://github.com/swfsql/burn-mamba.git	-	-	-
+burn-stack	git	https://github.com/swfsql/burn-stack.git	-	-	-
+burn	git	https://github.com/tracel-ai/burn.git	v0.22.1	-	-

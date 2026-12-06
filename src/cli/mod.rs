@@ -522,15 +522,15 @@ pub const MODEL_CONFIG_FILE: &str = "model_config.json";
 /// counter that drives the LR schedule), enabling schedule-resume.
 pub const TRAINING_STATE_FILE: &str = "training_state.json";
 /// Filename for the AE per-lane loss "ceiling" scores
-/// ([`crate::auto_encoder::lane_score::LaneScores`]) — mutable training state that
+/// (`crate::auto_encoder::lane_score::LaneScores`) — mutable training state that
 /// persists across the periodic restart, wiped on `-r` alongside model/optim/state.
 pub const LANE_SCORES_FILE: &str = "lane_scores.csv";
 /// Filename for the AE loss-hunting sampler's lane catalog
-/// ([`crate::auto_encoder::lane_hunter::LaneHunter`]) — same lifecycle as
+/// (`crate::auto_encoder::lane_hunter::LaneHunter`) — same lifecycle as
 /// [`LANE_SCORES_FILE`].
 pub const LANE_CATALOG_FILE: &str = "lane_catalog.csv";
 /// Filename for the AR's `ẑ` disk-cache catalog
-/// ([`crate::auto_regressive::train::z_cache::ZCacheCatalog`]) — the sole authority on
+/// (`crate::auto_regressive::train::z_cache::ZCacheCatalog`) — the sole authority on
 /// which songs have a cached blob (the cache directory is never scanned).
 ///
 /// Unlike the lane files above this is NOT wiped on `-r`: the cache is derived from the
