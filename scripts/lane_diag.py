@@ -23,8 +23,8 @@ instrument), and such a lane is by definition not the actor, so its mask is zero
 correction with it. Any NEW analysis that reads an acting lane's logits must add it, or it is
 reading a marginal for exactly the slot it is asking about.
 
-    scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag
-    scripts/lane_diag.py /shared/artifacts/HAR-034/lane-diag --model /shared/artifacts/HAR-034/ar-model.bpk
+    scripts/lane_diag.py <artifacts>/HAR-034/lane-diag
+    scripts/lane_diag.py <artifacts>/HAR-034/lane-diag --model <artifacts>/HAR-034/ar-model.bpk
 
 THE SPAN IS TEACHER-FORCED, which bounds what it can see. Every lane is handed its own
 correct input every tick, so a lane cannot *drift* into another's part here — the sustained

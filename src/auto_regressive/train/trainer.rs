@@ -62,7 +62,7 @@ pub(super) struct TrainerState {
     loss_metric: LossMetric,
     iter_speed_metric: IterationSpeedMetric,
     metric_meta: MetricMetadata,
-    /// The fixed sample seed song. `Some` from `sample_song_path`, else captured from the
+    /// The fixed sample seed song. `Some` from `sample_song_file`, else captured from the
     /// first streamed song (stable across checkpoints either way).
     sample_song: Option<ChannelsNotes>,
     songs_rx: async_channel::Receiver<PreparedSong>,
@@ -621,7 +621,7 @@ impl<'a> Env<'a> {
         mut model: IoAr,
         item: PreparedSong,
     ) -> (IoAr, EpochOutcome) {
-        // Capture the first streamed song as the fixed sample seed when no `sample_song_path`
+        // Capture the first streamed song as the fixed sample seed when no `sample_song_file`
         // was configured, so every checkpoint's sample starts from the SAME song.
         if st.sample_song.is_none() {
             st.sample_song = Some(item.song.clone());

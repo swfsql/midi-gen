@@ -113,18 +113,20 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
 /// Sanity dumps (no training): currently the V3 hand-frame feasibility analyzer; the earlier
 /// diagnostics are commented below — uncomment to re-run (each is its own full corpus parse,
 /// so run only what the question at hand needs).
-async fn sanity(_app_args: &AppArgs) -> anyhow::Result<()> {
+async fn sanity(app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_regressive::a::training_config();
+    let corpus = app_args.corpus();
     // V3 hand-frame feasibility: bounded-lookahead set/frame segmentation over the corpus.
     let () =
-        midi_gen::utils::frame_analysis::frame_analysis(&tc.note_sequence_config, &tc.io).await?;
+        midi_gen::utils::frame_analysis::frame_analysis(corpus, &tc.note_sequence_config, &tc.io)
+            .await?;
     // // stack-grammar dump (one song, fast): eyeball the stacked event serialization (clock
     // // freeze + stack bit + Phase-B held keys) before a run.
-    // let () = midi_gen::utils::stack_dump::stack_dump(&tc.note_sequence_config, &tc.io).await?;
+    // let () = midi_gen::utils::stack_dump::stack_dump(corpus, &tc.note_sequence_config, &tc.io).await?;
     // // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
     // // Sticky? Plus the transition-rarity grids.
-    // let () = midi_gen::utils::finger_bands::finger_bands(&tc.note_sequence_config, &tc.io).await?;
+    // let () = midi_gen::utils::finger_bands::finger_bands(corpus, &tc.note_sequence_config, &tc.io).await?;
     // // corpus-wide polyphony scan: how many note-on fingers do we need?
-    // let () = midi_gen::utils::finger_count::finger_count(&tc.note_sequence_config, &tc.io).await?;
+    // let () = midi_gen::utils::finger_count::finger_count(corpus, &tc.note_sequence_config, &tc.io).await?;
     Ok(())
 }

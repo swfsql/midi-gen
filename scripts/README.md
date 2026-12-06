@@ -24,7 +24,8 @@ file). This is the index.
 | `instrument_changes.py` ⚠ | the corpus `.mid` files | **needs mido** — how often does a lane change instrument mid-song, and where in the song? |
 
 ```bash
-ART=/shared/artifacts/HAR-032
+ART=<artifacts>/HAR-032
+CORPUS=<corpus>
 
 # Score renders against the ground truth. `spurious` = onsets on lanes that are SILENT in the
 # reference span; on a teacher-forced render those cannot be drift, so they are the per-tick
@@ -55,15 +56,15 @@ scripts/bpk_read.py "$ART/ar-model.bpk" --names
 
 # Lane identity (open item 1). One run writes BOTH halves — the teacher-forced per-tick
 # distribution and the free run's own trajectory; no training, and only the free half emits .mid:
-#   cargo run --release --features "backend-cuda,fusion" -- --lane-diag --artifacts-path "$ART"
+#   cargo run --release --features "backend-cuda,fusion" -- --lane-diag --artifacts-path "$ART" --corpus "$CORPUS"
 # then analyse either as many times as you like, for free:
 scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"   # propensity: does it leak?
 scripts/lane_diag.py "$ART/lane-diag-free"                          # consequence: does it stick?
 
-# Corpus question, no run needed (~90 s over 415 files). The training corpus lives behind
-# MIDI_FILES_PATTERN; the full set is in bak/.
-scripts/instrument_changes.py --dir /shared/data/runescape/bak
-scripts/instrument_changes.py --dir /shared/data/runescape/bak --verbose   # per-song listing
+# Corpus question, no run needed (~90 s over 415 files). `$CORPUS` is the directory that a
+# run reads with `--corpus`. The full set is in its `bak/`.
+scripts/instrument_changes.py --dir "$CORPUS/bak"
+scripts/instrument_changes.py --dir "$CORPUS/bak" --verbose   # per-song listing
 ```
 
 ## Three traps these encode

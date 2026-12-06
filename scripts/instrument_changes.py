@@ -22,7 +22,7 @@
 # changes lands on the same grid the Rust parse builds.
 #
 # Usage:
-#   python3 scripts/instrument_changes.py [--dir /shared/data/runescape/bak] [--verbose]
+#   python3 scripts/instrument_changes.py --dir <corpus> [--verbose]
 
 import argparse
 import glob
@@ -148,7 +148,7 @@ def analyse(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default="/shared/data/runescape/bak")
+    ap.add_argument("--dir", required=True, help="the directory of the .mid files to read")
     ap.add_argument("--verbose", action="store_true", help="list every changing lane")
     args = ap.parse_args()
 

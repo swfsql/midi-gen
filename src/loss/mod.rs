@@ -254,7 +254,8 @@ pub mod fingers {
 
     /// Per-tick **active** mask: `1.0` at a (batch, tick) where at least one finger's
     /// *target* is a real key (non-rest, class ≠ 0), else `0.0` (an all-rest / silent
-    /// tick). Used to split the per-tick joint correctness ([`all_correct_per_tick`](super::gate_key::all_correct_per_tick))
+    /// tick). Used to split the per-tick joint correctness
+    /// ([`all_correct_per_tick`](super::gate_key::all_correct_per_tick))
     /// into its **note-bearing** and **silent** populations and gate on the worse of
     /// the two. Over *all* ticks the joint rate is dominated by whichever population is
     /// larger: a model that nails abundant silence reads high while missing every

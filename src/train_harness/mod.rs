@@ -81,11 +81,11 @@ pub struct RunConfig {
     /// no cap (run to `num_epochs`).
     pub max_runtime_secs: Option<u64>,
 
-    /// Optional path to a specific `.mid` file to use as the held-out sample (decoded to
-    /// MIDI at every checkpoint — reconstruction for the AE, generation seed for the AR).
-    /// When set, that exact song is loaded once at startup so the sample is stable and
-    /// comparable across runs.
-    pub sample_song_path: Option<String>,
+    /// Optional file name of the sample song, a `.mid` file in the corpus directory
+    /// (`--corpus`). At each checkpoint, the renders start from this song. When set, the
+    /// stage loads that exact song once at startup, so the sample is stable and comparable
+    /// across runs.
+    pub sample_song_file: Option<String>,
 }
 
 /// The result of one epoch, driving the outer run loop. Shared so both trainers name the

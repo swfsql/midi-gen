@@ -4,11 +4,19 @@ use crate::song::note_sequence::ChannelsNotes;
 use burn::prelude::*;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use std::path::Path;
 
 /// Reads, quantize and save each song.
 ///
-/// This is useful to check how the quantization settings behave.
-pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Result<()> {
+/// This is useful to check how the quantization settings behave. The songs come from the
+/// `corpus` directory. The dump goes to a new `{sub_dir}--NNN` directory in
+/// `artifacts_path` (`--artifacts-path`).
+pub async fn quantization(
+    artifacts_path: &Path,
+    corpus: &Path,
+    sub_dir: &str,
+    config: TrainingConfig,
+) -> crate::Result<()> {
     // tries to check the base artifact dir is correct
     let mut dir_increment = 0;
     let mut subdir_ext = format!("--{dir_increment:03}");
@@ -16,7 +24,8 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
 
     // always tries to create a new empty directory
     loop {
-        artifact_sub_dir = crate::utils::get_sub_dir(&format!("{sub_dir}{subdir_ext}"));
+        artifact_sub_dir =
+            crate::utils::get_sub_dir(artifacts_path, &format!("{sub_dir}{subdir_ext}"));
         if std::fs::exists(&artifact_sub_dir)? {
             dir_increment += 1;
             subdir_ext = format!("--{dir_increment:03}");
@@ -28,7 +37,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
     #[allow(unused_variables)]
     let sub_dir = ();
 
-    let () = crate::utils::create_artifact_sub_dir(&artifact_sub_dir);
+    let () = crate::utils::create_artifact_sub_dir(artifacts_path, &artifact_sub_dir);
     let () = config
         .save(artifact_sub_dir.join("auto-encoder-config.json"))
         .expect("Config should be saved successfully");
@@ -41,6 +50,7 @@ pub async fn quantization(sub_dir: &str, config: TrainingConfig) -> crate::Resul
         async_channel::Receiver<ChannelsNotes>,
     ) = async_channel::bounded::<ChannelsNotes>(1);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
+        corpus.to_path_buf(),
         config.note_sequence_config.clone(),
         config.io.clone(),
         rng.clone(),

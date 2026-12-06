@@ -10,9 +10,12 @@ pub mod stack_dump;
 use log::info;
 use std::path::{Path, PathBuf};
 
-pub const ARTIFACT_DIR: &str = "/shared/artifacts";
-pub fn get_sub_dir(sub_dir: &str) -> PathBuf {
-    let parent = PathBuf::from(ARTIFACT_DIR);
+/// The directory `sub_dir` in `parent`.
+///
+/// # Panics
+///
+/// When the result is not a direct child of `parent`, for example for `a/b`.
+pub fn get_sub_dir(parent: &Path, sub_dir: &str) -> PathBuf {
     let sub_dir = parent.join(sub_dir);
     // let sub_dir = sub_dir.canonicalize().unwrap();
     assert_eq!(
@@ -25,8 +28,7 @@ pub fn get_sub_dir(sub_dir: &str) -> PathBuf {
 }
 
 // Remove existing artifacts before to get an accurate learner summary
-pub fn create_artifact_sub_dir(artifact_sub_dir: &Path) {
-    let parent = PathBuf::from(ARTIFACT_DIR);
+pub fn create_artifact_sub_dir(parent: &Path, artifact_sub_dir: &Path) {
     assert_eq!(parent, artifact_sub_dir.parent().unwrap());
     info!(
         "cleaning/creating artifact directory {}/*",

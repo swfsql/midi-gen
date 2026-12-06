@@ -9,7 +9,7 @@ Anything of the form *"run X measured Y"* or *"Z used to be W"* belongs here. Pe
 narrative belongs in the commit message.
 
 Runs are `HAR-NNN` (single song, `runescape-harmony.mid`) and `ALL-NNN` (whole corpus),
-with artifacts under `/shared/artifacts/<name>/`. `scripts/` reads a run's TensorBoard,
+with artifacts under `<artifacts>/<name>/`. `scripts/` reads a run's TensorBoard,
 checkpoints and renders, and answers corpus-level questions off the `.mid` files themselves
 — see `scripts/README.md` (two of them need `pip install -r scripts/requirements.txt`; the
 box does not preserve pip installs).
@@ -874,10 +874,10 @@ of every change event in the corpus. Under `LaneOrder::Random` it lands on any l
   them for the stronger reason that a shift on a softmax is the identity).
 - a program change with no note after it never reaches the model at all (37 in the corpus).
 
-Two corpus mechanics worth knowing before running anything over it: `MIDI_FILES_PATTERN` is
-`/shared/data/runescape/*.mid`, which at time of writing holds **one** file
-(`runescape-harmony.mid`) — the 415 live in `bak/`, and the pattern needs restoring before an
-`ALL-NNN` run. And `runescape-attack 1.mid` is RIFF-wrapped RMID: `midly` reads it, `mido`
+Two corpus mechanics worth knowing before running anything over it: the corpus directory
+(`--corpus <corpus>`) at time of writing holds **one** file
+(`runescape-harmony.mid`) — the 415 live in `<corpus>/bak/`, and the directory needs restoring
+before an `ALL-NNN` run. And `runescape-attack 1.mid` is RIFF-wrapped RMID: `midly` reads it, `mido`
 refuses, so any Python sweep must strip the wrapper or it silently drops a song (12 lanes —
 the difference between 4890 and 4902).
 

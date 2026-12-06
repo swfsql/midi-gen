@@ -15,13 +15,15 @@ use midly::Smf;
 
 const MAX_TICKS: usize = 80;
 
-/// Dump the stacked grammar of the first note-bearing lane of the first corpus song.
+/// Dump the stacked grammar of the first note-bearing lane of the first song in the corpus
+/// directory `corpus`.
 pub async fn stack_dump(
+    corpus: &std::path::Path,
     note_sequence_config: &NoteSequenceConfig,
     io_config: &IoConfig,
 ) -> crate::Result<()> {
     tokio::task::block_in_place(|| -> crate::Result<()> {
-        let entry = glob::glob(crate::MIDI_FILES_PATTERN)?
+        let entry = crate::song::corpus::corpus_files(corpus)?
             .next()
             .ok_or_else(|| crate::Error::from(std::io::Error::other("no MIDI files matched")))??;
         let filename = entry.file_name().unwrap().to_string_lossy().to_string();

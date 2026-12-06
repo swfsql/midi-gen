@@ -295,9 +295,10 @@ struct CollectionTrace {
     moved: Vec<bool>,
 }
 
-/// Scan the corpus and report the frame segmentation statistics for every
+/// Scan the corpus directory `corpus` and report the frame segmentation statistics for every
 /// (slide × alteration-hatch × lookahead) configuration. See the module docs.
 pub async fn frame_analysis(
+    corpus: &std::path::Path,
     note_sequence_config: &NoteSequenceConfig,
     io_config: &IoConfig,
 ) -> crate::Result<()> {
@@ -350,7 +351,7 @@ pub async fn frame_analysis(
     let mut song_count = 0u32;
 
     let () = tokio::task::block_in_place(|| -> crate::Result<()> {
-        for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
+        for entry in crate::song::corpus::corpus_files(corpus)? {
             let path = entry?;
             let filename = path.file_name().unwrap().to_string_lossy().to_string();
             let bytes = std::fs::read(&path)?;

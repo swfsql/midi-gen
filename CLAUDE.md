@@ -19,7 +19,7 @@ bootstraps seedlessly from the model itself. The SSM core comes from the sibling
 re-exports [`burn-stack`](../burn-stack/), which owns everything around the block: the layer
 stack, the residual schemes, the gated MLP, the class latents and their cursors, and the cache
 traversal. Test corpus = RuneScape `.mid`
-files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lanes** (a
+files (the `--corpus <dir>` directory): **415 songs**, **4902 note-bearing lanes** (a
 "lane" = one note-bearing MIDI channel of one song).
 
 > **This file describes the system as it is now, and stays run-agnostic.** Open work, the
@@ -31,14 +31,17 @@ files (`MIDI_FILES_PATTERN` in `lib.rs`): **415 songs**, **4902 note-bearing lan
 ## Cargo Commands
 
 ```bash
+# the check of a commit, before each commit: the host paths, the prose, zero warnings on
+# the flex, dev-f16 and CUDA feature sets, the tests and the docs
+scripts/check.sh
 # default features = flex (CPU) backend
 cargo check
 cargo test --lib --features "check-inf,check-nan" -- --test-threads=1
 ```
 
 - **Manual runs**: all non-test runs are slow and always executed by the user, via CUDA,
-  e.g. `cargo run --release --features "backend-cuda,fusion" -- --training --artifacts-path "$ARTIFACTS"`.
-  Long runs sit in an outer bash `while` loop: training self-finalizes after
+  e.g. `cargo run --release --features "backend-cuda,fusion" -- --training --artifacts-path "$ARTIFACTS" --corpus "$CORPUS"`.
+  Long runs sit in an outer bash `while` loop (`run.sh <artifacts-dir> <corpus-dir>`): training self-finalizes after
   `max_runtime_secs` (~2h, right after a checkpoint), exits, and the loop relaunches —
   resuming model/optim/step from disk (sheds the host-RAM leak). A `COMPLETE` sentinel is
   written **only** on finishing all `num_epochs` (tells the loop "done" from
@@ -70,7 +73,7 @@ model diagnostic: it loads a checkpoint, dumps one teacher-forced span's per-lan
 returns before training, so it can never perturb a run (see `generation/lane_diag`). The
 hardcoded experiment config lives in
 `src/_main/config/auto_regressive/a.rs` (binary-only); artifacts/TensorBoard go under
-`/shared/artifacts` (`utils::ARTIFACT_DIR`), each run creating a fresh `name--NNN` subdir.
+`--artifacts-path`, a fresh `<artifacts>/<name>--NNN` dir for each run.
 
 **The io layout's source of truth is the TRAINING config** (`TrainingConfig::io`); the
 model config's layout fields are adopted from it in `ar_launch`, so the two can never drift.
@@ -82,7 +85,7 @@ A leaf module is either `name.rs` or, with tests, `name/mod.rs` + sibling `name/
 
 ```text
 src/
-├─ lib.rs                # crate root: MIDI_FILES_PATTERN, Error/Result, Precision
+├─ lib.rs                # crate root: Error/Result, Precision
 ├─ main.rs               # dispatcher: --stage ar | sanity
 ├─ _main/config/         # binary-only experiment configs: {auto_regressive,generation}/a.rs
 ├─ song/                 # the MIDI data representation (parse → tensor), shared by everything

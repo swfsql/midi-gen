@@ -38,7 +38,45 @@ fn args_in(dir: &std::path::Path) -> AppArgs {
         training_config: None,
         model_config: None,
         artifacts_path: dir.to_path_buf(),
+        corpus: None,
         extra_args: vec![],
+    }
+}
+
+/// Parse `args`, the words after the executable path. Each call gives `--artifacts-path`, so
+/// the parse makes no temporary directory.
+fn parse(args: &[&str]) -> Result<AppArgs, ArgsError> {
+    AppArgs::parse_from(args.iter().map(OsString::from).collect())
+}
+
+#[test]
+fn the_corpus_flag_parses_into_its_directory() {
+    let args = parse(&["--training", "--corpus", "songs", "-a", "art"])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(std::path::Path::new("songs"), args.corpus());
+}
+
+#[test]
+fn a_stage_that_reads_songs_stops_without_the_corpus_flag() {
+    for stage in [&["--training"][..], &["--lane-diag"], &["--stage", "sanity"]] {
+        let args = [stage, &["-a", "art"]].concat();
+        match parse(&args) {
+            Err(e @ ArgsError::MissingCorpus) => {
+                assert!(e.to_string().contains("--corpus"), "{stage:?}: {e}")
+            }
+            Err(e) => panic!("{stage:?}: another error: {e}"),
+            Ok(_) => panic!("{stage:?} parsed without --corpus"),
+        }
+    }
+}
+
+#[test]
+fn a_stage_that_reads_no_song_needs_no_corpus() {
+    // Inference is seedless, and with no flag the binary only prints the help.
+    for stage in [&["--inference"][..], &[]] {
+        let args = [stage, &["-a", "art"]].concat();
+        let args = parse(&args).unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        assert_eq!(None, args.corpus);
     }
 }
 

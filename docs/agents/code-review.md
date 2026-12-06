@@ -6,7 +6,7 @@ The additions of this repo to `/mattpocock-skills:code-review`.
 
 - **Standards agent:** the **Constraints** and **Names** sections of the ticket, when the ticket has them. A constraint of the ticket wins over a general rule of `CLAUDE.md`.
 - **Spec agent:** a change can add, delete or rename a field of a persisted config (for example `IoArConfig` or `TrainingConfig`). Then each old run directory stops loading (`CLAUDE.md` §Conventions). The ticket must say so. Flag such a change when the ticket does not.
-- **Both agents:** the results of the checks that already ran: `cargo check`, and `cargo test --lib --features "check-inf,check-nan" -- --test-threads=1`, on flex. Each agent uses these results as they are, and it reports what the checks cannot see.
+- **Both agents:** the results of the checks that already ran. `scripts/check.sh` covers the warnings of the flex, `dev-f16` and CUDA feature sets, the doc links, and the tests on flex. It also covers the host paths. The prose step reads each changed `.rs` and `.md` file, also in `.scratch/`. A file fails when it has more hard violations of `ste-lint.py` (semicolons, sentence length, changelog phrasing) than at `HEAD`. Each agent uses these results as they are, and it reports what the checks cannot see.
 
 ## Review before the last commit
 

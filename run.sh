@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 
-PROJECT=/shared/claude/midi-gen
+# The repo is the directory of this script.
+PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-ARTIFACTS=$(realpath -m "$1")
-STAGE="$2"
-if [ -z "$ARTIFACTS" ]; then
-  echo "usage: $0 <artifacts-dir> <ae|ar>"; exit 1
+if [ -z "$1" ] || [ -z "$2" ]; then
+  echo "usage: $0 <artifacts-dir> <corpus-dir>"; exit 1
 fi
+ARTIFACTS=$(realpath -m "$1")
+CORPUS=$(realpath -m "$2")
+[ -d "$CORPUS" ] || { echo "corpus dir not found: $CORPUS"; exit 1; }
 BIN="$ARTIFACTS/midi-gen"
 
 mkdir -p "$ARTIFACTS" || { echo "mkdir failed, stopping"; exit 1; }
@@ -66,13 +68,13 @@ echo "binary + cubecl.toml copied to $ARTIFACTS"
 echo "git snapshot written to $ARTIFACTS/git-status.txt"
 
 # Run from $ARTIFACTS so the binary finds its sibling cubecl.toml (max_streams=1,
-# the VRAM-leak guard). $BIN and --artifacts-path are absolute, so cwd is free.
+# the VRAM-leak guard). $BIN, --artifacts-path and --corpus are absolute, so cwd is free.
 cd "$ARTIFACTS" || { echo "artifacts dir not found: $ARTIFACTS"; exit 1; }
 
 while true; do
   "$BIN" \
-    --stage "$STAGE" --training --artifacts-path "$ARTIFACTS" \
+    --stage ar --training --artifacts-path "$ARTIFACTS" --corpus "$CORPUS" \
     || { echo "non-zero exit, stopping"; break; }
-  [ -f "$ARTIFACTS/ae-COMPLETE" ] && { echo "complete"; break; }
+  [ -f "$ARTIFACTS/ar-COMPLETE" ] && { echo "complete"; break; }
   echo "graceful 2h finalize — relaunching"
 done

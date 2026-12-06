@@ -27,13 +27,14 @@ A test fails first, before the change that it checks. A change of a signature ca
 
 - A claim about training quality (for example, "this knob learns faster", or the gain of a dependency bump) has no test seam. A training run answers it. Only the user runs it, on CUDA.
 - What a render sounds like has no test seam. `scripts/midi_stat.py --against` scores a render against the ground truth.
-- The tests run on flex. Only a run of the user shows three things: a CUDA-only failure, the VRAM peak and the host-RAM leak. Keep the VRAM peak at or below ~4.6GB.
+- The tests run on flex. Before each commit, `scripts/check.sh` runs them, and it also checks that the `dev-f16` and CUDA feature sets compile with no warning. Only a run of the user shows three things: a CUDA-only failure, the VRAM peak and the host-RAM leak. Keep the VRAM peak at or below ~4.6GB.
+- `run.sh` starts a training run, so only the user runs it. An agent checks it with `bash -n run.sh`.
 
 ## Run gates
 
 A ticket can gate on a training run. Only the user runs it. A ticket with a run gate states:
 
-- `BASE`: the run directory (`/shared/artifacts/<name>--NNN`) to compare with, and the commit that it ran.
+- `BASE`: the run directory (`<artifacts>/<name>--NNN`) to compare with, and the commit that it ran.
 - The series: the TensorBoard tags (for example `joint/changed`, `curriculum/frontier`, `note_on/false_ons`), and the training step at which to compare them.
 
 After the run, read both runs with `scripts/tb_read.py`, and score their renders with `scripts/midi_stat.py --against`. Copy the numbers into a **Run result** under `## Comments` of the ticket.

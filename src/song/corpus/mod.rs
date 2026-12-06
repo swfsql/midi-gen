@@ -12,6 +12,7 @@ use crate::song::note_sequence::{ChannelsNotes, NoteSequence, NoteSequenceConfig
 use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use std::path::{Path, PathBuf};
 
 /// Which of the 16 lane slots each parsed MIDI channel lands in.
 ///
@@ -64,12 +65,20 @@ pub fn song_hash(filename: &str) -> u64 {
     h.finish()
 }
 
-/// Sends each song as a [`ChannelsNotes`].
+/// The `*.mid` files in the corpus directory `dir` (`--corpus`), in alphabetical order. The
+/// files in a subdirectory of `dir` are not in the list.
+pub fn corpus_files(dir: &Path) -> Result<glob::Paths, Error> {
+    let dir = glob::Pattern::escape(&dir.to_string_lossy());
+    Ok(glob::glob(&format!("{dir}/*.mid"))?)
+}
+
+/// Sends each song of the corpus directory `corpus` as a [`ChannelsNotes`].
 ///
 /// `lane_order` picks where each channel lands (see [`LaneOrder`]); under
 /// [`LaneOrder::Random`] the permutation is redrawn from `rng` on every visit to a song, so
 /// the same `.mid` is seen in a different arrangement each corpus pass.
 pub async fn midi_reader_worker(
+    corpus: PathBuf,
     note_sequence_config: NoteSequenceConfig,
     io_config: IoConfig,
     mut rng: ChaCha8Rng,
@@ -78,7 +87,7 @@ pub async fn midi_reader_worker(
     songs_tx: async_channel::Sender<ChannelsNotes>,
 ) -> Result<(), Error> {
     let mut songs = vec![];
-    for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
+    for entry in corpus_files(&corpus)? {
         let path = entry?;
         let filename = path.file_name().unwrap().to_string_lossy();
         let bytes = tokio::fs::read(&path).await?;
@@ -114,7 +123,7 @@ pub async fn midi_reader_worker(
 /// Parse one (already-loaded) SMF into the 16-lane [`ChannelsNotes`] the trainer
 /// consumes, placing the channels into lane slots per `lane_order` (see [`LaneOrder`]).
 /// Shared by [`midi_reader_worker`] and the fixed sample-song loader
-/// (`TrainingConfig::sample_song_path`), so both go through the same placement rules.
+/// (`RunConfig::sample_song_file`), so both go through the same placement rules.
 ///
 /// `rng` is drawn from only under [`LaneOrder::Random`].
 pub fn smf_to_channels_notes(

@@ -45,8 +45,8 @@
 //!
 //! The **free-run dump** closes the gap and is written alongside it, into `lane-diag-free/`.
 //! It is the same rollout the `generation-*.mid` renders use — captured from inside that loop
-//! ([`super::RolloutCapture`](crate::auto_regressive::generation::RolloutCapture)) rather than re-run, so it cannot disagree with them on timing,
-//! cleaning or the per-lane freeze. Its `targets.npy` is not the song: it holds the model's own
+//! ([`super::RolloutCapture`](crate::auto_regressive::generation::RolloutCapture)) rather
+//! than re-run, so it cannot disagree with them on timing, cleaning or the per-lane freeze. Its `targets.npy` is not the song: it holds the model's own
 //! **committed** tick, which is what later ticks were actually conditioned on. Every question
 //! the teacher-forced analysis asks then re-asks itself against the model's own timeline —
 //! which is the only way to see a leak *persist*, since nothing corrects it there.
@@ -84,12 +84,15 @@ pub fn lane_diag(
     let io = training_config.io.clone();
     let io_dim = io.io_dim();
 
-    let song_path = training_config
+    let song_file = training_config
         .run
-        .sample_song_path
+        .sample_song_file
         .as_ref()
-        .expect("lane-diag needs run.sample_song_path (the fixed sample song)");
-    let bytes = std::fs::read(song_path)?;
+        .expect("lane-diag needs run.sample_song_file (the fixed sample song)");
+    let song_file_path = app_args.corpus().join(song_file);
+    let bytes = std::fs::read(&song_file_path)?;
+    // The path as text, for `meta.json`.
+    let song_path = &*song_file_path.to_string_lossy();
     let smf = Smf::parse(&bytes)?.make_static();
     // `Sorted`, like the periodic renders: reproducible without the run seed, so this dump is
     // comparable to the `.mid` files in the same artifacts dir. The rng is never drawn from at

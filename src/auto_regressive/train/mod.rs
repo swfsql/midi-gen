@@ -195,12 +195,13 @@ pub async fn train(
     // permutation is equally in-distribution under `Random`, and this one is reproducible
     // without the run seed, so the diagnostic renders stay comparable across checkpoints
     // AND across runs. The throwaway rng clone is never drawn from at this order.
-    let sample_song: Option<ChannelsNotes> = config.run.sample_song_path.as_ref().map(|p| {
-        let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("sample_song_path {p:?}: {e}"));
+    let sample_song: Option<ChannelsNotes> = config.run.sample_song_file.as_ref().map(|file| {
+        let p = app_args.corpus().join(file);
+        let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("sample_song_file {p:?}: {e}"));
         let smf = Smf::parse(&bytes)
-            .unwrap_or_else(|e| panic!("sample_song_path {p:?}: parse failed: {e}"))
+            .unwrap_or_else(|e| panic!("sample_song_file {p:?}: parse failed: {e}"))
             .make_static();
-        log::info!("using fixed sample seed song: {p}");
+        log::info!("using fixed sample seed song: {}", p.display());
         smf_to_channels_notes(
             smf,
             &config.note_sequence_config,
@@ -212,6 +213,7 @@ pub async fn train(
 
     let (songs_tx, songs_rx) = async_channel::bounded::<ChannelsNotes>(2);
     let midi_reader_handle = tokio::spawn(midi_reader_worker(
+        app_args.corpus().to_path_buf(),
         config.note_sequence_config.clone(),
         config.io.clone(),
         rng.clone(),

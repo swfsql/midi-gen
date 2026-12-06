@@ -1,20 +1,23 @@
 //! Corpus-wide polyphony diagnostic: how many note-on "fingers" do we need?
 //!
-//! Scans every MIDI file in [`crate::MIDI_FILES_PATTERN`], builds the quantized
-//! note sequence for the given configs, and counts the simultaneous note-on keys per
-//! quantized tick (per lane). It then reports the maximum and a coverage table so you
+//! Scans every MIDI file in the corpus directory (`--corpus`). For each file, it builds the
+//! quantized note sequence for the given configs, and counts the simultaneous note-on keys
+//! per quantized tick (per lane). It then reports the maximum and a coverage table so you
 //! can pick `IoConfig::note_on_fingers` that captures (almost) all ticks without
 //! over-provisioning — analogous to the quantization sanity check. (The restrike head
 //! reuses the same `note_on_fingers`, so it needs no separate sizing.) No model, no
 //! tensors, read-only.
 
+use crate::song::corpus::corpus_files;
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::{NoteSequenceConfig, notes_sequence};
 use midly::Smf;
+use std::path::Path;
 
 /// Count, per tick per lane across the whole corpus, the simultaneous note-on and
 /// note-off keys, then report how many fingers are needed. See the module docs.
 pub async fn finger_count(
+    corpus: &Path,
     note_sequence_config: &NoteSequenceConfig,
     io_config: &IoConfig,
 ) -> crate::Result<()> {
@@ -24,7 +27,7 @@ pub async fn finger_count(
     let mut song_count = 0usize;
 
     let () = tokio::task::block_in_place(|| -> crate::Result<()> {
-        for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
+        for entry in corpus_files(corpus)? {
             let path = entry?;
             let filename = path.file_name().unwrap().to_string_lossy().to_string();
             let bytes = std::fs::read(&path)?;

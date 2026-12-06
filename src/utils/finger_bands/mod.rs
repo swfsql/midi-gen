@@ -91,9 +91,10 @@ impl Stats {
     }
 }
 
-/// Scan the corpus, assign both finger layouts per lane, and report per-finger pitch-band
-/// + tick-to-tick movement statistics for each. See the module docs.
+/// Scan the corpus directory `corpus`, assign both finger layouts per lane, and report
+/// per-finger pitch-band + tick-to-tick movement statistics for each. See the module docs.
 pub async fn finger_bands(
+    corpus: &std::path::Path,
     note_sequence_config: &NoteSequenceConfig,
     io_config: &IoConfig,
 ) -> crate::Result<()> {
@@ -106,7 +107,7 @@ pub async fn finger_bands(
     let mut song_count = 0usize;
 
     let () = tokio::task::block_in_place(|| -> crate::Result<()> {
-        for entry in glob::glob(crate::MIDI_FILES_PATTERN)? {
+        for entry in crate::song::corpus::corpus_files(corpus)? {
             let path = entry?;
             let bytes = std::fs::read(&path)?;
             let smf = Smf::parse(&bytes)?.make_static();

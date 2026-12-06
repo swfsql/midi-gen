@@ -87,10 +87,26 @@ OPTIONS:
                                 optimizer state are saved and loaded. Created if
                                 missing. Defaults to a fresh temporary directory
                                 (path will be printed).
+        --corpus <DIR>          The directory of the songs. The stage reads each
+                                *.mid file in it. --training, --lane-diag and
+                                --stage sanity need it.
 
 ARGS:
     -- <EXTRA_ARGS>             All arguments after -- are forwarded verbatim.
 ";
+
+/// Why [`AppArgs::parse`] stops.
+#[derive(Debug, thiserror::Error)]
+pub enum ArgsError {
+    /// pico-args cannot parse an argument.
+    #[error(transparent)]
+    Parse(#[from] pico_args::Error),
+    /// A stage that reads songs has no `--corpus`.
+    #[error(
+        "--training, --lane-diag and --stage sanity read songs. Give the corpus directory with --corpus <dir>."
+    )]
+    MissingCorpus,
+}
 
 /// Parsed command-line arguments. For field descriptions, see [`HELP`].
 #[derive(Debug)]
@@ -112,16 +128,24 @@ pub struct AppArgs {
     pub model_config: Option<PathBuf>,
     /// Directory for configs, model weights, and optimizer state.
     pub artifacts_path: PathBuf,
+    /// The corpus directory: the stage reads each `*.mid` file in it. Read it with
+    /// [`Self::corpus`].
+    corpus: Option<PathBuf>,
     /// Arguments after `--`, forwarded verbatim to downstream processing.
     pub extra_args: Vec<OsString>,
 }
 
 impl AppArgs {
     /// Parse [`AppArgs`] from `std::env::args_os` (handles `--`, `-h/--help`).
-    pub fn parse() -> Result<Self, pico_args::Error> {
-        let mut args: Vec<_> = std::env::args_os().collect();
-        args.remove(0); // remove the executable path.
+    pub fn parse() -> Result<Self, ArgsError> {
+        // Skip the executable path.
+        Self::parse_from(std::env::args_os().skip(1).collect())
+    }
 
+    /// Parse [`AppArgs`] from `args`, the arguments after the executable path.
+    ///
+    /// A parse that gives an error creates no directory.
+    pub fn parse_from(mut args: Vec<OsString>) -> Result<Self, ArgsError> {
         // Find and process `--`.
         let extra_args = if let Some(dash_dash) = args.iter().position(|arg| arg == "--") {
             let later_args = args.drain(dash_dash + 1..).collect();
@@ -142,37 +166,63 @@ impl AppArgs {
             .opt_value_from_fn(["-s", "--stage"], |s: &str| Stage::parse(s))?
             .unwrap_or(Stage::Ar);
 
-        let artifacts_path = pargs
-            .opt_value_from_os_str(["-a", "--artifacts-path"], parse_path)?
-            .unwrap_or_else(|| {
-                let name = format!("{}-", std::env!("CARGO_PKG_NAME"));
-                let tmp = temp_dir::TempDir::with_prefix(name)
-                    .expect("Failed to create the temporary directory")
-                    .dont_delete_on_drop();
-                let path = tmp.path();
-                println!("new artifacts directory: {path:?}");
-                path.into()
-            });
-        let args = AppArgs {
-            stage,
-            training_config: pargs
-                .opt_value_from_os_str(["-c", "--training-config"], parse_path)?,
-            model_config: pargs.opt_value_from_os_str(["-m", "--model-config"], parse_path)?,
-            artifacts_path,
-            // must parse flags after values
-            training: pargs.contains(["-t", "--training"]),
-            inference: pargs.contains(["-i", "--inference"]),
-            lane_diag: pargs.contains("--lane-diag"),
-            remove_artifacts: pargs.contains(["-r", "--remove-artifacts"]),
-            extra_args,
-        };
+        let artifacts_path = pargs.opt_value_from_os_str(["-a", "--artifacts-path"], parse_path)?;
+        let training_config =
+            pargs.opt_value_from_os_str(["-c", "--training-config"], parse_path)?;
+        let model_config = pargs.opt_value_from_os_str(["-m", "--model-config"], parse_path)?;
+        let corpus = pargs.opt_value_from_os_str("--corpus", parse_path)?;
+        // must parse flags after values
+        let training = pargs.contains(["-t", "--training"]);
+        let inference = pargs.contains(["-i", "--inference"]);
+        let lane_diag = pargs.contains("--lane-diag");
+        let remove_artifacts = pargs.contains(["-r", "--remove-artifacts"]);
 
         let remaining = pargs.finish();
         if !remaining.is_empty() {
             panic!("unused arguments: {remaining:?}");
         }
+        // Inference starts from the start latents, so it reads no song.
+        let reads_songs = match stage {
+            Stage::Ar => training || lane_diag,
+            Stage::Sanity => true,
+        };
+        if reads_songs && corpus.is_none() {
+            return Err(ArgsError::MissingCorpus);
+        }
 
-        Ok(args)
+        // The checks above come first, so a parse that stops creates no directory.
+        let artifacts_path = artifacts_path.unwrap_or_else(|| {
+            let name = format!("{}-", std::env!("CARGO_PKG_NAME"));
+            let tmp = temp_dir::TempDir::with_prefix(name)
+                .expect("Failed to create the temporary directory")
+                .dont_delete_on_drop();
+            let path = tmp.path();
+            println!("new artifacts directory: {path:?}");
+            path.into()
+        });
+        Ok(AppArgs {
+            stage,
+            training,
+            inference,
+            lane_diag,
+            remove_artifacts,
+            training_config,
+            model_config,
+            artifacts_path,
+            corpus,
+            extra_args,
+        })
+    }
+
+    /// The corpus directory of `--corpus`.
+    ///
+    /// # Panics
+    ///
+    /// When `--corpus` is not set.
+    pub fn corpus(&self) -> &Path {
+        self.corpus
+            .as_deref()
+            .expect("this stage reads songs and needs --corpus <dir>")
     }
 
     /// Filename prefix for this stage's artifacts, so a run and the sanity dumps can share

@@ -258,7 +258,8 @@ pub fn training_config() -> TrainingConfig {
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(1200) // 20 min
                 .with_max_runtime_secs(Some(7200)) // 2h
-                .with_sample_song_path(Some("/shared/data/runescape/runescape-harmony.mid".into())),
+                // A file name in the `--corpus` directory.
+                .with_sample_song_file(Some("runescape-harmony.mid".into())),
         )
         .with_window_ticks(256 + 128)
         .with_max_consecutive_windows(60)
