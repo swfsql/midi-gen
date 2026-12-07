@@ -5,7 +5,7 @@
 //! into `cᵢ` ticks, one named change each. The AR reads all 16 lanes at once, and the lanes
 //! are serialized **against each other** too: musical step `s` spans
 //! `D(s) = max(1, Σᵢ cᵢ(s))` ticks, in which the lanes take their turns in ascending index
-//! order. A lane holds its **waiting** row until its turn, lays down its `cᵢ` change-ticks
+//! order. A lane holds its **waiting** tick until its turn, lays down its `cᵢ` change-ticks
 //! one per global tick, then **freezes** on its settled tick until the musical step ends.
 //!
 //! ```text
@@ -23,16 +23,16 @@
 //! `Σ` against `max` is ~1.96× pooled and ~1.65× over the prefix a run actually reaches.
 //!
 //! The alignment is resolved **once** into [`AlignedGrid::locals`] — per global tick, which
-//! expanded tick each lane shows — and every per-tick view (io rows, the active flags, the
+//! expanded tick each lane shows — and every per-tick view (the io, the active flags, the
 //! collection masks, the clock) is then a pure gather off that one array, so they cannot
 //! drift out of lockstep. The two columns that are a property of the *global* tick rather
-//! than of the gathered row — `acting`, and the now-global stack bit — are the sole
-//! exception: a waiting or frozen lane shows a row that named a change when it was current,
-//! so the grid recomputes both and overlays them (see [`RowOverlay`]).
+//! than of the gathered lane tick — `acting`, and the now-global stack bit — are the sole
+//! exception: a waiting or frozen lane shows a lane tick that named a change when it was
+//! current, so the grid recomputes both and overlays them (see [`LaneTickOverlay`]).
 //!
 //! **The opening lead-in** ([`IoConfig::opening_lead_in`]) is no longer a special
 //! construction — it is this same rule applied to musical step 0. Every lane's expanded
-//! stream opens with a pre-turn null row and one instrument-establishing change, so
+//! stream opens with a pre-turn lane tick and one instrument-establishing change, so
 //! `Σᵢ cᵢ(0) = LANES` and lane `c` establishes at global tick `c`:
 //!
 //! ```text
@@ -55,13 +55,13 @@
 
 use crate::auto_regressive::model::LANES;
 use crate::song::io::IoConfig;
-use crate::song::note_sequence::{ChannelsNotes, RowOverlay, SingleTickNotes, expand_lane};
+use crate::song::note_sequence::{ChannelsNotes, LaneTickOverlay, SingleTickNotes, expand_lane};
 
 /// One lane's slice of one musical step, in its own expanded stream.
 ///
 /// A lane contributes `changes` global ticks to the musical step and is **frozen** for the
 /// rest of it. The change ticks are the *last* `changes` of the slice: the lead-in's pre-turn
-/// null row sits ahead of them, and the slice of every later musical step is all changes.
+/// lane tick sits ahead of them, and the slice of every later musical step is all changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MusicalStepSpan {
     /// First expanded tick of the musical step.
@@ -81,22 +81,22 @@ impl MusicalStepSpan {
         self.start + self.len - 1
     }
 
-    /// The row the lane shows while **waiting** its turn: the tick before its first change.
+    /// The tick the lane shows while **waiting** its turn: the tick before its first change.
     /// For every musical step but the first that is the settled tick of the previous musical
-    /// step; at musical step 0 it is the opening lead-in's pre-turn null row, which exists for
+    /// step; at musical step 0 it is the opening lead-in's pre-turn lane tick, which exists for
     /// exactly this reason. A lane with no changes waits for nothing and reads its own settled
     /// tick.
     ///
     /// The saturation covers the one case with no predecessor at all — musical step 0 with
     /// the lead-in *off* (its A/B control), where the lane degrades to showing its own first
-    /// tick early. There is nothing better to show: the construction that supplies the row
+    /// tick early. There is nothing better to show: the construction that supplies that tick
     /// is the very thing that knob turns off.
     pub(crate) const fn waiting(&self) -> usize {
         self.change(0).saturating_sub(1)
     }
 
     /// This lane's `j`-th change tick (`j < changes`). The change ticks are the *last*
-    /// `changes` of the slice — everything before them is the lead-in's pre-turn row.
+    /// `changes` of the slice — everything before them is the lead-in's pre-turn lane tick.
     pub(crate) const fn change(&self, j: usize) -> usize {
         self.start + self.len - self.changes + j
     }
@@ -228,10 +228,10 @@ impl ArGridPlan {
     }
 
     /// Resolve the freeze/alignment recurrence into a flat per-(tick, lane) index, plus the
-    /// two columns the gather cannot supply (see [`RowOverlay`]).
+    /// two columns the gather cannot supply (see [`LaneTickOverlay`]).
     ///
     /// Within a musical step the lanes take their turns in **ascending lane index**, the same
-    /// order the fingers already take inside a lane. A lane holds its waiting row until its turn,
+    /// order the fingers already take inside a lane. A lane holds its waiting tick until its turn,
     /// lays down its changes one per global tick, then freezes on its settled tick.
     /// `LaneOrder::Random` redraws the channel→lane map per parse, so ascending index is a
     /// fresh musical order every pass and nothing can be read off the position.
@@ -316,19 +316,19 @@ pub(crate) struct AlignedGrid {
     /// changes anywhere. The io's `acting` one-hot across the lanes, and the 17th outcome.
     pub(crate) acting: Vec<Option<u8>>,
     /// `[t_global]` — the **global** stack bit: do more ticks of this musical step follow?
-    /// Overlaid onto every lane's stack column (see [`RowOverlay`]).
+    /// Overlaid onto every lane's stack column (see [`LaneTickOverlay`]).
     pub(crate) musical_step_more: Vec<bool>,
-    /// `[t_global * 16]`, lane-major — is this lane still WAITING its turn, i.e. showing a row
-    /// from an earlier musical step? Its restrike pulse is then stale (see
-    /// [`RowOverlay::waiting`]).
+    /// `[t_global * 16]`, lane-major — is this lane still WAITING its turn, i.e. showing a lane
+    /// tick from an earlier musical step? Its restrike pulse is then stale (see
+    /// [`LaneTickOverlay::waiting`]).
     pub(crate) waiting: Vec<bool>,
 }
 
 impl AlignedGrid {
     /// The overlay for one `(tick, lane)` — the two columns that are a property of the
-    /// global tick rather than of the gathered row.
-    pub(crate) fn overlay(&self, t: usize, c: usize) -> RowOverlay {
-        RowOverlay {
+    /// global tick rather than of the gathered lane tick.
+    pub(crate) fn overlay(&self, t: usize, c: usize) -> LaneTickOverlay {
+        LaneTickOverlay {
             acting: self.acting[t] == Some(c as u8),
             stack_bit: self.musical_step_more[t],
             waiting: self.waiting[t * LANES + c],
@@ -383,7 +383,7 @@ impl AlignedSong {
         for t in 0..len {
             for c in 0..LANES {
                 let at = (t * LANES + c) * io_dim;
-                self.tick_at(start + t, c).write_io_row_with(
+                self.tick_at(start + t, c).write_io_with(
                     &mut out[at..at + io_dim],
                     io,
                     c == crate::song::instruments::DRUM_LANE,
@@ -431,11 +431,11 @@ impl AlignedSong {
         &self.grid.clock_positions[start..start + len]
     }
 
-    /// [`Self::window_io`], **hold-padded** to exactly `len` ticks by repeating the last real
-    /// tick — the freeze semantics again, so the JIT sees one window shape and the padding
-    /// stays in-distribution. The padded target ticks are zero-weighted out of the loss and
-    /// the metrics by the caller's validity mask, so they cost nothing but a fixed shape.
-    pub(crate) fn window_io_padded(
+    /// [`Self::window_io`], completed to exactly `len` ticks by a **tail fill** that repeats the
+    /// last real tick — the freeze semantics again, so the JIT sees one window shape and the
+    /// tail fill stays in-distribution. The caller's validity mask gives the tail-fill target
+    /// ticks zero weight in the loss and the metrics, so they cost nothing but a fixed shape.
+    pub(crate) fn window_io_filled(
         &self,
         start: usize,
         real: usize,
@@ -446,25 +446,26 @@ impl AlignedSong {
         if real >= len {
             return out;
         }
-        let row = LANES * io.io_dim();
-        let last = out[(real - 1) * row..real * row].to_vec();
+        let tick_width = LANES * io.io_dim();
+        let last = out[(real - 1) * tick_width..real * tick_width].to_vec();
         for _ in real..len {
             out.extend_from_slice(&last);
         }
         out
     }
 
-    /// [`Self::window_active`], zero-padded to `len` ticks: a padded tick is neither active
-    /// nor a transition, so every masked metric excludes it automatically.
-    pub(crate) fn window_active_padded(&self, start: usize, real: usize, len: usize) -> Vec<f32> {
+    /// [`Self::window_active`], completed to `len` ticks by a tail fill of zeros: a tail-fill
+    /// tick is neither active nor a transition, so every masked metric excludes it
+    /// automatically.
+    pub(crate) fn window_active_filled(&self, start: usize, real: usize, len: usize) -> Vec<f32> {
         let mut out = self.window_active(start, real);
         out.resize(len * LANES, 0.0);
         out
     }
 
-    /// [`Self::window_collection`], zero-padded to `len` ticks (an all-zero mask reads as "no
-    /// reference here" and is excluded from the in-mask readout).
-    pub(crate) fn window_collection_padded(
+    /// [`Self::window_collection`], completed to `len` ticks by a tail fill of zeros (an
+    /// all-zero mask reads as "no reference here" and is excluded from the in-mask readout).
+    pub(crate) fn window_collection_filled(
         &self,
         start: usize,
         real: usize,
@@ -475,9 +476,9 @@ impl AlignedSong {
         out
     }
 
-    /// [`Self::window_clock`], padded to `len` ticks by repeating the last real position (the
-    /// padding is a hold, and a hold does not advance the clock).
-    pub(crate) fn window_clock_padded(&self, start: usize, real: usize, len: usize) -> Vec<usize> {
+    /// [`Self::window_clock`], completed to `len` ticks by a tail fill that repeats the last
+    /// real position (the tail fill is a hold, and a hold does not advance the clock).
+    pub(crate) fn window_clock_filled(&self, start: usize, real: usize, len: usize) -> Vec<usize> {
         let mut out = self.window_clock(start, real).to_vec();
         let last = out.last().copied().unwrap_or(0);
         out.resize(len, last);

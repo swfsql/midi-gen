@@ -167,7 +167,7 @@ pub fn model_config() -> IoArConfig {
         // the plain independent product and pays weight decay for every departure from it;
         // the rank caps how many correction patterns each head can keep. Full would be 132
         // for octaves and 144 for members, so these are real caps — and pure model knobs,
-        // since the io row is byte-identical at every setting.
+        // since the io is byte-identical at every setting.
         .with_octave_cond_rank(Some(16))
         .with_member_cond_rank(Some(8))
         // One io alphabet shared across the 16 lane slots on both rims; lane identity stays
@@ -179,7 +179,7 @@ pub fn model_config() -> IoArConfig {
         // Tie each shared alphabet's readout to its embedding, so a coordinate — and an io
         // feature — has ONE direction, trained by every occurrence of it as an input AND as a
         // target. Weights only: each readout keeps its own bias and one learnable output
-        // scale (the input side reads hard 0/1 rows, the output side emits logits).
+        // scale (the input side reads hard 0/1 io, the output side emits logits).
         .with_tie_finger_alphabet(true)
         .with_tie_lane_alphabet(true)
         // The state rim stays UNTIED: tying `early_out_proj` to `in_proj` ties the read/write
@@ -204,20 +204,19 @@ pub fn model_config() -> IoArConfig {
         .with_prev_copy(true)
         .with_copy_scale_init(6.0)
         .with_copy_combiner(false)
-        // Memoryless per-finger veto read from the input tick (the analogue of the AE
-        // decoder's `z`-driven silence gate).
+        // The rectified veto, read off each lane's own query (see `IoArConfig::silence_veto`).
         .with_silence_veto(true)
-        // The scheduler → content chain: a zero-init correction added to the io row of the ONE
-        // slot `acting` × `change` names. The scheduler and the content heads are drawn off one
-        // logits row with nothing tying them together, so the content head answered a marginal
-        // ("will finger f sound next tick?" — "it holds", 15 lanes in 16) where generation reads
-        // a conditional ("given finger f is the change, what does it change to?"). HAR-036
-        // measured 88 of 248 teacher-forced change ticks decoding a named slot that moves
-        // nothing. Same idiom as the octave / member chains, one level up; `false` is the A/B
-        // control, which leaves the decode-time legality projection carrying it alone.
+        // The scheduler → content chain: a zero-init correction added to the logits of the ONE
+        // slot `acting` × `change` names. The scheduler and the content heads are drawn off the
+        // logits of one tick with nothing tying them together, so the content head answered a
+        // marginal ("will finger f sound next tick?" — "it holds", 15 lanes in 16) where
+        // generation reads a conditional ("given finger f is the change, what does it change
+        // to?"). HAR-036 measured 88 of 248 teacher-forced change ticks decoding a named slot
+        // that moves nothing. Same idiom as the octave / member chains, one level up; `false`
+        // is the A/B control, which leaves the decode-time legality projection carrying it alone.
         .with_named_cond(true)
         .with_prev_to_out(false)
-        // The seedless bootstrap: 4 learnable `d_model` rows opening every sequence, below
+        // The seedless bootstrap: 4 learnable `d_model` start latents opening every sequence, below
         // `in_proj`. The last one's output predicts grid tick 0, so the song's opening is a
         // supervised target instead of a handed-over null tick, and a free-run starts from
         // exactly what training's first window starts from. `0` is the A/B control.

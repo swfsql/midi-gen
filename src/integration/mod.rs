@@ -26,7 +26,7 @@ mod ar_regression;
 mod data_pipeline;
 mod generation_clean;
 mod oracle_metrics;
-mod tail_padding;
+mod tail_fill;
 mod training_step;
 
 /// The smallest valid Mamba-3 block (Complex2D, one head of width 1). Enough to init and run
@@ -179,7 +179,7 @@ pub(super) fn chord_plus_single_song() -> Smf<'static> {
 /// - channel 0 restrikes on the FIRST of them and is then **frozen** for the second, still
 ///   inside the musical step it struck in — its pulse is live and must survive;
 /// - channel 1 restrikes on the second, and at the first tick of the release musical step it
-///   is **waiting** out channel 0's turn — showing the row it froze on, pulse and all, one
+///   is **waiting** out channel 0's turn — showing the lane tick it froze on, pulse and all, one
 ///   musical step too late.
 ///
 /// No other fixture in this file reaches either.
@@ -246,9 +246,9 @@ pub(super) fn aligned_window_at(
 
 /// Stack a lane's expanded ticks into a `[1, seq, io_dim]` single-lane tensor.
 pub(super) fn lane_tensor(ticks: &[SingleTickNotes], io: &IoConfig, device: &Device) -> Tensor<3> {
-    let rows: Vec<Tensor<1>> = ticks
+    let lane_ticks: Vec<Tensor<1>> = ticks
         .iter()
         .map(|t| t.to_tensor(device, io, false))
         .collect();
-    Tensor::stack::<2>(rows, 0).unsqueeze_dim::<3>(0)
+    Tensor::stack::<2>(lane_ticks, 0).unsqueeze_dim::<3>(0)
 }

@@ -170,7 +170,7 @@ fn the_metric_populations_partition_the_window() {
 
     let mut cursors = ar_cursors(a.t_global());
     // the start latents predict the window's opening tick, so it is a target too
-    let primed = model.primed_rows(&cursors);
+    let primed = model.primed_predictions(&cursors);
     let (out, _caches) = model.forward_regression(
         aligned_window(&a, &io, &device),
         None,
@@ -229,7 +229,7 @@ fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
     let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
     let window = aligned_window(&a, &io, &device);
-    let targets = a.t_global() - 1 + model.primed_rows(&ar_cursors(a.t_global()));
+    let targets = a.t_global() - 1 + model.primed_predictions(&ar_cursors(a.t_global()));
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
 
     let run = |withheld: usize| {
@@ -290,7 +290,7 @@ fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
 
 #[test]
 fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
-    // The tail-padding contract: a target tick masked to 0 must not move the loss and must
+    // The tail-fill contract: a target tick masked to 0 must not move the loss and must
     // not be counted by any population — `weighted_mean` drops it from numerator AND
     // denominator, so the remaining ticks are not diluted either.
     let device = Device::default();
@@ -299,7 +299,7 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
     let cfg = tiny_io_ar_config(&io);
     let model = cfg.init(&device);
     let window = aligned_window(&a, &io, &device);
-    let targets = a.t_global() - 1 + model.primed_rows(&ar_cursors(a.t_global()));
+    let targets = a.t_global() - 1 + model.primed_predictions(&ar_cursors(a.t_global()));
 
     let run = |mask: Option<Tensor<3>>| {
         let (out, _c) = model.forward_regression(
@@ -381,7 +381,7 @@ fn consecutive_windows_prime_only_the_first() {
     let mut cursors = ar_cursors(a.t_global());
     let mut caches = ar_caches(&model, 1, &device);
     for i in 0..2 {
-        let primed = model.primed_rows(&cursors);
+        let primed = model.primed_predictions(&cursors);
         assert_eq!(usize::from(i == 0), primed, "window {i}");
         assert_eq!(
             if i == 0 { 0 } else { latents + i * (t - 1) },

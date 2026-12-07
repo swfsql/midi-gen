@@ -142,7 +142,7 @@ fn sorted_lane_order_ranks_by_program_around_the_pinned_drum_lane() {
 }
 
 /// The invariant the whole layout rests on: whatever the permutation, the drum lane is
-/// still the lane the row writer, the loss's drum mask, the sampler and both MIDI emitters
+/// still the lane the io writer, the loss's drum mask, the sampler and both MIDI emitters
 /// address by index. The pre-AR shuffle pinned it with `find(..).0` — the tuple's stored
 /// original channel, always 9 — so its `swap(9, 9)` was a no-op and drums moved freely.
 #[test]

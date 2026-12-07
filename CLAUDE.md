@@ -90,8 +90,8 @@ src/
 ├─ _main/config/         # binary-only experiment configs: {auto_regressive,generation}/a.rs
 ├─ song/                 # the MIDI data representation (parse → tensor), shared by everything
 │  ├─ note_sequence      # parse(Smf) → fingers (assign_moving_hand_fingers) → expand_lane
-│  │                     #   (stack) → to_tensor / write_io_row (the host row writer);
-│  │                     #   ChangeSlot = the command a tick names; RowOverlay = what the
+│  │                     #   (stack) → to_tensor / write_io (the host io writer);
+│  │                     #   ChangeSlot = the command a tick names; LaneTickOverlay = what the
 │  │                     #   aligned grid owns rather than the gathered tick (acting, the
 │  │                     #   global stack bit, and the restrike pulse's expiry)
 │  ├─ io                 # IoConfig: io layout (5-way split) + per-head loss weights
@@ -108,7 +108,7 @@ src/
 │  │  │                  #     MusicalStepSpan = a lane's slice of a musical step
 │  │  │                  #       (waiting/change/settled);
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
-│  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
+│  └─ generation/        # mod = SmfState + clean_decoded_ticks + the rollout + MIDI emission;
 │                        #   render = teacher-forced + ground-truth diagnostics;
 │                        #   lane_diag = `--lane-diag`: per-lane logits → .npy, teacher-
 │                        #     forced AND free-run (the latter via RolloutCapture)
@@ -202,7 +202,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   finger readout → the chained heads' corrections, arbitrated against the structural copy by
   two gates. Three levels of parameter sharing (coordinate alphabet across fingers *and*
   lanes; io alphabet across the 16 lane slots; identity kept in the per-lane columns of
-  `in_proj`/`early_out_proj` and the per-finger position in the row). **Factoring the key
+  `in_proj`/`early_out_proj` and the per-finger position in the io). **Factoring the key
   did not remove the need for the finger alphabet** — it made a pitch class 12 columns
   instead of 128, but still 12 columns *per finger*, and `MovingHand`'s register bands
   starve most `(finger, octave)` cells by construction.
@@ -237,38 +237,38 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   moves on every lane at every tick by construction (`regression::content_width`).
 - **The grid** (`train/aligned`): the 16 lanes expand independently and are *ragged*, and the
   grid serializes **them** against each other too, so a musical step spans `D = Σᵢ cᵢ` ticks:
-  the lanes take their turns in ascending index, a lane holding its **waiting** row until its
+  the lanes take their turns in ascending index, a lane holding its **waiting** tick until its
   turn, laying down its `cᵢ` change-ticks one per global tick, then **freezing** on its settled
   tick. `batch_size = 1`: one song's grid is its own length, so songs cannot be batched. Step 0
   is the **opening lead-in** (below) — no longer a special construction, just this rule applied
   to a step in which every lane changes exactly once. Three things cannot be a gather off
-  `locals` and are overlaid per `(tick, lane)` (`song::note_sequence::RowOverlay`): `acting`,
+  `locals` and are overlaid per `(tick, lane)` (`song::note_sequence::LaneTickOverlay`): `acting`,
   the global stack bit, and the **expiry of the restrike pulse** — a lane still *waiting* its
-  turn is showing a row from an earlier musical step, so its restrike bits are stale and get
+  turn is showing a lane tick from an earlier musical step, so its restrike bits are stale and get
   dropped. A lane that already acted **in this step** keeps them: the pulse's life is the
   musical step, not the tick, which is exactly what `logit_view` reads (`2·stack·r − 1`) and
   what generation's `pin_schedule_columns` reproduces from the other side.
-- **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` rows
+- **The bootstrap** (`IoArConfig::start_latents`, 2): `k` learnable `d_model` vectors
   (burn-stack `ClassLatent::Start`; its layer stack owns their param) open every sequence **below
   `in_proj`** — they are not io ticks and carry no io semantics, only state. The **last**
   one's output predicts grid tick 0, so the opening is a supervised target like any other
-  tick and generation needs no handed-over input: `IoAr::prime` emits exactly those rows and
+  tick and generation needs no handed-over input: `IoAr::prime` emits exactly those latents and
   reads that same prediction (`prime` then `step` = what a bare `step` would run, so the
-  chunked and recurrent paths agree row for row). The rim, being a function of *the previous
-  tick*, reads the constant **pre-song row** there (`IoAr::null_rim_io`: all-rest,
+  chunked and recurrent paths agree tick for tick). The rim, being a function of *the previous
+  tick*, reads the constant **pre-song io** there (`IoAr::pre_song_io`: all-rest,
   no-instrument, stack bit 1) — never a grid tick, never a target. `0` = the A/B control (the
   opening tick is then an input only, never supervised).
 - **Generation** (`generation`): tick 0 comes from the prime; thereafter feed the previous
   cleaned io tick, sample + clean the predicted next tick (emitting its MIDI), feed it back.
-  No latent, no round trip: the model's input language and its output language are the same
+  No round trip: the model's input language and its output language are the same
   hard 0/1 io, so the free-run distribution matches training by construction. The sample is a
-  **legality projection** onto the grammar, not a free row: the acting draw names one lane,
-  every other lane re-feeds its stored row and emits nothing, and the named lane's next row is
-  its previous row with ONLY the named slot re-decoded (restrike pulses clear either way). So a
-  spurious event has to *displace* a real one rather than ride alongside it.
+  **legality projection** onto the grammar, not a free tick: the acting draw names one lane,
+  every other lane re-feeds its stored io and emits nothing, and the named lane's next
+  lane tick is its previous one with ONLY the named slot re-decoded (restrike pulses clear
+  either way). So a spurious event has to *displace* a real one rather than ride alongside it.
   **The projection covers the VALUE as well as the structure.** The scheduler and the content
-  heads are independent draws off one logits row, and the content head's marginal is pinned to
-  "hold" by the structural copy — 15 of 16 lanes really are holding — so the two disagree
+  heads are independent draws off the logits of one tick, and the content head's marginal is
+  pinned to "hold" by the structural copy — 15 of 16 lanes really are holding — so the two disagree
   constantly: measured on HAR-036, 88 of 248 teacher-forced change ticks decoded a slot that
   moves nothing, 79 of them missed onsets, and on every one of those the pitch-class head had
   already named the right class while only the gate refused (median logit −1.22). Since
@@ -277,7 +277,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   no-op atom removed** (`sampling::{fingers::collapse_named_finger_host,
   instrument::collapse_named_instrument_host}`) — a resting named finger therefore strikes on
   its own best key, and a sounding one releases, relocates or re-articulates. Real io is exempt
-  (a hard row names its own coordinates and the grid already guarantees the move). The
+  (a hard io names its own coordinates and the grid already guarantees the move). The
   instrument's decode is constrained only where the lane already holds one, which is also the
   one lane-tick that lifts the emitter's instrument lock: `instrument → other instrument` is
   the only instrument transition the corpus demonstrates, and the scheduler naming the slot is
@@ -319,8 +319,8 @@ P_t[ch] = E_finger(io_t[ch])                   # per finger [gate | coords·E]  
 u_t[ch] = lane_in(P_t[ch])                     # shared Linear(f_io → d_l)             → d_l
 x       = RmsNorm( mamba([S_0 … S_{k-1} | in_proj([u_t[0] … u_t[15] | clock_t])]) )
                                                # S_i = start latents, d_model-wide, NO in_proj;
-                                               # spliced once (cursor at 0), S_{k-1}'s row
-                                               # predicting tick 0 against the pre-song rim row
+                                               # spliced once (cursor at 0), S_{k-1}'s output
+                                               # predicting tick 0 against the pre-song io
 q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
 y_t[ch] = expand_fingers(lane_out(q_t[ch]))    # Linear(d_q → f_io), then E' per finger → io
 g_tmp, g_copy = σ(path_gate_proj(x))           # 2 × 16 × (fingers+2) slots, init-open
@@ -335,8 +335,8 @@ y_t[ch] = g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] − scatter(v_t[ch])
 ```
 
 **The rectified veto** (`IoArConfig::silence_veto`, on; `false` = the control) is an
-**additive, one-directional, UNGATED** correction subtracted from every **sigmoid** logit in
-the row — each finger's on-gate, each finger's restrike bit, the stack bit — and from nothing
+**additive, one-directional, UNGATED** correction subtracted from every **sigmoid** logit of
+the lane tick — each finger's on-gate, each finger's restrike bit, the stack bit — and from nothing
 else: `scatter` writes exact zeros over the softmax segments, where a uniform shift is the
 identity and a slot would be a no-op carrying parameters. Three properties carry it, and each
 is a fix for something the multiplicative gate it replaces could not do.
@@ -353,7 +353,7 @@ is a fix for something the multiplicative gate it replaces could not do.
   ungated term on the gate column would simply ungate that column and the copy's free holds
   would go with it.
 - **Read off `q_t[ch]`, not `P_t[ch]`.** Cross-lane onset bleed is time-locked to *another*
-  lane onsetting this tick; a function of this lane's own previous row is identical on both
+  lane onsetting this tick; a function of this lane's own previous io is identical on both
   populations. That lives in the state alone. Reading `q` is also cheaper (`d_q < f_io`) and
   non-redundant — "was this finger resting?" is already what `copy_t` encodes structurally.
 
@@ -380,7 +380,7 @@ in shape, and `tie_finger_alphabet` makes them one weight (below).
 own A/B knob). A tie shares **weights only**: the mirrored side owns no weight at all, reads
 the owner's transposed at the use site (so there is exactly one `Param` per pair — never two
 module fields holding one id), and keeps its own bias plus **one learnable output scale**
-(`TiedOut`, init 1) — the input rim reads hard 0/1 rows while the output rim emits logits, so
+(`TiedOut`, init 1) — the input rim reads hard 0/1 io while the output rim emits logits, so
 the tie pinning the magnitude to the input side needs that one scalar back.
 
 ```text
@@ -419,7 +419,7 @@ y[member segment]                += g_tmp[instr] · Δmem   #  ⇒ the copy stay
 `U`/`A` are **zero-init**, so training starts at the plain independent product `P(a)·P(b)`
 and pays weight decay for every interaction it introduces — "independent unless the data
 earns otherwise". A phantom costs NLL directly (mass on C4/D2 is mass not on C2/D4), so the
-loss pulls the interaction in exactly where it belongs. The **selector** is the target row in
+loss pulls the interaction in exactly where it belongs. The **selector** is the target tick in
 training and the drawn outcome at generation; for argmax metrics the two coincide (when the
 first factor is right the correction is the same table row, when it is wrong the tick already
 fails), so training never needs a second pass. `r` caps how many correction patterns a head
@@ -439,8 +439,8 @@ y      += g_tmp ⊙ named_mask(acting, change) ⊙ Δnamed
 ```
 
 `acting × change` says which lane's which slot moves; the content heads say what every slot's
-value will be. The two were drawn off one logits row with nothing tying them together, so the
-content head answered a **marginal** ("will finger f sound next tick?" — whose honest answer
+value will be. The two were drawn off the logits of one tick with nothing tying them together,
+so the content head answered a **marginal** ("will finger f sound next tick?" — whose honest answer
 is "it holds", because 15 lanes in 16 really are holding) where generation reads a
 **conditional** ("given finger f is the change, what does it change to?"). Measured on
 HAR-036, 88 of 248 teacher-forced change ticks decoded a named slot that moves *nothing* — 79
@@ -452,16 +452,16 @@ spent on 256 ticks against 131.
 So the base logits stay the marginal — which is what the structural copy is cheap at, what
 `joint/changed` scores, and what the other fifteen lanes need — and the zero-init correction,
 trained only on the ticks where the slot really is named, carries the difference. It is not a
-`ChainCond` table: the delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide row
-carries every outcome at once and the selector only has to mask it. That row rides
-`ChainInputs::named` to `condition_logits` (loss/metrics, selected by the target row) and to
+`ChainCond` table: the delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide vector
+carries every outcome at once and the selector only has to mask it. That vector rides
+`ChainInputs::named` to `condition_logits` (loss/metrics, selected by the target tick) and to
 `cond_tables` (generation, selected by the drawn slot). The decode-time legality projection
 (§Generation) stays either way — removing an atom the grammar forbids is right whatever the
 model believes — but with the correction trained, that atom should carry little mass and the
 renormalization becomes a residual rather than the whole fix.
 
-**`logit_view`** — the io tick reinterpreted as the logits that re-emit it. The io row and
-the logits row share a layout, but two segments read inverted, so the map is fixed:
+**`logit_view`** — the io tick reinterpreted as the logits that re-emit it. The io and the
+logits of a lane tick share a layout, but two segments read inverted, so the map is fixed:
 
 ```text
 per-finger col 0  : x ↦ 1 − 2x         # io REST sentinel → ON-gate logit (rest → −1, active → +1)
@@ -477,18 +477,18 @@ temporal path never has to learn identity, and why holds/freezes are correct fro
 
 Restrike is the one conditional row, and it is still parameter-free. The bits are **pulses**,
 and a pulse's life is the musical STEP: a restrike belongs to the step it is struck in and is
-cleared at the boundary, so "repeat this row" means repeating them only while the row's own
-stack bit says the step continues — `stack·(2r − 1) + (1 − stack)·(−1)`, which collapses to
-the line above. That gate is a column of the input row, so the map stays a fixed elementwise
-function of it. Without the rule, `row_t = row_{t−1} + the named change` would not be an
-identity: a bit would survive a freeze it does not belong to, and generation's fed-back row
-would drift off-distribution from tick 1.
+cleared at the boundary, so "repeat this lane tick" means repeating them only while the lane
+tick's own stack bit says the step continues — `stack·(2r − 1) + (1 − stack)·(−1)`, which
+collapses to the line above. That gate is a column of the input io, so the map stays a fixed
+elementwise function of it. Without the rule, `io_t = io_{t−1} + the named change` would not
+be an identity: a bit would survive a freeze it does not belong to, and generation's fed-back
+io would drift off-distribution from tick 1.
 
 **All three places that write a restrike bit have to agree on that, and two of them used to be
 wrong in opposite directions.** The grid left a lane asserting its pulse for as long as it then
 sat *waiting* out a later step, which made the copy wrong on a recurring pattern; generation
 cleared it the moment any other lane took a turn, which threw away live articulations once the
-lanes were serialized. Both now expire it exactly at the step boundary (`RowOverlay::waiting`
+lanes were serialized. Both now expire it exactly at the step boundary (`LaneTickOverlay::waiting`
 and `pin_schedule_columns`' `new_musical_step`), and the round-trip test
 `integration::generation_clean::the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick`
 — real grid in, cleaner + freeze + overlay, diffed against the grid cell for cell — is red
@@ -498,10 +498,10 @@ there — the 16 columns are one categorical across the lanes, not sixteen separ
 
 **Loss** (`model/regression.rs`; `bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)`). Inputs `io[0..T-1]`
 predict targets `io[1..T]` — **plus `io[0]` from the start latents on a song's first window**
-(`primed_rows`), which shifts that window's targets to `io[0..T]` and every per-target sidecar
-with them; the clock is **output-aligned** (input tick `i` is paired with `clock[i+1]`, the
-position of the tick being predicted, and the primed row rides no clock — its position is 0
-by construction):
+(`primed_predictions`), which shifts that window's targets to `io[0..T]` and every per-target
+sidecar with them; the clock is **output-aligned** (input tick `i` is paired with
+`clock[i+1]`, the position of the tick being predicted, and the primed prediction rides no
+clock — its position is 0 by construction):
 
 ```text
 tick_w     = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
@@ -521,7 +521,7 @@ loss       = note_loss_scale·note + restrike_w·restrike
 ```
 
 `pc NLL + octave NLL` **is** the joint key NLL — the chain rule, an identity, not an
-approximation — and likewise for group/member. `valid` = 0 on hold-padded window-tail ticks;
+approximation — and likewise for group/member. `valid` = 0 on the tail-fill ticks of a window;
 `extra_weight` = the trainer's `active_channel_loss_weight` `A` (per lane-tick). The member term
 is masked where the group is no-instrument: that is the corpus's most common state (a lane
 that never sounds holds it all song) and it names no member to predict.
@@ -653,7 +653,7 @@ and their placement; midi-gen owns *one cursor set per sequence* and passes it t
 `step` / `prime` of that sequence, which is what makes the latents fire exactly once at its
 start. The trainer creates them per epoch (= per song, with the song's grid length as the
 `full_len` hint — free to state, inert for `Start`) and asserts the offset window by window;
-a rollout creates a `ClassCursors::stream()` per song. `IoAr::primed_rows(&cursors)` is the
+a rollout creates a `ClassCursors::stream()` per song. `IoAr::primed_predictions(&cursors)` is the
 single source of truth for "does this call carry the extra leading prediction".
 See `../burn-mamba/CLAUDE.md` for SSM internals, `../burn-stack/` for the layer stack, and
 `../burn/` for `burn` source.
@@ -676,7 +676,7 @@ tick, instrument first then fingers ascending. `c ≤ 1` = a single normal tick.
 spans ≥1 ticks; the settled (last) tick is the full musical step and the only one that renders.**
 Every emitted tick **names** the change it applies (`SingleTickNotes::change`), which the io
 carries as the `acting` column plus the `change` one-hot — so the model reads the command
-instead of recovering it by diffing rows. `c` is also the lane's contribution to the grid's
+instead of recovering it by diffing lane ticks. `c` is also the lane's contribution to the grid's
 global step width, so a lane holding still costs the grid nothing.
 
 **Stack bit** (look-ahead): per-tick scalar — io input feature *and* sigmoid output head —
@@ -686,16 +686,17 @@ steps); **global** on the aligned grid, where the lanes are serialized too and t
 has one answer.
 
 **Opening lead-in** (`IoConfig::opening_lead_in`, on): one synthetic step ahead of the song,
-`D(0) = LANES` ticks wide, in which lane `c` holds its pre-turn null row until tick `c`,
+`D(0) = LANES` ticks wide, in which lane `c` holds its pre-turn lane tick until tick `c`,
 establishes its instrument there, and freezes — the 16 establishments serialized **one lane
 per tick**. It is not a special construction any more: each lane's expansion just opens with a
-null row and one instrument change, and the grid's ordinary `Σᵢ cᵢ` serialization spreads them
-out. The null row is what the general rule needs and cannot otherwise get — "a waiting lane
-shows the tick before its first change", and at step 0 there is no earlier step to supply one.
-What it buys: the 16 instrument choices become an autoregressive chain instead of a product of
-marginals drawn from one state — the same serialization the stack applies *within* a lane,
-applied *across* lanes, and the one place cross-lane independence would hurt most (mid-song
-the SSM state conditions the lanes; at the opening there is none). A lane whose instrument is
+pre-turn lane tick and one instrument change, and the grid's ordinary `Σᵢ cᵢ` serialization
+spreads them out. The pre-turn lane tick is what the general rule needs and cannot otherwise
+get — "a waiting lane shows the tick before its first change", and at step 0 there is no
+earlier step to supply one. What it buys: the 16 instrument choices become an autoregressive
+chain instead of a product of marginals drawn from one state — the same serialization the
+stack applies *within* a lane, applied *across* lanes, and the one place cross-lane
+independence would hurt most (mid-song the SSM state conditions the lanes; at the opening
+there is none). A lane whose instrument is
 `none` still takes its turn: "this lane is unused" is part of the arrangement. The lead-in
 **consumes** the establishment, so the song's first step no longer re-emits it. There is
 deliberately **no leading all-null tick**: supervising the opening tick is the *model's* job
@@ -707,7 +708,7 @@ serialization; the lead-in is simply its first step.
 **Lane order** (`song/corpus::LaneOrder`, `TrainingConfig::lane_order`, `Random` in
 production): which of the 16 lane slots each parsed MIDI channel lands in. **Lane 9 never
 moves under any variant** — `DRUM_LANE` is not a convention but the *definition* of
-drum-ness, read off the lane index alone by the row writer, the loss's drum mask, the
+drum-ness, read off the lane index alone by the io writer, the loss's drum mask, the
 sampler and both MIDI emitters, so a permutation that moved it would silently write drum
 note numbers as `key % 12`/`key / 12` and drop melodic keys through the `DRUM_KEYS` lookup.
 Every variant therefore lifts lane 9 out, reorders the other 15, and re-inserts it (a
@@ -723,18 +724,18 @@ under `Random` — that entropy is real and was previously being handed over. Th
 seed song stays `Sorted` (reproducible without the run seed ⇒ renders comparable across
 checkpoints *and* runs); `--stage sanity`'s quantization dump uses `Source`.
 
-`to_tensor` / `write_io_row` lay out `io_dim` as `[note_on (fingers·89) | restrike (fingers)
+`to_tensor` / `write_io` lay out `io_dim` as `[note_on (fingers·89) | restrike (fingers)
 | instrument_group (18) | instrument_member (8) | stack (1)]`
 (`IoConfig::io_lengths`/`split`), each finger's block being
 `[rest/gate | pitch class (12) | octave (11) | drum key (65)]`. **Which key sub-segment is
 live depends on the lane**: melodic lanes write pitch class + octave and leave the drum
-segment zero, lane 9 does the reverse (`write_io_row` takes the drum-lane flag; drum-ness is
+segment zero, lane 9 does the reverse (`write_io` takes the drum-lane flag; drum-ness is
 `channel == 9` and nothing else — the parser reads no bank select). A ch9 key outside
 `DRUM_KEYS` has no slot and the finger degrades to **rest**, dropping the hit rather than
 aliasing it onto a neighbouring percussion sound.
 
 **Two alphabets, deliberately apart**: `note_on_bins` (129) and `instrument_bins` (122) stay
-the *class* spaces `SingleTickNotes` and the key-aligned decode multi-hots speak; the io row
+the *class* spaces `SingleTickNotes` and the key-aligned decode multi-hots speak; the io
 uses neither, carrying coordinates instead. **Phase-B held keys**: a *resting* finger's key
 coordinates carry its **last-struck key** (input only — the key losses stay rest-masked),
 all-zeros before its first strike. The instrument is a **sustained per-tick attribute**; its
@@ -807,9 +808,9 @@ corpus's lane slots and the least supervised part of the output.
 **One epoch = one song.** Its aligned grid is sliced into `window_ticks`-long windows that
 carry the SSM caches forward (truncated BPTT) — **and one `ClassCursors` with them**, so the
 start latents open the first window and only that one (asserted per window against a closed
-form). The **final partial window is kept** — hold-padded to the exact shape (repeat the last
-real tick, the same freeze the grid uses) with the padded targets zero-weighted out of every
-head, so song endings train. The window curriculum grows from 1 toward
+form). The **final partial window is kept** — a **tail fill** completes it to the exact shape
+(repeat the last real tick, the same freeze the grid uses), and the tail-fill targets have zero
+weight in every head, so song endings train. The window curriculum grows from 1 toward
 `max_consecutive_windows` as the transition-masked joint rates clear `frontier_gate`.
 
 **Consecutive windows OVERLAP BY ONE TICK** — the stride is `window_ticks − 1`, and all three
@@ -874,7 +875,7 @@ stays tick-aligned with the reference `.mid`.
 
 **That makes the model input decode-independent, so a teacher-forced span resolves in ONE
 chunked forward** (`chunked_span`) — literally the call training makes over a window: inputs
-are real ticks `0..total−1`, the primed row answers tick 0, and input `i` carries target
+are real ticks `0..total−1`, the primed prediction answers tick 0, and input `i` carries target
 `i+1`'s clock position. `total` recurrent steps collapse into one parallel pass, batch 1, and
 every decode reads the same logits (pinned tick-for-tick against the recurrent path, clock
 enabled, by `generation::tests::a_chunked_span_answers_every_tick_exactly_as_stepping_would`).
@@ -884,9 +885,9 @@ enabled, by `generation::tests::a_chunked_span_answers_every_tick_exactly_as_ste
 each tick is a single batched `step`: `n` renders cost `n×` the arithmetic but the **same
 number of kernel launches**, which is what a batch-1 recurrent decode is bound by. Everything
 that was a per-rollout scalar (`settled`, `musical_step_pos`, `pos_in_musical_step`, `last_clean_info`, the
-`SmfState`) is per-decode, laid out decode-major to match `clean_decoded_latents`'
+`SmfState`) is per-decode, laid out decode-major to match `clean_decoded_ticks`'
 `ibatch · 16 + lane` rows, so a decode behaves exactly as it would in a rollout of its own.
-`clean_decoded_latents` therefore takes a **per-batch-row** `sources: &[DecodeSource]`.
+`clean_decoded_ticks` therefore takes a **per-batch-row** `sources: &[DecodeSource]`.
 
 Two invariants make that equivalent to separate rollouts, both pinned:
 `model::tests::a_batched_step_keeps_its_rows_independent` (no bleed through the carried SSM
@@ -976,7 +977,7 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
 - **Integration** — `src/integration/` builds *tiny real models* end to end. `mod.rs` holds
   the shared builders (`tiny_io_ar_config`: 1 Mamba layer, `d_model = 2`, both rims
   factored; `ar_caches`; in-memory MIDI/song helpers; `aligned`/`aligned_window`). Covers
-  the alignment + freeze, the head stack + backward, the tail-padding contract, an AdamW
+  the alignment + freeze, the head stack + backward, the tail-fill contract, an AdamW
   convergence loop, and generation cleaning.
 
 **Hints.**
@@ -995,11 +996,11 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
   (`set_on`); shrink `note_on_fingers` / the io axes (`key_pc_bins`, `key_octave_bins`,
   `drum_key_bins`, `instrument_group_bins`, `instrument_member_bins`) instead. Keep
   `key_pc_bins · key_octave_bins ≥ note_on_bins − 1` so the grid still addresses every key,
-  and remember a toy `key_pc_bins` is also the **modulus** the row writer splits keys by.
+  and remember a toy `key_pc_bins` is also the **modulus** the io writer splits keys by.
   A single-class octave axis is a handy trick: its softmax is always 1, so the chain reduces
   to the pitch class and every expected value stays hand-derivable.
-- Build a toy row for the lane it is **fed to**: lane 9 names a drum slot, everything else a
-  pitch class + octave. A melodic row in lane 9 is a state the row writer cannot produce (a
+- Build a toy lane tick for the lane it is **fed to**: lane 9 names a drum slot, everything
+  else a pitch class + octave. A melodic io in lane 9 is a state the io writer cannot produce (a
   sounding finger naming no drum slot), and the drum head is then scored against an all-zero
   target — which is exactly how it fails, at 15/16 lanes correct.
 - Prefer **deterministic** assertions: greedy/argmax decode, one-hot weights, or seeded

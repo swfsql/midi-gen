@@ -579,14 +579,6 @@ pub const LANE_SCORES_FILE: &str = "lane_scores.csv";
 /// (`crate::auto_encoder::lane_hunter::LaneHunter`) — same lifecycle as
 /// [`LANE_SCORES_FILE`].
 pub const LANE_CATALOG_FILE: &str = "lane_catalog.csv";
-/// Filename for the AR's `ẑ` disk-cache catalog
-/// (`crate::auto_regressive::train::z_cache::ZCacheCatalog`) — the sole authority on
-/// which songs have a cached blob (the cache directory is never scanned).
-///
-/// Unlike the lane files above this is NOT wiped on `-r`: the cache is derived from the
-/// frozen AE, every row is gated on an AE+layout hash so a stale entry cannot be served,
-/// and discarding it would cost a full corpus re-encode for no correctness benefit.
-pub const Z_CACHE_CATALOG_FILE: &str = "zcache_catalog.csv";
 
 /// Mutable training state persisted alongside the model checkpoints.
 ///

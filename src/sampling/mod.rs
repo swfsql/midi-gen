@@ -1,11 +1,17 @@
 use burn::prelude::*;
 use rand::Rng;
 
+/// The message of the three decode asserts: the two categorical draws below and
+/// `decode_tick_heads` in [`crate::auto_regressive::generation`].
+pub(crate) const DECODE_ON_AUTODIFF: &str = "a forward-only decode must not run on autodiff: \
+    no backward frees its graph steps, so they accumulate at each tick. Decode on \
+    `model.valid()`.";
+
 /// How decoded head values arrive and are collapsed to discrete events — the decode
-/// mode shared by the cleaning stage ([`SmfState::clean_decoded_latents`]) and the
+/// mode shared by the cleaning stage ([`SmfState::clean_decoded_ticks`]) and the
 /// host-side collapse primitives here.
 ///
-/// [`SmfState::clean_decoded_latents`]: crate::auto_regressive::generation::SmfState::clean_decoded_latents
+/// [`SmfState::clean_decoded_ticks`]: crate::auto_regressive::generation::SmfState::clean_decoded_ticks
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeSource {
     /// Decoder **logits**, stochastic draw (the generation free-run): gates are
@@ -14,7 +20,7 @@ pub enum DecodeSource {
     /// Decoder **logits**, argmax everywhere (the reconstruction faithfulness
     /// decode and any deterministic dump of decoder output).
     Greedy,
-    /// **Real 0/1 io** (teacher-forced seed / null tick / ground-truth dumps)
+    /// **Real 0/1 io** (teacher-forced seed / pre-song io / ground-truth dumps)
     /// rather than decoder logits: the note-on gate column is the io convention's
     /// **REST sentinel** (`1` = resting) — the INVERSE of the decoder's on-gate
     /// logit — and is decoded as such (see [`fingers::collapse_on_and_restrike_host`]).
@@ -128,8 +134,7 @@ pub mod categorical {
         };
         assert!(
             !probabilities.device().is_autodiff(),
-            "a forward-only decode must not run on autodiff: no backward ever frees its graph \
-             steps, so they pile up tick after tick. Decode on `model.valid()`."
+            "{DECODE_ON_AUTODIFF}"
         );
         // materialize the whole batch to host once, then pick each row.
         let flat = probabilities.into_data().try_to_vec::<f32>().unwrap();
@@ -183,8 +188,7 @@ pub mod categorical {
         };
         assert!(
             !probabilities.device().is_autodiff(),
-            "a forward-only decode must not run on autodiff: no backward ever frees its graph \
-             steps, so they pile up tick after tick. Decode on `model.valid()`."
+            "{DECODE_ON_AUTODIFF}"
         );
         let probabilities = probabilities.into_data().try_to_vec::<f32>().unwrap();
         let get_weight = |index: usize| -> f64 { probabilities[index].to_f64() };
@@ -421,7 +425,7 @@ pub mod fingers {
     /// **raw logits** (no pre-applied activation): each finger's `classes = 1 + 128`
     /// values are a sigmoid **gate** (column 0) + 128 **key** logits (columns 1..). The
     /// caller reads the note-on, restrike (and instrument) heads in a single device sync
-    /// and hands the raw rows here.
+    /// and hands the raw logits here.
     ///
     /// Per finger: it sounds iff the gate is on, where the **gate read depends on the
     /// input domain** ([`DecodeSource`]):
@@ -461,7 +465,7 @@ pub mod fingers {
     ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
     ///   - `octave_cond` `[channels*fingers, pc_bins, octave_bins]` — the chained octave
     ///     correction for every pitch class ([`IoAr::cond_tables`]). `None` on real io,
-    ///     where the row already names its coordinates.
+    ///     where the io already names its coordinates.
     ///   - output.0 note-on `[channels * note_on_bins]`, output.1 restrike likewise,
     ///     output.2 finger slots `[channels * fingers]` (class indices, `0` = rest)
     ///
@@ -569,7 +573,7 @@ pub mod fingers {
     pub type FingerOutcome = (usize, bool);
 
     /// The per-finger key distribution as `(class, probability)` pairs, over the classes the
-    /// row can actually name. Melodic lanes enumerate the CHAIN's joint —
+    /// lane can actually name. Melodic lanes enumerate the CHAIN's joint —
     /// `P(pitch class) · P(octave | pitch class)`, each octave row corrected exactly as
     /// [`collapse_on_and_restrike_host`] corrects it before drawing — and the drum lane its
     /// flat vocabulary. Cells that name no MIDI key (the pitch-class × octave grid overruns
@@ -624,11 +628,11 @@ pub mod fingers {
     ///
     /// # Why this exists
     ///
-    /// The scheduler and the content heads are drawn independently from one logits row, and
-    /// nothing in the model ties them together: the `change` head names a slot, and that
-    /// slot's own gate — whose marginal the structural rim copy pins to "hold", because
+    /// The scheduler and the content heads are drawn independently from the logits of one
+    /// tick, and nothing in the model ties them together: the `change` head names a slot, and
+    /// that slot's own gate — whose marginal the structural rim copy pins to "hold", because
     /// 15 of 16 lanes really are holding — routinely answers "no change". The projection then
-    /// has a tick that names a change and a row that does not contain one, which the corpus
+    /// has a tick that names a change and a lane tick that does not contain one, which the corpus
     /// never shows and which cost HAR-036 three quarters of its generated events (measured:
     /// 88 of 248 teacher-forced change ticks were no-ops, 79 of them missed onsets, and on
     /// every one of those the pitch-class head already named the right class).
@@ -652,7 +656,7 @@ pub mod fingers {
     /// already resting) — the caller then leaves the lane alone.
     ///
     /// # Shapes
-    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's row, raw, gate at 0
+    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's logits, raw, gate at 0
     ///   - `restrike_logit` — this finger's raw sigmoid logit
     ///   - `octave_cond` `[pc_bins · octave_bins]` — this finger's chained octave correction
     #[allow(clippy::too_many_arguments)]
@@ -705,7 +709,7 @@ pub mod schedule {
     /// `change_flat` is `[lanes · change_bins]`; only the acting lane's segment is read,
     /// and only if a lane acts at all.
     ///
-    /// **Real io is not a logit read.** A hard row has `acting = 1` on exactly one lane, or
+    /// **Real io is not a logit read.** A hard io has `acting = 1` on exactly one lane, or
     /// `0` everywhere when the musical step changes nothing — and `0` ties the constant `none`
     /// logit, which an argmax would resolve to lane 0. So the real-io branch tests the
     /// column outright rather than ranking it.

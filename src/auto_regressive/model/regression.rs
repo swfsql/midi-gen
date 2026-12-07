@@ -355,7 +355,7 @@ pub(super) fn in_mask_mass_metric(
             .reshape([batch_size, sequence_len, 1, pc_bins]))
     .sum_dim(3)
     .reshape([batch_size, sequence_len, fingers]);
-    // weights: active fingers, on ticks that actually carry a mask, minus padding.
+    // weights: active fingers, on ticks that actually carry a mask, minus the tail fill.
     let rest_btf = targets_m
         .narrow(2, 0, fingers * width)
         .reshape([batch_size, sequence_len, fingers, width])
@@ -396,16 +396,16 @@ pub(super) fn in_mask_mass_metric(
 /// This is what "did this tick change?" has to be asked of. The tail's three columns move on
 /// *every* lane at *every* tick by construction: the acting one-hot follows whichever lane
 /// is taking its turn, its `change` slot moves with it, and the global stack bit counts down
-/// the musical step. Comparing whole rows would therefore mark every lane-tick as changed and
-/// quietly flatten both the transition loss weight and the frontier's `changed` populations
-/// into no-ops. The musical content — onset, release, relocation, restrike, instrument change —
-/// is the thing those two are about, and it lives entirely in this prefix.
+/// the musical step. Comparing the whole io would therefore mark every lane tick as changed.
+/// That would quietly flatten both the transition loss weight and the frontier's `changed`
+/// populations into no-ops. The musical content — onset, release, relocation, restrike,
+/// instrument change — is the thing those two are about, and it lives entirely in this prefix.
 pub(super) fn content_width(config: &IoConfig) -> usize {
     config.io_dim() - config.stack_width() - config.acting_width() - config.change_bins()
 }
 
 /// Per-tick "the target differs from the previous tick" mask, `[b, seq]`. Pass the
-/// [`content_width`] prefix, not the whole row.
+/// [`content_width`] prefix, not the whole io.
 pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
     let [batch_size, sequence_len, _] = t.dims();
     if sequence_len > 1 {
@@ -454,7 +454,7 @@ pub(super) fn joint_metrics(
         loss::gate_key::all_correct_per_tick(notes_on_m, tgt_on_m.clone(), layout, drum_mask_m);
     let active = loss::fingers::active_tick_mask(tgt_on_m, fingers); // 1.0 on note-bearing ticks
     let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
-    // Drop hold-padded window-tail ticks from BOTH frontier populations (the loss is already
+    // Drop the tail fill from BOTH frontier populations (the loss is already
     // masked via `tick_weight`), so the rates stay honest on a final partial window.
     let (active, silent) = match &valid_m {
         Some(vm) => (active * vm.clone(), silent * vm.clone()),
@@ -655,7 +655,7 @@ fn stack_head(
 /// "this tick names a member at all" mask (target group ≠ no-instrument).
 ///
 /// A `none` target is correct on the group alone — there is no member to emit under it, and
-/// the io row leaves that segment zero. Shared by [`instrument_head`] and [`joint_metrics`]
+/// the io leaves that segment zero. Shared by [`instrument_head`] and [`joint_metrics`]
 /// so the logged instrument accuracy and the frontier gate can never disagree.
 fn instrument_correct_per_tick(
     groups_m: Tensor<3>,
@@ -786,8 +786,8 @@ fn schedule_head(
     let acting_l17 = with_none(acting_l, zeros(&device));
     let acting_t17 = with_none(acting_t, none_t.clone());
 
-    // Per-TICK weight for a per-tick head: the lane-mean of the per-lane-tick weight. Tail
-    // padding is zero on every lane, so a padded tick still drops out entirely.
+    // Per-TICK weight for a per-tick head: the lane-mean of the per-lane-tick weight. The tail
+    // fill is zero on every lane, so a tail-fill tick still drops out entirely.
     let tick_w = tick_weight.unwrap_or_else(|| Tensor::<3>::ones([rows, sequence_len, 1], &device));
     let acting_w = across(tick_w.clone()).mean_dim(2);
     let acting_term = loss::categorical::nll_loss_masked(
@@ -841,8 +841,8 @@ fn schedule_head(
 /// `_m` plain copies for the metrics) and the per-tick weight — then each head is one unit fn
 /// and the weighted total is composed at the end.
 ///
-/// - `valid_mask` `[b, seq, 1]`: `1.0` real / `0.0` on a hold-padded window-tail tick. Folded
-///   into the per-tick weight (padding drops out of every head) **and** into the frontier
+/// - `valid_mask` `[b, seq, 1]`: `1.0` real / `0.0` on a tail-fill tick of a window. Folded
+///   into the per-tick weight (the tail fill drops out of every head) **and** into the frontier
 ///   populations. `None` ⇒ every tick valid.
 /// - `loss_weight` `[b, seq, 1]`: any extra non-negative per-tick weight (the trainer's
 ///   active-channel weighting). Loss only — metrics stay unweighted so they remain readable
@@ -923,7 +923,7 @@ pub fn regression_loss(
         san(&w);
         w.reshape([batch_size, sequence_len, 1])
     });
-    // Fold in the tail-padding validity mask and the caller's extra weighting; both are
+    // Fold in the tail-fill validity mask and the caller's extra weighting; both are
     // loss-only constants (like the targets).
     let tick_weight: Option<Tensor<3>> = [transition_weight, valid_mask.clone(), loss_weight]
         .into_iter()

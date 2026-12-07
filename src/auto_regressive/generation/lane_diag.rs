@@ -18,10 +18,10 @@
 //! pushed through one fixed linear map.
 //!
 //! **The catch, which the analysis has to handle.** The final logits also carry the structural
-//! rim copy, `β ⊙ logit_view(io_t[c])`, which is a function of *lane c's own input row* and is
+//! rim copy, `β ⊙ logit_view(io_t[c])`, which is a function of *lane c's own input io* and is
 //! therefore strongly lane-specific whatever the queries do. Raw cross-lane logit similarity
 //! would UNDERSTATE a collapse. The clean way around it needs no model change: compare lanes
-//! whose **input rows are identical at that tick** (any two lanes resting with no instrument —
+//! whose **input io is identical at that tick** (any two lanes resting with no instrument —
 //! abundant, since ~26% of lane slots never sound). There the copy term cancels exactly, so all
 //! that is left in the difference is the temporal path. `scripts/lane_diag.py` does that.
 //!
@@ -139,11 +139,11 @@ pub fn lane_diag(
         &device,
     );
 
-    // `chunked_span` flattens each `[LANES, 1, io_dim]` tick into one lane-major row, so the
+    // `chunked_span` flattens each `[LANES, 1, io_dim]` tick into one lane-major vector, so the
     // width index is `lane · io_dim + k` and this reshape is the layout, not a transpose.
     let logits_tli = logits.reshape([total, LANES, io_dim]);
     // Targets are the same real ticks: input `t` is answered at output `t`, and output 0 is the
-    // primed row's answer to grid tick 0.
+    // primed prediction of grid tick 0.
     let targets_tli = Tensor::cat(real[..total].to_vec(), 1)
         .swap_dims(0, 1)
         .reshape([total, LANES, io_dim]);
@@ -155,8 +155,8 @@ pub fn lane_diag(
     // measured at 53% against a true 100%, because the correction is where the register
     // decision actually lives. So the whole correction table ships with the dump and the
     // analysis applies it, exactly as the loss and the sampler do.
-    // The same applies to the scheduler → content chain (`IoArConfig::named_cond`): the raw row
-    // carries only the marginal, and the delta that answers "given this slot is the one that
+    // The same applies to the scheduler → content chain (`IoArConfig::named_cond`): the raw
+    // logits carry only the marginal, and the delta that answers "given this slot is the one that
     // changes" is a separate term. It ships too — masked to nothing here, since the slot it
     // belongs to is whichever one the analysis is asking about.
     let (oct_tbl, mem_tbl, named_tbl) = model.cond_tables(&chain, total * LANES);
@@ -171,7 +171,7 @@ pub fn lane_diag(
         targets_tli,
         &[total, LANES, io_dim],
     )?;
-    // `cond_tables` rows are `(tick, lane)`-major, matching the reshape above.
+    // `cond_tables` lane ticks are `(tick, lane)`-major, matching the reshape above.
     write_npy(
         &out_dir.join("octave_cond.npy"),
         oct_tbl.reshape([total * LANES * f * pc * oct]),
@@ -214,11 +214,11 @@ pub fn lane_diag(
 ///   teacher-forced seed.
 ///
 /// **No correction tables here, deliberately.** The chain is finished host-side by the sampler
-/// during the rollout, so the *decoded* rows already carry the conditioned outcome; the raw
+/// during the rollout, so the *decoded* lane ticks already carry the conditioned outcome; the raw
 /// logits' octave/member segments are still the unfinished first factor and must not be
 /// argmax'd (see [`IoAr::output_logits`]). Every free-run question — does a leak happen, does it
-/// persist, does a lane drain — is a question about the decoded rows, and the one thing read
-/// off the logits is the gate column, which the chain never touches.
+/// persist, does a lane drain — is a question about the decoded lane ticks, and the one thing
+/// read off the logits is the gate column, which the chain never touches.
 #[allow(clippy::too_many_arguments)]
 fn free_run_dump(
     model: &IoAr,

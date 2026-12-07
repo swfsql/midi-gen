@@ -24,7 +24,7 @@ fn a_widened_musical_step_freezes_the_lane_that_settled_first() {
         "the chord musical step must serialize into ≥2 ticks, got {widest}"
     );
 
-    // Outside its own turn a lane must show a row it is HOLDING — the tick before its first
+    // Outside its own turn a lane must show a lane tick it is HOLDING — the tick before its first
     // change while it waits, its settled tick once it is done — never a fresh one.
     let mut froze_somewhere = false;
     let mut t = 0usize;
@@ -54,7 +54,7 @@ fn a_widened_musical_step_freezes_the_lane_that_settled_first() {
                     } else {
                         span.settled()
                     };
-                    assert_eq!(want, local, "a held lane must repeat a settled row");
+                    assert_eq!(want, local, "a held lane must repeat a settled tick");
                 }
             }
             t += 1;
@@ -77,7 +77,7 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
     assert_eq!([1, a.t_global(), LANES * io.io_dim()], window.dims());
 
     let mut cursors = ar_cursors(a.t_global());
-    let primed = model.primed_rows(&cursors);
+    let primed = model.primed_predictions(&cursors);
     let (output, _caches) = model.forward_regression(
         window,
         None,

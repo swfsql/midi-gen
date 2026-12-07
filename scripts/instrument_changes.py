@@ -76,7 +76,7 @@ def instrument_index(program, is_drum):
 
 
 def group_member(index):
-    """`InstrumentIndex::group` / `::member` — the two axes the io row carries."""
+    """`InstrumentIndex::group` / `::member` — the two axes the io carries."""
     if index >= len(NON_DRUM_PROGRAMS):
         return GROUP_DRUMS, index - len(NON_DRUM_PROGRAMS)
     group = 1 + NON_DRUM_PROGRAMS[index] // 8

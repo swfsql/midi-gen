@@ -8,8 +8,8 @@
 //! One **epoch = one song**. Its aligned grid is sliced into `window_ticks`-long windows that
 //! carry the SSM caches forward (truncated BPTT) and **overlap by one tick**, so the input
 //! stream stays contiguous across the boundaries (see [`Env::train_window`]); the final
-//! partial window is hold-padded to the exact shape with its padded targets zero-weighted, so
-//! song endings train instead of being dropped.
+//! partial window is completed to the exact shape by a tail fill whose targets have zero
+//! weight, so song endings train instead of being dropped.
 
 use super::aligned::AlignedSong;
 use super::{PreparedSong, TrainingConfig};
@@ -42,7 +42,7 @@ pub(super) struct Env<'a> {
     /// Autodiff device (the training steps).
     train_device: Device,
     /// The plain device under `train_device` (a window's constants, metrics, samples).
-    inference_device: Device,
+    plain_device: Device,
     clock_enabled: bool,
 }
 
@@ -532,9 +532,9 @@ impl<'a> Env<'a> {
         app_args: &'a AppArgs,
         train_device: Device,
     ) -> Self {
-        let mut inference_device = train_device.clone().inner();
-        crate::utils::device::configure_dtype(&mut inference_device);
-        inference_device.seed(config.run.seed);
+        let mut plain_device = train_device.clone().inner();
+        crate::utils::device::configure_dtype(&mut plain_device);
+        plain_device.seed(config.run.seed);
 
         // Config-constant invariants (hoisted out of the epoch loop). One song's aligned grid
         // is its own length, so batching different songs is not supported.
@@ -557,7 +557,7 @@ impl<'a> Env<'a> {
             model_config,
             app_args,
             train_device,
-            inference_device,
+            plain_device,
             clock_enabled: model_config.clock.enabled,
         }
     }
@@ -670,9 +670,9 @@ impl<'a> Env<'a> {
         let mut max_window_index = 1;
         for i in 0.. {
             // The final window may be PARTIAL (the song's tail): it is consumed as long as it
-            // holds ≥ 2 real ticks (⇒ ≥ 1 real target tick); `train_window` hold-pads it and
-            // masks the padding out of the loss. Windows OVERLAP BY ONE TICK — the stride is
-            // `TrainingConfig::window_start`'s, not `window_ticks`.
+            // holds ≥ 2 real ticks (⇒ ≥ 1 real target tick); `train_window` completes it with
+            // a tail fill and masks the tail fill out of the loss. Windows OVERLAP BY ONE TICK —
+            // the stride is `TrainingConfig::window_start`'s, not `window_ticks`.
             if i + 1 > max_window_index
                 || self.config.window_start(i) + 2 > aligned.t_global()
                 || i >= self.config.max_consecutive_windows
@@ -737,27 +737,27 @@ impl<'a> Env<'a> {
         );
         // One extra leading prediction — the window's own opening tick, predicted from the
         // latents instead of from a tick — so the target range opens one tick earlier.
-        let primed = model.primed_rows(cursors);
+        let primed = model.primed_predictions(cursors);
         let targets = t - 1 + primed; // one target tick per prediction
         let real_targets = real - 1 + primed;
         let target_start = start + 1 - primed;
 
-        // ---- the window's io, hold-padded to the exact shape, as ONE host upload ----
+        // ---- the window's io, with its tail fill to the exact shape, as ONE host upload ----
         // Every constant of the window (the io, the validity, the loss weight, the clock) is
-        // built PLAIN, on the inner device under `train_device`: it enters the tracked forward
+        // built on the PLAIN device under `train_device`: it enters the tracked forward
         // as a constant, so it costs no graph step, and the targets need no `detach`.
-        let host_io = aligned.window_io_padded(start, real, t, io_cfg);
+        let host_io = aligned.window_io_filled(start, real, t, io_cfg);
         let io: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(host_io, [1, t, LANES * io_cfg.io_dim()]),
-            &self.inference_device,
+            &self.plain_device,
         )
         .cast(crate::PRECISION_D_TYPE);
 
         // ---- per-target-tick sidecars (the target ticks are `1 - primed .. t`) ----
         // note-bearing flags per target lane-tick; the loss weight below is built from them
         // host-side, so they never need to become a tensor of their own.
-        let active_host = aligned.window_active_padded(target_start, real_targets, targets);
-        // validity: 0.0 on the hold-padded tail targets, so they leave both the loss's
+        let active_host = aligned.window_active_filled(target_start, real_targets, targets);
+        // validity: 0.0 on the tail-fill targets, so they leave both the loss's
         // weighted means and the frontier populations entirely.
         let valid: Tensor<3> = {
             let data: Vec<f32> = (0..targets)
@@ -765,14 +765,14 @@ impl<'a> Env<'a> {
                 .collect();
             Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(data, [1, targets, LANES]),
-                &self.inference_device,
+                &self.plain_device,
             )
             .cast(crate::PRECISION_D_TYPE)
         };
         // active-channel weighting (loss only; `1.0` is a no-op), optionally covering the tick
         // a lane RELEASES on — see `TrainingConfig::active_weight_covers_releases`. The
         // release's predecessor is the grid tick before the first target, which sits outside
-        // the target range: it is the last input tick for a later window, and the pre-song row
+        // the target range: it is the last input tick for a later window, and the pre-song io
         // (all resting ⇒ nothing to release) on the song's first, primed one.
         let loss_weight: Option<Tensor<3>> = (self.config.active_channel_loss_weight != 1.0)
             .then(|| {
@@ -788,11 +788,11 @@ impl<'a> Env<'a> {
                 );
                 Tensor::<3>::from_data(
                     burn::tensor::TensorData::new(data, [1, targets, LANES]),
-                    &self.inference_device,
+                    &self.plain_device,
                 )
                 .cast(crate::PRECISION_D_TYPE)
             });
-        // Frontier mask — metric-only, INNER device. `0.0` withholds a target tick from the
+        // Frontier mask — metric-only, PLAIN device. `0.0` withholds a target tick from the
         // curriculum's decision variable (it is reported as `joint/changed/lead_in` instead).
         // The opening lead-in is the only withheld population: lane `c` first names its
         // instrument at global tick `c`, and `LaneOrder::Random` redraws which channel that is
@@ -807,24 +807,24 @@ impl<'a> Env<'a> {
                 .collect();
             Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(data, [1, targets, LANES]),
-                &self.inference_device,
+                &self.plain_device,
             )
             .cast(crate::PRECISION_D_TYPE)
         });
-        // collection masks — metric-only, so they ride the INNER device.
-        let collection_host = aligned.window_collection_padded(target_start, real_targets, targets);
+        // collection masks — metric-only, so they ride the PLAIN device.
+        let collection_host = aligned.window_collection_filled(target_start, real_targets, targets);
         let collection: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(collection_host, [1, targets, LANES * 12]),
-            &self.inference_device,
+            &self.plain_device,
         )
         .cast(crate::PRECISION_D_TYPE);
         // clock over the WHOLE window (the forward narrows it to the target ticks).
         let clock: Option<Tensor<3>> = self.clock_enabled.then(|| {
-            let positions = aligned.window_clock_padded(start, real, t);
+            let positions = aligned.window_clock_filled(start, real, t);
             crate::song::clock::clock_signals(
                 &self.model_config.clock.periods,
                 &positions,
-                &self.inference_device,
+                &self.plain_device,
             )
         });
 
@@ -986,7 +986,7 @@ impl<'a> Env<'a> {
         //
         // Order matters for reproducibility and this is the safe one: a greedy collapse draws
         // from `rng` nowhere (`sampling::fingers::pick_class` returns before touching it) and
-        // `clean_decoded_latents` walks its batch rows in index order, so the sampled render
+        // `clean_decoded_ticks` walks its batch rows in index order, so the sampled render
         // sees exactly the rng stream it saw before the argmax sibling existed.
         let decodes = [DecodeSource::Sampled, DecodeSource::Greedy];
 
@@ -996,12 +996,12 @@ impl<'a> Env<'a> {
             &seed_song,
             &self.config.io,
             self.config.sample_seed_ticks,
-            &self.inference_device,
+            &self.plain_device,
         );
         generation::generate_songs(
             &valid,
             &gen_config,
-            &self.inference_device,
+            &self.plain_device,
             &seed_patches,
             &decodes,
             &sample_dir,
@@ -1019,7 +1019,7 @@ impl<'a> Env<'a> {
                 &seed_song,
                 render_ticks,
                 &decodes,
-                &self.inference_device,
+                &self.plain_device,
                 &sample_dir,
                 &mut st.rng,
             );
@@ -1030,7 +1030,7 @@ impl<'a> Env<'a> {
                 &gen_config,
                 &seed_song,
                 render_ticks,
-                &self.inference_device,
+                &self.plain_device,
                 &self.app_args.artifacts_path,
                 &mut st.rng,
             );

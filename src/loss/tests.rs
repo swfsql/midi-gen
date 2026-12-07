@@ -246,7 +246,7 @@ mod numeric {
 
         // drum: active, drum slot 1 ⇒ gate ln2 + drum ln2, and NOTHING from pitch class or
         // octave — their population is empty, so those terms contribute 0 rather than
-        // scoring the drum row's all-zero coordinates.
+        // scoring the all-zero coordinates of the drum lane tick.
         let drum_t = Tensor::<3>::from_floats([[[0., 0., 0., 0., 0., 0., 1.]]], &device);
         let drum_mask = Tensor::<2>::from_floats([[1.0]], &device);
         let drum = gate_key::loss(
@@ -601,9 +601,9 @@ mod numeric {
     }
 
     #[test]
-    fn a_rows_only_onset_landing_on_padding_reads_as_muted() {
+    fn a_rows_only_onset_landing_on_the_tail_fill_reads_as_muted() {
         // Row 0's single active finger is on tick 0; zeroing tick 0's validity leaves the row
-        // with nothing sounding, so it joins the muted population — the same freeze/padding
+        // with nothing sounding, so it joins the muted population — the same freeze/tail-fill
         // rule every other windowed readout follows.
         let (_, targets) = two_lane_window();
         let valid = Tensor::<2>::from_floats([[0., 1.], [1., 1.]], &Device::default());
@@ -651,9 +651,9 @@ mod numeric {
     }
 
     #[test]
-    fn gate_silence_drops_padded_ticks_from_both_populations() {
+    fn gate_silence_drops_tail_fill_ticks_from_both_populations() {
         let (logits, targets) = two_lane_window();
-        // hold-pad tick 1 out of both rows: 2 valid lane-ticks left, one per row.
+        // tick 1 is tail fill in both rows: 2 valid lane-ticks left, one per row.
         let valid = Tensor::<2>::from_floats([[1., 0.], [1., 0.]], &Device::default());
         let voiced =
             gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, Some(valid.clone()));

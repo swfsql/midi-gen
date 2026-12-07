@@ -8,7 +8,7 @@
 //!
 //! The per-finger block has its own internal layout
 //! `[rest/gate | pitch class | octave | drum key]`, whose offsets are what
-//! `write_io_row` and every note head slice by — so those are pinned too.
+//! `write_io` and every note head slice by — so those are pinned too.
 
 use super::*;
 

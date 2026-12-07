@@ -73,7 +73,7 @@ pub static DRUM_PROGRAMS_TO_INSTRUMENT_INDEX: LazyLock<HashMap<u8, usize>> = Laz
 /// other channel parses as melodic; a `ProgramChange` here resolves through
 /// [`InstrumentIndex::from_drum_program`] (unknown programs falling back to the first kit),
 /// and a note-on with no preceding program change defaults to that same kit. Everything
-/// downstream — the flat [`DRUM_KEYS`] block in the io row, the generation cleaner's
+/// downstream — the flat [`DRUM_KEYS`] block in the io, the generation cleaner's
 /// upgrade/reject rule — keys off this one index.
 pub const DRUM_LANE: usize = 9;
 
@@ -128,7 +128,7 @@ pub fn drum_key(index: usize) -> Option<u8> {
 // The grouped instrument axes: group (18) × member (8)
 // ---------------------------------------------------------------------------
 
-/// The "no instrument" group. Its member axis is unused — the io row leaves the member
+/// The "no instrument" group. Its member axis is unused — the io leaves the member
 /// segment all-zero and the member loss is masked out there.
 pub const GROUP_NONE: usize = 0;
 /// The drum-kit group; its members index [`DRUM_PROGRAMS`].

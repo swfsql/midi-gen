@@ -333,7 +333,7 @@ compounding causes:
   against a reference of 4 sounding in span / 13 ever instrumented. So it is *not* independent
   of the weighting, as the gate-offset sweep had suggested — an offset cannot change it, but a
   retrained `A` can.
-- `clean_decoded_latents` **locks** the instrument — once a lane is set it can never return to
+- `clean_decoded_ticks` **locks** the instrument — once a lane is set it can never return to
   `none`, and a `none` lane is hard-muted. So whether a lane sounds *at all* is an irreversible
   single draw made at its lead-in tick, from a state carrying almost no information.
 
@@ -449,11 +449,11 @@ and stays undecided.
 Item 7's first half, and the direct answer to item 1. The grid now serializes the **lanes**
 against each other as well as each lane's own changes: a musical step spans `D = Σᵢ cᵢ` ticks
 instead of `maxᵢ cᵢ`, lanes take their turns in ascending index, and a lane holds its waiting
-row until its turn then freezes on its settled tick. The io names the command outright —
+tick until its turn then freezes on its settled tick. The io names the command outright —
 `acting (1)` + `change (1 + fingers)` per lane, io 747 → 757 — supervised as a chain,
 `P(which lane moves) · P(which slot | that lane)`, the first factor being the 16 `acting`
 columns read as ONE 17-way categorical. Generation draws from that joint and **projects** onto
-it: unnamed lanes are copied verbatim, and the named lane's row is its previous row with only
+it: unnamed lanes are copied verbatim, and the named lane tick is its previous one with only
 the named slot re-decoded. Full design rationale is in the commit message; `CLAUDE.md` carries
 the resulting system.
 
@@ -492,9 +492,9 @@ simultaneous pair.
 **Three things this changed that were not the point, and are easy to trip over:**
 
 - **The transition weight and the frontier's `changed` populations now compare the io's musical
-  CONTENT only** (`regression::content_width` = the row minus `stack | acting | change`). The
-  scheduler tail moves on *every* lane at *every* tick by construction, so comparing whole rows
-  would mark every lane-tick changed and flatten both into no-ops — silently, with every chart
+  CONTENT only** (`regression::content_width` = the io minus `stack | acting | change`). The
+  scheduler tail moves on *every* lane at *every* tick by construction, so comparing the whole
+  io would mark every lane tick changed and flatten both into no-ops — silently, with every chart
   still drawing.
 - **`changed_isolated` degenerated into the rare split.** The stack bit is global, so it is set
   on every tick of a multi-change step: a tick is isolated only when its whole musical step,
@@ -504,8 +504,8 @@ simultaneous pair.
   factor alone via the vacuous-1.0 rule. **Read the counts on `joint/changed`, not just the
   rates.**
 - **Restrike became a one-tick pulse**, cleared by the next tick unless re-named. It had to:
-  otherwise `row_t = row_{t−1} + the named change` is not an identity — a bit survives a freeze
-  it does not belong to — and generation's fed-back row drifts off-distribution from tick 1.
+  otherwise `io_t = io_{t−1} + the named change` is not an identity — a bit survives a freeze
+  it does not belong to — and generation's fed-back io drifts off-distribution from tick 1.
   `logit_view` reads the same rule (`x ↦ 2·stack·x − 1`), so the copy stays exact and
   parameter-free.
 
@@ -711,13 +711,13 @@ note's life. The onset/sustain regressions are the open question recorded in ite
 | | HAR-034 | HAR-035 |
 |---|---:|---:|
 | mean \|Δgate logit\| / mean \|gate logit\| | 0.116 | 0.133 |
-| mean `cos(row_a, row_b)` | 0.9673 | 0.9496 |
+| mean `cos(lane_a, lane_b)` | 0.9673 | 0.9496 |
 | `cos` after removing each tick's mean | +0.0062 | **−0.0218** |
 | `lane_addr_out` shared energy | 36.0% | **29.7%** |
 | `lane_addr_out` pairwise \|cos\| | 0.3147 | 0.2465 |
 
-Mean row norm also halved (178 → 88) while mean \|gate logit\| rose (11.63 → 12.12) — magnitude
-concentrating on the decision column.
+The mean logit norm of a lane tick also halved (178 → 88) while mean \|gate logit\| rose
+(11.63 → 12.12) — magnitude concentrating on the decision column.
 
 **Trap this run encodes: single-checkpoint renders are worthless here.** HAR-034's free-run
 spurious count swings 8 → 31 → 25 on *adjacent* checkpoints. Band them. Over `[15k, 25.5k]`,
@@ -918,6 +918,16 @@ onto the AR.
   one-tick pulse.
 - **`sample_max_steps`** in the `ar-training_config.json` of an old run directory is the field
   `TrainingConfig::sample_max_ticks` (version 0.5.0). The value always counted ticks.
+- Old commits and memories use these code names, which ticket 03 of the docs overhaul
+  renamed. No persisted config field or record param changed with them.
+  - `clean_decoded_latents` is `SmfState::clean_decoded_ticks`.
+  - `write_io_row` and `write_io_row_with` are `SingleTickNotes::write_io` and `write_io_with`.
+  - `RowOverlay` is `LaneTickOverlay`, and `IoAr::primed_rows` is `IoAr::primed_predictions`.
+  - The hold-padded tail of a window is the **tail fill**: `window_*_padded` is
+    `window_*_filled`, and `integration/tail_padding.rs` is `integration/tail_fill.rs`.
+  - `Env::inference_device` is `Env::plain_device`.
+  - A "row" for one lane at one tick is a **lane tick**, and the pre-song row is the
+    **pre-song io**.
 
 **The instrument set-phase.** A synthetic training phase used to drill all 122 instrument
 classes uniformly, because one streamed song exercises a handful and the rest of the readout

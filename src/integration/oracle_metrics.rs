@@ -3,13 +3,13 @@
 //!
 //! The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`, so if any
 //! lane-tick in those populations were impossible to score correct — an unrepresentable
-//! target row, a shift that pairs a prediction with the wrong tick, a lane scored against the
+//! target io, a shift that pairs a prediction with the wrong tick, a lane scored against the
 //! wrong key head, a mask that keeps a tick the model was never asked to predict — the gate
 //! would deadlock and *look* like a model that refuses to learn one stubborn tick. This
 //! pins that the ceiling is really 100%: feed the metrics the ideal logits and every
 //! population, including the withheld `lead_in` one, must read exactly 1.0.
 //!
-//! The oracle is [`logit_view`] of the target row — the same fixed map the structural rim
+//! The oracle is [`logit_view`] of the target io — the same fixed map the structural rim
 //! copy uses to re-emit a tick — scaled up. It is not a model output and needs no weights:
 //! the rest sentinel becomes a positive ON-gate logit, each one-hot passes straight through
 //! into its softmax, and the bits get centered, so every argmax lands on the target by
@@ -48,7 +48,7 @@ fn mixed_song() -> Smf<'static> {
     }
 }
 
-/// The oracle's logits for a folded target stream: [`logit_view`] row by row, scaled so the
+/// The oracle's logits for a folded target stream: [`logit_view`] of each lane tick, scaled so the
 /// gate and bit sigmoids saturate. Argmax-exact against the targets by construction.
 fn oracle_logits(targets_folded: Tensor<3>, io: &IoConfig) -> Tensor<3> {
     let [rows, seq, width] = targets_folded.dims();
@@ -145,24 +145,24 @@ fn changed_targets(io: &IoConfig) -> Vec<(usize, usize, bool, bool)> {
         .into_data()
         .iter::<f32>()
         .collect();
-    let row = |tick: usize, lane: usize| {
+    let io_at = |tick: usize, lane: usize| {
         let at = (tick * LANES + lane) * io_dim;
         &host[at..at + io_dim]
     };
-    // the row's tail is `[… | stack | acting | change]`.
+    // the tail of the io is `[… | stack | acting | change]`.
     let stack_at = io_dim - io.change_bins() - io.acting_width() - io.stack_width();
-    let stack = |tick: usize, lane: usize| row(tick, lane)[stack_at] > 0.5;
+    let stack = |tick: usize, lane: usize| io_at(tick, lane)[stack_at] > 0.5;
     // column 0 of each finger block is the REST sentinel, so "all fingers rest" = all set.
     let silent = |tick: usize, lane: usize| {
-        (0..io.note_on_fingers).all(|f| row(tick, lane)[f * io.note_on_finger_width()] > 0.5)
+        (0..io.note_on_fingers).all(|f| io_at(tick, lane)[f * io.note_on_finger_width()] > 0.5)
     };
     let mut out = vec![];
     for tick in LANES..t {
         for lane in 0..LANES {
             // "changed" is asked of the musical CONTENT only, exactly as the loss asks it
             // (`regression::content_width`): the scheduler tail moves on every lane at every
-            // tick by construction, so comparing whole rows would mark everything changed.
-            let changed = row(tick, lane)[..stack_at] != row(tick - 1, lane)[..stack_at];
+            // tick by construction, so comparing the whole io would mark everything changed.
+            let changed = io_at(tick, lane)[..stack_at] != io_at(tick - 1, lane)[..stack_at];
             if changed {
                 let isolated = !stack(tick, lane) && !stack(tick - 1, lane);
                 out.push((tick, lane, silent(tick, lane), isolated));
@@ -178,8 +178,8 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
     let out = scored(&io, None);
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
     let j = &out.joint;
-    // Every population must be reachable — a rate below 1.0 here means some target row
-    // cannot be scored correct even by the row itself, and the curriculum would gate on a
+    // Every population must be reachable — a rate below 1.0 here means some target lane tick
+    // cannot be scored correct even by its own io, and the curriculum would gate on a
     // ceiling it can never touch.
     for (name, acc, count) in [
         ("active", &j.active_acc, &j.active_count),
@@ -236,7 +236,8 @@ fn one_corrupted_lane_tick_costs_its_population_exactly_one_count() {
         .find(|(_, _, silent, isolated)| *silent && *isolated)
         .expect("the test song must contain an isolated release to silence");
     let base = scored(&io, None);
-    // the frontier mask shifts target index by the primed row: global tick t ⇒ target t.
+    // the frontier mask shifts target index by the primed prediction: global tick t ⇒
+    // target t.
     let hurt = scored(&io, Some((tick, lane)));
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
     let count = n(&base.joint.changed_isolated_count);

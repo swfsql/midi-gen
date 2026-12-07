@@ -5,8 +5,7 @@ use burn::prelude::*;
 use midly::num::u7;
 
 /// A small io layout: the REAL 129 note-on classes (so real MIDI key numbers are valid
-/// inputs) but only 2 fingers and 3 instruments, keeping `io_dim` at 264. `patch_dim` is
-/// irrelevant here — the AR slices its own windows.
+/// inputs) but only 2 fingers and 3 instruments, keeping `io_dim` at 264.
 fn tiny_io() -> IoConfig {
     IoConfig::new()
         .with_note_on_fingers(2)
@@ -135,7 +134,7 @@ fn exactly_one_lane_changes_per_global_tick() {
                 let local = aligned.grid.locals[t * LANES + c] as usize;
                 let overlay = aligned.grid.overlay(t, c);
                 assert_eq!(actors.first() == Some(&c), overlay.acting);
-                // a lane that is not acting shows a row it is HOLDING: either the tick
+                // a lane that is not acting shows a lane tick it is HOLDING: either the tick
                 // before its turn, or its settled tick once its turn is over.
                 if !overlay.acting {
                     assert!(
@@ -154,7 +153,7 @@ fn exactly_one_lane_changes_per_global_tick() {
             // the last change-tick of a musical step has an actor and is settled.) Generation
             // relies on this direction: a decoded change that turns out to apply nothing is
             // projected onto a hold, and the musical step has to settle with it or the
-            // fed-back row asserts a continuation no grid tick shows.
+            // fed-back tick asserts a continuation no grid tick shows.
             assert!(
                 aligned.grid.acting[t].is_some() || !aligned.grid.musical_step_more[t],
                 "musical step {st} offset {dd}: no actor must mean a settled musical step"
@@ -185,7 +184,7 @@ fn the_lead_in_establishes_one_lane_per_global_tick() {
 
 #[test]
 fn window_io_matches_a_tick_by_tick_to_tensor_reference() {
-    // The host row writer feeding one big upload must agree, float for float, with the
+    // The host io writer feeding one big upload must agree, float for float, with the
     // per-tick device path every other caller (seeds, generation) uses.
     let _device = Device::default();
     let io = tiny_io();
@@ -207,7 +206,7 @@ fn window_io_matches_a_tick_by_tick_to_tensor_reference() {
         for c in 0..LANES {
             let local = aligned.grid.locals[(start + t) * LANES + c] as usize;
             let mut want = vec![0.0f32; io_dim];
-            aligned.plan.expanded[c][local].write_io_row_with(
+            aligned.plan.expanded[c][local].write_io_with(
                 &mut want,
                 &io,
                 false,

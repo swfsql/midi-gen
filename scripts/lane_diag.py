@@ -18,7 +18,7 @@ it, exactly as `regression_loss` and the sampler do.
 
 `named_cond.npy` is the third chain — the correction added to the slot the SCHEDULER named
 (`IoArConfig::named_cond`) — and the analysis below deliberately does not apply it. It cannot
-matter here: the leak measurement compares lanes whose input rows are identical (resting, no
+matter here: the leak measurement compares lanes whose input io is identical (resting, no
 instrument), and such a lane is by definition not the actor, so its mask is zero and its
 correction with it. Any NEW analysis that reads an acting lane's logits must add it, or it is
 reading a marginal for exactly the slot it is asking about.
@@ -38,7 +38,7 @@ Five measurements, in order of how directly they answer the question.
 1. IDENTICAL-INPUT PAIRS — the clean one.
    Output tick `t` is predicted from input tick `t-1`. Everything memoryless in the model
    (the structural copy `β ⊙ logit_view(io)`, the silence gate) is a function of that lane's
-   own input row, so two lanes whose input rows are *byte-identical* share those terms
+   own input io, so two lanes whose input io is *byte-identical* share those terms
    exactly. Any difference left in their output logits therefore comes only from their
    queries. Resting lanes with no instrument are abundant (~26% of lane slots never sound),
    so the population is large and free.
@@ -93,7 +93,7 @@ def load(dump_dir):
     In a FREE RUN `targets` is not the song — it is the model's own cleaned tick, which is what
     later ticks were conditioned on, and past the seed the two timelines have diverged. The
     correction tables are absent there (the sampler already finished the chain host-side, so
-    the decoded rows carry the conditioned outcome) and `predicted` marks the seed boundary.
+    the decoded lane ticks carry the conditioned outcome) and `predicted` marks the seed boundary.
     """
     with open(os.path.join(dump_dir, "meta.json")) as f:
         meta = json.load(f)
@@ -120,7 +120,7 @@ def load(dump_dir):
 
 
 def segments(meta):
-    """END offsets of the io row's segments, per `IoConfig::split`.
+    """END offsets of the io's segments, per `IoConfig::split`.
 
     The tail past `member` is the serialized grammar's scheduler: the global stack bit, this
     lane's `acting` column (a one-hot ACROSS the 16 lanes) and the `change` one-hot naming
@@ -144,10 +144,10 @@ def gate_cols(meta):
     return np.arange(f) * w
 
 
-def decode_symbols(rows, meta, drum, oct_cond=None, sel_pc=None):
+def decode_symbols(lane_ticks, meta, drum, oct_cond=None, sel_pc=None):
     """Per-finger decoded symbol: 0 = rest, else key+1. Mirrors `all_correct_per_tick`.
 
-    `rows` is `[..., io_dim]` of logits (gate thresholded at >= 0, argmax per softmax).
+    `lane_ticks` is `[..., io_dim]` of logits (gate thresholded at >= 0, argmax per softmax).
     `drum` picks the flat drum-key axis over pitch class x octave, per the lane's kind.
 
     On a melodic lane the octave logits MUST be finished with the chain correction
@@ -157,7 +157,7 @@ def decode_symbols(rows, meta, drum, oct_cond=None, sel_pc=None):
     """
     f, w = meta["fingers"], meta["finger_width"]
     pc, oct_ = meta["key_pc_bins"], meta["key_octave_bins"]
-    blocks = rows[..., : f * w].reshape(rows.shape[:-1] + (f, w))
+    blocks = lane_ticks[..., : f * w].reshape(lane_ticks.shape[:-1] + (f, w))
     on = blocks[..., 0] >= 0.0
     if drum:
         key = blocks[..., 1 + pc + oct_ :].argmax(-1)
@@ -173,11 +173,11 @@ def decode_symbols(rows, meta, drum, oct_cond=None, sel_pc=None):
     return np.where(on, key + 1, 0)
 
 
-def target_symbols(rows, meta, drum):
-    """The same symbol off a hard 0/1 io row, where column 0 is the REST sentinel."""
+def target_symbols(lane_ticks, meta, drum):
+    """The same symbol off a hard 0/1 io, where column 0 is the REST sentinel."""
     f, w = meta["fingers"], meta["finger_width"]
     pc, oct_ = meta["key_pc_bins"], meta["key_octave_bins"]
-    blocks = rows[..., : f * w].reshape(rows.shape[:-1] + (f, w))
+    blocks = lane_ticks[..., : f * w].reshape(lane_ticks.shape[:-1] + (f, w))
     active = blocks[..., 0] < 0.5
     if drum:
         key = blocks[..., 1 + pc + oct_ :].argmax(-1)
@@ -188,18 +188,18 @@ def target_symbols(rows, meta, drum):
     return np.where(active, key + 1, 0)
 
 
-def target_pitch_classes(rows, meta):
-    """The target row's per-finger pitch class — the octave chain's selector, `[..., fingers]`."""
+def target_pitch_classes(lane_ticks, meta):
+    """The target's per-finger pitch class — the octave chain's selector, `[..., fingers]`."""
     f, w = meta["fingers"], meta["finger_width"]
     pc = meta["key_pc_bins"]
-    blocks = rows[..., : f * w].reshape(rows.shape[:-1] + (f, w))
+    blocks = lane_ticks[..., : f * w].reshape(lane_ticks.shape[:-1] + (f, w))
     return blocks[..., 1 : 1 + pc].argmax(-1)
 
 
-def target_groups(rows, meta):
-    """The target row's instrument group — the member chain's selector, `[...]`."""
+def target_groups(lane_ticks, meta):
+    """The target's instrument group — the member chain's selector, `[...]`."""
     s = segments(meta)
-    return rows[..., s["restrike"] : s["group"]].argmax(-1)
+    return lane_ticks[..., s["restrike"] : s["group"]].argmax(-1)
 
 
 def instrument_ok(pred, tgt, meta, mem_cond=None, sel_group=None):
@@ -253,10 +253,10 @@ def section_identical_pairs(meta, logits, targets):
     print(f"   mean |delta gate logit|      {np.mean(d_gate):8.4f}")
     print(f"     against mean |gate logit|  {np.mean(scale_gate):8.4f}"
           f"   -> relative {np.mean(d_gate) / max(np.mean(scale_gate), 1e-9):6.3f}")
-    print(f"   mean ||delta row||           {np.mean(d_full):8.4f}")
-    print(f"     against mean ||row||       {np.mean(scale_full):8.4f}"
+    print(f"   mean ||delta logits||        {np.mean(d_full):8.4f}")
+    print(f"     against mean ||logits||    {np.mean(scale_full):8.4f}"
           f"   -> relative {np.mean(d_full) / max(np.mean(scale_full), 1e-9):6.3f}")
-    print(f"   mean cos(row_a, row_b)       {np.mean(cos_full):8.4f}"
+    print(f"   mean cos(lane_a, lane_b)     {np.mean(cos_full):8.4f}"
           "   (1.000 = the two lanes are indistinguishable)")
 
 
@@ -331,7 +331,7 @@ def section_cross_lane(meta, logits, targets, oct_cond, mem_cond):
     T = logits.shape[0]
 
     tgt_sym = np.stack([target_symbols(targets[:, c], meta, False) for c in melodic])
-    # a target tick "changed" when its io row differs from the same lane's previous row
+    # a target tick "changed" when its io differs from the same lane's previous io
     changed = np.zeros((len(melodic), T), dtype=bool)
     for i, c in enumerate(melodic):
         changed[i, 0] = True

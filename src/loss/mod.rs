@@ -600,7 +600,7 @@ pub mod gate_key {
     ///
     /// # Shapes
     ///   - targets `[batch_size, sequence, fingers * finger_width]`
-    ///   - valid `[batch_size, sequence]` (optional; `0.0` on hold-padded tail ticks)
+    ///   - valid `[batch_size, sequence]` (optional; `0.0` on tail-fill ticks)
     ///   - output `[batch_size, 1]`
     pub fn voiced_row_mask(
         targets: Tensor<3>,
@@ -650,7 +650,7 @@ pub mod gate_key {
     ) -> GateSilence {
         let [b, seq, _w] = logits.dims();
         assert_eq!([b, 1], row_mask.dims());
-        // per-(row, tick) membership in this population, minus the padded tail.
+        // per-(row, tick) membership in this population, minus the tail fill.
         let mut cell = row_mask.expand([b, seq]);
         if let Some(v) = valid {
             cell = cell * v;

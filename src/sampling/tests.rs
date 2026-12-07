@@ -88,6 +88,38 @@ fn multinomial_class_weighted_draw_lands_on_the_only_nonzero_weight() {
     assert_eq!(1, categorical::multinomial_class(t, false, &mut rng()));
 }
 
+/// Run `decode` and return the text of its panic. The decode must panic.
+fn decode_panic_message(decode: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
+        .expect_err("a decode on autodiff must stop");
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map(|message| message.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+#[test]
+fn a_decode_on_autodiff_stops_with_the_shared_message() {
+    // The three decode asserts (the two categorical draws here, and `decode_tick_heads` in
+    // `generation`) use one message constant. This test runs the two draws. The third site
+    // reads the same constant, which the compiler checks.
+    let device = Device::default().autodiff();
+    let batch = Tensor::<2>::from_floats([[0.0, 1.0]], &device);
+    let message = decode_panic_message(|| {
+        categorical::multinomial_class_batch(batch, false, true, &mut rng());
+    });
+    assert_eq!(DECODE_ON_AUTODIFF, message);
+
+    let single = Tensor::<1>::from_floats([0.0, 1.0], &device);
+    let message = decode_panic_message(|| {
+        categorical::multinomial_class(single, false, &mut rng());
+    });
+    assert_eq!(DECODE_ON_AUTODIFF, message);
+}
+
 #[test]
 fn binary_class_batch_is_deterministic_at_probability_extremes() {
     use burn::prelude::*;
@@ -578,10 +610,11 @@ fn change_block(io: &IoConfig, lanes: usize, lane: usize, slot: usize) -> Vec<f3
 }
 
 #[test]
-fn a_real_io_acting_row_names_its_lane_by_the_column_not_by_a_ranking() {
+fn a_real_io_acting_tick_names_its_lane_by_the_column_not_by_a_ranking() {
     // Real io is hard 0/1 and the 17th ("nothing moves") logit is a constant 0, so an argmax
-    // over the 16 columns plus that reference would resolve an ALL-ZERO row — a musical step
-    // where nothing changes — to lane 0 on the tie. The real-io branch must test the column.
+    // over the 16 columns plus that reference would resolve ALL-ZERO acting columns — a
+    // musical step where nothing changes — to lane 0 on the tie. The real-io branch must test
+    // the column.
     let io = IoConfig::new().with_note_on_fingers(2);
     let lanes = 16;
     let mut acting = vec![0f32; lanes];
@@ -593,10 +626,10 @@ fn a_real_io_acting_row_names_its_lane_by_the_column_not_by_a_ranking() {
         DecodeSource::RealIo,
         &mut rng(),
     );
-    assert_eq!(None, actor, "an all-zero acting row moves no lane");
+    assert_eq!(None, actor, "all-zero acting columns move no lane");
     assert_eq!(None, change);
 
-    // …and a row that does name a lane reads that lane, with its slot.
+    // …and acting columns that do name a lane read that lane, with its slot.
     acting[5] = 1.0;
     let (actor, change) = schedule::collapse_schedule_host(
         &acting,

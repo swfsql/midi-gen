@@ -55,8 +55,8 @@ pub struct TrainingConfig {
     pub run: RunConfig,
 
     /// How many aligned ticks are trained per forward (one parallel SSM scan) — the
-    /// truncated-BPTT window. Caches carry across windows; the final partial window of a song
-    /// is hold-padded and masked out of the loss, so song endings still train.
+    /// truncated-BPTT window. Caches carry across windows. A tail fill completes the final
+    /// partial window of a song, and the loss masks it out, so song endings still train.
     #[config(default = 192)]
     pub window_ticks: usize,
 
@@ -158,7 +158,8 @@ impl TrainingConfig {
     }
 
     /// How many windows a `t_global`-tick grid holds. A window is consumed while it still
-    /// covers ≥ 2 real ticks (⇒ ≥ 1 real target); the last one is hold-padded to shape.
+    /// covers ≥ 2 real ticks (⇒ ≥ 1 real target). A tail fill completes the last one to
+    /// shape.
     pub const fn song_windows(&self, t_global: usize) -> usize {
         t_global.saturating_sub(2) / (self.window_ticks - 1) + 1
     }
@@ -268,11 +269,11 @@ async fn prep_worker(
 /// (the `extra_weight` factor of `tick_w`), `[targets · LANES]` in the sidecars' tick-major
 /// order.
 ///
-/// `active` is the target ticks' note-bearing flags ([`AlignedSong::window_active_padded`]);
+/// `active` is the target ticks' note-bearing flags ([`AlignedSong::window_active_filled`]);
 /// `prev_active` the same flags for the ONE grid tick before the first target, which is what
 /// makes target 0 answerable — a release is a silent target whose predecessor sounded, and
 /// that predecessor lies outside the target range. On a song's first window the predecessor
-/// is the pre-song row (every lane resting), so tick 0 is never a release.
+/// is the pre-song io (every lane resting), so tick 0 is never a release.
 ///
 /// See [`TrainingConfig::active_channel_loss_weight`] and
 /// [`TrainingConfig::active_weight_covers_releases`].
@@ -295,7 +296,7 @@ pub(crate) fn lane_tick_weights(
                 return 1.0;
             }
             // the same lane one target tick earlier: `at - LANES`, or the handed-in
-            // predecessor row for the first target tick.
+            // predecessor tick for the first target tick.
             let was = if at < lanes {
                 sounding(prev_active, at)
             } else {

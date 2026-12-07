@@ -263,11 +263,11 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
 /// turn by the END of this tick, and `actor` the lane whose change this tick applies.
 ///
 /// The change is always an **instrument establishment** — the opening lead-in's own shape,
-/// and the simplest change that is unambiguously real: `none → some` moves the row, needs no
-/// prior state, and is what the grammar requires before a lane may sound at all.
+/// and the simplest change that is unambiguously real: `none → some` moves the lane tick,
+/// needs no prior state, and is what the grammar requires before a lane may sound at all.
 ///
 /// **The stream a caller builds has to be a valid one.** A tick that names a change but
-/// leaves the row identical is not something `expand_lane` can emit, and the cleaner projects
+/// leaves the lane tick identical is not something `expand_lane` can emit, and the cleaner projects
 /// it back onto a hold — so a seed built from no-op changes would be feeding the rollout a
 /// grammar the corpus does not contain. Hence `established` accumulates.
 fn timing_tick(
@@ -278,7 +278,7 @@ fn timing_tick(
     device: &Device,
 ) -> Tensor<3> {
     let io_dim = io.io_dim();
-    let rows: Vec<Tensor<1>> = (0..LANES)
+    let lane_ticks: Vec<Tensor<1>> = (0..LANES)
         .map(|l| {
             let mut tick = SingleTickNotes::new(io);
             tick.note_on_finger_slots = Some(vec![0usize; io.note_on_fingers]);
@@ -287,21 +287,21 @@ fn timing_tick(
                 tick.set_instrument(Some(crate::song::instruments::InstrumentIndex(0)));
             }
             tick.change = Some(crate::song::note_sequence::ChangeSlot::Instrument);
-            let mut row = vec![0.0f32; io_dim];
-            tick.write_io_row_with(
-                &mut row,
+            let mut lane_io = vec![0.0f32; io_dim];
+            tick.write_io_with(
+                &mut lane_io,
                 io,
                 l == crate::song::instruments::DRUM_LANE,
-                crate::song::note_sequence::RowOverlay {
+                crate::song::note_sequence::LaneTickOverlay {
                     acting: actor == Some(l),
                     stack_bit: more,
                     waiting: false,
                 },
             );
-            Tensor::<1>::from_floats(row.as_slice(), device)
+            Tensor::<1>::from_floats(lane_io.as_slice(), device)
         })
         .collect();
-    Tensor::stack::<2>(rows, 0).reshape([LANES, 1, io_dim])
+    Tensor::stack::<2>(lane_ticks, 0).reshape([LANES, 1, io_dim])
 }
 
 #[test]
@@ -551,7 +551,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         .map(|t| if t < seed.len() { 0.0 } else { 1.0 })
         .collect();
     assert_eq!(want, capture.predicted);
-    // `decoded` is CLEANED io — hard 0/1 rows, never logits.
+    // `decoded` is CLEANED io — hard 0/1 values, never logits.
     assert!(
         capture.decoded.iter().all(|v| *v == 0.0 || *v == 1.0),
         "the decoded stream must be hard io"
@@ -588,9 +588,9 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
 
 #[test]
 fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
-    // The guard replaces ONE column of the row. It used to rebuild the row as
-    // `head ++ forced`, which was the whole row back when the stack bit was last — with
-    // `acting` and `change` after it that silently returned a row 10 floats short, and the
+    // The guard replaces ONE column of the io. It used to rebuild the io as
+    // `head ++ forced`, which was the whole io back when the stack bit was last — with
+    // `acting` and `change` after it that silently returned an io 10 floats short, and the
     // failure surfaced far away, as a width mismatch inside the cleaning stage. So this pins
     // the two things that matter: the width survives, and only the stack column moves.
     let device = Device::default();
@@ -599,7 +599,7 @@ fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
     let stack_idx = io_dim - io.change_bins() - io.acting_width() - io.stack_width();
     let rows = 2 * LANES;
 
-    // a row whose every column is distinct, so a dropped or reordered one cannot hide.
+    // an io whose every column is distinct, so a dropped or reordered one cannot hide.
     let host: Vec<f32> = (0..rows * io_dim).map(|i| i as f32 + 1.0).collect();
     let before = Tensor::<3>::from_data(
         burn::tensor::TensorData::new(host.clone(), [rows, 1, io_dim]),
@@ -611,7 +611,11 @@ fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
         .collect();
     let after = force_settled(before, &force, stack_idx, &device);
 
-    assert_eq!([rows, 1, io_dim], after.dims(), "the row must keep its width");
+    assert_eq!(
+        [rows, 1, io_dim],
+        after.dims(),
+        "the io must keep its width"
+    );
     let got: Vec<f32> = after.into_data().iter::<f32>().collect();
     for (r, &forced) in force.iter().enumerate() {
         for c in 0..io_dim {

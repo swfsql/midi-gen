@@ -110,7 +110,7 @@ fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment(
     let lane = vec![musical_step(&c, Some(0), &[60, 64, 67])];
     let out = expand_lane(&lane, &c, true);
 
-    // Two ticks, whatever the lane index: a pre-turn null row and the establishment that
+    // Two ticks, whatever the lane index: a pre-turn lane tick and the establishment that
     // names the lane's one change in the opening musical step. Spreading the 16 lanes out over
     // 16 global ticks is the GRID's job now — it serializes them like the changes of any
     // other musical step.
@@ -142,7 +142,7 @@ fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick()
     // arrangement — so it emits the lead-in shape with `none` as its establishment.
     let lane = vec![musical_step(&c, None, &[]), musical_step(&c, None, &[])];
     let out = expand_lane(&lane, &c, true);
-    // the pre-turn row + its own (empty) establishment, then the song's 2 changeless musical
+    // the pre-turn lane tick + its own (empty) establishment, then the song's 2 changeless musical
     // steps.
     assert_eq!(2 + 2, out.len());
     assert!(out.iter().all(|t| t.is_empty()));
@@ -355,7 +355,7 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
         "an unstruck finger names no coordinates at all"
     );
 
-    // the row's tail is `[… | stack | acting | change]`.
+    // the tail of the io is `[… | stack | acting | change]`.
     let stack_at = c.io_dim() - c.change_bins() - c.acting_width() - c.stack_width();
     assert_eq!(1., v[stack_at]);
     // this tick names no change, so it is not acting and its change segment is all-zero —

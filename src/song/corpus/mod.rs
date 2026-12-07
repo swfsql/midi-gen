@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 /// Which of the 16 lanes each parsed MIDI channel lands in.
 ///
 /// **Lane 9 never moves.** [`DRUM_LANE`] is not a convention in this codebase, it is the
-/// *definition* of drum-ness: the row writer picks the flat `DRUM_KEYS` segment over
+/// *definition* of drum-ness: the io writer picks the flat `DRUM_KEYS` segment over
 /// `pitch class × octave` from the lane index alone
-/// ([`write_io_row`](crate::song::note_sequence::SingleTickNotes::write_io_row)), the loss
+/// ([`write_io`](crate::song::note_sequence::SingleTickNotes::write_io)), the loss
 /// routes the drum head by it, the sampler decodes by it, and both MIDI emitters reject a
 /// drum program off it. A reordering that moved drums would silently write kick/snare note
 /// numbers as `key % 12` / `key / 12` and drop melodic keys through the `DRUM_KEYS` lookup,

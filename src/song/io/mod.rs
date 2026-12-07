@@ -43,14 +43,14 @@ pub enum FingerLayout {
 /// **Two alphabets, deliberately kept apart.** [`Self::note_on_bins`] (129) and
 /// [`Self::instrument_bins`] (122) are the *class* spaces — what
 /// [`crate::song::note_sequence::SingleTickNotes`] stores internally and what the
-/// key-aligned generation decode emits. The io row does **not** use them: a key is carried
+/// key-aligned generation decode emits. The io does **not** use them: a key is carried
 /// as `pitch class × octave` (or, on the drum lane, one flat
 /// [`crate::song::instruments::DRUM_KEYS`] slot) and an instrument as `group × member`.
 /// The io axes are what the model reads and writes; the class spaces are what the rest of
 /// the codebase speaks.
 ///
 /// **Why factored.** A key's two coordinates are each learned from every note that shares
-/// them, instead of 128 unrelated readout columns — and the row shrinks from 1163 to 747
+/// them, instead of 128 unrelated readout columns — and the io shrinks from 1163 to 747
 /// floats per lane-tick. The heads are **chained**, not independent
 /// (`P(pc) · P(oct | pc)`, `P(group) · P(member | group)`, see
 /// `auto_regressive::model`): a product of two independent softmaxes is a rank-1 table, so
@@ -64,7 +64,7 @@ pub struct IoConfig {
     /// the key-aligned multi-hots the MIDI-emitting decode consumes (class `k + 1` = key
     /// `k`, class `0` = rest).
     ///
-    /// **Not an io width.** The io row carries a key as
+    /// **Not an io width.** The io carries a key as
     /// [`Self::key_pc_bins`] × [`Self::key_octave_bins`] (melodic lanes) or one
     /// [`Self::drum_key_bins`] slot (the drum lane); see [`Self::note_on_finger_width`].
     #[config(default = 129)]
@@ -133,7 +133,7 @@ pub struct IoConfig {
     /// - 114 Non-drum instruments.
     /// - 7 Drum instruments.
     ///
-    /// **Not an io width** — the io row carries [`Self::instrument_group_bins`] ×
+    /// **Not an io width** — the io carries [`Self::instrument_group_bins`] ×
     /// [`Self::instrument_member_bins`] instead (same reasoning as
     /// [`Self::note_on_bins`]).
     #[config(default = "1 + NON_DRUM_PROGRAMS.len() + DRUM_PROGRAMS.len()")]
@@ -275,7 +275,7 @@ pub struct IoConfig {
     /// shares shift (same mechanism as the `*_pos_weight`s, on the time axis).
     /// "Content" excludes the scheduler tail (`stack | acting | change`) — see
     /// `regression::content_width`. Those three move on every lane at every tick by
-    /// construction, so comparing whole rows would mark everything changed and flatten this
+    /// construction, so comparing the whole io would mark everything changed and flatten this
     /// weight into a no-op. The first tick of each patch window counts as a transition (no
     /// previous tick to compare; it is also where the detached SSM state is coldest). `1.0`
     /// disables (byte-identical unweighted path).
