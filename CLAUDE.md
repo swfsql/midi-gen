@@ -919,8 +919,7 @@ order, so the sampled free run keeps the exact stream it had before the siblings
   A/B control explicitly at the experiment site when you want to measure against it.
 - **Commits**: runs always launch from a **clean working tree**. Commit complete work to the
   current branch when `scripts/check.sh` passes. Never wait for a "go" to commit. Do not
-  push. When the user asks only for a commit message, write it as text for the user to
-  copy. A commit message has a title
+  push. A commit message has a title
   line and a short body, and it ends with the `Co-Authored-By:` trailer.
 
 ### Autodiff device discipline (gradient-free work)
