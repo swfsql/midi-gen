@@ -1,21 +1,21 @@
 //! Tests for [`IoConfig`]'s io layout.
 //!
 //! The io vector is a fixed concatenation
-//! `[note_on | restrike | instrument_group | instrument_member | stack]`; every head (and
+//! `[note_on | restrike | instrument_group | instrument_member | stack]`; every output head (and
 //! `to_tensor` / `split`) indexes into it by these widths, so a wrong width or ordering
 //! silently corrupts every tick. These pin the widths against the default config and check
 //! that `split` cuts the tensor at exactly those boundaries.
 //!
 //! The per-finger block has its own internal layout
-//! `[rest/gate | pitch class | octave | drum key]`, whose offsets are what
-//! `write_io` and every note head slice by — so those are pinned too.
+//! `[rest/note gate | pitch class | octave | drum key]`, whose offsets are what
+//! `write_io` and every note output head slice by — so those are pinned too.
 
 use super::*;
 
 #[test]
 fn default_widths_and_io_dim_are_consistent() {
     let c = IoConfig::new();
-    // One finger's block: gate + 12 pitch classes + 11 octaves + the 65-key drum
+    // One finger's block: note gate + 12 pitch classes + 11 octaves + the 65-key drum
     // vocabulary. Melodic lanes leave the drum sub-segment zero, lane 9 the other two.
     assert_eq!(1 + 12 + 11 + 65, c.note_on_finger_width());
     assert_eq!(89, c.note_on_finger_width());
@@ -56,7 +56,7 @@ fn default_widths_and_io_dim_are_consistent() {
 #[test]
 fn finger_block_offsets_tile_the_block_in_order() {
     let c = IoConfig::new();
-    // gate at 0, then the three key sub-segments back to back, exactly filling the block.
+    // note gate at 0, then the three key sub-segments back to back, exactly filling the block.
     assert_eq!(1, c.key_pc_offset());
     assert_eq!(c.key_pc_offset() + c.key_pc_bins, c.key_octave_offset());
     assert_eq!(

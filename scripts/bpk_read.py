@@ -4,13 +4,14 @@
 Small scalar parameters are often the fastest way to answer "what did the model actually
 decide?" — questions the loss curves cannot answer. Worked examples on this model:
 
-    copy_scale         [10]  per-gate-slot beta on the structural rim copy. Init 6.0; if it
+    copy_scale         [10]  per-rim-gate-slot beta on the structural rim copy. Init 6.0; if it
                              GREW the copy is load-bearing, if it decayed the temporal path
-                             took over. A rest finger's gate floor is `sigmoid(-beta * g_copy)`,
-                             so this sets how quiet silence can possibly be.
+                             took over. A rest finger's note-gate floor is
+                             `sigmoid(-beta * g_copy)`, so this sets how quiet silence can
+                             possibly be.
     sil_proj.bias      [8]   the memoryless silence veto's per-finger bias. `sigmoid(bias)`
-                             near 1 means the gate sits wide open and is doing nothing.
-    path_gate_proj.bias [2*slots]  first half g_tmp, second half g_copy.
+                             near 1 means the silence gate sits wide open and is doing nothing.
+    rim_gate_proj.bias [2*slots]  first half g_tmp, second half g_copy.
     *_tied.scale       [1]   the learnable output scale a weight tie keeps. Far from 1 means
                              the tie is fighting a magnitude mismatch between the rims.
 

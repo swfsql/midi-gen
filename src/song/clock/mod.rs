@@ -174,7 +174,7 @@ pub fn all_channels_null(input: Tensor<3>, batch_size: usize, io: &IoConfig) -> 
     let [notes_on, _restrike, groups, _member, _stack, _acting, _change] = io.split(input);
     let f = io.note_on_fingers;
     let width = io.note_on_finger_width();
-    // non-rest note-on mass per row: everything past the gate column of every finger —
+    // non-rest note-on mass per row: everything past the note-gate column of every finger —
     // pitch class + octave on a melodic lane, the drum-key slot on lane 9. A resting
     // finger leaves all of them zero (or carries only a Phase-B held key, which the
     // callers' null ticks never set), so one sum covers both lane kinds.

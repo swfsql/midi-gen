@@ -7,7 +7,7 @@
 //! index) and never named in io — by running a deterministic bounded-lookahead frame
 //! segmentation over every note-bearing melodic channel and measuring whether the corpus
 //! has the **rare-command structure** the idea depends on. This is the first
-//! kill/green-light gate before any model rework (the same genre as `finger_bands`,
+//! kill/green-light check before any model rework (the same genre as `finger_bands`,
 //! whose transition-rarity numbers set the ppl strategy).
 //!
 //! **Analyzer semantics** (the doctrine choices, mirrored from the V3 spec):

@@ -14,7 +14,7 @@ finger have separate veto columns. The weights start at 0 and the bias at −2.
   most of the time, has no upper limit, and can push a logit past the boundary.
 - **One direction, outside the rim gates.** It is the one term that can oppose
   a fully open rim copy. A term with two directions on the note gate column
-  would remove the gating of that column. The free holds of the rim copy would
+  would take that column out of the rim gates. The free holds of the rim copy would
   then go too.
 - **It reads the state, not the previous io of the lane.** An onset in one lane
   can bleed into a lane that holds. The cause is the other lane, and only the
@@ -30,7 +30,8 @@ finger have separate veto columns. The weights start at 0 and the bias at −2.
 
 - A multiplicative silence gate on the combined rim output: removed, for the
   reasons above.
-- An additive term with two directions and no rim gate: it ungates the column.
+- An additive term with two directions and no rim gate: it takes the column out
+  of the rim gates.
 
 ## Consequences
 

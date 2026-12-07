@@ -16,7 +16,7 @@
 //! The two *predicting* renders are each emitted twice, once per `Rollout::predicted_decode`
 //! (the sampled one keeps the plain stem, the deterministic one gets `-argmax`). That third
 //! axis separates a third failure: every frontier metric scores the ARGMAX decode while
-//! generation SAMPLES, so a gate parked in `(0, 0.5)` is invisible to the charts and loud in
+//! generation SAMPLES, so a note gate parked in `(0, 0.5)` is invisible to the charts and loud in
 //! the `.mid`. Sampled-vs-argmax at one checkpoint is the calibration gap; teacher-forced vs
 //! free-run is the drift; either against the reference is the quality.
 
@@ -112,7 +112,7 @@ pub fn emit_quantized_song(
 /// traced back to the grid that produced it.
 pub fn render_summary(io: &IoConfig, ticks: usize) -> String {
     format!(
-        "render: {ticks} aligned ticks; io_dim {} ({} fingers × [gate | {} pc | {} octave | \
+        "render: {ticks} aligned ticks; io_dim {} ({} fingers × [note gate | {} pc | {} octave | \
          {} drum key], instrument {} groups × {} members)",
         io.io_dim(),
         io.note_on_fingers,

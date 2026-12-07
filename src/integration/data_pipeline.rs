@@ -46,7 +46,7 @@ fn parse_expand_tensorize_feeds_the_model_end_to_end() {
     let mut cursors = ar_cursors(a.t_global());
     // the start latents add one leading prediction (the opening tick's) to the window's own.
     let primed = model.primed_predictions(&cursors);
-    let (y, _caches, _chain, _gates) =
+    let (y, _caches, _chain, _rim_gate_means) =
         model.forward_with_caches(window, None, ar_caches(&model, 1, &device), &mut cursors);
     assert_eq!([1, a.t_global() + primed, LANES * io.io_dim()], y.dims());
     assert!(all_finite(&y));

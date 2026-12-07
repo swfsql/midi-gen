@@ -41,5 +41,5 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
 
 - `GLOSSARY.md`, the sibling glossaries, and the ADRs of the model (0002 to
   0005, 0011).
-- The "Heads and metrics" and "Training windows and the run harness" seams of
+- The "Output heads and metrics" and "Training windows and the run harness" seams of
   `docs/agents/testing.md`.

@@ -7,7 +7,7 @@ use burn::prelude::*;
 /// Which per-lane note-on **finger layout** the parse path computes (drives
 /// [`crate::song::note_sequence::SingleTickNotes::note_on_finger_slots`], which
 /// `to_tensor` reads). The layout is a relabeling of *which* finger plays each sounding
-/// key — the IO contract, decoder heads, restrike and sampling are all finger-agnostic,
+/// key — the IO contract, the output heads, restrike and sampling are all finger-agnostic,
 /// so this is a contained, reversible experiment knob.
 ///
 /// - [`Sticky`](Self::Sticky): the shipped default. A held key keeps its finger; new keys
@@ -34,8 +34,8 @@ pub enum FingerLayout {
 // - pitch_bend (classification or gaussian, per tick)
 // - cc1, cc7, cc10, cc91, cc93 (classification or gaussian, per tick)
 // - map location (classification, per tick)
-/// The **io layout** of one lane's tick — the widths every head, sampler and cleaner
-/// reads — plus the per-head loss weights. One `.mid` channel's tick serializes as
+/// The **io layout** of one lane's tick — the widths every output head, sampler and cleaner
+/// reads — plus the loss weights of the output heads. One `.mid` channel's tick serializes as
 /// `[note_on (fingers·`[`Self::note_on_finger_width`]`) | restrike (fingers) |
 /// instrument_group | instrument_member | stack (1) | acting (1) | change (1 + fingers)]`;
 /// see [`Self::io_lengths`] / [`Self::split`].
@@ -51,7 +51,7 @@ pub enum FingerLayout {
 ///
 /// **Why factored.** A key's two coordinates are each learned from every note that shares
 /// them, instead of 128 unrelated readout columns — and the io shrinks from 1163 to 747
-/// floats per lane-tick. The heads are **chained**, not independent
+/// floats per lane-tick. The output heads are **chained**, not independent
 /// (`P(pc) · P(oct | pc)`, `P(group) · P(member | group)`, see
 /// `auto_regressive::model`): a product of two independent softmaxes is a rank-1 table, so
 /// a model torn between C2 and D4 would put equal mass on the phantoms C4 and D2. The
@@ -77,7 +77,7 @@ pub struct IoConfig {
     pub key_pc_bins: usize,
 
     /// io axis: **octave** of a melodic key, `key / 12` — 11 of them across the 128-key
-    /// range. Chained on the pitch class: the head emits 11 logits and a zero-init
+    /// range. Chained on the pitch class: the octave output head emits 11 logits and a zero-init
     /// interaction corrects them per pitch class.
     #[config(default = 11)]
     pub key_octave_bins: usize,
@@ -153,15 +153,16 @@ pub struct IoConfig {
     #[config(default = "INSTRUMENT_MEMBER_BINS")]
     pub instrument_member_bins: usize,
 
-    /// **Silence↔detection axis** of the gate×key note loss. Positive-weight on the **gate**
-    /// head's rare *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`).
-    /// The gate decides "is this finger on?"; most fingers are `rest`, so a plain BCE
-    /// collapses to all-off (missed notes) — raising this up-weights active detection (gate
+    /// **Silence↔detection axis** of the note-gate×key loss. Positive-weight on the **note
+    /// gate**'s rare *active* fingers in its pos-weighted BCE (rest fingers keep weight `1.0`).
+    /// The note gate decides "is this finger on?"; most fingers are `rest`, so a plain BCE
+    /// collapses to all-off (missed notes) — raising this up-weights active detection (note-gate
     /// recall) against silence, exactly like `restrike_pos_weight`. Higher → fires more
     /// (recall↑, specificity/silence↓); too low over-silences, too high over-fires spurious
-    /// fingers. `1.0` is a plain gate BCE. Lives in the gate term's *weighted mean*, so it
-    /// barely changes total loss scale — only which slots dominate. Working default ~8×.
-    /// Orthogonal to `note_key_loss_weight` (touches only the gate). See `loss::gate_key::loss`.
+    /// fingers. `1.0` is a plain note-gate BCE. Lives in the note-gate term's *weighted mean*, so
+    /// it barely changes total loss scale — only which slots dominate. Working default ~8×.
+    /// Orthogonal to `note_key_loss_weight` (touches only the note gate). See
+    /// `loss::note_gate_key::loss`.
     #[config(default = 1.0)]
     pub note_gate_pos_weight: f32,
 
@@ -178,22 +179,22 @@ pub struct IoConfig {
     /// what `transition_loss_weight` already does one level up at the tick.
     ///
     /// Measured on `runescape-harmony.mid`'s first window: of 181 changed lane-ticks, 86
-    /// carry a falling edge (31 of the 37 in the gated `isolated` population), against 90
+    /// carry a falling edge (31 of the 37 in the frontier's `isolated` population), against 90
     /// onsets — the two directions are near-equal in frequency and were an order of magnitude
     /// apart in weight. `TrainingConfig::active_weight_covers_releases` covers only the 8 of
     /// those 86 where the lane goes *fully* silent; this covers the event itself.
     ///
-    /// Only the gate term moves: a released finger is at rest, and the which-note losses are
+    /// Only the note-gate term moves: a released finger is at rest, and the which-note losses are
     /// rest-masked by construction. A window's first tick has no predecessor inside it and so
     /// never counts as falling (at most one tick per window, and the trainer's windows carry
     /// the SSM state across, not the loss). `false` = the A/B control.
     #[config(default = true)]
-    pub gate_weight_covers_releases: bool,
+    pub note_gate_weight_covers_releases: bool,
 
     /// **Which-note axis**, first factor: scale of the **pitch-class** head's masked
-    /// 12-way NLL (trained only on active fingers of melodic lanes) relative to the gate
+    /// 12-way NLL (trained only on active fingers of melodic lanes) relative to the note-gate
     /// BCE. `1.0` weights it equally with detection. Orthogonal to
-    /// `note_gate_pos_weight` — does NOT affect silence. See `loss::gate_key::loss`.
+    /// `note_gate_pos_weight` — does NOT affect silence. See `loss::note_gate_key::loss`.
     #[config(default = 1.0)]
     pub note_pc_loss_weight: f32,
 
@@ -230,13 +231,13 @@ pub struct IoConfig {
     /// stack bit is `1` on the frozen continuation ticks of a serialized multi-finger
     /// change (a "stack"), `0` on first-of-stack and normal ticks — so positives are rare
     /// (only ticks `2..c` of each `c≥2` musical step). Up-weights them against the abundant
-    /// `0`s so the head doesn't collapse to all-zero (which would lose the clock-freeze
+    /// `0`s so the output head doesn't collapse to all-zero (which would lose the clock-freeze
     /// grammar). `1.0` is a plain BCE; start near `restrike_pos_weight`. The logged
     /// stack recall is the collapse guard. See `loss::restrike` (reused).
     #[config(default = 6.0)]
     pub stack_pos_weight: f32,
 
-    /// Scale of the stack-bit BCE term in the total loss, relative to the other heads.
+    /// Scale of the stack-bit BCE term in the total loss, relative to the other output heads.
     #[config(default = 1.0)]
     pub stack_loss_weight: f32,
 
@@ -245,7 +246,7 @@ pub struct IoConfig {
     /// [`Self::acting_width`]).
     ///
     /// This is the scheduler of the whole serialized grammar: generation reads it to decide
-    /// which lane is allowed to move, and every other lane is copied verbatim. A head that
+    /// which lane is allowed to move, and every other lane is copied verbatim. An output head that
     /// under-trains here does not merely mispredict a column, it hands the tick to the wrong
     /// lane — so it carries the same `1.0` the instrument group does rather than a fraction.
     #[config(default = 1.0)]
@@ -270,8 +271,8 @@ pub struct IoConfig {
     /// ticks (sustains / rests) staying at `1.0`. Most ticks are holds whose
     /// prediction the structural rim copy reproduces for free, so a uniform per-tick mean
     /// gives the rare events that actually move the model only a few percent of the
-    /// gradient. The weight folds into every head's *weighted mean* (gate, key, restrike,
-    /// instrument, stack), so the total loss scale barely changes — only the per-tick
+    /// gradient. The weight folds into every output head's *weighted mean* (note gate, key,
+    /// restrike, instrument, stack), so the total loss scale barely changes — only the per-tick
     /// shares shift (same mechanism as the `*_pos_weight`s, on the time axis).
     /// "Content" excludes the scheduler tail (`stack | acting | change`) — see
     /// `regression::content_width`. Those three move on every lane at every tick by
@@ -301,18 +302,18 @@ impl IoConfig {
     }
 
     /// Width of **one note-on finger's** block:
-    /// `[rest/gate (1) | pitch class | octave | drum key]`.
+    /// `[rest/note gate (1) | pitch class | octave | drum key]`.
     ///
     /// All 16 lanes share the width; which sub-segment is live depends on the lane. A
     /// melodic lane writes the pitch-class and octave one-hots and leaves the drum segment
-    /// zero; the drum lane does the reverse. Both leave the gate column meaning the same
+    /// zero; the drum lane does the reverse. Both leave the note-gate column meaning the same
     /// thing, so silence and restrike stay lane-agnostic.
     pub fn note_on_finger_width(&self) -> usize {
         1 + self.key_pc_bins + self.key_octave_bins + self.drum_key_bins
     }
 
     /// Offset of the **pitch-class** sub-segment inside a finger's block (right after the
-    /// gate column).
+    /// note-gate column).
     pub const fn key_pc_offset(&self) -> usize {
         1
     }
@@ -378,7 +379,7 @@ impl IoConfig {
 
     /// The input/output ordered lengths.
     ///
-    /// - Note-on, see [`Self::note_on_width`] (per-finger `gate × pc × octave × drum key`).
+    /// - Note-on, see [`Self::note_on_width`] (per-finger `note gate × pc × octave × drum key`).
     /// - Restrike, see [`Self::restrike_width`] (per-finger sigmoid bits).
     /// - Instrument group, see [`Self::instrument_group_bins`] (single categorical).
     /// - Instrument member, see [`Self::instrument_member_bins`] (single categorical,

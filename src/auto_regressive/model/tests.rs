@@ -1,6 +1,6 @@
 use super::*;
 
-/// A toy io layout: 2 fingers, each `[gate | 3 pitch classes | 2 octaves | 2 drum keys]`
+/// A toy io layout: 2 fingers, each `[note gate | 3 pitch classes | 2 octaves | 2 drum keys]`
 /// ⇒ a block of 8 and a 6-key melodic space; 3 instrument groups × 2 members; 1 stack bit
 /// ⇒ `io_dim = 2·8 + 2 + 3 + 2 + 1 = 24`. Small enough to hand-derive every expected value.
 fn tiny_io() -> IoConfig {
@@ -42,7 +42,7 @@ fn tiny_config(io: &IoConfig) -> IoArConfig {
 }
 
 /// The sharing knobs, off and **fully on**, over one base config: both alphabets tied, the
-/// state rim tied, the gates read off each lane's query, and the per-lane rim blocks factored
+/// state rim tied, the rim gates read off each lane's query, and the per-lane rim blocks factored
 /// through a shared address bottleneck. Every path (`forward` / `step` / `prime`) must agree
 /// under both, so the parity contracts are checked against each.
 ///
@@ -56,7 +56,7 @@ fn sharing_variants(cfg: IoArConfig) -> Vec<(&'static str, IoArConfig)> {
             cfg.with_tie_finger_alphabet(true)
                 .with_tie_lane_alphabet(true)
                 .with_tie_rims(true)
-                .with_gate_from_query(true)
+                .with_rim_gate_from_query(true)
                 .with_lane_address_rank(Some(1)),
         ),
     ]
@@ -79,7 +79,8 @@ fn caches(model: &IoAr, batch: usize, device: &Device) -> Vec<Mamba3Cache> {
 /// `drum_lane` picks the key encoding, exactly as the io writer does: a melodic lane names
 /// a pitch class + octave, the drum lane one flat vocabulary slot (wrapped into the toy
 /// vocabulary's width). Feeding a melodic io to lane 9 would be an io state the writer
-/// cannot produce — a sounding finger naming no drum slot — and the drum head would then be
+/// cannot produce — a sounding finger naming no drum slot — and the drum-key output head would
+/// then be
 /// scored against an all-zero target.
 fn lane_tick_io(
     io: &IoConfig,
@@ -147,11 +148,11 @@ fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
         io.change_bins(),
     );
     let v: Vec<f32> = view.into_data().iter::<f32>().collect();
-    // finger 0: rest sentinel 1 → gate −1; its coordinate columns stay 0.
+    // finger 0: rest sentinel 1 → note gate −1; its coordinate columns stay 0.
     assert_eq!(-1.0, v[0]);
     assert_eq!(&[0.0; 7], &v[1..8]);
-    // finger 1: not resting → gate +1; pitch class and octave feed softmaxes, so their
-    // one-hots pass through unchanged, and the unused drum columns stay 0.
+    // finger 1: not resting → note gate +1. Pitch class and octave feed softmaxes, so their
+    // one-hots pass through unchanged. The unused drum columns stay 0.
     assert_eq!(1.0, v[8]);
     assert_eq!(&[0.0, 1.0, 0.0], &v[9..12], "pitch class 1");
     assert_eq!(&[1.0, 0.0], &v[12..14], "octave 0");
@@ -172,7 +173,7 @@ fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
 #[test]
 fn structural_copy_decodes_back_to_its_own_input_tick() {
     // The whole point of the copy path: scaled by β, the input tick's logit view decodes
-    // (gate σ-threshold + key argmax + instrument argmax) to exactly that tick again — so a
+    // (note-gate σ-threshold + key argmax + instrument argmax) to exactly that tick again — so a
     // hold is right with no temporal contribution at all.
     let device = Device::default();
     let io = tiny_io();
@@ -191,13 +192,13 @@ fn structural_copy_decodes_back_to_its_own_input_tick() {
     let targets = x.unsqueeze_dim::<3>(0);
     let [on_l, _re_l, g_l, m_l, _st_l, _ac_l, _ch_l] = io.split(logits);
     let [on_t, _re_t, g_t, m_t, _st_t, _ac_t, _ch_t] = io.split(targets);
-    let layout = crate::loss::gate_key::KeyLayout {
+    let layout = crate::loss::note_gate_key::KeyLayout {
         fingers: io.note_on_fingers,
         pc_bins: io.key_pc_bins,
         octave_bins: io.key_octave_bins,
         drum_bins: io.drum_key_bins,
     };
-    let fingers_ok = crate::loss::gate_key::all_correct_per_tick(on_l, on_t, layout, None);
+    let fingers_ok = crate::loss::note_gate_key::all_correct_per_tick(on_l, on_t, layout, None);
     let group_ok = crate::loss::categorical::correct_per_tick(g_l, g_t.clone());
     let member_ok = crate::loss::categorical::correct_per_tick(m_l, m_t);
     // a `none` group names no member, so it is correct on the group alone.
@@ -264,7 +265,7 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
             })
             .collect();
         let x = stack_2d(lane_ticks, io.io_dim(), &device).reshape([1, seq, LANES * io.io_dim()]);
-        let (y, _caches, _chain, gate_means) = model.forward_with_caches(
+        let (y, _caches, _chain, rim_gate_means) = model.forward_with_caches(
             x,
             None,
             caches(&model, 1, &device),
@@ -273,7 +274,7 @@ fn forward_emits_one_next_tick_per_input_tick_for_all_sixteen_lanes() {
         assert_eq!([1, seq, LANES * io.io_dim()], y.dims());
         assert!(all_finite(&y));
         // the rim gates are on by default, so the diagnostic means come back in [0, 1].
-        let g: Vec<f32> = gate_means.unwrap().into_data().iter::<f32>().collect();
+        let g: Vec<f32> = rim_gate_means.unwrap().into_data().iter::<f32>().collect();
         assert_eq!(2, g.len());
         assert!(g.iter().all(|v| (0.0..=1.0).contains(v)), "{g:?}");
     }
@@ -677,7 +678,7 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
 
 #[test]
 fn a_hold_only_window_is_already_correct_under_the_copy_path() {
-    // With `prev_copy` and the gates init-open, repeating one tick forever is predicted
+    // With `prev_copy` and the rim gates init-open, repeating one tick forever is predicted
     // correctly from training step 0 — the property the whole design leans on. The `changed`
     // population is empty except for window tick 0, so it reads vacuously.
     let device = Device::default();
@@ -685,8 +686,8 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
     let cfg = tiny_config(&io)
         .with_prev_copy(true)
         // The veto stays ON: at init it is a flat `softplus(-2) = 0.127` against a copy that
-        // holds at `β = 12`, so it cannot flip a hold. The multiplicative gate it replaced had
-        // to be switched off here — it scaled the copy itself.
+        // holds at `β = 12`, so it cannot flip a hold. The multiplicative silence gate it
+        // replaced had to be switched off here — it scaled the copy itself.
         .with_silence_veto(true)
         .with_copy_scale_init(12.0);
     let model = cfg.init(&device);
@@ -784,10 +785,10 @@ fn the_veto_subtracts_a_flat_softplus_from_the_sigmoid_columns_and_nothing_else(
     assert!(!delta.is_empty());
     for (i, &d) in delta.iter().enumerate() {
         let col = i % io_dim;
-        let is_gate = col < restrike_at && col.is_multiple_of(fw);
+        let is_note_gate = col < restrike_at && col.is_multiple_of(fw);
         let is_restrike = (restrike_at..restrike_at + f).contains(&col);
         let is_stack = (stack_at..stack_at + io.stack_width()).contains(&col);
-        let want = if is_gate || is_restrike || is_stack {
+        let want = if is_note_gate || is_restrike || is_stack {
             expected
         } else {
             0.0
@@ -919,7 +920,7 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
     let chain = ChainInputs {
         octave: None,
         member: None,
-        temporal_gate: None,
+        temporal_rim_gate: None,
         named: None,
     };
 
@@ -963,17 +964,17 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
         octaves(crate::song::instruments::DRUM_LANE, 0)
     );
     // and nothing outside the octave sub-segments moved.
-    let gate_and_pc = &out[0..1 + pc_bins];
-    assert_eq!(vec![0.0; 1 + pc_bins], gate_and_pc.to_vec());
+    let note_gate_and_pc = &out[0..1 + pc_bins];
+    assert_eq!(vec![0.0; 1 + pc_bins], note_gate_and_pc.to_vec());
     let stack_at = io.io_dim() - io.change_bins() - io.acting_width() - io.stack_width();
     assert_eq!(0.0, out[stack_at], "the stack bit is untouched");
     assert_eq!(0.0, out[stack_at + 1], "the acting column is untouched");
 }
 
 #[test]
-fn the_generation_tables_are_total_even_for_a_bias_only_head() {
+fn the_generation_tables_are_total_even_for_a_bias_only_chained_head() {
     // `Some(0)` is a legitimate setting — a static correction table, no context code — and
-    // with the rim copy off there is no temporal gate either, so EVERY `ChainInputs` field
+    // with the rim copy off there is no temporal rim gate either, so EVERY `ChainInputs` field
     // is `None`. The generation path must still get its tables.
     let device = Device::default();
     let io = tiny_io();
@@ -985,7 +986,7 @@ fn the_generation_tables_are_total_even_for_a_bias_only_head() {
     let chain = ChainInputs {
         octave: None,
         member: None,
-        temporal_gate: None,
+        temporal_rim_gate: None,
         named: None,
     };
     let (octave, member, _named) = model.cond_tables(&chain, LANES);
@@ -1023,10 +1024,10 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
     assert_eq!(2, fingers);
 
     // ---- input rim: the same coordinates on different fingers embed identically ----
-    // finger0 rests holding key class 3, finger1 sounds key class 3 — different gates, same
-    // coordinates.
+    // finger0 rests and holds key class 3, and finger1 sounds key class 3. The note gates
+    // differ. The coordinates are the same.
     let mut raw = vec![0.0f32; io.io_dim()];
-    raw[0] = 1.0; // finger0 gate (rest sentinel)
+    raw[0] = 1.0; // finger0 note gate (rest sentinel)
     for f in 0..fingers {
         let block = f * width;
         raw[block + io.key_pc_offset() + 2 % io.key_pc_bins] = 1.0;
@@ -1037,8 +1038,8 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
         .into_data()
         .iter::<f32>()
         .collect();
-    // factored block is [gate | d_f]; the gate column differs, the embedding must not.
-    assert_ne!(p[0], p[1 + d_f], "the gate column stays dense");
+    // factored block is [note gate | d_f]; the note-gate column differs, the embedding must not.
+    assert_ne!(p[0], p[1 + d_f], "the note-gate column stays dense");
     assert_eq!(
         p[1..1 + d_f].to_vec(),
         p[2 + d_f..2 + 2 * d_f].to_vec(),
@@ -1050,7 +1051,7 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
     let mut q = vec![0.0f32; f_io];
     for f in 0..fingers {
         let block = f * (1 + d_f);
-        q[block] = f as f32; // distinct gate logits, so the fingers are not trivially equal
+        q[block] = f as f32; // distinct note-gate logits, so the fingers are not trivially equal
         for i in 0..d_f {
             q[block + 1 + i] = 0.25 * (i as f32 + 1.0);
         }
@@ -1061,7 +1062,10 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
         .iter::<f32>()
         .collect();
     assert_eq!(0.0, y[0]);
-    assert_eq!(1.0, y[width], "the gate logit passes through per finger");
+    assert_eq!(
+        1.0, y[width],
+        "the note-gate logit passes through per finger"
+    );
     assert_eq!(
         y[1..1 + coords].to_vec(),
         y[width + 1..width + 1 + coords].to_vec(),
@@ -1094,7 +1098,7 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
     let (fingers, width) = (io.note_on_fingers, io.note_on_finger_width());
     let coords = width - 1;
 
-    // one factored lane tick: distinct gate logits and a distinct query per finger.
+    // one factored lane tick: distinct note-gate logits and a distinct query per finger.
     let f_io = cfg.factored_io_dim();
     let mut factored = vec![0.0f32; f_io];
     for f in 0..fingers {
@@ -1134,7 +1138,7 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
             );
         }
     }
-    // the gate column is not part of the alphabet, so it still passes straight through.
+    // the note-gate column is not part of the alphabet, so it still passes straight through.
     assert_eq!(0.0, y[0]);
     assert_eq!(1.0, y[width]);
 
@@ -1149,7 +1153,11 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
             let at = f * width + 1 + c;
             assert!((2.0 * y[at] - doubled[at]).abs() < 1e-6, "coordinate {c}");
         }
-        assert_eq!(y[f * width], doubled[f * width], "the gate is not scaled");
+        assert_eq!(
+            y[f * width],
+            doubled[f * width],
+            "the note gate is not scaled"
+        );
     }
 }
 
@@ -1230,8 +1238,8 @@ fn the_tied_lane_alphabet_and_state_rim_own_exactly_one_weight_each() {
 }
 
 #[test]
-fn the_query_gate_is_one_readout_shared_across_the_lanes() {
-    // `gate_from_query` moves the arbitration off the shared state (16 per-lane column
+fn the_rim_gate_from_query_is_one_readout_shared_across_the_lanes() {
+    // `rim_gate_from_query` moves the arbitration off the shared state (16 per-lane column
     // blocks) onto each lane's own query (one readout for all 16). Lane identity still
     // reaches it — through the query `early_out_proj` already made lane-specific.
     let device = Device::default();
@@ -1241,12 +1249,12 @@ fn the_query_gate_is_one_readout_shared_across_the_lanes() {
     let cfg = tiny_config(&io)
         .with_lane_factor_dim(Some(d_q))
         .with_lane_out_dim(Some(d_q))
-        .with_gate_from_query(true);
+        .with_rim_gate_from_query(true);
     let model = cfg.init(&device);
     assert_eq!(
         [d_q, 2 * slots],
-        model.path_gate_proj.as_ref().unwrap().weight.dims(),
-        "one gate readout, not one per lane"
+        model.rim_gate_proj.as_ref().unwrap().weight.dims(),
+        "one rim-gate readout, not one per lane"
     );
 
     // the dense control still spends a column block per lane.
@@ -1256,7 +1264,7 @@ fn the_query_gate_is_one_readout_shared_across_the_lanes() {
         .init(&device);
     assert_eq!(
         [cfg.mamba_block.d_model, 2 * LANES * slots],
-        dense.path_gate_proj.as_ref().unwrap().weight.dims()
+        dense.rim_gate_proj.as_ref().unwrap().weight.dims()
     );
 
     // and the diagnostic means still come back as `[mean g_tmp, mean g_copy]` in [0, 1].
@@ -1522,7 +1530,7 @@ fn the_named_slot_correction_reaches_only_the_slot_the_scheduler_named() {
     // conditional correction into the marginal every other lane is read as.
     let device = Device::default();
     let io = tiny_io();
-    let model = tiny_config(&io).with_prev_copy(false).init(&device); // no gate to scale it
+    let model = tiny_config(&io).with_prev_copy(false).init(&device); // no rim gate to scale it
     let io_dim = io.io_dim();
     let width = io.note_on_finger_width();
     let restrike_at = io.note_on_width();
@@ -1534,7 +1542,7 @@ fn the_named_slot_correction_reaches_only_the_slot_the_scheduler_named() {
     let chain = ChainInputs {
         octave: None,
         member: None,
-        temporal_gate: None,
+        temporal_rim_gate: None,
         named: Some(
             Tensor::<1>::from_floats(delta.as_slice(), &device).reshape([LANES, io_dim]),
         ),

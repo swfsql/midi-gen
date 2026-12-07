@@ -408,7 +408,7 @@ fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
         .collect();
     assert_eq!(
         0., drum[0],
-        "the finger sounds, so the gate column is clear"
+        "the finger sounds, so the note-gate column is clear"
     );
     assert_eq!(1., drum[c.drum_key_offset() + slot]);
     assert_eq!(

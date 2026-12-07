@@ -69,7 +69,7 @@ pub(super) fn tiny_io_ar_config_shared(io: &IoConfig) -> IoArConfig {
         .with_tie_finger_alphabet(true)
         .with_tie_lane_alphabet(true)
         .with_tie_rims(true)
-        .with_gate_from_query(true)
+        .with_rim_gate_from_query(true)
         .with_lane_address_rank(Some(1))
 }
 

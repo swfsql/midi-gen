@@ -37,7 +37,7 @@ import os
 import struct
 import sys
 
-# `note_on/gate/specificity` is `E[1 - sigmoid(gate)]` over REST fingers, so the expected
+# `note_on/gate/specificity` is `E[1 - sigmoid(note gate)]` over REST fingers, so the expected
 # number of sampled false note-ons per grid tick is `LANES * FINGERS * (1 - specificity)`.
 # 128 rest slots means 98% specificity is ~2.5 spurious onsets every tick — the reason this
 # series should be read as a count, not as a percentage.

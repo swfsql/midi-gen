@@ -56,5 +56,5 @@ including the module headers that this ticket fills.
   `../burn-mamba/CLAUDE.md` and `../burn-stack/CLAUDE.md`: the sibling rules.
 - `../burn-mamba-example/.scratch/docs-overhaul/issues/03-claude-md-redo.md`:
   the same work in the template, with its comments.
-- The tests that take their expected values from the formulas: the "Heads and
-  metrics" seam of `docs/agents/testing.md`.
+- The tests that take their expected values from the formulas: the "Output heads
+  and metrics" seam of `docs/agents/testing.md`.

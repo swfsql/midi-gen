@@ -42,7 +42,7 @@ pub struct TrainingConfig {
     /// Mostly about how ticks are normalized in time and quantized.
     pub note_sequence_config: NoteSequenceConfig,
 
-    /// The io layout + per-head loss weights — the single source of truth. The model
+    /// The io layout + the loss weights of the output heads — the single source of truth. The model
     /// config's layout fields are sourced from this at launch (`ar_launch`), so the two can
     /// never drift.
     pub io: IoConfig,
@@ -61,17 +61,17 @@ pub struct TrainingConfig {
     pub window_ticks: usize,
 
     /// Hard cap on how many consecutive windows one song contributes per epoch. The
-    /// curriculum grows the live cap from 1 toward this (see [`Self::frontier_gate`]).
+    /// curriculum grows the live cap from 1 toward this (see [`Self::frontier_threshold`]).
     #[config(default = 1)]
     pub max_consecutive_windows: usize,
 
-    /// **Curriculum gate**: the window index advances once the product of the two
-    /// transition-masked joint rates (stacked × isolated) clears this. Deliberately NOT the
-    /// all-tick or active rate — under the structural rim copy holds are free, so those are
+    /// **Frontier threshold**: the window index advances once the frontier, the product of
+    /// the two transition-masked joint rates (stacked × isolated), clears this. Deliberately NOT
+    /// the all-tick or active rate — under the structural rim copy holds are free, so those are
     /// inflated and would run the frontier ahead of what the model can actually do. An empty
     /// population reads as 1.0, so a hold-only window never stalls the curriculum.
     #[config(default = 0.95)]
-    pub frontier_gate: f32,
+    pub frontier_threshold: f32,
 
     /// Rollout length (ticks) for the periodic generated `.mid` samples.
     #[config(default = 256)]
@@ -113,13 +113,14 @@ pub struct TrainingConfig {
     /// are `{sustain: A, onset: T·A, rest: 1, release: T}` — the release cell is the only one
     /// that does not scale with `A`, and it is the cell the structural rim copy argues
     /// *against* (the copy predicts "hold the note", so the temporal path must actively veto
-    /// it) while `note_gate_pos_weight` biases the gate toward ON. `true` makes it `T·A`, on
+    /// it) while `note_gate_pos_weight` biases the note gate toward ON. `true` makes it `T·A`, on
     /// par with the onset it mirrors.
     ///
-    /// Measured motivation (HAR-030 @ e7528): the run's gated `changed_isolated` population
+    /// Measured motivation (HAR-030 @ e7528): the run's frontier population `changed_isolated`
     /// sat pinned one lane-tick short for thousands of training steps on exactly such a tick
-    /// — a phrase break of one musical step — where the model emitted the copy verbatim (gate
-    /// logit +5.8, copy gate wide open) while releasing the *same* lane and finger correctly elsewhere.
+    /// — a phrase break of one musical step — where the model emitted the copy verbatim
+    /// (note-gate logit +5.8, rim gate `g_copy` wide open) while releasing the *same* lane and
+    /// finger correctly elsewhere.
     /// Release-to-silence is also what free-running generation fails at most visibly: a note
     /// that never ends is a stuck note.
     ///

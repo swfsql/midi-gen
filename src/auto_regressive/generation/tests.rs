@@ -589,7 +589,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
 #[test]
 fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
     // The guard replaces ONE column of the io. It used to rebuild the io as
-    // `head ++ forced`, which was the whole io back when the stack bit was last — with
+    // `prefix ++ forced`, which was the whole io back when the stack bit was last — with
     // `acting` and `change` after it that silently returned an io 10 floats short, and the
     // failure surfaced far away, as a width mismatch inside the cleaning stage. So this pins
     // the two things that matter: the width survives, and only the stack column moves.

@@ -159,11 +159,11 @@ pub fn write_sentinel(app_args: &AppArgs) {
 /// **epoch-level** forcings — it is THIS process's first epoch (`initial_epoch + 1`, so the
 /// resumed/fresh state is always captured) or the final epoch.
 ///
-/// The caller checks this **per window**, not per epoch, so the two epoch clauses are gated on
-/// `first_window_of_epoch`: they hold for the whole epoch, and without the gate every window of
-/// that epoch would save a checkpoint pair and re-render the samples. Under the window
-/// curriculum an epoch runs up to `max_consecutive_windows` windows, so the ungated form turned
-/// each process restart into a burst of that many checkpoints (which also flushed the whole
+/// The caller checks this **per window**, not per epoch, so the two epoch clauses also need
+/// `first_window_of_epoch`: they hold for the whole epoch, and without that condition every
+/// window of that epoch would save a checkpoint pair and re-render the samples. Under the window
+/// curriculum an epoch runs up to `max_consecutive_windows` windows, so the unconditional form
+/// turned each process restart into a burst of that many checkpoints (which also flushed the whole
 /// `checkpoint_history_limit` history to one minute of the run).
 pub fn checkpoint_due(
     epoch: usize,

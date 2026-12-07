@@ -218,7 +218,7 @@ pub fn lane_diag(
 /// logits' octave/member segments are still the unfinished first factor and must not be
 /// argmax'd (see [`IoAr::output_logits`]). Every free-run question — does a leak happen, does it
 /// persist, does a lane drain — is a question about the decoded lane ticks, and the one thing
-/// read off the logits is the gate column, which the chain never touches.
+/// read off the logits is the note-gate column, which the chain never touches.
 #[allow(clippy::too_many_arguments)]
 fn free_run_dump(
     model: &IoAr,

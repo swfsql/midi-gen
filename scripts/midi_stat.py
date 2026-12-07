@@ -2,7 +2,8 @@
 """Per-channel statistics for the renders in an artifacts dir — the *audible* readout.
 
 Why this exists: the TensorBoard frontier metrics all decode through an **argmax** at
-`gate >= 0`, while generation **samples** `rng.random_bool(sigmoid(gate))`. A gate sitting at
+`note gate >= 0`, while generation **samples** `rng.random_bool(sigmoid(note gate))`. A note
+gate sitting at
 sigmoid = 0.4 is "correct" to every metric and fires 40% of the time when rendered, so the
 charts can look healthy while the `.mid` is a wall of noise. This script reads the `.mid`
 files directly and reports what you would hear.

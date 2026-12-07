@@ -70,35 +70,35 @@ pub(super) struct TrainerState {
     emitted_reference: bool,
 }
 
-/// The per-window numbers pulled off the device in ONE sync. Every field is already plain
-/// (each head took its own copy down), so the transaction is homogeneous —
-/// mixing in an autodiff tensor would panic (see CLAUDE.md §Autodiff device discipline).
+/// The per-window numbers pulled off the device in ONE sync. Every field is already plain,
+/// because each output head took its own copy down. So the transaction is homogeneous. An
+/// autodiff tensor in it would panic (see CLAUDE.md §Autodiff device discipline).
 struct StepMetrics {
     loss: f32,
     loss_note_on: f32,
     loss_restrike: f32,
     loss_stack: f32,
     loss_instrument: f32,
-    /// The scheduler head's combined `acting + change` term.
+    /// The scheduler's combined `acting + change` term.
     loss_schedule: f32,
     /// `(value, count)` pairs — a `count` of 0 means the population was empty this window and
     /// the value is a vacuous 1.0, so it is not logged.
     note_on_active: (f32, f32),
-    gate_specificity: (f32, f32),
+    note_gate_specificity: (f32, f32),
     /// The same specificity split by lane kind: rows that sound somewhere in this window vs
     /// rows silent throughout. They are trained on opposite ends of a ~320× weight tilt
     /// (`note_gate_pos_weight` × `active_channel_loss_weight` × `transition_loss_weight` on
     /// an onset, against `1` on a muted lane's held rest), so the aggregate above averages
     /// two different populations.
-    gate_specificity_voiced: (f32, f32),
-    gate_specificity_muted: (f32, f32),
+    note_gate_specificity_voiced: (f32, f32),
+    note_gate_specificity_muted: (f32, f32),
     /// Expected **spurious note-ons per grid tick** under a sampled decode, split the same
     /// way — the two sum to the total. This is what generation actually draws
-    /// (`rng.random_bool(σ(gate))` per finger), and the quantity a percentage hides: at
+    /// (`rng.random_bool(σ(note gate))` per finger), and the quantity a percentage hides: at
     /// 8 fingers × 16 lanes, 98% specificity is ~2.5/tick and 99.9% is ~0.13/tick.
     false_ons_voiced: f32,
     false_ons_muted: f32,
-    gate_recall: (f32, f32),
+    note_gate_recall: (f32, f32),
     in_mask: (f32, f32),
     /// The chained key head's per-factor confidence: pitch class, octave, drum key.
     key_pc: (f32, f32),
@@ -111,8 +111,8 @@ struct StepMetrics {
     joint_changed: (f32, f32),
     joint_changed_stacked: (f32, f32),
     joint_changed_isolated: (f32, f32),
-    /// The lead-in ticks withheld from the frontier gate (see `regression_loss`'s
-    /// `frontier_mask_m`). Reported, never gated on.
+    /// The lead-in ticks withheld from the frontier (see `regression_loss`'s
+    /// `frontier_mask_m`). Reported, never read by the curriculum.
     joint_lead_in: (f32, f32),
     restrike_recall: (f32, f32),
     restrike_specificity: (f32, f32),
@@ -129,12 +129,12 @@ struct StepMetrics {
     acting_acc_moving: (f32, f32),
     change_acc: (f32, f32),
     /// `[mean g_tmp, mean g_copy]` — the rim-gate engagement diagnostic.
-    gates: Option<(f32, f32)>,
+    rim_gate_means: Option<(f32, f32)>,
 }
 
 impl StepMetrics {
     fn read(output: &RegressionOutputIo) -> Self {
-        // A `Transaction` must be homogeneous, and every head copy below is already plain.
+        // A `Transaction` must be homogeneous, and every output-head copy below is already plain.
         let mut tx = burn::tensor::Transaction::default()
             .register(output.loss.clone().inner())
             .register(output.note_on.loss.clone())
@@ -151,8 +151,8 @@ impl StepMetrics {
             .register(output.note_on.silence_muted.false_on_mass.clone())
             .register(output.note_on.silence_muted.rest_count.clone())
             .register(output.note_on.silence_muted.lane_ticks.clone())
-            .register(output.note_on.gate_recall.clone())
-            .register(output.note_on.gate_recall_count.clone())
+            .register(output.note_on.note_gate_recall.clone())
+            .register(output.note_on.note_gate_recall_count.clone())
             .register(output.note_on.in_mask_mass.clone())
             .register(output.note_on.in_mask_count.clone())
             .register(output.note_on.factor_acc[0].0.clone())
@@ -195,7 +195,7 @@ impl StepMetrics {
             .register(output.schedule.acting_moving_count.clone())
             .register(output.schedule.change_acc.clone())
             .register(output.schedule.change_count.clone());
-        if let Some(g) = &output.path_gate_means {
+        if let Some(g) = &output.rim_gate_means {
             tx = tx.register(g.clone());
         }
         let data = tx.execute();
@@ -214,14 +214,14 @@ impl StepMetrics {
         let loss_instrument = next();
         let mut pair = || (next(), next());
         let note_on_active = pair();
-        let gate_specificity = pair();
-        // the two `GateSilence` structs, in registration order:
+        let note_gate_specificity = pair();
+        // the two `NoteGateSilence` structs, in registration order:
         // `(mass, rest_count, lane_ticks)` for voiced rows then for muted ones. Read as
         // pairs purely so every `next()` stays inside `pair`'s borrow of the iterator.
         let (voiced_mass, voiced_rest) = pair();
         let (voiced_ticks, muted_mass) = pair();
         let (muted_rest, muted_ticks) = pair();
-        let gate_recall = pair();
+        let note_gate_recall = pair();
         let in_mask = pair();
         let key_pc = pair();
         let key_octave = pair();
@@ -247,7 +247,7 @@ impl StepMetrics {
         let change_acc = pair();
         // `pair` is dead from here on, so their borrow of `it` ends and the tail
         // below can read the iterator directly.
-        let gates = output.path_gate_means.as_ref().map(|_| {
+        let rim_gate_means = output.rim_gate_means.as_ref().map(|_| {
             let g: Vec<f32> = it
                 .next()
                 .expect("transaction returned too few tensors")
@@ -263,11 +263,11 @@ impl StepMetrics {
         let per_tick = |mass: f32| if grid_ticks >= 0.5 { mass / grid_ticks } else { 0. };
         let false_ons_voiced = per_tick(voiced_mass);
         let false_ons_muted = per_tick(muted_mass);
-        // `1 − mass / rest_count`, count-gated like every other readout (a window whose lanes
-        // all sound has no muted population at all).
+        // `1 − mass / rest_count`, skipped on an empty population like every other readout (a
+        // window whose lanes all sound has no muted population at all).
         let spec = |mass: f32, rest: f32| (if rest >= 0.5 { 1. - mass / rest } else { 1. }, rest);
-        let gate_specificity_voiced = spec(voiced_mass, voiced_rest);
-        let gate_specificity_muted = spec(muted_mass, muted_rest);
+        let note_gate_specificity_voiced = spec(voiced_mass, voiced_rest);
+        let note_gate_specificity_muted = spec(muted_mass, muted_rest);
         Self {
             loss,
             loss_note_on,
@@ -276,12 +276,12 @@ impl StepMetrics {
             loss_instrument,
             loss_schedule,
             note_on_active,
-            gate_specificity,
-            gate_specificity_voiced,
-            gate_specificity_muted,
+            note_gate_specificity,
+            note_gate_specificity_voiced,
+            note_gate_specificity_muted,
             false_ons_voiced,
             false_ons_muted,
-            gate_recall,
+            note_gate_recall,
             in_mask,
             key_pc,
             key_octave,
@@ -304,11 +304,11 @@ impl StepMetrics {
             acting_acc,
             acting_acc_moving,
             change_acc,
-            gates,
+            rim_gate_means,
         }
     }
 
-    /// The **curriculum gate**: the product of the two transition-masked joint rates. Holds
+    /// The **frontier**: the product of the two transition-masked joint rates. Holds
     /// are free under the structural copy, so only the changed populations measure genuine
     /// work; an empty population (`count == 0`) reads as 1.0 so a hold-only window never
     /// stalls the frontier.
@@ -326,7 +326,7 @@ impl StepMetrics {
     ///
     /// Grouping rule: series share a chart only when they share a **unit and a range** —
     /// nats vs percent, chance floor, hold-inflated vs transition-masked — and only when
-    /// reading them against each other means something (a head's recall/specificity pair,
+    /// reading them against each other means something (an output head's recall/specificity pair,
     /// the frontier's three transition splits). Everything in `[0, 1]` is logged as a
     /// percentage, so no two planes disagree on scale.
     fn scalar_planes(
@@ -352,7 +352,7 @@ impl StepMetrics {
                 plane(&[("restrike", self.loss_restrike), ("stack", self.loss_stack)]),
             ),
             // THE honest joint rates: holds are free under the structural copy, so only
-            // the transition-masked populations measure work. The curriculum gates here.
+            // the transition-masked populations measure work. The curriculum reads this chart.
             (
                 "joint/changed",
                 counted(&[
@@ -374,7 +374,7 @@ impl StepMetrics {
                     ("silent_settled", self.joint_silent_settled),
                 ]),
             ),
-            // the note-on gate's two sides (recall on active fingers vs specificity on rest
+            // the note gate's two sides (recall on active fingers vs specificity on rest
             // fingers) — one trades against the other, so they belong together. The
             // specificity is additionally split by lane kind, because a lane that is silent
             // all window and one that sounds are trained on opposite ends of a ~320× weight
@@ -382,10 +382,10 @@ impl StepMetrics {
             (
                 "note_on/gate",
                 counted(&[
-                    ("recall", self.gate_recall),
-                    ("specificity", self.gate_specificity),
-                    ("spec_voiced", self.gate_specificity_voiced),
-                    ("spec_muted", self.gate_specificity_muted),
+                    ("recall", self.note_gate_recall),
+                    ("specificity", self.note_gate_specificity),
+                    ("spec_voiced", self.note_gate_specificity_voiced),
+                    ("spec_muted", self.note_gate_specificity_muted),
                 ]),
             ),
             // THE silence readout: expected spurious note-ons per GRID tick under a sampled
@@ -394,8 +394,8 @@ impl StepMetrics {
             //
             // Watch this, not the specificity: 98% and 99.9% are one pixel apart on a
             // `[0, 100]` chart and 20× apart in what generation emits. Every frontier metric
-            // decodes by ARGMAX (`gate ≥ 0`) while the rollout SAMPLES `σ(gate)`, so a gate
-            // parked anywhere in `(0, 0.5)` is free to the joint rates and audible here.
+            // decodes by ARGMAX (`note gate ≥ 0`) while the rollout SAMPLES `σ(note gate)`, so a
+            // note gate parked anywhere in `(0, 0.5)` is free to the joint rates and audible here.
             // Observed rates and the open re-tuning questions live in `BACKLOG.md`.
             (
                 "note_on/false_ons",
@@ -421,7 +421,7 @@ impl StepMetrics {
             // key-softmax mass inside the settled collection: floor is the mask's coverage
             // (~55–75%), a completely different baseline from the true-key mass above.
             ("note_on/in_mask", counted(&[("mass", self.in_mask)])),
-            // the sigmoid bit heads, one chart each: recall is the all-zero-collapse guard,
+            // the sigmoid bit output heads, one chart each: recall is the all-zero-collapse guard,
             // specificity its complement.
             (
                 "bit/restrike",
@@ -465,7 +465,8 @@ impl StepMetrics {
                 "curriculum/frontier",
                 plane(&[
                     ("value", self.frontier() * 100.),
-                    ("gate", curriculum.gate * 100.),
+                    // The series name is a frozen TensorBoard tag.
+                    ("gate", curriculum.threshold * 100.),
                 ]),
             ),
             // window counts: how deep into the song this epoch is allowed to go, and the two
@@ -482,7 +483,7 @@ impl StepMetrics {
         ];
         // rim-gate engagement: both halves start at the init-open bias, and divergence is
         // learned path arbitration. Means of sigmoids, so percent like every other rate.
-        if let Some((tmp, copy)) = self.gates {
+        if let Some((tmp, copy)) = self.rim_gate_means {
             planes.push((
                 "rim_gate/mean",
                 plane(&[("temporal", tmp * 100.), ("copy", copy * 100.)]),
@@ -495,10 +496,10 @@ impl StepMetrics {
 }
 
 /// The window curriculum's per-window readouts. They live on the trainer's loop rather than
-/// on the head stack, so they reach [`StepMetrics::scalar_planes`] as an argument.
+/// on the output heads, so they reach [`StepMetrics::scalar_planes`] as an argument.
 #[derive(Clone, Copy)]
 struct CurriculumStep {
-    /// The live per-epoch window cap, read AFTER this window's gate check — i.e. the cap that
+    /// The live per-epoch window cap, read AFTER this window's frontier check — i.e. the cap that
     /// decides whether window `i + 1` runs. Resets to 1 each epoch.
     cap: usize,
     /// `max_consecutive_windows`: the config's hard ceiling on the cap.
@@ -506,8 +507,8 @@ struct CurriculumStep {
     /// How many windows this song's grid offers at all — the other thing that can bind the
     /// depth, and the reason a low `cap` is not always the curriculum's doing.
     song_windows: usize,
-    /// `frontier_gate`, the threshold the frontier product must clear to grow the cap.
-    gate: f32,
+    /// `frontier_threshold`, the value the frontier product must clear to grow the cap.
+    threshold: f32,
 }
 
 /// One chart's series, values already in their logged units.
@@ -515,7 +516,7 @@ fn plane(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
     pairs.iter().map(|(k, v)| ((*k).into(), *v)).collect()
 }
 
-/// One chart's series as percentages, dropping every count-gated readout whose population
+/// One chart's series as percentages, dropping every counted readout whose population
 /// was empty this window (`count == 0` reads a vacuous 1.0, not a real 100%).
 fn counted(pairs: &[(&str, (f32, f32))]) -> HashMap<String, f32> {
     pairs
@@ -699,7 +700,7 @@ impl<'a> Env<'a> {
         (model, outcome)
     }
 
-    /// One window: slice + upload the grid, teacher-forced forward + the head stack, metrics,
+    /// One window: slice + upload the grid, teacher-forced forward + the output heads, metrics,
     /// backward + optimizer update, then the periodic checkpoint/sample. Returns `capped = true`
     /// when `run_checkpoint` hit the `max_runtime_secs` finalize.
     #[allow(clippy::too_many_arguments)]
@@ -798,7 +799,7 @@ impl<'a> Env<'a> {
         // instrument at global tick `c`, and `LaneOrder::Random` redraws which channel that is
         // on every parse, so those targets are a fresh draw each epoch — entropy the model
         // cannot remove. A lane settles that tick with its stack bit still set, so the reveals
-        // land in `changed_stacked` and pin it far below `frontier_gate`; since the cap resets
+        // land in `changed_stacked` and pin it far below `frontier_threshold`; since the cap resets
         // to 1 per epoch and every window 0 carries the whole lead-in, no song would ever
         // reach window 1. Loss-side they stay fully weighted — see `regression_loss`.
         let frontier: Option<Tensor<3>> = io_cfg.opening_lead_in.then(|| {
@@ -834,7 +835,7 @@ impl<'a> Env<'a> {
         let (output, caches_) = model.forward_regression(
             io,
             clock,
-            1.0, // note_loss_scale: the real data trains every head
+            1.0, // note_loss_scale: the real data trains every output head
             Some(valid),
             loss_weight,
             Some(collection),
@@ -859,8 +860,8 @@ impl<'a> Env<'a> {
         );
 
         // Window curriculum: advance only when the model actually predicts the TRANSITION
-        // ticks well (see `TrainingConfig::frontier_gate`).
-        if m.frontier() >= self.config.frontier_gate {
+        // ticks well (see `TrainingConfig::frontier_threshold`).
+        if m.frontier() >= self.config.frontier_threshold {
             *max_window_index += 1;
         }
 
@@ -879,7 +880,7 @@ impl<'a> Env<'a> {
             // the epoch loop consumes window `i` while `window_start(i) + 2 ≤ t_global` (a
             // window needs ≥ 2 real ticks to hold one real target tick).
             song_windows: self.config.song_windows(aligned.t_global()),
-            gate: self.config.frontier_gate,
+            threshold: self.config.frontier_threshold,
         };
         for (chart, series) in m.scalar_planes(lr, curriculum) {
             st.log_writer
@@ -980,7 +981,7 @@ impl<'a> Env<'a> {
         // SINGLE rollout each: the decodes ride the model batch, so two renders cost one
         // sequence of `step` calls rather than two. `Sampled` keeps the historical file name
         // and is the honest readout (it is the distribution, and it is what a listener hears
-        // — a gate at σ = 0.4 fires 40% of the time); `Greedy` writes a `-argmax` sibling and
+        // — a note gate at σ = 0.4 fires 40% of the time); `Greedy` writes a `-argmax` sibling and
         // is what every frontier metric scores, so it is the render that should agree with
         // the charts. The gap between the two is calibration, which no single render shows.
         //

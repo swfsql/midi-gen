@@ -1,7 +1,7 @@
 //! Tests for `crate::loss`.
 
-/// Hand-computable numeric checks of the loss/accuracy heads (flex/CPU tensors). Every
-/// expected value is derived by hand from the head's documented formula (e.g. a BCE at a
+/// Hand-computable numeric checks of the loss/accuracy output heads (flex/CPU tensors). Every
+/// expected value is derived by hand from the output head's documented formula (e.g. a BCE at a
 /// zero logit is `ln 2`), so a regression in the math — not just a shape change — trips.
 mod numeric {
     use crate::loss::*;
@@ -117,14 +117,14 @@ mod numeric {
         assert_eq!(vec![0.0, 1.0], v);
     }
 
-    // ---- gate×key head ----
+    // ---- note-gate×key output heads ----
 
-    /// A toy per-finger block: `[gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5.
+    /// A toy per-finger block: `[note gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5.
     ///
     /// One octave keeps that factor a **single-class softmax** — always probability 1, NLL 0
-    /// — so every expectation below reduces to the gate + pitch-class arithmetic and stays
+    /// — so every expectation below reduces to the note-gate + pitch-class arithmetic and stays
     /// hand-derivable, while still exercising the real chained code path.
-    const TOY: gate_key::KeyLayout = gate_key::KeyLayout {
+    const TOY: note_gate_key::KeyLayout = note_gate_key::KeyLayout {
         fingers: 1,
         pc_bins: 2,
         octave_bins: 1,
@@ -132,12 +132,12 @@ mod numeric {
     };
 
     /// One finger. tick0 target active (pitch class 1), tick1 target rest — the layout every
-    /// gate_key metric consumes.
-    fn gate_key_sample() -> (Tensor<3>, Tensor<3>) {
+    /// note_gate_key metric consumes.
+    fn note_gate_key_sample() -> (Tensor<3>, Tensor<3>) {
         let logits = Tensor::<3>::from_floats(
             [[
-                [0., 0., 5., 0., 0.], // gate 0 (σ=0.5), pitch classes [0,5] → pc1
-                [0., 5., 0., 0., 0.], // gate 0, pitch classes [5,0] → pc0
+                [0., 0., 5., 0., 0.], // note gate 0 (σ=0.5), pitch classes [0,5] → pc1
+                [0., 5., 0., 0., 0.], // note gate 0, pitch classes [5,0] → pc0
             ]],
             &Device::default(),
         );
@@ -152,38 +152,38 @@ mod numeric {
     }
 
     #[test]
-    fn gate_recall_is_mean_sigmoid_over_active_fingers() {
-        let (logits, targets) = gate_key_sample();
-        // only tick0 is active; its gate logit is 0 → σ(0) = 0.5.
-        let (recall, count) = gate_key::gate_recall(logits, targets, 1);
+    fn note_gate_recall_is_mean_sigmoid_over_active_fingers() {
+        let (logits, targets) = note_gate_key_sample();
+        // only tick0 is active; its note-gate logit is 0 → σ(0) = 0.5.
+        let (recall, count) = note_gate_key::note_gate_recall(logits, targets, 1);
         assert!((scalar(recall) - 0.5).abs() < TOL);
         assert_eq!(1.0, scalar(count));
     }
 
     #[test]
-    fn gate_specificity_is_mean_one_minus_sigmoid_over_rest_fingers() {
-        let (logits, targets) = gate_key_sample();
-        // only tick1 rests; gate logit 0 → 1 − σ(0) = 0.5.
-        let (spec, count) = gate_key::gate_specificity(logits, targets, 1);
+    fn note_gate_specificity_is_mean_one_minus_sigmoid_over_rest_fingers() {
+        let (logits, targets) = note_gate_key_sample();
+        // only tick1 rests; note-gate logit 0 → 1 − σ(0) = 0.5.
+        let (spec, count) = note_gate_key::note_gate_specificity(logits, targets, 1);
         assert!((scalar(spec) - 0.5).abs() < TOL);
         assert_eq!(1.0, scalar(count));
     }
 
     #[test]
-    fn all_correct_per_tick_matches_the_greedy_gate_key_decode() {
+    fn all_correct_per_tick_matches_the_greedy_note_gate_key_decode() {
         // With one octave the key symbol is just the pitch class.
-        // tick0: gate 0 ⇒ on, pc argmax=1 ⇒ symbol 2; target active pc1 ⇒ symbol 2 → correct.
-        // tick1: gate 0 ⇒ on, pc argmax=0 ⇒ symbol 1; target rest ⇒ symbol 0 → wrong.
-        let (logits, targets) = gate_key_sample();
-        let got = gate_key::all_correct_per_tick(logits, targets, TOY, None);
+        // tick0: note gate 0 ⇒ on, pc argmax=1 ⇒ symbol 2; target active pc1 ⇒ symbol 2 → correct.
+        // tick1: note gate 0 ⇒ on, pc argmax=0 ⇒ symbol 1; target rest ⇒ symbol 0 → wrong.
+        let (logits, targets) = note_gate_key_sample();
+        let got = note_gate_key::all_correct_per_tick(logits, targets, TOY, None);
         assert_eq!([1, 2], got.dims());
         let v: Vec<f32> = got.into_data().iter::<f32>().collect();
         assert_eq!(vec![1.0, 0.0], v);
     }
 
     /// A toy block with a REAL second factor and a real drum vocabulary:
-    /// `[gate | 2 pitch classes | 2 octaves | 2 drum keys]`, width 7.
-    const TOY_CHAIN: gate_key::KeyLayout = gate_key::KeyLayout {
+    /// `[note gate | 2 pitch classes | 2 octaves | 2 drum keys]`, width 7.
+    const TOY_CHAIN: note_gate_key::KeyLayout = note_gate_key::KeyLayout {
         fingers: 1,
         pc_bins: 2,
         octave_bins: 2,
@@ -195,14 +195,14 @@ mod numeric {
         // One active finger, all logits 0. The chain rule says
         //   −log P(key) = −log P(pitch class) − log P(octave | pitch class),
         // so the two terms must ADD to the joint. Here each factor is a uniform 2-way
-        // softmax ⇒ 0.5 each, joint P(key) = 0.25, and −log 0.25 = 2·ln2. With the gate BCE
+        // softmax ⇒ 0.5 each, joint P(key) = 0.25, and −log 0.25 = 2·ln2. With the note-gate BCE
         // (−log σ(0) = ln2) on top the total is 3·ln2 — and it is the SUM that carries the
         // meaning, which is exactly why two narrow softmaxes lose nothing to one wide one.
         let logits = Tensor::<3>::zeros([1, 1, 7], &Device::default());
         // active, pitch class 0, octave 1, no drum coordinates
         let targets =
             Tensor::<3>::from_floats([[[0., 1., 0., 0., 1., 0., 0.]]], &Device::default());
-        let loss = gate_key::loss(
+        let loss = note_gate_key::loss(
             logits.clone(),
             targets.clone(),
             TOY_CHAIN,
@@ -216,7 +216,7 @@ mod numeric {
         );
         assert!((scalar(loss) - 3.0 * LN2).abs() < TOL);
         // and the joint confidence readout is the PRODUCT of the two factors.
-        let (acc, count) = gate_key::key_acc_active(logits, targets, TOY_CHAIN, None);
+        let (acc, count) = note_gate_key::key_acc_active(logits, targets, TOY_CHAIN, None);
         assert!((scalar(acc) - 0.25).abs() < TOL);
         assert_eq!(1.0, scalar(count));
     }
@@ -224,13 +224,13 @@ mod numeric {
     #[test]
     fn the_drum_lane_trains_its_flat_head_instead_of_the_pitch_class_chain() {
         // The two which-note populations are disjoint: a lane-tick trains the pitch class +
-        // octave chain OR the flat drum vocabulary, never both. Same logits and gate either
+        // octave chain OR the flat drum vocabulary, never both. Same logits and note gate either
         // way, so the difference is exactly which factors are supervised.
         let device = Device::default();
         let logits = Tensor::<3>::zeros([1, 1, 7], &device);
-        // melodic: active, pitch class 0, octave 1 ⇒ gate ln2 + pc ln2 + octave ln2.
+        // melodic: active, pitch class 0, octave 1 ⇒ note gate ln2 + pc ln2 + octave ln2.
         let melodic_t = Tensor::<3>::from_floats([[[0., 1., 0., 0., 1., 0., 0.]]], &device);
-        let melodic = gate_key::loss(
+        let melodic = note_gate_key::loss(
             logits.clone(),
             melodic_t,
             TOY_CHAIN,
@@ -244,12 +244,12 @@ mod numeric {
         );
         assert!((scalar(melodic) - 3.0 * LN2).abs() < TOL);
 
-        // drum: active, drum slot 1 ⇒ gate ln2 + drum ln2, and NOTHING from pitch class or
+        // drum: active, drum slot 1 ⇒ note gate ln2 + drum ln2, and NOTHING from pitch class or
         // octave — their population is empty, so those terms contribute 0 rather than
         // scoring the all-zero coordinates of the drum lane tick.
         let drum_t = Tensor::<3>::from_floats([[[0., 0., 0., 0., 0., 0., 1.]]], &device);
         let drum_mask = Tensor::<2>::from_floats([[1.0]], &device);
-        let drum = gate_key::loss(
+        let drum = note_gate_key::loss(
             logits.clone(),
             drum_t.clone(),
             TOY_CHAIN,
@@ -266,7 +266,7 @@ mod numeric {
         // the per-factor readout reports the split: the drum population has the count, the
         // melodic factors are empty (count 0 ⇒ callers skip logging them).
         let [(_, pc_count), (_, oct_count), (drum_acc, drum_count)] =
-            gate_key::key_factor_acc(logits, drum_t, TOY_CHAIN, Some(drum_mask));
+            note_gate_key::key_factor_acc(logits, drum_t, TOY_CHAIN, Some(drum_mask));
         assert_eq!(0.0, scalar(pc_count));
         assert_eq!(0.0, scalar(oct_count));
         assert_eq!(1.0, scalar(drum_count));
@@ -316,30 +316,30 @@ mod numeric {
         let logits = Tensor::<3>::from_floats([[[0.0, 2.0, 2.0, 0.0, 0.0]]], &Device::default());
         // active, pitch class 0, octave 0
         let targets = Tensor::<3>::from_floats([[[0., 1., 0., 1., 0.]]], &Device::default());
-        let (acc, count) = gate_key::key_acc_active(logits, targets, TOY, None);
+        let (acc, count) = note_gate_key::key_acc_active(logits, targets, TOY, None);
         assert!((scalar(acc) - 0.5).abs() < TOL);
         assert_eq!(1.0, scalar(count));
     }
 
     #[test]
-    fn gate_key_loss_is_gate_bce_plus_masked_key_nll() {
-        // one active finger, all logits 0: gate BCE = −log σ(0) = ln2; pitch-class NLL over
-        // the 2 equal logits = −log 0.5 = ln2; the single-class octave NLL is −log 1 = 0;
-        // no drum lane ⇒ that term is 0 too. Total = 2·ln2. (The head's loss is
-        // gate-sigmoid-BCE + the CHAINED which-note NLLs, not one wide softmax NLL.)
+    fn note_gate_key_loss_is_note_gate_bce_plus_masked_key_nll() {
+        // one active finger, all logits 0: note-gate BCE = −log σ(0) = ln2; pitch-class NLL
+        // over the 2 equal logits = −log 0.5 = ln2; the single-class octave NLL is −log 1 = 0;
+        // no drum lane ⇒ that term is 0 too. Total = 2·ln2. (The loss of these output heads is
+        // the note-gate sigmoid BCE + the CHAINED which-note NLLs, not one wide softmax NLL.)
         let logits = Tensor::<3>::zeros([1, 1, 5], &Device::default());
         // active, pitch class 0, octave 0
         let targets = Tensor::<3>::from_floats([[[0., 1., 0., 1., 0.]]], &Device::default());
-        let loss = gate_key::loss(logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, None, None);
+        let loss = note_gate_key::loss(logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, None, None);
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
     }
 
     #[test]
-    fn gate_key_loss_tick_weight_is_a_weighted_mean_over_ticks() {
-        // 2 ticks, 1 finger, all logits 0. Tick0 active (gate BCE ln2, key NLL ln2),
-        // tick1 rest (gate BCE −log(1−σ(0)) = ln2, no key contribution). Tick weights
-        // [3, 1]: gate = (3·ln2 + 1·ln2)/(3+1) = ln2 (per-element BCEs are equal, so the
-        // weighting is invisible on the gate); key = weighted mean over the active mask
+    fn note_gate_key_loss_tick_weight_is_a_weighted_mean_over_ticks() {
+        // 2 ticks, 1 finger, all logits 0. Tick0 active (note-gate BCE ln2, key NLL ln2),
+        // tick1 rest (note-gate BCE −log(1−σ(0)) = ln2, no key contribution). Tick weights
+        // [3, 1]: note gate = (3·ln2 + 1·ln2)/(3+1) = ln2 (per-element BCEs are equal, so
+        // the weighting is invisible on the note gate); key = weighted mean over the active mask
         // = (3·ln2)/3 = ln2 ⇒ total = 2·ln2. A CONSTANT weight must also be a no-op:
         // both are hand-derivable checks that the normalization keeps the scale.
         let logits = Tensor::<3>::zeros([1, 2, 5], &Device::default());
@@ -348,7 +348,7 @@ mod numeric {
             &Device::default(),
         );
         let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
-        let loss = gate_key::loss(
+        let loss = note_gate_key::loss(
             logits.clone(),
             targets.clone(),
             TOY,
@@ -363,7 +363,7 @@ mod numeric {
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
         // constant weight ⇒ identical to the unweighted path.
         let w2 = Tensor::<2>::from_floats([[2., 2.]], &Device::default());
-        let weighted = scalar(gate_key::loss(
+        let weighted = scalar(note_gate_key::loss(
             logits.clone(),
             targets.clone(),
             TOY,
@@ -375,15 +375,15 @@ mod numeric {
             Some(w2),
             None,
         ));
-        let unweighted = scalar(gate_key::loss(
+        let unweighted = scalar(note_gate_key::loss(
             logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, None, None,
         ));
         assert!((weighted - unweighted).abs() < TOL);
     }
 
     #[test]
-    fn gate_key_loss_tick_weight_shifts_the_gate_share() {
-        // 2 ticks, 1 finger, both REST. Tick0's gate logit is 2 (wrongly "on": BCE =
+    fn note_gate_key_loss_tick_weight_shifts_the_note_gate_share() {
+        // 2 ticks, 1 finger, both REST. Tick0's note-gate logit is 2 (wrongly "on": BCE =
         // 2 − log σ(2) = 2 + softplus(−2)), tick1's is 0 (BCE = ln2). Weighting tick0 3×
         // must pull the weighted mean toward tick0's larger BCE:
         //   (3·b0 + 1·b1)/4  with  b0 = 2 + ln(1+e⁻²), b1 = ln2.
@@ -399,7 +399,18 @@ mod numeric {
         let b1 = LN2;
         let expected = (3.0 * b0 + b1) / 4.0;
         let w = Tensor::<2>::from_floats([[3., 1.]], &Device::default());
-        let loss = gate_key::loss(logits, targets, TOY, 1.0, true, 1.0, 1.0, 1.0, Some(w), None);
+        let loss = note_gate_key::loss(
+            logits,
+            targets,
+            TOY,
+            1.0,
+            true,
+            1.0,
+            1.0,
+            1.0,
+            Some(w),
+            None,
+        );
         assert!((scalar(loss) - expected).abs() < TOL);
     }
 
@@ -416,7 +427,7 @@ mod numeric {
             ]],
             &device,
         );
-        // every gate logit 0 (BCE = ln2) except the released finger's, at 2 — the model
+        // every note-gate logit 0 (BCE = ln2) except the released finger's, at 2 — the model
         // still saying "on" after the note ended, so the term the weight scales is distinct.
         let logits = Tensor::<3>::from_floats(
             [[
@@ -428,7 +439,7 @@ mod numeric {
         (logits, targets)
     }
 
-    const TOY_TWO: gate_key::KeyLayout = gate_key::KeyLayout {
+    const TOY_TWO: note_gate_key::KeyLayout = note_gate_key::KeyLayout {
         fingers: 2,
         pc_bins: 2,
         octave_bins: 1,
@@ -437,13 +448,13 @@ mod numeric {
 
     #[test]
     fn covering_releases_weights_a_falling_edge_like_a_positive() {
-        // The gate BCE is a weighted mean over the 4 finger-ticks. With `pos_weight = P`:
+        // The note-gate BCE is a weighted mean over the 4 finger-ticks. With `pos_weight = P`:
         //   tick0 finger0 ACTIVE   → P, bce = ln2
         //   tick0 finger1 rest     → 1, bce = ln2
         //   tick1 finger0 FALLING  → 1 (control) or P (covered), bce = softplus(2)
         //   tick1 finger1 rest     → 1, bce = ln2
         // The key NLL adds a constant here (one active finger, uniform 2-way pitch class ⇒
-        // ln2 on both paths), so the difference is exactly the gate term's re-weighting.
+        // ln2 on both paths), so the difference is exactly the note-gate term's re-weighting.
         let (logits, targets) = released_finger_window();
         let p = 4.0f32;
         let fall = 2.0f32 + (1.0f32 + (-2.0f32).exp()).ln(); // softplus(2)
@@ -451,7 +462,7 @@ mod numeric {
         let control = (p * LN2 + LN2 + fall + LN2) / (p + 3.0) + key;
         let covered = (p * LN2 + LN2 + p * fall + LN2) / (2.0 * p + 2.0) + key;
         let run = |covers| {
-            scalar(gate_key::loss(
+            scalar(note_gate_key::loss(
                 logits.clone(),
                 targets.clone(),
                 TOY_TWO,
@@ -491,7 +502,7 @@ mod numeric {
             &device,
         );
         let run = |covers| {
-            scalar(gate_key::loss(
+            scalar(note_gate_key::loss(
                 logits.clone(),
                 targets.clone(),
                 TOY_TWO,
@@ -509,7 +520,7 @@ mod numeric {
 
     #[test]
     fn a_rising_edge_keeps_its_own_weight() {
-        // tick0 rest → tick1 ACTIVE. The onset is a gate positive and already carries the
+        // tick0 rest → tick1 ACTIVE. The onset is a note-gate positive and already carries the
         // pos-weight; the knob must not double it (a finger cannot rise and fall at once).
         let device = Device::default();
         let targets = Tensor::<3>::from_floats(
@@ -521,7 +532,7 @@ mod numeric {
         );
         let logits = Tensor::<3>::zeros([1, 2, 10], &device);
         let run = |covers| {
-            scalar(gate_key::loss(
+            scalar(note_gate_key::loss(
                 logits.clone(),
                 targets.clone(),
                 TOY_TWO,
@@ -546,7 +557,7 @@ mod numeric {
             Tensor::<3>::from_floats([[[1., 0., 0., 0., 0., 1., 0., 0., 0., 0.]]], &device);
         let logits = Tensor::<3>::from_floats([[[2., 0., 0., 0., 0., 0., 0., 0., 0., 0.]]], &device);
         let run = |covers| {
-            scalar(gate_key::loss(
+            scalar(note_gate_key::loss(
                 logits.clone(),
                 targets.clone(),
                 TOY_TWO,
@@ -569,7 +580,7 @@ mod numeric {
 
     /// Two folded rows (= two lanes) × two ticks × two fingers, `TOY_TWO`'s block layout.
     /// Row 0 **sounds** (finger 0 active on tick 0); row 1 is **silent throughout**. Every
-    /// gate logit is 0, so `σ = 0.5` everywhere and every expectation below is a count.
+    /// note-gate logit is 0, so `σ = 0.5` everywhere and every expectation below is a count.
     fn two_lane_window() -> (Tensor<3>, Tensor<3>) {
         let device = Device::default();
         let targets = Tensor::<3>::from_floats(
@@ -594,7 +605,7 @@ mod numeric {
     #[test]
     fn voiced_row_mask_flags_the_rows_that_sound_somewhere_in_the_window() {
         let (_, targets) = two_lane_window();
-        let got = gate_key::voiced_row_mask(targets, TOY_TWO.fingers, None);
+        let got = note_gate_key::voiced_row_mask(targets, TOY_TWO.fingers, None);
         assert_eq!([2, 1], got.dims());
         let v: Vec<f32> = got.into_data().iter::<f32>().collect();
         assert_eq!(vec![1.0, 0.0], v);
@@ -607,24 +618,30 @@ mod numeric {
         // rule every other windowed readout follows.
         let (_, targets) = two_lane_window();
         let valid = Tensor::<2>::from_floats([[0., 1.], [1., 1.]], &Device::default());
-        let got = gate_key::voiced_row_mask(targets, TOY_TWO.fingers, Some(valid));
+        let got = note_gate_key::voiced_row_mask(targets, TOY_TWO.fingers, Some(valid));
         let v: Vec<f32> = got.into_data().iter::<f32>().collect();
         assert_eq!(vec![0.0, 0.0], v);
     }
 
     #[test]
-    fn gate_silence_counts_the_sampled_on_mass_over_a_rows_population() {
+    fn note_gate_silence_counts_the_sampled_on_mass_over_a_rows_population() {
         let (logits, targets) = two_lane_window();
-        let voiced = gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
+        let voiced = note_gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
         let muted = voiced.clone().neg() + 1.;
         let g = |rows| {
-            gate_key::gate_silence(logits.clone(), targets.clone(), TOY_TWO.fingers, rows, None)
+            note_gate_key::note_gate_silence(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO.fingers,
+                rows,
+                None,
+            )
         };
         let (v, m) = (g(voiced), g(muted));
         // row 0 has 4 finger-ticks of which 1 is active ⇒ 3 rest; row 1 has all 4.
         assert_eq!(3.0, scalar(v.rest_count));
         assert_eq!(4.0, scalar(m.rest_count));
-        // every gate logit is 0 ⇒ σ = 0.5 on each rest finger.
+        // every note-gate logit is 0 ⇒ σ = 0.5 on each rest finger.
         assert!((scalar(v.false_on_mass) - 1.5).abs() < TOL);
         assert!((scalar(m.false_on_mass) - 2.0).abs() < TOL);
         // 2 ticks per row, and the two populations partition the rows.
@@ -635,30 +652,36 @@ mod numeric {
     #[test]
     fn the_two_silence_populations_partition_the_aggregate_specificity() {
         // The split must be a decomposition, not a second opinion: the pooled
-        // `1 − mass / rest_count` has to reproduce `gate_specificity` exactly.
+        // `1 − mass / rest_count` has to reproduce `note_gate_specificity` exactly.
         let (logits, targets) = two_lane_window();
-        let voiced = gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
+        let voiced = note_gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
         let muted = voiced.clone().neg() + 1.;
         let g = |rows| {
-            gate_key::gate_silence(logits.clone(), targets.clone(), TOY_TWO.fingers, rows, None)
+            note_gate_key::note_gate_silence(
+                logits.clone(),
+                targets.clone(),
+                TOY_TWO.fingers,
+                rows,
+                None,
+            )
         };
         let (v, m) = (g(voiced), g(muted));
         let mass = scalar(v.false_on_mass) + scalar(m.false_on_mass);
         let rest = scalar(v.rest_count) + scalar(m.rest_count);
-        let (spec, count) = gate_key::gate_specificity(logits, targets, TOY_TWO.fingers);
+        let (spec, count) = note_gate_key::note_gate_specificity(logits, targets, TOY_TWO.fingers);
         assert_eq!(scalar(count), rest);
         assert!((scalar(spec) - (1. - mass / rest)).abs() < TOL);
     }
 
     #[test]
-    fn gate_silence_drops_tail_fill_ticks_from_both_populations() {
+    fn note_gate_silence_drops_tail_fill_ticks_from_both_populations() {
         let (logits, targets) = two_lane_window();
         // tick 1 is tail fill in both rows: 2 valid lane-ticks left, one per row.
         let valid = Tensor::<2>::from_floats([[1., 0.], [1., 0.]], &Device::default());
         let voiced =
-            gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, Some(valid.clone()));
+            note_gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, Some(valid.clone()));
         let g = |rows| {
-            gate_key::gate_silence(
+            note_gate_key::note_gate_silence(
                 logits.clone(),
                 targets.clone(),
                 TOY_TWO.fingers,
@@ -676,7 +699,7 @@ mod numeric {
 
     #[test]
     fn restrike_recall_specificity_split_active_positives_and_negatives() {
-        // 2 active fingers: finger0 restrike=1, finger1 restrike=0; both gate logits 0.
+        // 2 active fingers: finger0 restrike=1, finger1 restrike=0; both note-gate logits 0.
         let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
         let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
         let mask = Tensor::<3>::ones([1, 1, 2], &Device::default());

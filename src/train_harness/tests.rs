@@ -45,7 +45,7 @@ fn checkpoint_due_fires_once_the_interval_elapses() {
 
 #[test]
 fn checkpoint_due_interval_is_window_level_not_epoch_level() {
-    // the periodic cadence is the one clause that is NOT gated on the first window: it must
+    // the periodic cadence is the one clause that does NOT need the first window: it must
     // still fire mid-epoch, otherwise a long epoch could outrun `checkpoint_secs` unsaved.
     assert!(checkpoint_due(5, 2, 10, 600, &ago(10_000), false));
 }

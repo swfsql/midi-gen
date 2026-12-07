@@ -57,7 +57,7 @@ pub async fn finger_count(
     Ok(())
 }
 
-/// Pretty-print the simultaneity histogram for one note head: max, the per-finger
+/// Pretty-print the simultaneity histogram for one note output head: max, the per-finger
 /// coverage table (active-musical-step and note coverage), and suggested finger counts.
 fn report(name: &str, hist: &[u64], current_fingers: usize) {
     let total: u64 = hist.iter().sum();

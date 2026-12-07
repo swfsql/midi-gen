@@ -2,29 +2,29 @@ use burn::prelude::*;
 use rand::Rng;
 
 /// The message of the three decode asserts: the two categorical draws below and
-/// `decode_tick_heads` in [`crate::auto_regressive::generation`].
+/// `decode_tick_output_heads` in [`crate::auto_regressive::generation`].
 pub(crate) const DECODE_ON_AUTODIFF: &str = "a forward-only decode must not run on autodiff: \
     no backward frees its graph steps, so they accumulate at each tick. Decode on \
     `model.valid()`.";
 
-/// How decoded head values arrive and are collapsed to discrete events — the decode
+/// How decoded output-head values arrive and are collapsed to discrete events — the decode
 /// mode shared by the cleaning stage ([`SmfState::clean_decoded_ticks`]) and the
 /// host-side collapse primitives here.
 ///
 /// [`SmfState::clean_decoded_ticks`]: crate::auto_regressive::generation::SmfState::clean_decoded_ticks
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeSource {
-    /// Decoder **logits**, stochastic draw (the generation free-run): gates are
-    /// `Bernoulli(σ(logit))`, categorical heads are softmax-weighted draws.
+    /// Decoder **logits**, stochastic draw (the generation free-run): sigmoid output heads are
+    /// `Bernoulli(σ(logit))`, categorical output heads are softmax-weighted draws.
     Sampled,
     /// Decoder **logits**, argmax everywhere (the reconstruction faithfulness
     /// decode and any deterministic dump of decoder output).
     Greedy,
     /// **Real 0/1 io** (teacher-forced seed / pre-song io / ground-truth dumps)
-    /// rather than decoder logits: the note-on gate column is the io convention's
-    /// **REST sentinel** (`1` = resting) — the INVERSE of the decoder's on-gate
+    /// rather than decoder logits: the note-gate column is the io convention's
+    /// **REST sentinel** (`1` = resting) — the INVERSE of the decoder's note-gate
     /// logit — and is decoded as such (see [`fingers::collapse_on_and_restrike_host`]).
-    /// Real io is always decoded greedily (exact on one-hots), and its heads are
+    /// Real io is always decoded greedily (exact on one-hots), and its output heads are
     /// already 0/1 distributions, so the instrument softmax is skipped.
     RealIo,
 }
@@ -35,7 +35,7 @@ impl DecodeSource {
         !matches!(self, Self::Sampled)
     }
 
-    /// Is the input real 0/1 io (REST-sentinel gate read) instead of decoder logits?
+    /// Is the input real 0/1 io (REST-sentinel note-gate read) instead of decoder logits?
     pub fn is_real_io(self) -> bool {
         matches!(self, Self::RealIo)
     }
@@ -143,7 +143,7 @@ pub mod categorical {
 
     /// Host-side multinomial pick over a row-major `[batch_size, num_classes]` slice
     /// that has ALREADY been materialized to CPU. Split out from
-    /// [`multinomial_class_batch`] so several decode heads can share ONE device sync
+    /// [`multinomial_class_batch`] so several output heads can share ONE device sync
     /// (a single [`burn::tensor::Transaction`]) and then each run its host-side pick
     /// here. `greedy` = argmax (ties → first index); else a weight-proportional draw.
     pub fn multinomial_pick_host<R: Rng + ?Sized>(
@@ -419,21 +419,21 @@ pub mod fingers {
             .unwrap()
     }
 
-    /// Host-side collapse of the per-finger note-on head — read as a **gate×key split**
+    /// Host-side collapse of the per-finger note-on head — read as a **note-gate×key split**
     /// (Ladder-A · Step A) — together with the per-finger restrike head, into the two
     /// key-aligned per-channel multi-hots the MIDI-emitting decode consumes. Inputs are
     /// **raw logits** (no pre-applied activation): each finger's `classes = 1 + 128`
-    /// values are a sigmoid **gate** (column 0) + 128 **key** logits (columns 1..). The
-    /// caller reads the note-on, restrike (and instrument) heads in a single device sync
-    /// and hands the raw logits here.
+    /// values are a sigmoid **note gate** (column 0) + 128 **key** logits (columns 1..). The
+    /// caller reads the note-on, restrike (and instrument) output heads in a single device
+    /// sync and hands the raw logits here.
     ///
-    /// Per finger: it sounds iff the gate is on, where the **gate read depends on the
-    /// input domain** ([`DecodeSource`]):
-    /// - [`DecodeSource::Greedy`] — decoder LOGITS: column 0 is the on-gate logit (BCE
-    ///   target = active); `σ(gate) > 0.5` ⇔ `gate > 0` (STRICT — `0.0` decodes OFF).
-    /// - [`DecodeSource::Sampled`] — decoder LOGITS: `Bernoulli(σ(gate))`.
+    /// Per finger: it sounds iff the note gate is on, where the **note-gate read depends on
+    /// the input domain** ([`DecodeSource`]):
+    /// - [`DecodeSource::Greedy`] — decoder LOGITS: column 0 is the note-gate logit (BCE
+    ///   target = active); `σ(note gate) > 0.5` ⇔ `note gate > 0` (STRICT — `0.0` decodes OFF).
+    /// - [`DecodeSource::Sampled`] — decoder LOGITS: `Bernoulli(σ(note gate))`.
     /// - [`DecodeSource::RealIo`] — REAL 0/1 io: column 0 is the io convention's
-    ///   **REST sentinel** (`1` = resting) — the INVERSE of the logit gate — so the
+    ///   **REST sentinel** (`1` = resting) — the INVERSE of the note-gate logit — so the
     ///   finger sounds iff `col0 < 0.5`. Reading real io through the logit branch
     ///   fired every resting finger (its all-zero unknown-key block argmax'd to key 0
     ///   — the "continuous C0" artifact) and dropped every active one. Real io is
@@ -460,7 +460,7 @@ pub mod fingers {
     /// stack bit — not this decode's.
     ///
     /// # Shapes
-    ///   - `on_logits_flat` `[channels*fingers, io.note_on_finger_width()]` raw, gate at
+    ///   - `on_logits_flat` `[channels*fingers, io.note_on_finger_width()]` raw, note gate at
     ///     column 0
     ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
     ///   - `octave_cond` `[channels*fingers, pc_bins, octave_bins]` — the chained octave
@@ -490,18 +490,18 @@ pub mod fingers {
         for row in 0..channels * fingers {
             let base = row * width;
             let channel = row / fingers;
-            // gate: is this finger on? (domain-dependent read — see the doc above)
-            let gate_logit = on_logits_flat[base];
-            let gate_on = match source {
+            // note gate: is this finger on? (domain-dependent read — see the doc above)
+            let note_gate_logit = on_logits_flat[base];
+            let note_gate_on = match source {
                 // col0 is the io REST sentinel: 0 = active, 1 = rest
-                DecodeSource::RealIo => gate_logit < 0.5,
-                // σ(gate) > 0.5, STRICT: exactly-0 decodes as rest
-                DecodeSource::Greedy => gate_logit > 0.0,
+                DecodeSource::RealIo => note_gate_logit < 0.5,
+                // σ(note gate) > 0.5, STRICT: exactly-0 decodes as rest
+                DecodeSource::Greedy => note_gate_logit > 0.0,
                 DecodeSource::Sampled => {
-                    rng.random_bool(sigmoid_f32(gate_logit).to_f64().clamp(0., 1.))
+                    rng.random_bool(sigmoid_f32(note_gate_logit).to_f64().clamp(0., 1.))
                 }
             };
-            if !gate_on {
+            if !note_gate_on {
                 continue; // rest finger emits nothing
             }
             // which key? The drum lane reads one flat vocabulary slot; every other lane
@@ -630,7 +630,7 @@ pub mod fingers {
     ///
     /// The scheduler and the content heads are drawn independently from the logits of one
     /// tick, and nothing in the model ties them together: the `change` head names a slot, and
-    /// that slot's own gate — whose marginal the structural rim copy pins to "hold", because
+    /// that slot's own note gate — whose marginal the structural rim copy pins to "hold", because
     /// 15 of 16 lanes really are holding — routinely answers "no change". The projection then
     /// has a tick that names a change and a lane tick that does not contain one, which the corpus
     /// never shows and which cost HAR-036 three quarters of its generated events (measured:
@@ -645,7 +645,8 @@ pub mod fingers {
     /// # The outcome set
     ///
     /// A finger's next state is `rest` or `(key, restrike)`, with the model's own weights
-    /// `P(rest) = 1 − σ(gate)` and `P(key, r) = σ(gate) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`.
+    /// `P(rest) = 1 − σ(g)` and `P(key, r) = σ(g) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`, where `g` is
+    /// the note-gate logit.
     /// Exactly one atom is a no-op — `(prev_class, false)`, or `rest` when the finger is
     /// already resting — and it is dropped before the draw. Everything else keeps its
     /// relative weight, so greedy stays "the model's most likely *change*" and sampled stays
@@ -656,7 +657,7 @@ pub mod fingers {
     /// already resting) — the caller then leaves the lane alone.
     ///
     /// # Shapes
-    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's logits, raw, gate at 0
+    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's logits, raw, note gate at 0
     ///   - `restrike_logit` — this finger's raw sigmoid logit
     ///   - `octave_cond` `[pc_bins · octave_bins]` — this finger's chained octave correction
     #[allow(clippy::too_many_arguments)]
@@ -697,7 +698,7 @@ pub mod schedule {
     use crate::song::io::IoConfig;
     use crate::song::note_sequence::ChangeSlot;
 
-    /// Collapse the **scheduler** heads of one tick: which lane changes, and which of its
+    /// Collapse the **scheduler** of one tick: which lane changes, and which of its
     /// slots.
     ///
     /// `acting` is the 16 lanes' `acting` columns in lane order, read as ONE categorical

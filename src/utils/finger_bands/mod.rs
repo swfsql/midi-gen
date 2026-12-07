@@ -21,7 +21,7 @@
 //! relativized so a transposed repeat collapses to one symbol); the corpus frequency table
 //! then gives each musical step's self-information `−log₂ freq(symbol)`, the exact
 //! model-free analog of code self-information. Its bucket means decompose the "input-transition perplexity" across a
-//! (churn × prior-occupancy) grid, the cheap no-forward gate on whether the peak-transition
+//! (churn × prior-occupancy) grid, the cheap no-forward test of whether the peak-transition
 //! hypothesis holds and which idea owns the mass: rare mass in COLD-onset cells → pre-drift
 //! (C) reaches it; in WARM-dense cells → phantom-ticks (D) only; near-REST → parked-key (B).
 //! It's an UPPER BOUND on code rarity (the encoder/codebook may compress structured
@@ -50,8 +50,8 @@ struct Stats {
     active: Vec<u64>,
     /// `[finger]` count of readable musical steps where the finger is at rest (slot == rest).
     /// Together with `active` this gives the per-finger active fraction — and the corpus
-    /// `rest/active` ratio is the gate pos-weight that *equalises* the active-vs-rest
-    /// contribution of the gate×key gate BCE (`IoConfig::note_gate_pos_weight`; the gate
+    /// `rest/active` ratio is the note-gate pos-weight that *equalises* the active-vs-rest
+    /// contribution of the note-gate BCE (`IoConfig::note_gate_pos_weight`; the note gate
     /// is the per-finger active-vs-rest decision this balance measures). The *aggregate*
     /// ratio is layout-INVARIANT (the note count is fixed; redistributing the same notes
     /// across fingers can't change total active vs total rest), so both layouts report the
@@ -153,7 +153,7 @@ pub async fn finger_bands(
     );
     log::info!(
         "=== balancing note_gate_pos_weight (= rest/active slot ratio; equalises the \
-         active-vs-rest gate BCE) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
+         active-vs-rest note-gate BCE) === Sticky {:.2}  (active frac {:.1}%) → MovingHand {:.2}  \
          (active frac {:.1}%). Aggregate ratio is layout-INVARIANT (same note count), so both \
          match; MovingHand's win is per-finger UNIFORMITY — every finger sits near this ratio so \
          one global weight balances all, whereas Sticky fans from ~4 (busy low finger) to \
@@ -255,7 +255,7 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
 /// balance + finger replacements, plus the corpus aggregates. Returns `(count_weighted_entropy,
 /// total_movement, mean_jump_per_repress, balancing_weight, active_fraction,
 /// total_replacements, replacements_per_musical_step)` where `balancing_weight = total_rest /
-/// total_active` (the `note_gate_pos_weight` that equalises the gate BCE).
+/// total_active` (the `note_gate_pos_weight` that equalises the note-gate BCE).
 fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     log::info!("=== {name} per-finger pitch bands + movement ===");
     let mut tot_n = 0u64;

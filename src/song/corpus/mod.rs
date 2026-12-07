@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 /// *definition* of drum-ness: the io writer picks the flat `DRUM_KEYS` segment over
 /// `pitch class × octave` from the lane index alone
 /// ([`write_io`](crate::song::note_sequence::SingleTickNotes::write_io)), the loss
-/// routes the drum head by it, the sampler decodes by it, and both MIDI emitters reject a
-/// drum program off it. A reordering that moved drums would silently write kick/snare note
+/// routes the drum-key output head by it, the sampler decodes by it, and both MIDI emitters
+/// reject a drum program off it. A reordering that moved drums would silently write kick/snare note
 /// numbers as `key % 12` / `key / 12` and drop melodic keys through the `DRUM_KEYS` lookup,
 /// at 2 of 16 lanes, with no error anywhere. So every variant below lifts lane 9 out,
 /// reorders the other 15, and puts it back — a *structural* pin rather than a fix-up
@@ -39,9 +39,9 @@ pub enum LaneOrder {
     /// back-filled to musical step 0 by the parse
     /// ([`notes_sequence`](crate::song::note_sequence::notes_sequence)), so this key is
     /// exactly what the opening lead-in establishes for that lane — sorting by it makes the
-    /// lane index a monotone code for the very quantity the lead-in head is supervised to
-    /// predict. Silent lanes additionally sort last under a sentinel key, so the position
-    /// also says whether a lane sounds at all.
+    /// lane index a monotone code for the very quantity the instrument output head is
+    /// supervised to predict in the lead-in. Silent lanes additionally sort last under a
+    /// sentinel key, so the position also says whether a lane sounds at all.
     #[default]
     Sorted,
 

@@ -146,18 +146,18 @@ near-orthogonal at `|cos| ≈ 0.016`), but its reading inverts: remove each tick
 and the residuals are essentially orthogonal (`cos 0.0062`) and demonstrably carry working
 lane-specific information. All 16 lanes genuinely do share "mostly hold, mostly rest" — that is
 what the shared component encodes. Identical-input lane pairs also stay distinguishable
-(`|Δgate| 1.35` against `|gate| 11.6`, `cos 0.967`).
+(`|Δnote gate| 1.35` against `|note gate| 11.6`, `cos 0.967`).
 
 **Where it does go wrong is the SPARSE lane, and it fails on everything at once.**
 
-| lane | reference onsets | joint | gate | key | instrument |
+| lane | reference onsets | joint | note gate | key | instrument |
 |---|---|---|---|---|---|
 | 0 | 56 | 97.2% | 98.1% | 99.0% | 99.1% |
 | **7** | **6** | **57.1%** | **64.3%** | **50.0%** | **92.9%** |
 | 9 (drums) | 14 | 100.0% | 100.0% | 100.0% | 100.0% |
 | 12 | 88 | 98.3% | 98.9% | 99.8% | 99.4% |
 
-Lane 7 is the sparsest sounding lane and is bad on *every head simultaneously* — the signature
+Lane 7 is the sparsest sounding lane and is bad on *every output head simultaneously* — the signature
 of "barely supervised", not of lane confusion. It also takes 7 of the 17 leaks, and it is the
 lane that blows up in the free run (28 onsets against a reference 6, median duration 960 against
 576). Sparse lanes look like the shared root of this item and item 2.
@@ -212,7 +212,7 @@ chan  onsets  median dur  1-musical-step   (teacher-forced, HAR-034 @ it38692)
 
 Every one is a pop of exactly one musical step (192 MIDI ticks), and they land hardest on lanes that
 **have not sounded yet at all** — the population the *retired* item 7 (within-lane
-over-density, refuted by the gate-offset sweep; see Done) was supposed to have fixed, and only
+over-density, refuted by the note-gate offset sweep; see Done) was supposed to have fixed, and only
 mostly did. Not the live item 7 above, which is a different question that reused the number.
 
 **The free-run consequence is worse than the count suggests.** Free-run carries *more* total
@@ -222,7 +222,7 @@ on the next tick is, in free-run, fed back as a real note-on; the rim copy then 
 releasing it is the cell the copy argues against. HAR-034's free-run lane 7 carries 28 onsets
 with a median duration of 960 against a reference 6 onsets at 576.
 
-So this is the note-on gate and the **release** path compounding, not the gate alone. Candidate
+So this is the note gate and the **release** path compounding, not the note gate alone. Candidate
 directions: raise `active_weight_covers_releases`'s reach (it currently covers only the tick a
 lane goes *fully* silent), a dedicated release weight, or an explicit maximum-duration prior.
 
@@ -238,15 +238,15 @@ threshold sitting slightly too low, and this item is plausibly item 1 plus feedb
 replacement. Kept here because the diagnosis is the design rationale, and because **every run
 to date is a fair "off" control** for it.
 
-**The diagnosis.** The old gate multiplied the combined rim output by `σ(·) ∈ (0, 1)` — but
-the output is **logits**, so the product moves `σ(gate)` toward `0.5`, never toward `0`. It
+**The diagnosis.** The old silence gate multiplied the combined rim output by `σ(·) ∈ (0, 1)` — but
+the output is **logits**, so the product moves `σ(logit)` toward `0.5`, never toward `0`. It
 could not flip a sign, so it could never veto anything; all it could do is erode the copy's
-clean `−β` on rest fingers. On a resting finger at `ℓ ≈ −9` a fully closed gate *raised* the
+clean `−β` on rest fingers. On a resting finger at `ℓ ≈ −9` a fully closed silence gate *raised* the
 on-probability ~4000×, and against a false positive at `ℓ = +2` the best it could win was a
 coin flip. Two further faults found while implementing:
 
 - On the **softmax** segments `×g` is a **temperature**: closing it made the key *more* random.
-- It landed at `model/mod.rs`'s rim, **before** `condition_logits`. So a closing gate flattened
+- It landed at `model/mod.rs`'s rim, **before** `condition_logits`. So a closing silence gate flattened
   the octave/member *base* while leaving the zero-init chain correction at full size —
   desynchronising the two factors of a chained head, and worsening as it closed.
 
@@ -257,7 +257,7 @@ HAR-034 ⇒ `g_sil ≈ 0.95…0.99`, pinned open across every weighting, because
 back. That is the whole reason prior runs are a valid control.
 
 **What shipped**: `v[f] = softplus(W·q_t[ch] + b)` subtracted from the logits, `W` zero-init,
-`b = −2`, no output scale, ungated, `2·fingers + 1` slots. Rationale in
+`b = −2`, no output scale, no rim gate, `2·fingers + 1` slots. Rationale in
 `IoArConfig::silence_veto` and CLAUDE.md §Formulas; the reasoning that moved between the
 proposal and the ship:
 
@@ -269,11 +269,11 @@ proposal and the ship:
   examples for `group[none]`" argument, which was true but not the reason.) On the stack bit
   the fixed sign points toward **settling sooner**, which is the direction the rollout's
   runaway guard already defends — the risk is truncated stacks, not unbounded ones.
-- **Gate and restrike get SEPARATE slots per finger.** They encode different predicates
+- **The note gate and restrike get SEPARATE slots per finger.** They encode different predicates
   (existence vs articulation-given-existence) over different populations: restrike's BCE is
   masked to target-**active** fingers (`loss/mod.rs`), so it contributes nothing on the resting
-  and releasing fingers the gate cares about, while the abundant sustain-with-`bit = 0`
-  population would push a shared scalar **up** — onto the gate of a correctly sounding note.
+  and releasing fingers the note gate cares about, while the abundant sustain-with-`bit = 0`
+  population would push a shared scalar **up** — onto the note gate of a correctly sounding note.
   Restrike also wants the term *bidirectionally* (the copy re-predicts a restrike on the tick
   after every restrike), which a one-sided term only half serves — a known limitation, not a
   bug.
@@ -284,10 +284,10 @@ proposal and the ship:
   init is **structure**, and `W = 0` already gives that. Meanwhile `∂v/∂W = σ(−2)·q = 0.119·q ≠
   0`, so the weight moves on training step 1 without any bootstrap. The scale would have cost two things: it
   zeroes `∂L/∂W` at init (`W` frozen until `s` moves), and at init `v` is constant, so `∂L/∂s`
-  is one global scalar — "is the gate on average too high?" — deciding the term's **sign**. A
+  is one global scalar — "is the note gate on average too high?" — deciding the term's **sign**. A
   negative `s` turns the rectifier into a global additive *boost*, permanently. The sign is
-  load-bearing: a bidirectional ungated term on the gate column is just "ungate that column",
-  and the copy's free holds go with it.
+  load-bearing. A bidirectional term outside the rim gates, on the note-gate column, just takes
+  that column out of the rim gates. The copy's free holds then go with it.
 - **Read `q`, not `P_t`.** Cheaper (`d_q → slots` beats `f_io → slots`), and a per-finger
   function of the lane's own previous tick is *identical* across the two populations item 1
   separates ("another lane onsets" 0.148% vs "nobody does" 0.000%) — that information is in the
@@ -295,20 +295,20 @@ proposal and the ship:
   the structural copy already encodes. Consequence: the veto is inert under `bypass`, which
   runs no temporal query.
 
-The placement is the point: an ungated downward term is the one thing that can oppose a
-wide-open `g_copy` (mean 90.2% in HAR-032, exactly 1.000 on HAR-030's stuck tick), which is
-item 2's failure mode.
+The placement is the point. A downward term outside the rim gates is the one thing that can
+oppose a wide-open `g_copy` (mean 90.2% in HAR-032, exactly 1.000 on HAR-030's stuck tick).
+That wide-open copy is item 2's failure mode.
 
 **Outcome: accepted on HAR-035.** Numbers in §Measured evidence → HAR-035. In short: same
 quality as HAR-034 at ~65% of the training steps, the gain concentrated on **muted** lanes (`false_ons`
-−41% vs −7% voiced), gate recall *and* specificity both up, and every one of the 17 slots
+−41% vs −7% voiced), note-gate recall *and* specificity both up, and every one of the 17 slots
 learned a live weight. The two slots I argued against including (restrike, stack) both improved
 their recall, so neither the restrike canary nor the stack's settle-sooner bias fired.
 
 **Two things this left open.**
 
 - **The veto term is still not directly observable.** Everything above is inferred from the
-  logits it acts on. A `veto/mean` TensorBoard plane (per family: gate / restrike / stack) and a
+  logits it acts on. A `veto/mean` TensorBoard plane (per family: note gate / restrike / stack) and a
   `veto.npy` in the `--lane-diag` dump are both trivial and would remove the inference. Do this
   before the next run rather than infer it a third time.
 - **The one-directional limitation may be biting on ONSETS, not restrike.** On HAR-035's
@@ -318,9 +318,9 @@ their recall, so neither the restrike canary nor the stack's settle-sooner bias 
   and the TensorBoard numbers at matched training steps say the opposite, so it is a
   hypothesis, not a finding. The
   free test: re-run `--lane-diag` once HAR-035 passes ~38.7k. If onsets recover it is clean; if
-  10% persists at matched training steps, a second opposite-signed rectified term on the gate column is
+  10% persists at matched training steps, a second opposite-signed rectified term on the note-gate column is
   justified — with the caveat that it is the bidirectional design rejected above, whose objection
-  (it degenerates into ungating the gate column, losing the copy's free holds) is *weakened* by
+  (it takes the note-gate column out of the rim gates, losing the copy's free holds) is *weakened* by
   the `silent` population having 13.6 logits of margin and not having moved.
 
 ### 4. The lane COUNT: the instrument head and the lead-in lock
@@ -331,7 +331,7 @@ compounding causes:
 - the `A` tilt on the group NLL, which biases the learned `P(group = none)` down. The
   weighting change moved this: lanes carrying notes went **16 → 10** (HAR-033 → HAR-034)
   against a reference of 4 sounding in span / 13 ever instrumented. So it is *not* independent
-  of the weighting, as the gate-offset sweep had suggested — an offset cannot change it, but a
+  of the weighting, as the note-gate offset sweep had suggested — an offset cannot change it, but a
   retrained `A` can.
 - `clean_decoded_ticks` **locks** the instrument — once a lane is set it can never return to
   `none`, and a `none` lane is hard-muted. So whether a lane sounds *at all* is an irreversible
@@ -347,7 +347,7 @@ role").
 
 **HAR-036 gave this a signal it did not have.** The lead-in is no longer a bespoke
 construction — it is the ordinary `Σᵢ cᵢ` serialization applied to a musical step in which every lane
-changes exactly once — so the opening is now supervised by the *same* scheduler head as the
+changes exactly once — so the opening is now supervised by the *same* scheduler as the
 rest of the song, and `schedule/acc` reads it. More to the point, the acting head makes the
 count observable: at the lead-in the target sequence is exactly "lane 0, lane 1, …, lane 15",
 the most predictable acting sequence in the corpus, so `moving` over the opening 16 ticks is a
@@ -379,7 +379,7 @@ deliberately.
 HAR-034** — unchanged by the weighting change — so every run so far has only ever trained on
 roughly the
 **first 500 of 4032 grid ticks**. `max_window_index` resets to 1 each epoch and grows one
-window per window that clears `frontier_gate = 0.95`, so a song's tail is only reachable
+window per window that clears `frontier_threshold = 0.95`, so a song's tail is only reachable
 through a chain of 20 consecutive clears within one epoch.
 
 On a corpus run this means every song contributes only its opening. Worth resolving before
@@ -391,7 +391,7 @@ widened the grid ~1.65× over exactly this prefix (census under Done), and `wind
 at 192, so the same window cap now reaches ~40% less *music* than the numbers above describe.
 The 500-grid-tick figure is unchanged; the musical span behind it shrank. Two levers, and they
 are not equivalent: widening `window_ticks` costs VRAM against the 4.6GB corruption cliff and
-is bounded, whereas the cap itself is bounded by nothing but the gate — which is the thing to
+is bounded, whereas the cap itself is bounded by nothing but the frontier threshold — which is the thing to
 look at first, especially now that `changed_isolated` has degenerated (see Done) and the
 product is effectively `changed_stacked` alone.
 
@@ -400,7 +400,7 @@ length, and only **30 of 87** fall within the first 500 musical steps — an *up
 one musical step spans ≥ 1 grid tick. So corpus-wide, across every run to date, the instrument
 head has been trained on the lead-in establishment plus at most ~30 change events.
 
-### 6. A gate threshold / temperature at generation
+### 6. A note-gate threshold / temperature at generation
 
 Largely **overtaken** by the weighting fix (see Done) — the calibration it was compensating for
 is gone, and both decodes are now rendered every checkpoint. Keep only as a fallback for
@@ -433,7 +433,7 @@ synthetic positional conditioning that is never supervised, so it does not touch
 carries codec-minimal MIDI-derivable content, no analyzer annotations" principle. The run slot
 is the whole cost.
 
-**Also still unbuilt, from the same analysis: a per-tick COUNT head.** A head predicting how
+**Also still unbuilt, from the same analysis: a per-tick COUNT output head.** An output head predicting how
 many lanes onset at `t+1`, logged against the free run's realized count, turns item 1's
 accumulation into a per-tick calibration error you can watch. Serialization has since made the
 *sampler* incapable of firing two lanes at once, so the question it answers has narrowed — but
@@ -515,7 +515,7 @@ fixed keeps HAR-036 a single-variable change against HAR-035 on everything but t
 representation. The consequence lands on item 5, which is now strictly more binding than when
 it was written.
 
-### The gate weight stack: `note_gate_pos_weight 8 → 1`, `active_channel_loss_weight 10 → 1`
+### The note-gate weight stack: `note_gate_pos_weight 8 → 1`, `active_channel_loss_weight 10 → 1`
 
 Shipped in two commits — `7331e47` (both to `2`, run as HAR-033) and `baa3116` (both to `1`, run
 as HAR-034). ⚠ **The two knobs moved together, so the split between them is not attributable.**
@@ -524,13 +524,13 @@ is the intended end state (it weights *change*, which is the thing the rim copy 
 already give away).
 
 **It worked, and it cost nothing at convergence.** Sampled false note-ons per grid tick fell
-from ~2.4 to **0.122**, gate specificity 98.15% → **99.90%**, and `joint/changed/all` went *up*
+from ~2.4 to **0.122**, note-gate specificity 98.15% → **99.90%**, and `joint/changed/all` went *up*
 (96.98% → 98.14%) while `gate/recall` gave back 0.4pp. Renders: spurious onsets 308 → **14**,
 free-run total 4.00× the reference → **1.21×**. Numbers below.
 
 Two things this taught that the plan did not predict:
 
-- **The then-item 7 (within-lane over-density) was wrong.** It claimed the gate offset did not touch
+- **The then-item 7 (within-lane over-density) was wrong.** It claimed the note-gate offset did not touch
   it and items 1–2 would not cure it. They largely did: voiced onsets 289 → 176 against a
   reference 164. What survives is a different failure — pops of one musical step on never-sounded lanes
   that *lengthen* under free-run feedback (new item 2).
@@ -540,9 +540,9 @@ Two things this taught that the plan did not predict:
   training steps. A corpus run must budget for the slower ramp rather than reading an early plateau as a
   regression.
 
-### Gate-logit offset sweep (branch `HAR-032-A`, commit `a875d47`)
+### Note-gate logit offset sweep (branch `HAR-032-A`, commit `a875d47`)
 
-A diagnostic pass that adds a constant offset to the gate logits at decode time, to separate
+A diagnostic pass that adds a constant offset to the note-gate logits at decode time, to separate
 "the model does not know" from "the decode threshold is in the wrong place". **The tilt
 hypothesis is confirmed.**
 
@@ -583,7 +583,7 @@ Pinned tick-for-tick against the recurrent path, clock enabled, by
 before it are not byte-comparable. Free-run timing is untouched and must stay that way: there
 the decode's own musical step count *is* the truth.
 
-Still open from this thread: `decode_tick_heads` does one device sync per (tick, decode)
+Still open from this thread: `decode_tick_output_heads` does one device sync per (tick, decode)
 — ~1200 per checkpoint. With the teacher-forced logits now all resolved upfront, its span
 could decode in a single transaction and leave a pure host-side loop.
 
@@ -601,7 +601,7 @@ chain's first factor, and the second is *entirely* in a correction selected by t
 factor's outcome. Decoding without it scores the octave **marginal**: 53% where the conditioned
 decode reads 100%, because the true octave sits a median 13.8 logits behind the max until the
 correction lands. Sizing that correction from the static parameters (`octave_cond.bias` ≤ 0.13
-against gate logits ~11.6) is what makes it look ignorable — the dynamic term is `code(q)·U`
+against note-gate logits ~11.6) is what makes it look ignorable — the dynamic term is `code(q)·U`
 and scales with `‖q‖`. Any consumer that decodes, scores or dumps these logits must apply
 `condition_logits` or ship `cond_tables` with them. Now documented at `output_logits` itself.
 
@@ -665,13 +665,13 @@ exactly 0 to ±0.33, biases from −2.0 to −1.10…−1.70.
 
 | family | mean bias | `softplus(b)` | mean ‖w‖ (per unit ‖q‖) |
 |---|---:|---:|---:|
-| gate (8) | −1.394 | 0.222 | **1.324** |
+| note gate (8) | −1.394 | 0.222 | **1.324** |
 | restrike (8) | −1.174 | 0.272 | 0.760 |
 | stack (1) | −1.454 | 0.210 | 0.746 |
 
-The gate carries **1.74×** the conditional weight of restrike, and the two families split in
+The note gate carries **1.74×** the conditional weight of restrike, and the two families split in
 *opposite* directions on bias vs weight — restrike took the largest constant veto and the
-smallest conditional one, the gate the reverse. **A shared scalar per finger could not have
+smallest conditional one, the note gate the reverse. **A shared scalar per finger could not have
 represented that**, which retroactively settles the separate-slots decision.
 
 **`--lane-diag` on HAR-035 (24.7k) vs HAR-034 (38.7k, its final checkpoint).** Not matched by training step —
@@ -689,7 +689,7 @@ cross-lane predicate):
 | leaked notes | 17 | 17 |
 | pitch class = one just onset elsewhere | 82% | 88% |
 
-*Gate logits by transition* — the measurement that shows where the veto acts (`wrong` = argmax
+*Note-gate logits by transition* — the measurement that shows where the veto acts (`wrong` = argmax
 error on that population):
 
 | population | n | HAR-034 mean | wrong | HAR-035 mean | wrong |
@@ -710,13 +710,13 @@ note's life. The onset/sustain regressions are the open question recorded in ite
 
 | | HAR-034 | HAR-035 |
 |---|---:|---:|
-| mean \|Δgate logit\| / mean \|gate logit\| | 0.116 | 0.133 |
+| mean \|Δnote-gate logit\| / mean \|note-gate logit\| | 0.116 | 0.133 |
 | mean `cos(lane_a, lane_b)` | 0.9673 | 0.9496 |
 | `cos` after removing each tick's mean | +0.0062 | **−0.0218** |
 | `lane_addr_out` shared energy | 36.0% | **29.7%** |
 | `lane_addr_out` pairwise \|cos\| | 0.3147 | 0.2465 |
 
-The mean logit norm of a lane tick also halved (178 → 88) while mean \|gate logit\| rose
+The mean logit norm of a lane tick also halved (178 → 88) while mean \|note-gate logit\| rose
 (11.63 → 12.12) — magnitude concentrating on the decision column.
 
 **Trap this run encodes: single-checkpoint renders are worthless here.** HAR-034's free-run
@@ -774,7 +774,7 @@ Learned scalars, HAR-034 `ar-model.bpk`:
 - `copy_scale`: `9.30 9.22 8.99 8.95 8.77 8.01 8.28 7.42 | 11.16 instr | 5.33 stack`, up from
   HAR-032's `7.59 … 6.53 | 8.37 | 5.32` and an init of `6.0`. With the tilt gone the copy
   absorbed more of the work, which is the tilt story holding together.
-- `sil_proj.bias`: `2.94 … 4.47` ⇒ still pinned open (the removed gate; item 3).
+- `sil_proj.bias`: `2.94 … 4.47` ⇒ still pinned open (the removed silence gate; item 3).
 - Per-lane rim map coherence (open item 1): see that item's table.
 
 ### HAR-032 (single song, the pre-A/B architecture)
@@ -797,9 +797,9 @@ Learned scalars out of `ar-model.bpk` (`scripts/bpk_read.py`):
 
 - `copy_scale` (8 fingers, instrument, stack): `7.59 7.41 7.32 7.08 6.88 6.82 6.46 6.53 |
   8.37 | 5.32`, up from `copy_scale_init = 6.0`. The copy is healthy and strengthening; the
-  rest-gate floor it alone implies is `σ(−7 × 0.9) ≈ 0.0018` ⇒ only ~0.23 pops/tick, so
+  note-gate floor on rest fingers it alone implies is `σ(−7 × 0.9) ≈ 0.0018` ⇒ only ~0.23 pops/tick, so
   ~90% of the noise is the temporal path actively pushing positive.
-- `sil_proj.bias`: `3.56 … 4.12` ⇒ `g_sil ≈ 0.98` (the removed gate; item 3).
+- `sil_proj.bias`: `3.56 … 4.12` ⇒ `g_sil ≈ 0.98` (the removed silence gate; item 3).
 
 Renders, 288 song ticks, `scripts/midi_stat.py --against`:
 
@@ -826,16 +826,16 @@ ON**. This is why single-song runs looked fine and the corpus run did not.
 
 ### HAR-030 — the pinned frontier (motivated `active_weight_covers_releases`)
 
-At e7528 the gated `changed_isolated` population sat pinned one lane-tick short for thousands
+At e7528 the frontier population `changed_isolated` sat pinned one lane-tick short for thousands
 of training steps on a single release-to-silence tick — a phrase break of one musical step
 where the model emitted
-the copy verbatim (gate logit +5.8, copy gate wide open) while releasing the *same* lane and
+the copy verbatim (note-gate logit +5.8, rim gate `g_copy` wide open) while releasing the *same* lane and
 finger correctly elsewhere.
 
 ### Falling-edge census (`runescape-harmony.mid`, first window)
 
-Motivated `gate_weight_covers_releases`. Of 181 changed lane-ticks, **86 carry a falling
-edge** (31 of the 37 in the gated `isolated` population) against **90 onsets** — near-equal
+Motivated `note_gate_weight_covers_releases`. Of 181 changed lane-ticks, **86 carry a falling
+edge** (31 of the 37 in the frontier's `isolated` population) against **90 onsets** — near-equal
 in frequency, an order of magnitude apart in weight before the knob. 8 of those 86 are the
 lane going *fully* silent, which is the narrower `active_weight_covers_releases` case.
 
@@ -843,8 +843,9 @@ lane going *fully* silent, which is the narrower `active_weight_covers_releases`
 
 Motivated `frontier_mask`. **15 of 174 `changed_stacked` and 1 of 38 `changed_isolated`**
 ticks are lead-in instrument reveals, capping those rates at 91.4% / 97.4% — a frontier
-product of 0.890 against a 0.95 gate. Since the cap resets to 1 every epoch and every window
-0 carries the whole lead-in, gating on them **deadlocked every song at window 0**.
+product of 0.890 against a 0.95 frontier threshold. The cap resets to 1 every epoch, and every
+window 0 carries the whole lead-in. So a frontier that read them **deadlocked every song at
+window 0**.
 
 ### Instrument-change census (whole corpus, `scripts/instrument_changes.py`)
 
@@ -928,6 +929,28 @@ onto the AR.
   - `Env::inference_device` is `Env::plain_device`.
   - A "row" for one lane at one tick is a **lane tick**, and the pre-song row is the
     **pre-song io**.
+- Ticket 04 of the docs overhaul renamed these persisted names in version 0.6.0. An old run
+  directory does not load. In its JSON and its `.bpk` records:
+  - `frontier_gate` in `ar-training_config.json` is `TrainingConfig::frontier_threshold`.
+  - `gate_weight_covers_releases` in the `io` object is
+    `IoConfig::note_gate_weight_covers_releases`.
+  - `gate_from_query` in the model config is `IoArConfig::rim_gate_from_query`.
+  - The record param `path_gate_proj` (`.weight`, `.bias`) is `IoAr::rim_gate_proj`.
+- Old commits and memories also use these code names of ticket 04:
+  - `loss::gate_key` is `loss::note_gate_key`. Its `GateSilence`, `gate_silence`,
+    `gate_recall` and `gate_specificity` are `NoteGateSilence` and `note_gate_*`.
+  - `ChainInputs::temporal_gate` is `temporal_rim_gate`, `RegressionOutputIo::path_gate_means`
+    is `rim_gate_means`, `IoArConfig::gate_slots` is `rim_gate_slots`, and `GATE_OPEN_BIAS` is
+    `RIM_GATE_OPEN_BIAS`.
+  - `ScheduleHead` and `schedule_head` are `SchedulerHead` and `scheduler_head`. `TickHeads`
+    and `decode_tick_heads` are `TickOutputHeads` and `decode_tick_output_heads`.
+  - "Gate" alone in old prose is one of three things:
+    - the **note gate**, the output head that tells whether a finger sounds (the "on-gate")
+    - a **rim gate**, `g_tmp` or `g_copy` (the "path gate")
+    - the **frontier threshold** (the "curriculum gate")
+  - "Head" alone in old prose is an **output head**.
+  - The TensorBoard tags keep their names: `note_on/gate`, `rim_gate/mean`, and the `gate`
+    series of `curriculum/frontier`.
 
 **The instrument set-phase.** A synthetic training phase used to drill all 122 instrument
 classes uniformly, because one streamed song exercises a handful and the rest of the readout

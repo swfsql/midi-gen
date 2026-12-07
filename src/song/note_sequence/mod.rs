@@ -116,7 +116,7 @@ pub struct SingleTickNotes {
     /// and the current `note_on` opens a new note.
     ///
     /// Shape: [ [`IoConfig::note_on_bins`] ] (shares the note-on 129-key space).
-    /// No longer an IO head — the restrike bit ([`Self::to_tensor`]) is derived from it.
+    /// It is not an output head. The restrike bit ([`Self::to_tensor`]) is derived from it.
     pub note_off_after: Vec<f32>,
 
     /// Either 0. or 1.
@@ -144,7 +144,7 @@ pub struct SingleTickNotes {
     /// length [`IoConfig::note_on_fingers`]. Set by the stack-expansion pass
     /// ([`expand_lane`]); `Some` only on expanded (AE-lane) ticks. When `Some`,
     /// [`Self::to_tensor`] overlays the held key onto a **rest** finger's key channel
-    /// (gate stays `rest`, key carries the held position) — the input-only held-key
+    /// (the note-gate column stays `rest`, key carries the held position) — the input-only held-key
     /// signal. `None` (parse/seed/AR ticks) → no overlay (bare rest sentinel, the
     /// pre-Phase-B behavior).
     pub note_on_finger_held: Option<Vec<usize>>,
@@ -471,7 +471,7 @@ fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
 /// Write one note-on finger's key coordinates into its io block.
 ///
 /// `class` is the note class (`0` = rest, `1..=128` = MIDI key `class - 1`); `block` is
-/// that finger's `[rest/gate | pitch class | octave | drum key]` slice. Returns whether a
+/// that finger's `[rest/note gate | pitch class | octave | drum key]` slice. Returns whether a
 /// sounding key was written — the caller sets the rest sentinel and may overlay a Phase-B
 /// held key when it did not.
 ///
@@ -1134,7 +1134,7 @@ impl SingleTickNotes {
 
     /// Whether this tick carries any note — a note-on or a note-off-after key
     /// (ignoring the instrument, which is held on every tick). The negation is
-    /// "note-silent": a tick that contributes only `rest` to the note heads. Used
+    /// "note-silent": a tick that contributes only `rest` to the note output heads. Used
     /// to find channels whose readable window is pure silence and skip them in the main
     /// phase (the silence phases already train sustained rest).
     pub fn has_any_note(&self) -> bool {
@@ -1221,10 +1221,10 @@ impl SingleTickNotes {
             }
             None => sorted_finger_slots(&self.note_on, config.note_on_fingers),
         };
-        // note-on head: one block per finger, `[rest/gate | pitch class | octave | drum
-        // key]`. A finger either sounds (its coordinates are set, gate column left at 0)
-        // or rests (gate column set) — `sounding` records which, since a drum key outside
-        // the vocabulary degrades to rest and must not keep a restrike bit either.
+        // note-on head: one block per finger, `[rest/note gate | pitch class | octave |
+        // drum key]`. A finger either sounds (its coordinates are set, note-gate column left
+        // at 0) or rests (note-gate column set) — `sounding` records which, since a drum key
+        // outside the vocabulary degrades to rest and must not keep a restrike bit either.
         let width = config.note_on_finger_width();
         let held = self.note_on_finger_held.as_ref();
         if let Some(held) = held {
@@ -1239,8 +1239,8 @@ impl SingleTickNotes {
             }
             block[0] = 1.; // rest sentinel
             // Phase-B held keys (input-only): a REST finger with a known last-struck key
-            // overlays that key's coordinates while the rest sentinel stays set. The gate
-            // then reads `rest` while the key heads read the held position — a flat,
+            // overlays that key's coordinates while the rest sentinel stays set. The note-gate
+            // column then reads `rest` while the key columns read the held position — a flat,
             // low-churn positional signal across rests and sustains. Before the finger's
             // first strike (`k == 0`) the coordinates stay ALL-ZEROES ("position unknown"
             // as no signal, not uniform max entropy — uniform key bins perturb the model
@@ -1287,7 +1287,7 @@ impl SingleTickNotes {
         }
         skip += config.instrument_member_bins;
         // stack bit: 1.0 iff more ticks of this musical step follow. A single sigmoid
-        // feature/head (see `IoConfig::stack_width`).
+        // feature/output head (see `IoConfig::stack_width`).
         tensor[skip] = if overlay.stack_bit { 1. } else { 0. };
         skip += config.stack_width();
         // acting: 1.0 iff THIS lane is the one changing at this global tick. Read across the

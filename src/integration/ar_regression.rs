@@ -2,9 +2,9 @@
 //!
 //! This is the whole objective wired up on one forward: the teacher-forced shift pairs input
 //! tick `t` with target tick `t+1`, the 16 lanes are folded into the batch axis, and every
-//! head (gate×key note-on, restrike, stack bit, instrument) scores the same window. What is
-//! pinned here is the wiring the unit tests cannot see: that the loss backpropagates to both
-//! rims, that the shared alphabets carry gradient from every lane, that the metric
+//! output head (note-gate×key note-on, restrike, stack bit, instrument) scores the same window.
+//! What is pinned here is the wiring the unit tests cannot see: that the loss backpropagates
+//! to both rims, that the shared alphabets carry gradient from every lane, that the metric
 //! populations partition the window exactly, and that a song's consecutive windows carry the
 //! class-latent cursor the way the trainer's loop assumes. The backward tests run on
 //! [`balanced_device`], the device the binary trains on.
@@ -72,7 +72,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         &model.member_cond.proj.as_ref().unwrap().weight,
     );
     has_grad("member_cond.bias", &model.member_cond.bias);
-    // the copy path's scale is trainable too (the gates decide *when* it applies).
+    // the copy path's scale is trainable too (the rim gates decide *when* it applies).
     let beta = model.copy_scale.as_ref().unwrap();
     assert!(
         beta.val().grad(&grads).is_some(),
@@ -198,7 +198,7 @@ fn the_metric_populations_partition_the_window() {
     assert!(n(&j.silent_settled_count) <= n(&j.silent_count));
     // this song stacks a chord, so the hard population is non-empty.
     assert!(n(&j.changed_stacked_count) > 0.0);
-    // no frontier mask ⇒ nothing is withheld from the gate.
+    // no frontier mask ⇒ nothing is withheld from the frontier.
     assert_eq!(0.0, n(&j.lead_in_count));
 
     // The silence split partitions the same window at the real io width: every scored
@@ -212,16 +212,16 @@ fn the_metric_populations_partition_the_window() {
         n(&v.rest_count) + n(&m.rest_count)
     );
     // this song sounds on some lanes and not others, so neither population is empty —
-    // which is the case the trainer's count gate has to survive.
+    // which is the case the trainer's empty-population check has to survive.
     assert!(n(&v.lane_ticks) > 0.0);
     assert!(n(&m.lane_ticks) > 0.0);
 }
 
 #[test]
-fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
+fn the_frontier_mask_moves_ticks_from_the_frontier_to_the_lead_in_series() {
     // The lead-in exclusion contract. A withheld target tick must leave all three `changed`
     // populations (the curriculum's decision variable) and reappear under `lead_in`, with the
-    // total changed population conserved — the gate stops looking, nothing is hidden, and the
+    // total changed population conserved — the frontier stops looking, nothing is hidden, and the
     // loss is untouched (the mask is metric-only).
     let device = Device::default();
     let io = io_tiny();
@@ -268,7 +268,7 @@ fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
     assert!(n(&m.lead_in_count) > 0.0);
     assert!(n(&m.lead_in_count) <= (2 * LANES) as f32);
     assert_eq!(0.0, n(&b.lead_in_count));
-    // … the changed population is conserved: what the gate dropped, `lead_in` picked up.
+    // … the changed population is conserved: what the frontier dropped, `lead_in` picked up.
     assert_eq!(
         n(&b.changed_count),
         n(&m.changed_count) + n(&m.lead_in_count)
@@ -283,7 +283,7 @@ fn the_frontier_mask_moves_ticks_from_the_gate_to_the_lead_in_series() {
         base.loss.clone().into_scalar::<f32>(),
         masked.loss.clone().into_scalar::<f32>()
     );
-    // the populations the gate does NOT read are untouched.
+    // the populations the frontier does NOT read are untouched.
     assert_eq!(n(&b.active_count), n(&m.active_count));
     assert_eq!(n(&b.silent_count), n(&m.silent_count));
 }

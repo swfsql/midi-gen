@@ -24,7 +24,7 @@ We chose this because it makes the io a command grammar:
 ## Considered Options
 
 - One tick for each musical step, with a joint distribution over chords: too
-  wide to sample from factored heads.
+  wide to sample from factored output heads.
 - One change per tick inside each lane, with the 16 lanes independent at a
   tick. The lanes of a tick were then a product of marginals.
 

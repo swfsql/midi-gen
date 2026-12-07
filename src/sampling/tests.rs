@@ -3,7 +3,7 @@
 //! We exercise the **deterministic** branches (greedy argmax; weighted draws with a
 //! degenerate one-hot weight vector) so the assertions are exact despite the RNG — the
 //! greedy path is what reconstruction uses, and `collapse_on_and_restrike_host` is the
-//! finger→multi-hot decode the MIDI emitter consumes, so its gate/key/restrike logic
+//! finger→multi-hot decode the MIDI emitter consumes, so its note-gate/key/restrike logic
 //! and same-key collapse must be pinned.
 
 use super::*;
@@ -17,7 +17,7 @@ fn rng() -> ChaCha8Rng {
 }
 
 /// A toy io layout for the finger decode: each block is
-/// `[gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5, over a 3-class space
+/// `[note gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5, over a 3-class space
 /// (rest + 2 keys). The single-class octave means the melodic key is just its pitch class,
 /// which keeps every expected value below hand-derivable.
 fn toy_io(fingers: usize) -> crate::song::io::IoConfig {
@@ -103,7 +103,7 @@ fn decode_panic_message(decode: impl FnOnce()) -> String {
 
 #[test]
 fn a_decode_on_autodiff_stops_with_the_shared_message() {
-    // The three decode asserts (the two categorical draws here, and `decode_tick_heads` in
+    // The three decode asserts (the two categorical draws here, and `decode_tick_output_heads` in
     // `generation`) use one message constant. This test runs the two draws. The third site
     // reads the same constant, which the compiler checks.
     let device = Device::default().autodiff();
@@ -130,12 +130,12 @@ fn binary_class_batch_is_deterministic_at_probability_extremes() {
 }
 
 #[test]
-fn collapse_greedy_gates_keys_and_restrike() {
-    // channels=1, fingers=2. finger0 on (gate>0), pitch-class argmax=0 ⇒ class 1,
+fn collapse_greedy_note_gates_keys_and_restrike() {
+    // channels=1, fingers=2. finger0 on (note gate>0), pitch-class argmax=0 ⇒ class 1,
     // restrike on; finger1 off ⇒ emits nothing.
     let on_logits = [
-        1.0f32, 5.0, 0.0, 0.0, 0.0, // finger0: gate 1, pcs [5,0] → pc0 → class 1
-        -1.0, 0.0, 5.0, 0.0, 0.0, // finger1: gate -1 (off)
+        1.0f32, 5.0, 0.0, 0.0, 0.0, // finger0: note gate 1, pcs [5,0] → pc0 → class 1
+        -1.0, 0.0, 5.0, 0.0, 0.0, // finger1: note gate -1 (off)
     ];
     let restrike_logits = [2.0f32, -2.0]; // finger0 strike, finger1 (off anyway)
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
@@ -155,7 +155,7 @@ fn collapse_greedy_gates_keys_and_restrike() {
 #[test]
 fn collapse_greedy_key_tie_breaks_to_first_key() {
     // equal pitch-class logits ⇒ lowest wins (pc0 → class 1), same first-index contract.
-    let on_logits = [1.0f32, 5.0, 5.0, 0.0, 0.0]; // gate on, pcs [5,5]
+    let on_logits = [1.0f32, 5.0, 5.0, 0.0, 0.0]; // note gate on, pcs [5,5]
     let restrike_logits = [-5.0f32];
     let (on, _restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
@@ -171,7 +171,7 @@ fn collapse_greedy_key_tie_breaks_to_first_key() {
 
 #[test]
 fn collapse_off_finger_emits_nothing() {
-    let on_logits = [-3.0f32, 5.0, 0.0, 0.0, 0.0]; // single finger, gate off
+    let on_logits = [-3.0f32, 5.0, 0.0, 0.0, 0.0]; // single finger, note gate off
     let restrike_logits = [5.0f32];
     let (on, restrike, _slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
@@ -217,7 +217,7 @@ fn collapse_reports_the_per_finger_slots_the_flat_key_collapse_hides() {
     // transient mid-stack state, so resolving it belongs to the cleaning (which knows
     // the tick's stack bit), not here.
     let on_logits = [
-        -1.0f32, 5.0, 0.0, 0.0, 0.0, // ch0 finger0: gate off → rest slot
+        -1.0f32, 5.0, 0.0, 0.0, 0.0, // ch0 finger0: note gate off → rest slot
         1.0, 0.0, 5.0, 0.0, 0.0, // ch0 finger1: → class 2
         1.0, 5.0, 0.0, 0.0, 0.0, // ch1 finger0: → class 1
         1.0, 5.0, 0.0, 0.0, 0.0, // ch1 finger1: → class 1 (merged away)
@@ -241,8 +241,8 @@ fn collapse_reports_the_per_finger_slots_the_flat_key_collapse_hides() {
 fn collapse_decodes_real_zero_one_io_under_the_rest_sentinel_convention() {
     // The generation SEED (and the ground-truth sanity dump) feed real 0/1 io through
     // this decode as `DecodeSource::RealIo`, where column 0 is the io REST sentinel
-    // (1 = resting, 0 = active) — the INVERSE of the decoder's on-gate logit. Reading
-    // it as an on-gate fired every resting finger (its all-zero unknown-key block
+    // (1 = resting, 0 = active) — the INVERSE of the decoder's note-gate logit. Reading
+    // it as a note gate fired every resting finger (its all-zero unknown-key block
     // argmax'd to key 0) and dropped every active one — the "continuous C0 at the
     // start" artifact. channels=1, fingers=3:
     let on = [
@@ -295,11 +295,11 @@ fn the_octave_draw_reads_the_row_its_pitch_class_selected() {
         .with_key_pc_bins(2)
         .with_key_octave_bins(2)
         .with_drum_key_bins(1);
-    // block = [gate | pc0 pc1 | oct0 oct1 | drum0], width 6. Both fingers have FLAT octave
+    // block = [note gate | pc0 pc1 | oct0 oct1 | drum0], width 6. Both fingers have FLAT octave
     // logits, so the octave is decided entirely by the correction.
     let on_logits = [
-        1.0f32, 9.0, 0.0, 0.0, 0.0, 0.0, // finger0: gate on, pitch class 0
-        1.0, 0.0, 9.0, 0.0, 0.0, 0.0, // finger1: gate on, pitch class 1
+        1.0f32, 9.0, 0.0, 0.0, 0.0, 0.0, // finger0: note gate on, pitch class 0
+        1.0, 0.0, 9.0, 0.0, 0.0, 0.0, // finger1: note gate on, pitch class 1
     ];
     let restrike_logits = [-9.0f32, -9.0];
     // [finger, pitch class, octave]: pitch class 0 → octave 1, pitch class 1 → octave 0.
@@ -346,7 +346,7 @@ fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
         .with_key_pc_bins(2)
         .with_key_octave_bins(2)
         .with_drum_key_bins(1);
-    // gate on, pitch class 1, octave 1 ⇒ key = 1·2 + 1 = 3, which is past the 3 real keys.
+    // note gate on, pitch class 1, octave 1 ⇒ key = 1·2 + 1 = 3, which is past the 3 real keys.
     let on_logits = [1.0f32, 0.0, 9.0, 0.0, 9.0, 0.0];
     let (on, _restrike, slots) = fingers::collapse_on_and_restrike_host(
         &on_logits,
@@ -366,20 +366,20 @@ fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
 // --------------------------------------------------------------------------------------
 
 #[test]
-fn a_named_resting_finger_strikes_even_when_its_gate_says_rest() {
+fn a_named_resting_finger_strikes_even_when_its_note_gate_says_rest() {
     // The failure the constrained draw exists for. The scheduler named this finger, so the
-    // grammar says it moves; its gate nevertheless prefers rest (σ(−1.5) ≈ 0.18), which is
-    // what the structural rim copy pins every holding finger to. Unconstrained the finger
+    // grammar says it moves; its note gate nevertheless prefers rest (σ(−1.5) ≈ 0.18), which
+    // is what the structural rim copy pins every holding finger to. Unconstrained the finger
     // emits nothing; constrained, the only no-op atom (stay resting) is gone and the key
     // head's own argmax is what is left.
     let io = toy_io(1);
-    let on_logits = [-1.5f32, 0.0, 5.0, 0.0, 0.0]; // gate off, pitch class 1 → class 2
+    let on_logits = [-1.5f32, 0.0, 5.0, 0.0, 0.0]; // note gate off, pitch class 1 → class 2
     let restrike = -9.0f32;
 
     let (_on, _re, slots) = fingers::collapse_on_and_restrike_host(
         &on_logits, &[restrike], None, 1, &io, DecodeSource::Greedy, &mut rng(),
     );
-    assert_eq!(vec![0], slots, "unconstrained, the gate wins and the finger rests");
+    assert_eq!(vec![0], slots, "unconstrained, the note gate wins and the finger rests");
 
     let got = fingers::collapse_named_finger_host(
         &on_logits, restrike, None, 0, false, &io, true, &mut rng(),
@@ -389,12 +389,12 @@ fn a_named_resting_finger_strikes_even_when_its_gate_says_rest() {
 
 #[test]
 fn a_named_sounding_finger_never_re_decodes_the_key_it_already_holds() {
-    // The mirror case: the finger holds class 1, the gate is wide open (σ(5) ≈ 0.993) and the
+    // The mirror case: the finger holds class 1, the note gate is wide open (σ(5) ≈ 0.993) and the
     // key head still prefers class 1. That combination IS the no-op, so it is removed —
     // leaving the release, the relocations and the restrike to compete on the model's own
     // weights.
     let io = toy_io(1);
-    // gate +5; pitch classes [5, 0] ⇒ class 1 at ≈0.993, class 2 at ≈0.0067.
+    // note gate +5; pitch classes [5, 0] ⇒ class 1 at ≈0.993, class 2 at ≈0.0067.
     let peaked = [5.0f32, 5.0, 0.0, 0.0, 0.0];
 
     // restrike at σ(0) = 0.5: re-articulating the held key is worth ≈0.993·0.993·0.5 ≈ 0.49,
@@ -424,11 +424,11 @@ fn a_named_sounding_finger_never_re_decodes_the_key_it_already_holds() {
 }
 
 #[test]
-fn a_named_finger_whose_gate_is_shut_releases() {
-    // Nothing is forced ON: with the gate closed the release is the heaviest survivor, which
-    // is the whole point of removing only the no-op rather than only the rest.
+fn a_named_finger_whose_note_gate_is_shut_releases() {
+    // Nothing is forced ON: with the note gate closed the release is the heaviest survivor,
+    // which is the whole point of removing only the no-op rather than only the rest.
     let io = toy_io(1);
-    let on_logits = [-5.0f32, 5.0, 0.0, 0.0, 0.0]; // gate shut, key head still says class 1
+    let on_logits = [-5.0f32, 5.0, 0.0, 0.0, 0.0]; // note gate shut, key head still says class 1
     let got = fingers::collapse_named_finger_host(
         &on_logits, -9.0, None, 1, false, &io, true, &mut rng(),
     );
@@ -445,7 +445,7 @@ fn the_named_finger_keeps_the_chain_its_pitch_class_selects() {
         .with_key_pc_bins(2)
         .with_key_octave_bins(2)
         .with_drum_key_bins(1);
-    // gate off (so only the constraint makes it strike), pitch class 0, flat octaves.
+    // note gate off (so only the constraint makes it strike), pitch class 0, flat octaves.
     let on_logits = [-2.0f32, 9.0, 0.0, 0.0, 0.0, 0.0];
     let mut cond = vec![0.0f32; io.key_pc_bins * io.key_octave_bins];
     cond[1] = 5.0; // pitch class 0 → octave 1 ⇒ key = 1·2 + 0 = 2 ⇒ class 3

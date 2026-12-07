@@ -138,8 +138,8 @@ def segments(meta):
                 stack=stack, acting=acting, change=change)
 
 
-def gate_cols(meta):
-    """Column index of each finger's gate logit (column 0 of its block)."""
+def note_gate_cols(meta):
+    """Column index of each finger's note-gate logit (column 0 of its block)."""
     f, w = meta["fingers"], meta["finger_width"]
     return np.arange(f) * w
 
@@ -147,7 +147,7 @@ def gate_cols(meta):
 def decode_symbols(lane_ticks, meta, drum, oct_cond=None, sel_pc=None):
     """Per-finger decoded symbol: 0 = rest, else key+1. Mirrors `all_correct_per_tick`.
 
-    `lane_ticks` is `[..., io_dim]` of logits (gate thresholded at >= 0, argmax per softmax).
+    `lane_ticks` is `[..., io_dim]` of logits (note gate thresholded at >= 0, argmax per softmax).
     `drum` picks the flat drum-key axis over pitch class x octave, per the lane's kind.
 
     On a melodic lane the octave logits MUST be finished with the chain correction
@@ -225,11 +225,11 @@ def instrument_ok(pred, tgt, meta, mem_cond=None, sel_group=None):
 
 def section_identical_pairs(meta, logits, targets):
     print("\n== 1. identical-input lane pairs (the copy cancels; only queries remain)")
-    print("   (raw rim output: the gate columns are exact, the octave/member segments are\n    the chain's unfinished first factor)")
-    lanes, gates = meta["lanes"], gate_cols(meta)
+    print("   (raw rim output: the note-gate columns are exact, the octave/member segments are\n    the chain's unfinished first factor)")
+    lanes, note_gates = meta["lanes"], note_gate_cols(meta)
     n_pairs = 0
-    d_gate, d_full, cos_full = [], [], []
-    scale_gate, scale_full = [], []
+    d_note_gate, d_full, cos_full = [], [], []
+    scale_note_gate, scale_full = [], []
     for t in range(1, logits.shape[0]):
         inp = targets[t - 1]  # what produced logits[t]
         for a in range(lanes):
@@ -240,8 +240,9 @@ def section_identical_pairs(meta, logits, targets):
                     continue
                 n_pairs += 1
                 ya, yb = logits[t, a], logits[t, b]
-                d_gate.append(np.abs(ya[gates] - yb[gates]).mean())
-                scale_gate.append(np.abs(np.concatenate([ya[gates], yb[gates]])).mean())
+                d_note_gate.append(np.abs(ya[note_gates] - yb[note_gates]).mean())
+                scale_note_gate.append(
+                    np.abs(np.concatenate([ya[note_gates], yb[note_gates]])).mean())
                 d_full.append(np.linalg.norm(ya - yb))
                 scale_full.append((np.linalg.norm(ya) + np.linalg.norm(yb)) / 2)
                 na, nb = np.linalg.norm(ya), np.linalg.norm(yb)
@@ -250,13 +251,13 @@ def section_identical_pairs(meta, logits, targets):
         print("   no identical-input lane pairs in this span (unexpected — check the dump)")
         return
     print(f"   pairs: {n_pairs} (over {logits.shape[0] - 1} ticks x 15 non-drum lanes)")
-    print(f"   mean |delta gate logit|      {np.mean(d_gate):8.4f}")
-    print(f"     against mean |gate logit|  {np.mean(scale_gate):8.4f}"
-          f"   -> relative {np.mean(d_gate) / max(np.mean(scale_gate), 1e-9):6.3f}")
-    print(f"   mean ||delta logits||        {np.mean(d_full):8.4f}")
-    print(f"     against mean ||logits||    {np.mean(scale_full):8.4f}"
+    print(f"   mean |delta note-gate logit|      {np.mean(d_note_gate):8.4f}")
+    print(f"     against mean |note-gate logit|  {np.mean(scale_note_gate):8.4f}"
+          f"   -> relative {np.mean(d_note_gate) / max(np.mean(scale_note_gate), 1e-9):6.3f}")
+    print(f"   mean ||delta logits||             {np.mean(d_full):8.4f}")
+    print(f"     against mean ||logits||         {np.mean(scale_full):8.4f}"
           f"   -> relative {np.mean(d_full) / max(np.mean(scale_full), 1e-9):6.3f}")
-    print(f"   mean cos(lane_a, lane_b)     {np.mean(cos_full):8.4f}"
+    print(f"   mean cos(lane_a, lane_b)          {np.mean(cos_full):8.4f}"
           "   (1.000 = the two lanes are indistinguishable)")
 
 
@@ -280,7 +281,7 @@ def section_onset_bleed(meta, logits, targets):
     active = tb[..., 0] < 0.5
     onset = active & ~np.concatenate([np.zeros((1, nL, f), bool), active[:-1]], 0)
     holding = np.all(targets == np.concatenate([targets[:1], targets[:-1]], 0), axis=-1)
-    fires = (lb[..., 0] >= 0.0) & ~active  # argmax gate on where the target rests
+    fires = (lb[..., 0] >= 0.0) & ~active  # argmax note gate on where the target rests
     prob = 1.0 / (1.0 + np.exp(-lb[..., 0]))  # what generation actually draws
     pc_pred = lb[..., 1 : 1 + pc].argmax(-1)
     pc_tgt = tb[..., 1 : 1 + pc].argmax(-1)

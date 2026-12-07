@@ -1,6 +1,6 @@
 //! Optional `NaN`/`Inf` guards for debugging numerical issues.
 //!
-//! Both checks are gated by the compile-time flags [`crate::DENY_NAN`] /
+//! Both checks depend on the compile-time flags [`crate::DENY_NAN`] /
 //! [`crate::DENY_INF`] (both `false` by default).  When the flags are off the
 //! functions compile down to nothing — there is no runtime cost in release
 //! builds — so calls can be sprinkled liberally through the forward passes.

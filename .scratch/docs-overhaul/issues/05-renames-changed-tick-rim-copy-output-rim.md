@@ -57,5 +57,5 @@ fresh `name--NNN` directory.
 - The rim copy and `logit_view` (`src/auto_regressive/model/`), the loss
   weights (`src/song/io/`, `model/regression.rs`), and the trainer's weights
   (`src/auto_regressive/train/`).
-- Seams: "Heads and metrics" and "Forward/step/prime parity" of
+- Seams: "Output heads and metrics" and "Forward/step/prime parity" of
   `docs/agents/testing.md`.

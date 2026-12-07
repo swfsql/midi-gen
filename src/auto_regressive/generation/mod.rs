@@ -272,9 +272,9 @@ fn reconcile_finger_slots(
     slots
 }
 
-/// One tick's four decoded heads, collapsed to host-side discrete events by
-/// [`decode_tick_heads`].
-struct TickHeads {
+/// One tick's four decoded output heads, collapsed to host-side discrete events by
+/// [`decode_tick_output_heads`].
+struct TickOutputHeads {
     /// Key-aligned per-channel note-on multi-hot, `[16 * note_on_bins]` (class 0 = the
     /// unused rest slot).
     notes_on: Vec<bool>,
@@ -303,7 +303,7 @@ struct TickHeads {
     raw: TickRaw,
 }
 
-/// The tick's raw head logits, host-side, exactly as [`decode_tick_heads`] read them.
+/// The tick's raw output-head logits, host-side, exactly as [`decode_tick_output_heads`] read them.
 ///
 /// Only the **named** slot is ever re-decoded from these: the scheduler and the content
 /// heads are independent draws off the logits of one tick, and the content head's marginal is
@@ -433,7 +433,7 @@ impl TickRaw {
 /// to flat per-channel multi-hots (`16 * note_on_bins`) that stay key-aligned, so the
 /// MIDI-emission logic stays key-indexed.
 ///
-/// Every head is decoded in ONE device sync: the raw note-on, restrike, instrument group
+/// Every output head is decoded in ONE device sync: the raw note-on, restrike, instrument group
 /// and member reads, the sigmoided stack head, and — when the tick is a prediction — the
 /// chained heads' correction tables all ride a single [`burn::tensor::Transaction`], then
 /// each runs its host-side collapse/pick. Nothing is softmaxed on the device, because the
@@ -441,13 +441,13 @@ impl TickRaw {
 /// the pitch class is drawn and its correction added, and likewise the member logits once
 /// the group is drawn. Materializing the correction tables is what keeps that two-stage
 /// draw at one sync instead of a second forward pass.
-fn decode_tick_heads(
+fn decode_tick_output_heads(
     single_batch_decoded_tick: Tensor<3>,
     cond: Option<&CondTables>,
     io: &IoConfig,
     source: DecodeSource,
     rng: &mut ChaCha8Rng,
-) -> TickHeads {
+) -> TickOutputHeads {
     let [
         channels_notes_on,
         channels_restrike,
@@ -480,7 +480,7 @@ fn decode_tick_heads(
     let change_p = channels_change.reshape([16 * io.change_bins()]);
     assert!(!on_p.device().is_autodiff(), "{DECODE_ON_AUTODIFF}");
     // ONE sync for the whole tick, chained corrections included — that is the point of
-    // materializing the correction TABLES rather than re-running the head per draw.
+    // materializing the correction TABLES rather than re-running the output head per draw.
     let mut tx = burn::tensor::Transaction::default()
         .register(on_p)
         .register(restrike_p)
@@ -549,7 +549,7 @@ fn decode_tick_heads(
         source,
         rng,
     );
-    TickHeads {
+    TickOutputHeads {
         notes_on,
         restrike,
         instr,
@@ -932,7 +932,7 @@ impl<'a> SmfState<'a> {
 
     /// Turn a decoded chunk into the canonical, re-encodable "clean" tick stream,
     /// emitting the corresponding MIDI events into the carried state. Per tick:
-    /// decode the four heads to discrete events (`decode_tick_heads`, with `source`
+    /// decode the four output heads to discrete events (`decode_tick_output_heads`, with `source`
     /// selecting the logits/real-io domain and greedy/sampled collapse), run the
     /// timing + null-block protocol selected by `mode` ([`CleanMode`]), then clean +
     /// emit each channel (`Self::emit_channel_tick`) and re-encode the cleaned
@@ -1013,10 +1013,10 @@ impl<'a> SmfState<'a> {
             let batch_decoded_tick = decoded_tick.chunk(batch_size, 0);
             for (ibatch, single_batch_decoded_tick) in batch_decoded_tick.into_iter().enumerate() {
                 assert_eq!([16, 1, io.io_dim()], single_batch_decoded_tick.dims());
-                // decode all four heads of this tick to host-side discrete events in
-                // ONE device sync; the locals keep the historical `channels_*` names
-                // the protocol/emission logic below is written against.
-                let TickHeads {
+                // Decode all four output heads of this tick to host-side discrete events in
+                // ONE device sync. The locals keep the historical `channels_*` names of the
+                // protocol and emission logic below.
+                let TickOutputHeads {
                     notes_on: channels_notes_on,
                     restrike: channels_restrike,
                     instr: channels_instr,
@@ -1025,7 +1025,7 @@ impl<'a> SmfState<'a> {
                     change,
                     slots: channels_slots,
                     raw,
-                } = decode_tick_heads(
+                } = decode_tick_output_heads(
                     single_batch_decoded_tick,
                     // this batch element's 16 lanes out of the tick-wide tables
                     cond.map(|c| c.narrow_batch(ibatch)).as_ref(),
@@ -1208,14 +1208,14 @@ impl<'a> SmfState<'a> {
                     // ---- the NAMED slot is decoded under "a named change moves something"
                     //
                     // The scheduler and the content heads are independent draws off the
-                    // logits of one tick: the `change` head names a slot, and that slot's own heads
-                    // name a value, with nothing tying the two together. The content head's
-                    // marginal is pinned to "hold" by the structural rim copy — 15 of 16
-                    // lanes really are holding — so the two disagree constantly, and the
+                    // logits of one tick: the `change` head names a slot, and that slot's own
+                    // output heads name a value, with nothing tying the two together. The
+                    // content head's marginal is pinned to "hold" by the structural rim copy —
+                    // 15 of 16 lanes really are holding — so the two disagree constantly, and the
                     // disagreement is not noise: on HAR-036, 88 of 248 teacher-forced change
                     // ticks decoded a no-op (79 of them missed onsets), and on every one of
                     // those the pitch-class head had already named the right class. Only the
-                    // gate refused, at a median logit of −1.22.
+                    // note gate refused, at a median logit of −1.22.
                     //
                     // `expand_lane` only names a finger whose key moves or which
                     // re-articulates, and only names the instrument when it really changes,
@@ -1552,9 +1552,9 @@ pub(crate) struct Rollout<'a> {
     ///
     /// Two decodes of one span answer different questions and neither subsumes the other.
     /// **Sampled** is the honest readout: it is the model's actual distribution, and it is
-    /// what a listener hears — a gate at `σ = 0.4` fires 40% of the time. **Greedy** is what
-    /// every frontier metric scores (`gate ≥ 0`, argmax on each softmax), so it is the render
-    /// that should agree with the charts, and it isolates "is the mode right?" from "is the
+    /// what a listener hears — a note gate at `σ = 0.4` fires 40% of the time. **Greedy** is
+    /// what every frontier metric scores (`note gate ≥ 0`, argmax on each softmax), so it is the
+    /// render that should agree with the charts, and it isolates "is the mode right?" from "is the
     /// distribution's spread acceptable?". A large gap between them is calibration, not
     /// knowledge.
     pub(crate) outputs: &'a [(DecodeSource, &'a str)],
@@ -1668,7 +1668,7 @@ fn real_grid_timing(
 /// `force` is one flag per row (`decodes · LANES`), and the write is a blend rather than an
 /// overwrite so a decode that has not hit its cap keeps its own predicted column.
 ///
-/// **The io is rebuilt as head ++ forced ++ TAIL.** The stack bit used to be the last thing
+/// **The io is rebuilt as prefix ++ forced ++ TAIL.** The stack bit used to be the last thing
 /// in the io, so there was no tail and dropping it was invisible; `acting` and `change`
 /// now follow it, and a rebuild that stops at the stack column silently returns an io 10
 /// floats short — which surfaces much later, as a width mismatch in the cleaning stage.
@@ -1836,7 +1836,7 @@ fn chunked_span(
         "a chunked span reads output tick `t` as grid tick `t`, which holds only while the \
          start latents still owe the leading prediction for tick 0"
     );
-    let (logits, _caches, chain, _gates) =
+    let (logits, _caches, chain, _rim_gate_means) =
         model.forward_with_caches(Tensor::cat(inputs, 1), clock, caches, cursors);
     assert_eq!(
         total,
@@ -2110,8 +2110,8 @@ pub(crate) fn rollout(
                     let chain_t = ChainInputs {
                         octave: chain.octave.clone().map(|c| c.narrow(0, t * LANES, LANES)),
                         member: chain.member.clone().map(|c| c.narrow(0, t * LANES, LANES)),
-                        temporal_gate: chain
-                            .temporal_gate
+                        temporal_rim_gate: chain
+                            .temporal_rim_gate
                             .clone()
                             .map(|g| g.narrow(0, t * LANES, LANES)),
                         named: chain.named.clone().map(|n| n.narrow(0, t * LANES, LANES)),

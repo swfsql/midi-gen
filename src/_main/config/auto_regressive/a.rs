@@ -84,10 +84,10 @@ pub fn block_config() -> Mamba3Config {
         .with_siso_specialization_decode(true)
 }
 
-/// The io layout + per-head loss weights — the data-side source of truth.
+/// The io layout + the loss weights of the output heads — the data-side source of truth.
 pub fn io() -> IoConfig {
     IoConfig::new()
-        // Gate + chained which-note head. The gate (active-finger detection) carries the
+        // Note gate + chained which-note head. The note gate (active-finger detection) carries the
         // silence-suppression strength; the which-note factors train undiluted at 1.
         .with_note_gate_pos_weight(1.)
         // …and spend that weight on CHANGE rather than on ON: a falling edge (the finger
@@ -96,7 +96,7 @@ pub fn io() -> IoConfig {
         // which are rare, real work, and the one case the copy argues against; an onset was
         // carrying 8× the gradient of the release mirroring it. 86 of one window's 181
         // changed lane-ticks are falling edges against 90 onsets. `false` is the A/B control.
-        .with_gate_weight_covers_releases(true)
+        .with_note_gate_weight_covers_releases(true)
         // `P(pitch class) · P(octave | pitch class)` on melodic lanes — the two `−log` terms
         // add up to the joint key NLL, so equal weights keep that sum honest.
         .with_note_pc_loss_weight(1.)
@@ -107,7 +107,7 @@ pub fn io() -> IoConfig {
         .with_note_drum_key_loss_weight(1.)
         // `P(group) · P(member | group)`, masked where the group is no-instrument.
         .with_instrument_member_loss_weight(1.)
-        // Restrike: up-weight the rare re-strike positives so the head doesn't collapse to
+        // Restrike: up-weight the rare re-strike positives so the output head doesn't collapse to
         // all-zero (which would merge repeated notes / drum rolls). Watch `restrike_recall`.
         .with_restrike_pos_weight(6.0)
         .with_restrike_loss_weight(1.0)
@@ -118,7 +118,7 @@ pub fn io() -> IoConfig {
         // The serialized grammar's scheduler: `P(which lane moves next)` — one 17-way
         // categorical read across the 16 lanes' `acting` columns plus a "nothing moves"
         // reference — chained with `P(which of its slots | that lane)`. Full weight, on par
-        // with the instrument group: generation reads the first head to decide which lane is
+        // with the instrument group: generation reads the first output head to decide which lane is
         // even allowed to change, and copies the other fifteen verbatim, so a miss there is
         // not a wrong column but a tick handed to the wrong lane. Watch `schedule/acc`'s
         // `moving` series — `all` is dominated by the `none` class and sits high for free.
@@ -133,7 +133,7 @@ pub fn io() -> IoConfig {
         // Transition-weighted loss: most ticks are holds, which the structural rim copy
         // reproduces for free, so a uniform per-tick mean would spend the gradient on
         // already-solved ticks. 4× re-concentrates it on onsets / releases / restrikes /
-        // stack sub-changes / instrument changes. Folded into every head's weighted mean, so
+        // stack sub-changes / instrument changes. Folded into every output head's weighted mean, so
         // the total loss scale is preserved — only the per-tick shares shift.
         .with_transition_loss_weight(4.0)
 }
@@ -165,7 +165,7 @@ pub fn model_config() -> IoArConfig {
         .with_finger_factor_dim(Some(48))
         // Interaction capacity of the two chained heads. Zero-init, so training starts at
         // the plain independent product and pays weight decay for every departure from it;
-        // the rank caps how many correction patterns each head can keep. Full would be 132
+        // the rank caps how many correction patterns each chained head can keep. Full would be 132
         // for octaves and 144 for members, so these are real caps — and pure model knobs,
         // since the io is byte-identical at every setting.
         .with_octave_cond_rank(Some(16))
@@ -186,10 +186,10 @@ pub fn model_config() -> IoArConfig {
         // subspace of the state across the whole Mamba stack, which is a much stronger claim
         // than tying a vocabulary. Its own A/B, so a regression is attributable.
         .with_tie_rims(false)
-        // The gates move off the shared state onto each lane's own query: one readout shared
+        // The rim gates move off the shared state onto each lane's own query: one readout shared
         // across the 16 lanes (~5k params instead of ~123k) instead of 16 lanes each learning
         // their own temporal-vs-copy policy. Lane identity still enters — through the query.
-        .with_gate_from_query(true)
+        .with_rim_gate_from_query(true)
         // Addressing × decoding for the per-lane state rim, the answer to `LaneOrder::Random`
         // making the 15 non-drum lanes exchangeable (⇒ their per-lane rim blocks are 15 copies
         // of the same statistics): all 16 lanes write into and read out of ONE 128-wide
@@ -262,7 +262,7 @@ pub fn training_config() -> TrainingConfig {
         )
         .with_window_ticks(256 + 128)
         .with_max_consecutive_windows(60)
-        .with_frontier_gate(0.90)
+        .with_frontier_threshold(0.90)
         // Up-weight note-carrying channel-ticks against the abundant silence (which is still
         // trained, just not dominant).
         .with_active_channel_loss_weight(1.)

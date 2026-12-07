@@ -5,7 +5,7 @@ Two independent softmaxes give a rank-1 table. A model that hesitates between
 C2 and D4 then puts the same mass on C4 and D2.
 
 So each pair is a chained head: `P(a) · P(b | a)`. A correction table, selected by the outcome of the first
-head, adds to the logits of the second. The table starts at zero. The outcome
+output head, adds to the logits of the second. The table starts at zero. The outcome
 is the target in training and the drawn value in generation.
 
 The same idea joins the scheduler to the content (`named_cond`). The scheduler
@@ -33,4 +33,4 @@ masked to the named slot, then adds to the content logits of that slot.
 - A rare program gets the statistics of its group.
 - The rank of a correction table limits how many patterns it can keep.
 - The metrics report each factor next to the joint value, so a chart shows
-  which head of a chain is weak.
+  which output head of a chain is weak.

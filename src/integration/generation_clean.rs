@@ -4,7 +4,7 @@
 //! loop — and, since the cleaned tick IS the next input, the seam where the model's output
 //! language must match its input language exactly.
 //!
-//! Rather than assert specific emitted notes (whose gate×key polarity is subtle), we pin the
+//! Rather than assert specific emitted notes (whose note-gate×key polarity is subtle), we pin the
 //! robust contract on a real (tiny) model output: the cleaned tensor keeps the
 //! `[16, seq, io_dim]` shape and stays finite, the carried `SmfState` remains a well-formed
 //! SMF, and — since greedy cleaning is deterministic — the same decoded input cleans to the
@@ -173,10 +173,10 @@ fn the_argmax_decode_ignores_the_rng_and_the_sampled_one_does_not() {
     // without perturbing the rng stream the sampled one has always seen), while `Sampled`
     // must genuinely draw.
     //
-    // All-zero logits are the maximum-entropy input: every gate is σ(0) = 0.5 and every
+    // All-zero logits are the maximum-entropy input: every note gate is σ(0) = 0.5 and every
     // softmax uniform, so `Sampled` decides 16 lanes × 4 ticks × 2 fingers of coin flips and
     // agreeing across two seeds is a `~0.5^128` event. `Greedy` reads the same input as
-    // "gate 0 ⇒ rest" (the strict threshold) on every cell.
+    // "note gate 0 ⇒ rest" (the strict threshold) on every cell.
     let outer = io_tiny();
     let seq = 4;
     let zeros = Tensor::<3>::zeros([16, seq, outer.io_dim()], &Device::default());
@@ -453,7 +453,7 @@ fn tick_with_lane3(io: &IoConfig, sounding: bool) -> Vec<SingleTickNotes> {
 
 #[test]
 fn a_named_change_that_moves_nothing_is_reported_as_a_hold() {
-    // The scheduler names a slot and that slot\'s own heads name a value, and nothing stops
+    // The scheduler names a slot and that slot\'s own output heads name a value, and nothing stops
     // the second draw landing on the value the slot already holds. `expand_lane` never emits
     // such a tick — a finger is only named when its key moves or it restrikes — so feeding
     // one back would put the model on a lane tick the corpus does not contain.
@@ -552,7 +552,7 @@ fn an_unused_lane_may_still_establish_none_on_its_opening_turn() {
 // --------------------------------------------------------------------------------------
 
 /// One global tick of hand-built **logits**, `[16, 1, io_dim]`. Every finger of every lane
-/// rests (a negative gate, no key named), no lane holds an instrument, and `actor`/`slot`
+/// rests (a negative note gate, no key named), no lane holds an instrument, and `actor`/`slot`
 /// name one lane's change. Returned as the host buffer so a test can poke the few columns
 /// its case is about; `logit_tensor` uploads it.
 fn logit_tick(io: &IoConfig, actor: usize, slot: usize, more: bool) -> Vec<f32> {
@@ -566,7 +566,7 @@ fn logit_tick(io: &IoConfig, actor: usize, slot: usize, more: bool) -> Vec<f32> 
     for lane in 0..16 {
         let logits = &mut host[lane * io_dim..(lane + 1) * io_dim];
         for f in 0..fingers {
-            logits[f * width] = -3.0; // gate: this finger rests
+            logits[f * width] = -3.0; // note gate: this finger rests
             logits[restrike_at + f] = -9.0;
         }
         logits[group_at + crate::song::instruments::GROUP_NONE] = 9.0; // no instrument
@@ -587,17 +587,17 @@ fn logit_tensor(host: &[f32], io: &IoConfig, device: &Device) -> Tensor<3> {
     )
 }
 
-/// Point one lane's finger at a pitch class, with an explicit gate logit.
-fn poke_finger(host: &mut [f32], io: &IoConfig, lane: usize, f: usize, gate: f32, pc: usize) {
+/// Point one lane's finger at a pitch class, with an explicit note-gate logit.
+fn poke_finger(host: &mut [f32], io: &IoConfig, lane: usize, f: usize, note_gate: f32, pc: usize) {
     let base = lane * io.io_dim() + f * io.note_on_finger_width();
-    host[base] = gate;
+    host[base] = note_gate;
     host[base + io.key_pc_offset() + pc] = 9.0;
 }
 
 #[test]
-fn a_named_finger_strikes_even_when_its_own_gate_would_have_rested() {
+fn a_named_finger_strikes_even_when_its_own_note_gate_would_have_rested() {
     // The regression this whole change is about, end to end. The scheduler names lane 3's
-    // finger 0; that finger's gate prefers rest, which is what the structural rim copy pins
+    // finger 0; that finger's note gate prefers rest, which is what the structural rim copy pins
     // every holding finger to and is why HAR-036 discarded three quarters of its own changes.
     // The grammar says a named change moves, so the projection must decode the slot from its
     // MOVING outcomes and the tick must come out as a real event.
@@ -610,9 +610,9 @@ fn a_named_finger_strikes_even_when_its_own_gate_would_have_rested() {
     est[group_at + crate::song::instruments::GROUP_NONE] = -9.0;
     est[group_at + 1] = 9.0; // some real group; member 0 is its first program
 
-    // 2. lane 3's finger 0 is named — with the gate still saying "rest".
+    // 2. lane 3's finger 0 is named — with the note gate still saying "rest".
     let mut strike = logit_tick(&io, 3, 1, false);
-    poke_finger(&mut strike, &io, 3, 0, -3.0, 4); // pitch class 4, gate shut
+    poke_finger(&mut strike, &io, 3, 0, -3.0, 4); // pitch class 4, note gate shut
 
     let mut state = SmfState::new(1, &NoteSequenceConfig::new());
     let mut rng = ChaCha8Rng::seed_from_u64(0);
@@ -637,9 +637,9 @@ fn a_named_finger_strikes_even_when_its_own_gate_would_have_rested() {
 
     // …and the cleaned lane tick really sounds: the io's column 0 is the REST sentinel, so an
     // active finger leaves it at 0.
-    let gate = clean.narrow(0, 3, 1).narrow(2, 0, 1).into_scalar::<f32>();
+    let rest_sentinel = clean.narrow(0, 3, 1).narrow(2, 0, 1).into_scalar::<f32>();
     assert_eq!(
-        0.0, gate,
+        0.0, rest_sentinel,
         "lane 3 finger 0 must be sounding on the fed-back lane tick"
     );
 }

@@ -1,17 +1,18 @@
 //! **Is a perfect score reachable?** — the frontier populations scored against an *oracle*
 //! predictor built by construction, with no trained (or even initialized) weights anywhere.
 //!
-//! The curriculum gates on `changed_stacked × changed_isolated ≥ frontier_gate`, so if any
-//! lane-tick in those populations were impossible to score correct — an unrepresentable
-//! target io, a shift that pairs a prediction with the wrong tick, a lane scored against the
-//! wrong key head, a mask that keeps a tick the model was never asked to predict — the gate
-//! would deadlock and *look* like a model that refuses to learn one stubborn tick. This
-//! pins that the ceiling is really 100%: feed the metrics the ideal logits and every
-//! population, including the withheld `lead_in` one, must read exactly 1.0.
+//! The curriculum grows the window cap only when `changed_stacked × changed_isolated ≥
+//! frontier_threshold`, so if any lane-tick in those populations were impossible to score
+//! correct — an unrepresentable target io, a shift that pairs a prediction with the wrong
+//! tick, a lane scored against the wrong key head, a mask that keeps a tick the model was
+//! never asked to predict — the curriculum would deadlock and *look* like a model that refuses
+//! to learn one stubborn tick. This pins that the ceiling is really 100%: feed the metrics the
+//! ideal logits and every population, including the withheld `lead_in` one, must read exactly
+//! 1.0.
 //!
 //! The oracle is [`logit_view`] of the target io — the same fixed map the structural rim
 //! copy uses to re-emit a tick — scaled up. It is not a model output and needs no weights:
-//! the rest sentinel becomes a positive ON-gate logit, each one-hot passes straight through
+//! the rest sentinel becomes a positive note-gate logit, each one-hot passes straight through
 //! into its softmax, and the bits get centered, so every argmax lands on the target by
 //! definition.
 //!
@@ -27,7 +28,7 @@ use crate::auto_regressive::model::{fold_lanes, logit_view};
 /// step that serializes into a stack), a lane that releases to **full silence** (an isolated
 /// changed tick whose target has no active finger — the least-weighted target in the loss),
 /// a second melodic lane that keeps sounding across it, and the drum lane (scored against the
-/// flat percussion head instead of pitch class × octave).
+/// flat drum-key output head instead of pitch class × octave).
 fn mixed_song() -> Smf<'static> {
     Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
@@ -49,7 +50,7 @@ fn mixed_song() -> Smf<'static> {
 }
 
 /// The oracle's logits for a folded target stream: [`logit_view`] of each lane tick, scaled so the
-/// gate and bit sigmoids saturate. Argmax-exact against the targets by construction.
+/// note-gate and bit sigmoids saturate. Argmax-exact against the targets by construction.
 fn oracle_logits(targets_folded: Tensor<3>, io: &IoConfig) -> Tensor<3> {
     let [rows, seq, width] = targets_folded.dims();
     logit_view(
@@ -102,8 +103,8 @@ fn scored(io: &IoConfig, corrupt: Option<(usize, usize)>) -> crate::auto_regress
     let targets_folded = fold_lanes(targets, io_dim);
     let mut logits = oracle_logits(targets_folded.clone(), io);
     if let Some((tick, lane)) = corrupt {
-        // flip finger 0's gate on one lane-tick: whatever the target says, predict the
-        // opposite. One lane-tick, one head — the smallest possible miss.
+        // flip finger 0's note gate on one lane-tick: whatever the target says, predict the
+        // opposite. One lane-tick, one output head — the smallest possible miss.
         let [rows, seq, width] = logits.dims();
         let mut host: Vec<f32> = logits.into_data().iter::<f32>().collect();
         let at = (lane * seq + tick) * width;
@@ -128,7 +129,7 @@ fn scored(io: &IoConfig, corrupt: Option<(usize, usize)>) -> crate::auto_regress
 }
 
 /// Host-side `(tick, lane, releases_to_silence, isolated)` of every **changed** target
-/// lane-tick past the lead-in — the transition-masked population the curriculum gates on, and
+/// lane-tick past the lead-in — the transition-masked population the curriculum reads, and
 /// the one a stalled run pins one short.
 ///
 /// `releases_to_silence` marks the ticks whose target has no active finger at all: the release
@@ -179,7 +180,7 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
     let j = &out.joint;
     // Every population must be reachable — a rate below 1.0 here means some target lane tick
-    // cannot be scored correct even by its own io, and the curriculum would gate on a
+    // cannot be scored correct even by its own io, and the curriculum would wait on a
     // ceiling it can never touch.
     for (name, acc, count) in [
         ("active", &j.active_acc, &j.active_count),
@@ -194,27 +195,27 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
         assert!(n(count) > 0.0, "{name} is empty — the test song stopped covering it");
         assert_eq!(1.0, n(acc), "{name} cannot reach 100% against a perfect predictor");
     }
-    // …so the curriculum's decision variable is 1.0 and the gate is clearable.
+    // …so the curriculum's decision variable is 1.0 and the frontier threshold is clearable.
     assert_eq!(
         1.0,
         n(&j.changed_stacked_acc) * n(&j.changed_isolated_acc),
         "the frontier product must be reachable"
     );
-    // The coverage the assertions above are worth only if the gated population really
-    // contains the hard shapes: a drum lane-tick (scored against the flat percussion head,
+    // The coverage the assertions above are worth only if the frontier population really
+    // contains the hard shapes: a drum lane-tick (scored against the flat drum-key output head,
     // not pitch class × octave) and a release to full silence.
     let changed = changed_targets(&io);
     assert!(
         changed
             .iter()
             .any(|(_, lane, _, _)| *lane == crate::song::instruments::DRUM_LANE),
-        "the gated population must include a drum lane-tick"
+        "the frontier population must include a drum lane-tick"
     );
     assert!(
         changed.iter().any(|(_, _, silent, _)| *silent),
-        "the gated population must include a release to full silence"
+        "the frontier population must include a release to full silence"
     );
-    // Both gated splits must be non-empty, or the frontier product silently degenerates into
+    // Both frontier splits must be non-empty, or the frontier product silently degenerates into
     // one of them (an empty population reads a vacuous 1.0). Serializing the lanes made
     // `isolated` much the rarer of the two: the global stack bit is set on every tick of a
     // multi-change step, so a tick counts as isolated only when its whole musical step —
@@ -227,7 +228,7 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
 fn one_corrupted_lane_tick_costs_its_population_exactly_one_count() {
     // The negative control for the test above: if the populations were vacuous (nothing
     // actually scored), a deliberate miss would not move them. Corrupt one isolated
-    // lane-tick's gate and that population must lose exactly one count's worth of rate,
+    // lane-tick's note gate and that population must lose exactly one count's worth of rate,
     // while the stacked one — and the loss's own accounting — stay put.
     let io = io_tiny();
     // pick a release to full silence — the exact shape a stalled run leaves unlearned.
@@ -257,9 +258,10 @@ fn one_corrupted_lane_tick_costs_its_population_exactly_one_count() {
 
 #[test]
 fn the_scheduler_head_scores_one_actor_per_tick_and_its_slot() {
-    // The scheduler is the one head that is NOT per-lane: the 16 `acting` columns are read as
-    // ONE categorical with a 17th "nothing moves" outcome, and the change slot chains off it,
-    // masked to the acting lane. Two things have to hold for it to mean what it says.
+    // The scheduler's acting output head is the one output head that is NOT per-lane: the 16
+    // `acting` columns are read as ONE categorical with a 17th "nothing moves" outcome, and
+    // the change slot chains off it, masked to the acting lane. Two things have to hold for it
+    // to mean what it says.
     //
     //   1. its `change` population is exactly the acting lane-ticks — one per moving tick,
     //      not sixteen;
