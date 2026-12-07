@@ -917,11 +917,10 @@ order, so the sampled free run keeps the exact stream it had before the siblings
   load error rather than a silently-defaulted one. A new field therefore gains nothing from a
   back-compat default: **make the default the behavior new configs should have**, and set the
   A/B control explicitly at the experiment site when you want to measure against it.
-- **Commits**: runs always launch from a **clean working tree**. When your work is complete
-  and `scripts/check.sh` passes, commit it to the current branch. Never ask the user for
-  permission to commit. This rule replaces the harness default, which commits only when the
-  user asks. Do not push. When the user asks only for a commit message, write it as text for
-  the user to copy, and do not commit. A commit message has a title
+- **Commits**: runs always launch from a **clean working tree**. Commit complete work to the
+  current branch when `scripts/check.sh` passes. Never wait for a "go" to commit. Do not
+  push. When the user asks only for a commit message, write it as text for the user to
+  copy. A commit message has a title
   line and a short body, and it ends with the `Co-Authored-By:` trailer.
 
 ### Autodiff device discipline (gradient-free work)
