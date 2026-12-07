@@ -5,7 +5,7 @@
 //! look-ahead stack bit. Its invariants are subtle and load-bearing for both the AE
 //! grammar and generation freeze:
 //!   - exactly one **settled** tick (stack bit `0`) per musical step,
-//!   - the settled tick reconstructs the step's note content,
+//!   - the settled tick reconstructs the note content of the musical step,
 //!   - a cold chord serializes instrument-first then fingers ascending,
 //!   - Phase-B held keys persist across rests.
 //!
@@ -20,7 +20,7 @@ fn cfg() -> IoConfig {
 
 /// A musical step: an instrument plus a set of sounding keys (finger slots left `None`
 /// so `expand_lane` derives them via the pitch sort).
-fn step(c: &IoConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
+fn musical_step(c: &IoConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
     let mut t = SingleTickNotes::new(c);
     t.set_instrument(instr.map(InstrumentIndex));
     for &k in keys {
@@ -64,14 +64,14 @@ fn sorted_finger_slots_drops_highest_pitched_overflow() {
 #[test]
 fn expand_lane_leaves_single_changes_as_normal_ticks() {
     let c = cfg();
-    // instrument-set, then a single note, then a sustain: each step changes ≤1 thing.
+    // instrument-set, then a single note, then a sustain: each musical step changes ≤1 thing.
     let lane = vec![
-        step(&c, Some(0), &[]),
-        step(&c, Some(0), &[60]),
-        step(&c, Some(0), &[60]),
+        musical_step(&c, Some(0), &[]),
+        musical_step(&c, Some(0), &[60]),
+        musical_step(&c, Some(0), &[60]),
     ];
     let out = expand_lane(&lane, &c, false);
-    // no stacking ⇒ one tick per step, every stack bit 0 (all settled).
+    // no stacking ⇒ one tick per musical step, every stack bit 0 (all settled).
     assert_eq!(3, out.len());
     assert!(out.iter().all(|t| !t.stack_bit));
 }
@@ -79,9 +79,9 @@ fn expand_lane_leaves_single_changes_as_normal_ticks() {
 #[test]
 fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
     let c = cfg();
-    // one step: set instrument AND strike a C-major triad from silence ⇒ 3 fingers + 1
-    // instrument = 4 changes ⇒ a stack of 4 ticks.
-    let lane = vec![step(&c, Some(0), &[60, 64, 67])];
+    // one musical step: set instrument AND strike a C-major triad from silence ⇒ 3 fingers +
+    // 1 instrument = 4 changes ⇒ a stack of 4 ticks.
+    let lane = vec![musical_step(&c, Some(0), &[60, 64, 67])];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(4, out.len());
 
@@ -107,12 +107,13 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
 fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment() {
     let c = cfg();
     // the same cold chord as above, now with the opening lead-in prepended.
-    let lane = vec![step(&c, Some(0), &[60, 64, 67])];
+    let lane = vec![musical_step(&c, Some(0), &[60, 64, 67])];
     let out = expand_lane(&lane, &c, true);
 
     // Two ticks, whatever the lane index: a pre-turn null row and the establishment that
-    // names the lane's one change in the opening step. Spreading the 16 lanes out over 16
-    // global ticks is the GRID's job now — it serializes them like any other step's changes.
+    // names the lane's one change in the opening musical step. Spreading the 16 lanes out over
+    // 16 global ticks is the GRID's job now — it serializes them like the changes of any
+    // other musical step.
     let bits: Vec<bool> = out[..2].iter().map(|t| t.stack_bit).collect();
     assert_eq!(vec![true, false], bits);
     assert!(out[0].is_empty());
@@ -121,7 +122,7 @@ fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment(
     assert_eq!(Some(InstrumentIndex(0)), out[1].get_instrument());
     assert!(!out[1].has_any_note());
 
-    // the lead-in CONSUMED the establishment: the song's first step is now the 3 finger
+    // the lead-in CONSUMED the establishment: the song's first musical step is now the 3 finger
     // strikes alone (one fewer tick than the un-prepended expansion's 4).
     let song_ticks = &out[2..];
     assert_eq!(3, song_ticks.len());
@@ -139,9 +140,10 @@ fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick()
     let c = cfg();
     // an unused lane still takes its turn — "this lane is silent" is part of the opening
     // arrangement — so it emits the lead-in shape with `none` as its establishment.
-    let lane = vec![step(&c, None, &[]), step(&c, None, &[])];
+    let lane = vec![musical_step(&c, None, &[]), musical_step(&c, None, &[])];
     let out = expand_lane(&lane, &c, true);
-    // the pre-turn row + its own (empty) establishment, then the song's 2 changeless steps.
+    // the pre-turn row + its own (empty) establishment, then the song's 2 changeless musical
+    // steps.
     assert_eq!(2 + 2, out.len());
     assert!(out.iter().all(|t| t.is_empty()));
     assert_eq!(
@@ -157,14 +159,14 @@ fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick()
 }
 
 #[test]
-fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
+fn expand_lane_settled_ticks_reconstruct_the_original_musical_steps() {
     let c = cfg();
     let lane = vec![
-        step(&c, Some(0), &[]),           // instrument set, silent
-        step(&c, Some(0), &[60]),         // single note
-        step(&c, Some(0), &[60, 64, 67]), // cold chord
-        step(&c, Some(0), &[60]),         // release two voices
-        step(&c, Some(0), &[]),           // release all
+        musical_step(&c, Some(0), &[]),           // instrument set, silent
+        musical_step(&c, Some(0), &[60]),         // single note
+        musical_step(&c, Some(0), &[60, 64, 67]), // cold chord
+        musical_step(&c, Some(0), &[60]),         // release two voices
+        musical_step(&c, Some(0), &[]),           // release all
     ];
     let out = expand_lane(&lane, &c, false);
 
@@ -172,7 +174,7 @@ fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
     let settled: Vec<&SingleTickNotes> = out.iter().filter(|t| !t.stack_bit).collect();
     assert_eq!(lane.len(), settled.len());
 
-    // and each settled tick reproduces that step's note-on + instrument (polyphony is
+    // and each settled tick reproduces the note-on + instrument of its musical step (polyphony is
     // within the finger budget, so nothing is dropped).
     for (orig, got) in lane.iter().zip(settled.iter()) {
         assert_eq!(orig.note_on, got.note_on);
@@ -184,8 +186,8 @@ fn expand_lane_settled_ticks_reconstruct_the_original_steps() {
 fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
     let c = cfg();
     let lane = vec![
-        step(&c, Some(0), &[60, 64, 67]), // strike the triad
-        step(&c, Some(0), &[]),           // release everything
+        musical_step(&c, Some(0), &[60, 64, 67]), // strike the triad
+        musical_step(&c, Some(0), &[]),           // release everything
     ];
     let out = expand_lane(&lane, &c, false);
     let last = out.last().unwrap();
@@ -202,17 +204,17 @@ fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
 #[test]
 fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
     let c = cfg();
-    // build a 2-note sustain WITHOUT a chord onset (one note per step), then release both at
-    // once — so the only stack under test is the simultaneous *release* (c = 2).
+    // build a 2-note sustain WITHOUT a chord onset (one note per musical step), then release
+    // both at once — so the only stack under test is the simultaneous *release* (c = 2).
     let lane = vec![
-        step(&c, None, &[60]),     // strike C            → finger0, normal tick
-        step(&c, None, &[60, 64]), // add E (finger1)     → 1 change, normal tick
-        step(&c, None, &[]),       // release BOTH        → 2 changes ⇒ stack of 2
+        musical_step(&c, None, &[60]),     // strike C            → finger0, normal tick
+        musical_step(&c, None, &[60, 64]), // add E (finger1)     → 1 change, normal tick
+        musical_step(&c, None, &[]),       // release BOTH        → 2 changes ⇒ stack of 2
     ];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(4, out.len()); // 1 + 1 + 2
 
-    // only the release step stacks; its continuation tick carries the look-ahead bit.
+    // only the release musical step stacks; its continuation tick carries the look-ahead bit.
     let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
     assert_eq!(vec![false, false, true, false], bits);
 
@@ -234,8 +236,8 @@ fn expand_lane_treats_a_single_finger_relocation_as_one_tick() {
     // one melodic voice C → D. It is the same (lowest) finger relocating, i.e. ONE change,
     // so it must NOT split — a relocation-strike is a single atomic event.
     let lane = vec![
-        step(&c, None, &[60]), // C on finger0
-        step(&c, None, &[62]), // D on finger0 (relocation)
+        musical_step(&c, None, &[60]), // C on finger0
+        musical_step(&c, None, &[62]), // D on finger0 (relocation)
     ];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(2, out.len()); // no stacking
@@ -257,8 +259,8 @@ fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
     // simultaneous-release test: whether events split is decided by slot changes after the
     // register relabel, not by counting note-ons/offs.)
     let lane = vec![
-        step(&c, None, &[60]), // C on finger0
-        step(&c, None, &[64]), // release C, strike E — E re-ranks onto finger0
+        musical_step(&c, None, &[60]), // C on finger0
+        musical_step(&c, None, &[64]), // release C, strike E — E re-ranks onto finger0
     ];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(2, out.len());
@@ -283,9 +285,10 @@ fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
     // finger-indexed stack order, and the collision only ever lands on a non-rendered
     // intermediate tick (the settled tick is collision-free and reconstructs correctly).
     let lane = vec![
-        step(&c, None, &[60]),     // C            → finger0
-        step(&c, None, &[60, 64]), // add E        → finger1 (slots [61,65])
-        step(&c, None, &[64, 67]), // release C, sustain E, strike G → re-rank ⇒ 2-tick stack
+        musical_step(&c, None, &[60]),     // C            → finger0
+        musical_step(&c, None, &[60, 64]), // add E        → finger1 (slots [61,65])
+        // release C, sustain E, strike G → re-rank ⇒ 2-tick stack
+        musical_step(&c, None, &[64, 67]),
     ];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(4, out.len()); // 1 + 1 + 2
@@ -540,9 +543,9 @@ fn finger_of(t: &SingleTickNotes, key: u8) -> usize {
 fn sticky_fingers_keep_a_held_key_on_its_finger() {
     let c = cfg();
     let mut lane = vec![
-        step(&c, None, &[60]),     // 60 → finger0
-        step(&c, None, &[60, 64]), // 64 fills the next free finger (1)
-        step(&c, None, &[64]),     // 60 released — 64 STAYS on finger1 (sticky)
+        musical_step(&c, None, &[60]),     // 60 → finger0
+        musical_step(&c, None, &[60, 64]), // 64 fills the next free finger (1)
+        musical_step(&c, None, &[64]),     // 60 released — 64 STAYS on finger1 (sticky)
     ];
     assign_sticky_fingers(&mut lane, &c);
     assert_eq!(
@@ -565,10 +568,10 @@ fn moving_hand_relabels_fingers_by_register() {
     let c = cfg();
     // two disjoint keys alternating; onset order (70 first) differs from pitch order.
     let mut lane = vec![
-        step(&c, None, &[70]),
-        step(&c, None, &[60]),
-        step(&c, None, &[70]),
-        step(&c, None, &[60]),
+        musical_step(&c, None, &[70]),
+        musical_step(&c, None, &[60]),
+        musical_step(&c, None, &[70]),
+        musical_step(&c, None, &[60]),
     ];
     assign_moving_hand_fingers(&mut lane, &c);
     // after the register relabel, the LOWER pitch (60) gets the lower finger index
@@ -582,7 +585,7 @@ fn moving_hand_relabels_fingers_by_register() {
 #[test]
 fn moving_hand_chord_fingers_are_pitch_ordered() {
     let c = cfg();
-    let mut lane = vec![step(&c, None, &[60, 64, 67])];
+    let mut lane = vec![musical_step(&c, None, &[60, 64, 67])];
     assign_moving_hand_fingers(&mut lane, &c);
     // a simultaneous chord lays the three keys onto fingers 0,1,2 ascending by pitch.
     assert_eq!(
@@ -597,13 +600,13 @@ fn moving_hand_chord_fingers_are_pitch_ordered() {
 
 #[test]
 fn note_sequence_config_timing_matches_the_documented_grid() {
-    // defaults: 960 TPQN, 120 bpm, quantization 192 ⇒ 600 ticks/min, 100 ms/tick
-    // (the worked example in note_sequence.rs / CLAUDE.md).
+    // defaults: 960 TPQN, 120 bpm, quantization 192 ⇒ 600 musical steps/min, 100 ms for each
+    // musical step (the worked example in note_sequence.rs / CLAUDE.md).
     let c = NoteSequenceConfig::new();
-    assert!((c.ticks_per_minute() - 600.0).abs() < 1e-9);
+    assert!((c.musical_steps_per_minute() - 600.0).abs() < 1e-9);
     assert_eq!(
         core::time::Duration::from_millis(100),
-        c.duration_per_tick()
+        c.duration_per_musical_step()
     );
 }
 
@@ -612,15 +615,15 @@ fn note_sequence_config_timing_matches_the_documented_grid() {
 // ---------------------------------------------------------------------------
 
 /// The multi-track merge that turns a raw `Smf` into a single delta-resolved event
-/// stream. We hand-build tiny `Smf`s so tick/µs accumulation, tempo changes, and the
+/// stream. We hand-build tiny `Smf`s so MIDI tick/µs accumulation, tempo changes, and the
 /// cross-track delta subtraction are all exactly predictable.
 mod merge {
     use super::*;
     use midly::{Format, Header, Timing, TrackEvent, TrackEventKind};
 
     const TPQN: u16 = 960;
-    // default 120 bpm = 500_000 µs/qn ⇒ 500_000 / 960 µs per tick.
-    const US_PER_TICK: f64 = 500_000.0 / TPQN as f64;
+    // default 120 bpm = 500_000 µs/qn ⇒ 500_000 / 960 µs per MIDI tick.
+    const US_PER_MIDI_TICK: f64 = 500_000.0 / TPQN as f64;
 
     fn ev(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
         TrackEvent {
@@ -649,12 +652,12 @@ mod merge {
             tracks,
         }
     }
-    fn ticks(e: &crate::song::note_sequence::TickedEvent) -> u32 {
-        e.abs_tick_after_delta.as_int()
+    fn midi_ticks(e: &crate::song::note_sequence::MidiTickedEvent) -> u32 {
+        e.abs_midi_tick_after_delta.as_int()
     }
 
     #[test]
-    fn accumulates_absolute_ticks_and_microseconds() {
+    fn accumulates_absolute_midi_ticks_and_microseconds() {
         let s = smf(vec![vec![
             ev(0, tempo(500_000)),
             ev(480, note_on(0, 60)),
@@ -664,39 +667,39 @@ mod merge {
         let res = merge_events(s);
         // tempo + 2 notes are kept; EndOfTrack is dropped.
         assert_eq!(3, res.len());
-        assert_eq!(0, ticks(&res[0]));
-        assert_eq!(480, ticks(&res[1]));
-        assert_eq!(960, ticks(&res[2]));
-        assert!((res[2].abs_us_after_delta - 960.0 * US_PER_TICK).abs() < 1e-6);
+        assert_eq!(0, midi_ticks(&res[0]));
+        assert_eq!(480, midi_ticks(&res[1]));
+        assert_eq!(960, midi_ticks(&res[2]));
+        assert!((res[2].abs_us_after_delta - 960.0 * US_PER_MIDI_TICK).abs() < 1e-6);
     }
 
     #[test]
-    fn a_tempo_change_rescales_later_microseconds_not_ticks() {
+    fn a_tempo_change_rescales_later_microseconds_not_midi_ticks() {
         let s = smf(vec![vec![
-            ev(480, note_on(0, 60)), // tick 480 @ 500_000 µs/qn
-            ev(0, tempo(250_000)),   // halve the tempo (µs/tick) from here
-            ev(480, note_on(0, 60)), // tick 960, but only +half the µs
+            ev(480, note_on(0, 60)), // MIDI tick 480 @ 500_000 µs/qn
+            ev(0, tempo(250_000)),   // halve the tempo (µs/MIDI tick) from here
+            ev(480, note_on(0, 60)), // MIDI tick 960, but only +half the µs
             ev(0, eot()),
         ]]);
         let res = merge_events(s);
         let last = res.last().unwrap();
-        assert_eq!(960, ticks(last)); // ticks are tempo-independent
+        assert_eq!(960, midi_ticks(last)); // MIDI ticks are tempo-independent
         // µs = 480·(500_000/960) + 480·(250_000/960).
         let expected = 480.0 * (500_000.0 + 250_000.0) / TPQN as f64;
         assert!((last.abs_us_after_delta - expected).abs() < 1e-6);
     }
 
     #[test]
-    fn interleaves_two_tracks_by_global_tick() {
-        // track0 fires at tick 0, track1 at tick 480 — the merge must subtract the
-        // consumed delta from the other track so the global tick stays monotonic.
+    fn interleaves_two_tracks_by_global_midi_tick() {
+        // track0 fires at MIDI tick 0, track1 at MIDI tick 480 — the merge must subtract the
+        // consumed delta from the other track so the global MIDI tick stays monotonic.
         let s = smf(vec![
             vec![ev(0, note_on(0, 60)), ev(960, eot())],
             vec![ev(480, note_on(1, 67)), ev(480, eot())],
         ]);
         let res = merge_events(s);
         assert_eq!(2, res.len());
-        assert_eq!(0, ticks(&res[0]));
-        assert_eq!(480, ticks(&res[1]));
+        assert_eq!(0, midi_ticks(&res[0]));
+        assert_eq!(480, midi_ticks(&res[1]));
     }
 }

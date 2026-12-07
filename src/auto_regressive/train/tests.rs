@@ -73,7 +73,7 @@ fn the_handed_in_predecessor_answers_the_windows_first_tick() {
 
 #[test]
 fn lanes_do_not_leak_into_each_other() {
-    // The predecessor lookup steps back one whole TICK (LANES entries), not one entry — an
+    // The predecessor lookup reads one whole TICK earlier (LANES entries), not one entry — an
     // off-by-one there would read the neighbouring lane's state.
     let active = active_of(&[&[0, 5], &[5], &[]]);
     let w = lane_tick_weights(&active, &silent_row(), 10.0, true);

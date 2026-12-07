@@ -27,7 +27,7 @@
 //!
 //! # Span, and what teacher-forcing can and cannot show
 //!
-//! Exactly the span the periodic renders use — `sample_seed_ticks + sample_max_steps` ticks of
+//! Exactly the span the periodic renders use — `sample_seed_ticks + sample_max_ticks` ticks of
 //! actual song, on the fixed sample song at `LaneOrder::Sorted` — so the dump explains the
 //! `.mid` files already scored by `scripts/midi_stat.py`. It is one chunked forward
 //! (`super::chunked_span`), the same call training makes over a window, with the timing taken
@@ -111,7 +111,7 @@ pub fn lane_diag(
     log::info!("lane-diag: model loaded");
 
     // The render span, in ticks of actual song (the lead-in rides on top, as always).
-    let ticks = training_config.sample_seed_ticks + training_config.sample_max_steps;
+    let ticks = training_config.sample_seed_ticks + training_config.sample_max_ticks;
     let real = build_aligned_seed_patches(&song, &io, ticks, &device);
     let total = real.len();
     assert!(total >= 2, "lane-diag needs at least one input tick");
@@ -134,7 +134,7 @@ pub fn lane_diag(
         &model,
         &gen_config,
         &real,
-        &timing.step_pos,
+        &timing.musical_step_pos,
         &mut cursors,
         &device,
     );
@@ -232,7 +232,7 @@ fn free_run_dump(
     let io = training_config.io.clone();
     let io_dim = io.io_dim();
     // Exactly the render's shape: `sample_seed_ticks` of real song (plus the lead-in on top)
-    // teacher-forced, then `sample_max_steps` of free run.
+    // teacher-forced, then `sample_max_ticks` of free run.
     let seed = build_aligned_seed_patches(song, &io, training_config.sample_seed_ticks, device);
     let gen_config = GenerationConfig::new(
         model_config.clone(),
@@ -243,10 +243,10 @@ fn free_run_dump(
     // ONE song: `items` defaults to 10 and `rollout` loops over it, which would concatenate ten
     // trajectories into the capture (and write ten `.mid`s).
     .with_items(1)
-    .with_max_steps(training_config.sample_max_steps)
+    .with_max_ticks(training_config.sample_max_ticks)
     .with_seed(training_config.run.seed);
 
-    let total = seed.len() + training_config.sample_max_steps;
+    let total = seed.len() + training_config.sample_max_ticks;
     let mut capture = super::RolloutCapture::default();
     // One decode, sampled — the render a listener hears, and the one the symptom lives in.
     let outputs = [(crate::sampling::DecodeSource::Sampled, "generation")];
@@ -294,7 +294,7 @@ fn free_run_dump(
     log::info!(
         "lane-diag: wrote {out_dir:?} ({} seed ticks + {} free-run)",
         seed.len(),
-        training_config.sample_max_steps
+        training_config.sample_max_ticks
     );
     Ok(())
 }

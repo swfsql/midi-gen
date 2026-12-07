@@ -676,7 +676,7 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
 #[test]
 fn a_hold_only_window_is_already_correct_under_the_copy_path() {
     // With `prev_copy` and the gates init-open, repeating one tick forever is predicted
-    // correctly from step 0 — the property the whole design leans on. The `changed`
+    // correctly from training step 0 — the property the whole design leans on. The `changed`
     // population is empty except for window tick 0, so it reads vacuously.
     let device = Device::default();
     let io = tiny_io();

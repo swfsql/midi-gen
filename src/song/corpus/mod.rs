@@ -14,7 +14,7 @@ use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::path::{Path, PathBuf};
 
-/// Which of the 16 lane slots each parsed MIDI channel lands in.
+/// Which of the 16 lanes each parsed MIDI channel lands in.
 ///
 /// **Lane 9 never moves.** [`DRUM_LANE`] is not a convention in this codebase, it is the
 /// *definition* of drum-ness: the row writer picks the flat `DRUM_KEYS` segment over
@@ -35,8 +35,8 @@ pub enum LaneOrder {
     /// instrument's program value, ties broken by original channel index. No RNG.
     ///
     /// Deterministic and reproducible across runs, which is what the periodic diagnostic
-    /// renders want. As *training* data it is a shortcut: a lane's first instrument is
-    /// back-filled to tick 0 by the parse
+    /// renders want. As *training* data it is a shortcut: a channel's first instrument is
+    /// back-filled to musical step 0 by the parse
     /// ([`notes_sequence`](crate::song::note_sequence::notes_sequence)), so this key is
     /// exactly what the opening lead-in establishes for that lane — sorting by it makes the
     /// lane index a monotone code for the very quantity the lead-in head is supervised to
@@ -109,7 +109,7 @@ pub async fn midi_reader_worker(
                 lane_order,
                 &mut rng,
             );
-            // Stamp the canonical per-song id so the AE trainer can key per-lane
+            // Stamp the canonical per-song id so the AE trainer can key per-channel
             // loss scores by `(song, original_channel)`.
             channels_notes.song_id = song_hash(&song.0);
             if let Err(_err) = songs_tx.send(channels_notes).await {
@@ -151,7 +151,7 @@ pub fn smf_to_channels_notes(
             let drum = lanes.remove(DRUM_LANE);
             match lane_order {
                 LaneOrder::Sorted => {
-                    // A lane's instrument is its first tick that selects one
+                    // A channel's instrument is its first musical step that selects one
                     // (`InstrumentIndex.0` is monotonic in program value, with drums at the
                     // high end — see `instruments.rs`). Silent (no-instrument) lanes sort
                     // last via a sentinel key; ties break by original channel index for
@@ -178,7 +178,7 @@ pub fn smf_to_channels_notes(
         channels[i] = notes;
     }
     // `song_id` defaults to 0 here; the training reader stamps the real per-song
-    // hash after this call (the only path that scores lanes).
+    // hash after this call (the only path that scores channels).
     ChannelsNotes {
         channels,
         song_id: 0,

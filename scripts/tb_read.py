@@ -5,7 +5,7 @@
 `<logdir>/<chart>/<series>` (that is what `add_scalars` does), so the tree under
 `ar-tensorboard/` is exactly two levels deep and every leaf holds `events.out.tfevents.*`
 files — one per process launch, since the restart loop relaunches training every
-`max_runtime_secs`. This reads all of them, in step order.
+`max_runtime_secs`. This reads all of them, in training-step order.
 
 Both formats here are hand-rolled and dependency-free (neither `tensorboard` nor `protobuf`
 is installed on the training host):
@@ -117,10 +117,10 @@ def _event(record):
 
 
 def series(directory):
-    """All `(step, value)` points in one series directory, sorted by step.
+    """All `(step, value)` points in one series directory, sorted by training step.
 
     Every launch of the training process opens its own `events.out.tfevents.*` in the same
-    directory, so a resumed run has several and they interleave in step order.
+    directory, so a resumed run has several and they interleave in training-step order.
     """
     points = []
     for f in sorted(glob.glob(os.path.join(directory, "events.out.tfevents.*"))):

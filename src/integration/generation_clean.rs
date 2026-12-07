@@ -483,17 +483,18 @@ fn a_named_change_that_moves_nothing_is_reported_as_a_hold() {
 }
 
 #[test]
-fn a_no_op_change_mid_stack_holds_without_settling_the_step() {
+fn a_no_op_change_mid_stack_holds_without_settling_the_musical_step() {
     // The dangerous half, and the one the fix inverts. Both readings of a mid-stack no-op are
     // off-distribution: `acting = none` WITH `stack = 1` never co-occurs on the grid (`align`
-    // tiles a step completely with its `Σᵢ cᵢ` change-ticks, so a tick with no actor is always
-    // a one-tick step), and settling the step instead lets a CONTENT miss rewrite the CLOCK.
+    // tiles a musical step completely with its `Σᵢ cᵢ` change-ticks, so a tick with no actor
+    // is always a one-tick musical step), and settling the musical step instead lets a CONTENT
+    // miss rewrite the CLOCK.
     //
     // The second is far more expensive, because content misses are not rare. HAR-036 settled,
     // and its free run spent 220 musical steps on 256 ticks against the grid's 131 — the song
-    // raced past at ~1.6× with most of its events dropped. So the step keeps the model's own
-    // "more coming" and only the actor is dropped; the runaway guard still bounds a run of
-    // them.
+    // raced past at ~1.6× with most of its events dropped. So the musical step keeps the
+    // model's own "more coming" and only the actor is dropped; the runaway guard still bounds
+    // a run of them.
     let io = io_tiny();
     let device = Device::default();
     let silent = lane3_rows(&io, false);
@@ -515,7 +516,7 @@ fn a_no_op_change_mid_stack_holds_without_settling_the_step() {
     assert_eq!(None, got[2].actor, "the no-op is a hold");
     assert!(
         got[2].more,
-        "a no-op must not settle the step: the stack bit is the model's answer about \
+        "a no-op must not settle the musical step: the stack bit is the model's answer about \
          TIMING and the miss was about CONTENT"
     );
     assert_eq!(None, got[3].actor);
@@ -675,7 +676,7 @@ fn a_named_change_that_cannot_move_holds_without_touching_the_clock() {
     assert_eq!(None, got.actor, "a second establishment moves nothing — a hold");
     assert!(
         got.more,
-        "…and the hold must not settle the step: the model said more was coming"
+        "…and the hold must not settle the musical step: the model said more was coming"
     );
 }
 
@@ -867,11 +868,11 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
     // It covers what the per-lane projection test cannot: the freeze store (only the acting
     // lane's row is refreshed, the other fifteen carry over), the scheduler-column overlay
     // (`pin_schedule_columns`, the generation twin of `RowOverlay`), the opening lead-in, and
-    // a step wide enough to serialize across lanes.
+    // a musical step wide enough to serialize across lanes.
     //
     // The restrike PULSE is in scope and `restruck_plus_single` is here for it: the grid keeps
     // a lane's bit on the settled row it froze on and drops it once the lane is merely waiting
-    // out a later step, and `pin_schedule_columns` reproduces that from the other side by
+    // out a later musical step, and `pin_schedule_columns` reproduces that from the other side by
     // expiring the pulse at each musical-step boundary. Both readings used to be wrong in
     // opposite directions and the disagreement was invisible to every other test.
     let device = Device::default();
@@ -902,7 +903,7 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
         let mut prev_more = false;
         let mut restrikes = 0usize;
         for t in 0..len {
-            let new_step = [!prev_more];
+            let new_musical_step = [!prev_more];
             prev_more = grid[t * LANES * io_dim + stack_at(&io)] > 0.5;
             let tick = Tensor::<3>::from_data(
                 burn::tensor::TensorData::new(
@@ -930,8 +931,15 @@ fn the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick() {
                 &device,
             );
             let merged = stored * mask.clone() + clean * (mask.neg() + 1.);
-            let pinned =
-                pin_schedule_columns(merged, &schedules, &frozen, &new_step, 1, &io, &device);
+            let pinned = pin_schedule_columns(
+                merged,
+                &schedules,
+                &frozen,
+                &new_musical_step,
+                1,
+                &io,
+                &device,
+            );
             carried = pinned.into_data().iter::<f32>().collect();
 
             let want = &grid[t * LANES * io_dim..(t + 1) * LANES * io_dim];

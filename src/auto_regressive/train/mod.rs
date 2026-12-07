@@ -3,15 +3,15 @@
 //! The pipeline is a small tokio graph, all `bounded(2)` so nothing runs far ahead:
 //!
 //! ```text
-//! midi_reader_worker   glob → parse → note-sequence (shuffled)   CPU
+//! midi_reader_worker   glob → parse → note-sequence (shuffled)    CPU
 //!        ↓ ChannelsNotes
-//! prep_worker          expand + segment + align + collections    CPU
+//! prep_worker          expand + segment + align + collections     CPU
 //!        ↓ PreparedSong
-//! trainer              window slice → forward → backward → step  GPU
+//! trainer              window slice → forward → backward → update GPU
 //! ```
 //!
 //! Only the trainer touches the device — one CUDA stream (`max_streams = 1`), so nothing may
-//! overlap the train step. Unlike the two-stage era there is no encode to cache: the model
+//! overlap the training step. Unlike the two-stage era there is no encode to cache: the model
 //! consumes the io directly, so the whole preparation is cheap host work.
 
 pub(crate) mod aligned;
@@ -75,7 +75,7 @@ pub struct TrainingConfig {
 
     /// Rollout length (ticks) for the periodic generated `.mid` samples.
     #[config(default = 256)]
-    pub sample_max_steps: usize,
+    pub sample_max_ticks: usize,
 
     /// How many of the seed song's real aligned ticks to **teacher-force** before the sample
     /// free-runs — counted in ticks of actual song: the opening lead-in's per-lane
@@ -117,9 +117,9 @@ pub struct TrainingConfig {
     /// par with the onset it mirrors.
     ///
     /// Measured motivation (HAR-030 @ e7528): the run's gated `changed_isolated` population
-    /// sat pinned one lane-tick short for thousands of steps on exactly such a tick — a
-    /// one-step phrase break — where the model emitted the copy verbatim (gate logit +5.8,
-    /// copy gate wide open) while releasing the *same* lane and finger correctly elsewhere.
+    /// sat pinned one lane-tick short for thousands of training steps on exactly such a tick
+    /// — a phrase break of one musical step — where the model emitted the copy verbatim (gate
+    /// logit +5.8, copy gate wide open) while releasing the *same* lane and finger correctly elsewhere.
     /// Release-to-silence is also what free-running generation fails at most visibly: a note
     /// that never ends is a stuck note.
     ///

@@ -147,10 +147,11 @@ pub(super) fn two_note_song() -> Smf<'static> {
     }
 }
 
-/// A song with a **2-note chord on channel 0** (both struck on the same step ⇒ that step
-/// serializes into a stack of ≥2 ticks) and a **single note on channel 1** (1 tick). The
-/// per-step change counts differ across lanes, so the global grid must widen that step to
-/// `D = max cᵢ` and freeze channel 1 for the extra ticks — the alignment behavior under test.
+/// A song with a **2-note chord on channel 0** (both struck on the same musical step ⇒ that
+/// musical step serializes into a stack of ≥2 ticks) and a **single note on channel 1** (1
+/// tick). The change counts of that musical step differ across lanes. So the global grid must
+/// widen it to `D = max cᵢ` and freeze channel 1 for the extra ticks — the alignment behavior
+/// under test.
 pub(super) fn chord_plus_single_song() -> Smf<'static> {
     Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
@@ -170,15 +171,16 @@ pub(super) fn chord_plus_single_song() -> Smf<'static> {
 /// A song that **re-articulates on both lanes at once**, which is what it takes to reach both
 /// halves of the restrike pulse's lifetime.
 ///
-/// Two channels sound, re-strike on the same middle step (a note-off and a note-on at one
-/// quantized time — the restrike bit's definition), and release together. Lanes take their
-/// turns in ascending index, so that middle step serializes into two ticks and:
+/// Two channels sound, re-strike on the same middle musical step, and release together. A
+/// re-strike is a note-off and a note-on at one quantized time — the restrike bit's
+/// definition. Lanes take
+/// their turns in ascending index, so that middle musical step serializes into two ticks and:
 ///
 /// - channel 0 restrikes on the FIRST of them and is then **frozen** for the second, still
-///   inside the step it struck in — its pulse is live and must survive;
-/// - channel 1 restrikes on the second, and at the first tick of the release step it is
-///   **waiting** out channel 0's turn — showing the row it froze on, pulse and all, one step
-///   too late.
+///   inside the musical step it struck in — its pulse is live and must survive;
+/// - channel 1 restrikes on the second, and at the first tick of the release musical step it
+///   is **waiting** out channel 0's turn — showing the row it froze on, pulse and all, one
+///   musical step too late.
 ///
 /// No other fixture in this file reaches either.
 pub(super) fn restruck_pair_song() -> Smf<'static> {
@@ -186,15 +188,15 @@ pub(super) fn restruck_pair_song() -> Smf<'static> {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
         tracks: vec![vec![
             ev(0, tempo(500_000)),
-            ev(0, note(0, 60, true)), // both sound through step 0
+            ev(0, note(0, 60, true)), // both sound through musical step 0
             ev(0, note(1, 67, true)),
-            // step 1: each closes and reopens at the same quantized time — a RESTRIKE, on both
-            // lanes, so the step serializes into two ticks.
+            // musical step 1: each closes and reopens at the same quantized time — a RESTRIKE,
+            // on both lanes, so the musical step serializes into two ticks.
             ev(192, note(0, 60, false)),
             ev(0, note(0, 60, true)),
             ev(0, note(1, 67, false)),
             ev(0, note(1, 67, true)),
-            ev(192, note(0, 60, false)), // step 2: both release
+            ev(192, note(0, 60, false)), // musical step 2: both release
             ev(0, note(1, 67, false)),
             ev(0, eot()),
         ]],

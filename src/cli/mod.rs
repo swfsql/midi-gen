@@ -354,7 +354,7 @@ impl AppArgs {
     }
 
     /// Keep at most `limit` historical checkpoint pairs in the artifacts dir,
-    /// deleting the oldest (by file mtime). History files are the per-step
+    /// deleting the oldest (by file mtime). History files are the per-training-step
     /// `{prefix}model-*` / `{prefix}optim-*` binaries written by
     /// [`Self::save_model_as`] / [`Self::save_optim_as`]; the canonical
     /// `{prefix}model` / `{prefix}optim` files are **never** touched. `limit == 0`
@@ -449,7 +449,7 @@ impl AppArgs {
         }
     }
 
-    /// Scan the artifacts dir for per-step history checkpoints
+    /// Scan the artifacts dir for per-training-step history checkpoints
     /// `{prefix}model-e{epoch}-it{step}.{ext}` and return the `(epoch, step)` of
     /// the newest (largest `step`), or `None` when there is no history to resume
     /// from. Used to continue a run started against a pre-existing directory.
@@ -478,7 +478,7 @@ impl AppArgs {
 
     /// Persist the current global training step (the optimizer-step counter that
     /// drives the LR schedule) so a future run can resume the schedule. Writes the
-    /// canonical [`TRAINING_STATE_FILE`] (latest step).
+    /// canonical [`TRAINING_STATE_FILE`] (latest training step).
     pub fn save_step(&self, step: usize) {
         let path = self
             .artifacts_path
@@ -528,7 +528,7 @@ fn parse_ckpt(ckpt: &str) -> Option<(usize, usize)> {
 
 /// Create the artifacts directory; when `delete` is set, remove any existing
 /// (stage-`prefix`ed) `model`/`optim`/`training_state` files first — including
-/// the per-step checkpoint history (`model-*`/`optim-*`), so a wiped run does
+/// the per-training-step checkpoint history (`model-*`/`optim-*`), so a wiped run does
 /// not accidentally resume from a stale epoch.
 pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
     if delete {
@@ -568,7 +568,7 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
 pub const TRAINING_CONFIG_FILE: &str = "training_config.json";
 /// Filename for the persisted model config.
 pub const MODEL_CONFIG_FILE: &str = "model_config.json";
-/// Filename for the persisted mutable training state (the global optimizer-step
+/// Filename for the persisted mutable training state (the global training-step
 /// counter that drives the LR schedule), enabling schedule-resume.
 pub const TRAINING_STATE_FILE: &str = "training_state.json";
 /// Filename for the AE per-lane loss "ceiling" scores
@@ -590,12 +590,12 @@ pub const Z_CACHE_CATALOG_FILE: &str = "zcache_catalog.csv";
 
 /// Mutable training state persisted alongside the model checkpoints.
 ///
-/// Currently just the global optimizer-step counter (the input to the LR
+/// Currently just the global training-step counter (the input to the LR
 /// schedule). Kept as its own JSON so a future run can resume the schedule
-/// without re-deriving the step from epoch/patch bookkeeping.
+/// without re-deriving the training step from epoch/patch bookkeeping.
 #[derive(Config, Debug)]
 pub struct TrainingState {
-    /// Global, 0-indexed optimizer step reached at the last checkpoint.
+    /// Global, 0-indexed training step reached at the last checkpoint.
     pub step: usize,
 }
 /// Base filename (without extension) for the persisted model weights.
@@ -619,7 +619,7 @@ fn record_path(base: &Path) -> PathBuf {
 }
 
 /// Mark a file read-only (best-effort; logs a warning on failure). Used for the
-/// immutable per-step history checkpoints. Note unlinking the file later (e.g. in
+/// immutable per-training-step history checkpoints. Note unlinking the file later (e.g. in
 /// `prune_checkpoints`) is governed by directory write permission, not this bit.
 /// `set_readonly`/`set_writable` are cross-platform (std maps the bit per OS).
 fn set_readonly(path: &Path) {

@@ -3,7 +3,7 @@
 //! The pure parts (`Stage::parse`, `prefix`, `parse_ckpt`) are exact string logic. The
 //! checkpoint helpers (`latest_checkpoint`, `prune_checkpoints`) drive the graceful-restart
 //! loop that sheds the long-run RAM leak, so we exercise them against a real temp
-//! artifacts directory: the newest step must be found, and pruning must keep exactly the
+//! artifacts directory: the newest training step must be found, and pruning must keep exactly the
 //! newest `limit` snapshots (model + optim) by mtime.
 
 use super::*;
@@ -123,7 +123,7 @@ fn latest_checkpoint_finds_the_highest_step() {
     write_ckpt(&d.0, "e0-it10", std::time::UNIX_EPOCH);
     write_ckpt(&d.0, "e1-it250", std::time::UNIX_EPOCH);
     write_ckpt(&d.0, "e1-it90", std::time::UNIX_EPOCH);
-    // a canonical (non-history) file must be ignored (no `-` step suffix).
+    // a canonical (non-history) file must be ignored (no `-it` training-step suffix).
     std::fs::write(d.0.join(format!("ar-{MODEL_NAME}.{RECORD_EXT}")), b"x").unwrap();
 
     assert_eq!(Some((1, 250)), args_in(&d.0).latest_checkpoint());
@@ -195,7 +195,7 @@ impl ModelConfigExt for TinyConfig {
     }
 }
 
-/// One AdamW step on `loss = sum(w)` (gradient of ones), creating/advancing the
+/// One AdamW training step on `loss = sum(w)` (gradient of ones), creating/advancing the
 /// optimizer state for `w`.
 fn step_once(model: TinyModel, optim: &mut ModuleOptimizer) -> TinyModel {
     let loss = model.w.val().sum();
@@ -250,7 +250,7 @@ fn optim_state_survives_relaunch_without_growing() {
     let device = Device::default().autodiff();
     let optim_config = AdamWConfig::new();
 
-    // Process 1: init, one step (creates the AdamW state), checkpoint.
+    // Process 1: init, one training step (creates the AdamW state), checkpoint.
     let model = args.load_or_save_model(&TinyConfig {}, &device);
     let live_id = model.w.id.val();
     let mut optim = args.load_or_save_optim(&optim_config);
@@ -258,7 +258,7 @@ fn optim_state_survives_relaunch_without_growing() {
     args.save_model(&model);
     args.save_optim(&optim);
 
-    // AdamW state for the single param = moment_1 + moment_2, first step ⇒ time = 1.
+    // AdamW state for the single param = moment_1 + moment_2, first training step ⇒ time = 1.
     let (ids, time) = optim_file_facts(&d.0);
     assert_eq!(vec![Some(live_id); 2], ids);
     assert_eq!(1, time);

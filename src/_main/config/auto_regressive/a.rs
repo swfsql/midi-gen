@@ -63,7 +63,7 @@ pub fn block_config() -> Mamba3Config {
         .with_dt_max(0.1)
         // …and a draw below this floor is raised to it. No effect here: dt_min is above it.
         .with_dt_init_floor(1e-4)
-        // The runtime clamp of Δ after its softplus: one tick takes a step of at most 10.
+        // The runtime clamp of Δ after its softplus: one tick takes a step size of at most 10.
         .with_dt_limit((0., 10.))
         // A bias on the block's own in_proj and out_proj. The per-layer MLP follows this flag
         // too.
@@ -112,7 +112,7 @@ pub fn io() -> IoConfig {
         .with_restrike_pos_weight(6.0)
         .with_restrike_loss_weight(1.0)
         // Stack bit: the same collapse guard for the serialization flag (positives are only
-        // the continuation ticks of a multi-change step). Watch `stack_recall`.
+        // the continuation ticks of a multi-change musical step). Watch `stack_recall`.
         .with_stack_pos_weight(6.0)
         .with_stack_loss_weight(1.0)
         // The serialized grammar's scheduler: `P(which lane moves next)` — one 17-way
@@ -199,8 +199,8 @@ pub fn model_config() -> IoArConfig {
         // A/B control; 384 (= d_model) is the invertible case the assert rejects.
         .with_lane_address_rank(Some(256))
         // The structural rim copy: "the next tick repeats this one" is a fixed affine map of
-        // the input, so holds and freezes are correct from step 0 and the temporal path owes
-        // only the transition deltas. Load-bearing — see the model docs.
+        // the input, so holds and freezes are correct from training step 0 and the temporal
+        // path owes only the transition deltas. Load-bearing — see the model docs.
         .with_prev_copy(true)
         .with_copy_scale_init(6.0)
         .with_copy_combiner(false)
@@ -237,7 +237,7 @@ pub fn model_config() -> IoArConfig {
 pub fn training_config() -> TrainingConfig {
     let warmup = 50;
     // Learning-rate schedule: linear warmup → cosine decay. `total_training_steps` is in
-    // optimizer steps (one per window), a tunable decay horizon rather than an exact run length.
+    // training steps (one per window), a tunable decay horizon rather than an exact run length.
     let lr = Lr::CosineAnnealing(
         CosineAnnealingLr::new(400_000)
             .with_max_lr(2e-4)
@@ -286,6 +286,6 @@ pub fn training_config() -> TrainingConfig {
         // Both counts are ticks of actual SONG: the opening lead-in's 16 establishment
         // ticks are teacher-forced on top of the seed, not taken out of it.
         .with_sample_seed_ticks(32) // real song ticks before the sample free-runs
-        .with_sample_max_steps(1024) // ticks generated after the seed
+        .with_sample_max_ticks(1024) // ticks generated after the seed
         .with_sample_teacher_forced(true)
 }

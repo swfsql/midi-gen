@@ -19,8 +19,8 @@ bootstraps seedlessly from the model itself. The SSM core comes from the sibling
 re-exports [`burn-stack`](../burn-stack/), which owns everything around the block: the layer
 stack, the residual schemes, the gated MLP, the class latents and their cursors, and the cache
 traversal. Test corpus = RuneScape `.mid`
-files (the `--corpus <dir>` directory): **415 songs**, **4902 note-bearing lanes** (a
-"lane" = one note-bearing MIDI channel of one song).
+files (the `--corpus <dir>` directory): **415 songs**, **4902 note-bearing channels** (a
+"channel" = one note-bearing MIDI channel of one song).
 
 > **This file describes the system as it is now, and stays run-agnostic.** Open work, the
 > measured evidence behind decisions already taken, and the decoder ring for old commits and
@@ -105,7 +105,8 @@ src/
 │  │                     #   regression = the per-head loss/metric units + regression_loss
 │  ├─ train/             # mod = TrainingConfig + async train entry + prep_worker;
 │  │  │                  #   aligned = ArGridPlan → AlignedGrid → AlignedSong (window views);
-│  │  │                  #     StepSpan = a lane's slice of a step (waiting/change/settled);
+│  │  │                  #     MusicalStepSpan = a lane's slice of a musical step
+│  │  │                  #       (waiting/change/settled);
 │  │  └─                 #   trainer = Env (immutable) / TrainerState (mutable) epoch driver
 │  └─ generation/        # mod = SmfState + clean_decoded_latents + the rollout + MIDI emission;
 │                        #   render = teacher-forced + ground-truth diagnostics;
@@ -116,7 +117,8 @@ src/
 │  ├─ device             # runtime dtype (dev-f16); tests pin the burn autodiff behaviour
 │  ├─ finger_bands       # `--stage sanity`: transition-rarity symbol/perplexity diagnostic
 │  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on
-│  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility; settled_step_masks =
+│  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility;
+│  │                     #   settled_musical_step_masks =
 │  │                     #   the in-mask-mass readout's reference
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
@@ -487,7 +489,7 @@ wrong in opposite directions.** The grid left a lane asserting its pulse for as 
 sat *waiting* out a later step, which made the copy wrong on a recurring pattern; generation
 cleared it the moment any other lane took a turn, which threw away live articulations once the
 lanes were serialized. Both now expire it exactly at the step boundary (`RowOverlay::waiting`
-and `pin_schedule_columns`' `new_step`), and the round-trip test
+and `pin_schedule_columns`' `new_musical_step`), and the round-trip test
 `integration::generation_clean::the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick`
 — real grid in, cleaner + freeze + overlay, diffed against the grid cell for cell — is red
 without either half.
@@ -592,7 +594,7 @@ that is the point, not a regression.
 
 Plus the **in-mask probability mass** readout
 (`note_on/in_mask`): the pitch-class softmax's mass on the classes inside the lane's settled
-running collection (`utils/frame_analysis::settled_step_masks`) — "did the model DISCOVER
+running collection (`utils/frame_analysis::settled_musical_step_masks`) — "did the model DISCOVER
 the scale by itself?". Under the factored layout this is **exact**: the mask's axis and the
 head's axis are the same 12 pitch classes, so it is a dot product rather than a sum over the
 128 keys sharing an in-mask class. Melodic lanes only (drums have no pitch classes). The
@@ -667,11 +669,11 @@ register-relabeled so finger index tracks pitch. (`assign_sticky_fingers` = the 
 fallback used for generation's streaming re-encode.)
 
 **Stacked event representation (`expand_lane`) — the model does NOT consume musical steps
-directly.** **Step** = one quantized slice of musical time; **tick** = one position the
-model consumes. A step where `c` fingers change state (strike/relocation/release/restrike,
+directly.** **Musical step** = one quantized slice of musical time; **tick** = one position the
+model consumes. A musical step where `c` fingers change state (strike/relocation/release/restrike,
 plus instrument change) is **serialized** into a **stack** of `c` ticks — one change per
-tick, instrument first then fingers ascending. `c ≤ 1` = a single normal tick. **A step
-spans ≥1 ticks; the settled (last) tick is the full step and the only one that renders.**
+tick, instrument first then fingers ascending. `c ≤ 1` = a single normal tick. **A musical step
+spans ≥1 ticks; the settled (last) tick is the full musical step and the only one that renders.**
 Every emitted tick **names** the change it applies (`SingleTickNotes::change`), which the io
 carries as the `acting` column plus the `change` one-hot — so the model reads the command
 instead of recovering it by diffing rows. `c` is also the lane's contribution to the grid's
@@ -841,7 +843,7 @@ loop so they cannot disagree on timing/cleaning/freeze: the free-run sample
 (`generation-*.mid`), the **teacher-forced render** (`teacher-forced-*.mid` — real io in,
 the model's own predictions out, so no drift is possible and what you hear is purely the
 per-tick distribution), and once per run the **ground-truth reference**
-(`quantized-song-*.mid`). `sample_seed_ticks` / `sample_max_steps` count ticks of **actual
+(`quantized-song-*.mid`). `sample_seed_ticks` / `sample_max_ticks` count ticks of **actual
 song**: `build_aligned_seed_patches` prepends the opening lead-in's `LANES` establishment
 ticks on top of the budget rather than spending it on them (the start latents cost no tick —
 they sit below `in_proj` and occupy no grid position), so the renders keep their length when
@@ -861,7 +863,7 @@ which no single render can show. The ground-truth dump is neither: every tick of
 (`Rollout::timing_from_real_grid`, i.e. `feed_real >= total`: the teacher-forced render and
 the ground-truth dump). `real_grid_timing` runs the same musical-step / freeze recurrence the
 free run does, but reads the **real** stack bits instead of the decoded ones, in one device
-sync for the whole span. It has to: `step_pos` is a *counter*, so one wrong decoded stack bit
+sync for the whole span. It has to: `musical_step_pos` is a *counter*, so one wrong decoded stack bit
 offsets the clock for the entire rest of the render. A free run must NOT do this — there the
 decode's own step count *is* the truth.
 
@@ -881,7 +883,7 @@ enabled, by `generation::tests::a_chunked_span_answers_every_tick_exactly_as_ste
 `Rollout::outputs` is a list, `decodes` is the model batch (`batch_size` stays one song), and
 each tick is a single batched `step`: `n` renders cost `n×` the arithmetic but the **same
 number of kernel launches**, which is what a batch-1 recurrent decode is bound by. Everything
-that was a per-rollout scalar (`settled`, `step_pos`, `pos_in_step`, `last_clean_info`, the
+that was a per-rollout scalar (`settled`, `musical_step_pos`, `pos_in_musical_step`, `last_clean_info`, the
 `SmfState`) is per-decode, laid out decode-major to match `clean_decoded_latents`'
 `ibatch · 16 + lane` rows, so a decode behaves exactly as it would in a rollout of its own.
 `clean_decoded_latents` therefore takes a **per-batch-row** `sources: &[DecodeSource]`.

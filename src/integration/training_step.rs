@@ -75,15 +75,15 @@ fn a_cache_carries_across_two_trained_windows() {
     let mut optim = AdamWConfig::new().init();
 
     // The song, counted by hand: the opening lead-in (16 ticks, lane `c` names its instrument
-    // at tick `c`), the strike step (channel 0's two fingers and channel 1's one finger, one
-    // change per tick ⇒ 3 ticks), the release step (the same 3 changes ⇒ 3 ticks), and the
-    // closing step, where nothing changes (1 tick).
+    // at tick `c`), the strike musical step (channel 0's two fingers and channel 1's one
+    // finger, one change per tick ⇒ 3 ticks), the release musical step (the same 3 changes ⇒
+    // 3 ticks), and the closing musical step, where nothing changes (1 tick).
     let a = aligned(chord_plus_single_song(), &io);
     assert_eq!(16 + 3 + 3 + 1, a.t_global());
 
     // Two whole windows at the trainer's stride `t − 1` (`TrainingConfig::window_start`) that
     // cover the song: ticks 0..=11, then 11..=22 — the end of the lead-in, the strike, the
-    // release and the closing step.
+    // release and the closing musical step.
     let t = 12;
     assert_eq!(2 * t - 1, a.t_global());
 

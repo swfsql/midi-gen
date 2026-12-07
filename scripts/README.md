@@ -21,15 +21,15 @@ file). This is the index.
 | `tb_read.py` | `ar-tensorboard/` | a series' value or trend, without launching TensorBoard |
 | `bpk_read.py` | `ar-model.bpk` | "what did the model decide?" — small learned scalars the loss curves cannot show |
 | `lane_diag.py` ⚠ | `lane-diag/` + `lane-diag-free/` dumps (`--lane-diag`) | **needs numpy** — does one lane's material end up on another (`BACKLOG.md` open item 1)? |
-| `instrument_changes.py` ⚠ | the corpus `.mid` files | **needs mido** — how often does a lane change instrument mid-song, and where in the song? |
+| `instrument_changes.py` ⚠ | the corpus `.mid` files | **needs mido** — how often does a channel change instrument mid-song, and where in the song? |
 
 ```bash
 ART=<artifacts>/HAR-032
 CORPUS=<corpus>
 
-# Score renders against the ground truth. `spurious` = onsets on lanes that are SILENT in the
+# Score renders against the ground truth. `spurious` = onsets on channels that are SILENT in the
 # reference span; on a teacher-forced render those cannot be drift, so they are the per-tick
-# distribution's false positives. `voiced` = onsets on the lanes that genuinely sound.
+# distribution's false positives. `voiced` = onsets on the channels that genuinely sound.
 # Falling spurious with steady voiced = a threshold problem; both falling = a knowledge problem.
 scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" "$ART/ar-sample-e*/teacher-forced-0-0.mid"
 
@@ -41,7 +41,7 @@ scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" \
   "$ART/ar-sample-e10595-it14006/teacher-forced-0-0.mid" \
   "$ART/ar-sample-e10595-it14006/teacher-forced-argmax-0-0.mid"
 
-# Per-channel dump of one file (onsets, median duration, 1-tick share, programs).
+# Per-channel dump of one file (onsets, median duration, 1-musical-step share, programs).
 scripts/midi_stat.py "$ART/ar-sample-e10595-it14006/generation-0-0.mid"
 
 # Every logged series, or a filtered set. `gate/specificity` also prints itself as the
@@ -76,11 +76,12 @@ prints that conversion next to the series.
 
 **A MIDI event is not a representation event.** Counting `ProgramChange` messages answers a
 question the model never sees: the parse keeps a running `active_instruments[16]`, stamps it
-onto each *note-on*, back-fills the first note's stamp to tick 0 and forward-fills every later
-one to the end of the song. So a program change with no note after it is invisible, a silent
-channel is no-instrument for the whole song, and a sounding one carries an instrument from
-tick 0. `instrument_changes.py` reproduces that pipeline rather than counting messages, which
-is why its sounding-lane total lands on the documented 4902 exactly — treat that agreement as
+onto each *note-on*, back-fills the first note's stamp to musical step 0 and forward-fills every
+later one to the end of the song. So a program change with no note after it is invisible, a
+silent channel is no-instrument for the whole song, and a sounding one carries an instrument
+from musical step 0. `instrument_changes.py` reproduces that pipeline rather than counting
+messages, which is why its sounding-channel total lands on the documented 4902 exactly — treat
+that agreement as
 the script's regression test if you edit it.
 
 **Guessed file offsets fail silently.** A `.bpk`'s `data_offsets` are relative to the start of
@@ -88,6 +89,6 @@ the tensor blob, not the file, and the length prefix is not a plain u32. Guessin
 returns plausible-looking floats read out of a neighbouring tensor — a decayed-looking
 `copy_scale` that is really someone else's weights. `bpk_read.load` derives the base as
 `len(file) - max(end offset)`, which is exact. Likewise `midi_stat` strips the diagnostic phase
-markers structurally (a marker key struck by all 16 channels on one tick) rather than
+markers structurally (a marker key struck by all 16 channels on one MIDI tick) rather than
 subtracting a fixed count per channel, because a free-run render carries the extra C5
 teacher->free-run marker that a teacher-forced one does not.

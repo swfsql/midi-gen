@@ -1,15 +1,15 @@
 # Mid-song instrument changes in the corpus, in the *representation's* terms.
 #
 # `note_sequence::parse` does not store a program change as an event. It keeps a running
-# `active_instruments[16]`, stamps it onto each note-on, and then builds a per-tick
+# `active_instruments[16]`, stamps it onto each note-on, and then builds a per-musical-step
 # sustained attribute out of the note stamps: the first note's instrument is back-filled to
-# tick 0 and every later note forward-fills to the end of the song. Consequences this script
-# reproduces exactly:
+# musical step 0 and every later note forward-fills to the end of the song. Consequences this
+# script reproduces exactly:
 #
 #   * a program change with no note after it is invisible;
 #   * a channel with no notes at all is "no-instrument" (group 0) for the whole song, and a
-#     channel with notes carries an instrument from tick 0 — so the io can never show a
-#     none -> instrument or instrument -> none transition;
+#     channel with notes carries an instrument from musical step 0 — so the io can never show
+#     a none -> instrument or instrument -> none transition;
 #   * a channel *can* change from one instrument to another mid-song, and that is what this
 #     script counts.
 #
@@ -18,7 +18,7 @@
 # group x member axes the io actually carries.
 #
 # Timing is the default `NoteSequenceConfig`: quantization 192 @ TPQN 960 @ 120 bpm =
-# 100 ms per quantized tick. mido resolves the tempo map for us, so a song with tempo
+# 100 ms per musical step. mido resolves the tempo map for us, so a song with tempo
 # changes lands on the same grid the Rust parse builds.
 #
 # Usage:
@@ -32,7 +32,7 @@ from collections import Counter
 
 import mido
 
-MS_PER_QUANTIZED_TICK = 0.100  # seconds
+SECONDS_PER_MUSICAL_STEP = 0.100
 
 # --- song/instruments tables -------------------------------------------------------------
 
@@ -100,7 +100,8 @@ def open_midi(path):
 def analyse(path):
     mid = open_midi(path)
     active = [None] * 16          # running program class, as the parse keeps it
-    ticks = [dict() for _ in range(16)]  # quantized tick -> instrument class (last write wins)
+    # musical step -> instrument class (last write wins)
+    musical_steps = [dict() for _ in range(16)]
     pc_events = [0] * 16          # program changes seen
     unmapped = Counter()          # melodic programs outside NON_DRUM_PROGRAMS
 
@@ -123,20 +124,20 @@ def analyse(path):
             if active[ch] is None:
                 # note on an unset instrument defaults to program 0 for that channel
                 active[ch] = DRUM_TO_INDEX[0] if ch == 9 else NON_DRUM_TO_INDEX[0]
-            ticks[ch][round(t / MS_PER_QUANTIZED_TICK)] = active[ch]
+            musical_steps[ch][round(t / SECONDS_PER_MUSICAL_STEP)] = active[ch]
 
     out = []
     for ch in range(16):
-        stamps = sorted(ticks[ch].items())
+        stamps = sorted(musical_steps[ch].items())
         changes = []
-        for (prev_tick, prev_i), (tick, i) in zip(stamps, stamps[1:]):
+        for (prev_musical_step, prev_i), (musical_step, i) in zip(stamps, stamps[1:]):
             if i != prev_i:
-                changes.append((prev_tick, tick, prev_i, i))
+                changes.append((prev_musical_step, musical_step, prev_i, i))
         out.append(
             {
                 "channel": ch,
                 "sounds": len(stamps) > 0,
-                "n_note_ticks": len(stamps),
+                "n_note_musical_steps": len(stamps),
                 "span": (stamps[0][0], stamps[-1][0]) if stamps else None,
                 "pc_events": pc_events[ch],
                 "classes": len({i for _, i in stamps}),
@@ -149,45 +150,45 @@ def analyse(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True, help="the directory of the .mid files to read")
-    ap.add_argument("--verbose", action="store_true", help="list every changing lane")
+    ap.add_argument("--verbose", action="store_true", help="list every changing channel")
     args = ap.parse_args()
 
     files = sorted(glob.glob(os.path.join(args.dir, "*.mid")))
     songs_with_changes = 0
-    lanes_total = lanes_sounding = lanes_changing = 0
-    changes_total = group_changes = member_only = drum_lane_changes = 0
-    per_lane_counts = Counter()
+    channels_total = channels_sounding = channels_changing = 0
+    changes_total = group_changes = member_only = drum_channel_changes = 0
+    per_channel_counts = Counter()
     dead_pcs = 0
     unmapped_all = Counter()
-    gap_ticks = []
-    change_pos = []   # (musical step of the change, song length in steps)
+    gap_musical_steps = []
+    change_pos = []   # (musical step of the change, song length in musical steps)
 
     for path in files:
         try:
-            lanes, unmapped = analyse(path)
+            channels, unmapped = analyse(path)
         except Exception as exc:  # a malformed file should not abort the sweep
             print(f"!! {os.path.basename(path)}: {exc}")
             continue
         unmapped_all.update(unmapped)
         song_changes = 0
-        song_len = max((l["span"][1] for l in lanes if l["span"]), default=0)
-        for lane in lanes:
-            lanes_total += 1
-            if not lane["sounds"]:
-                dead_pcs += lane["pc_events"]
+        song_len = max((c["span"][1] for c in channels if c["span"]), default=0)
+        for channel in channels:
+            channels_total += 1
+            if not channel["sounds"]:
+                dead_pcs += channel["pc_events"]
                 continue
-            lanes_sounding += 1
-            n = len(lane["changes"])
-            per_lane_counts[n] += 1
+            channels_sounding += 1
+            n = len(channel["changes"])
+            per_channel_counts[n] += 1
             if n:
-                lanes_changing += 1
+                channels_changing += 1
                 song_changes += n
                 changes_total += n
-                if lane["channel"] == 9:
-                    drum_lane_changes += n
-                for prev_tick, tick, a, b in lane["changes"]:
-                    gap_ticks.append(tick - prev_tick)
-                    change_pos.append((tick, song_len))
+                if channel["channel"] == 9:
+                    drum_channel_changes += n
+                for prev_musical_step, musical_step, a, b in channel["changes"]:
+                    gap_musical_steps.append(musical_step - prev_musical_step)
+                    change_pos.append((musical_step, song_len))
                     if group_member(a)[0] == group_member(b)[0]:
                         member_only += 1
                     else:
@@ -196,7 +197,7 @@ def main():
             songs_with_changes += 1
             if args.verbose:
                 changed = [
-                    f"ch{l['channel']}x{len(l['changes'])}" for l in lanes if l["changes"]
+                    f"ch{c['channel']}x{len(c['changes'])}" for c in channels if c["changes"]
                 ]
                 print(f"{os.path.basename(path):55s} {song_changes:3d}  {' '.join(changed)}")
 
@@ -204,40 +205,40 @@ def main():
     print(f"songs                              {len(files)}")
     print(f"songs with >=1 mid-song change     {songs_with_changes}"
           f"  ({100 * songs_with_changes / max(1, len(files)):.1f}%)")
-    print(f"lane slots (16 per song)           {lanes_total}")
-    print(f"  sounding                         {lanes_sounding}")
-    print(f"  sounding and changing            {lanes_changing}"
-          f"  ({100 * lanes_changing / max(1, lanes_sounding):.1f}% of sounding)")
+    print(f"channels (16 per song)             {channels_total}")
+    print(f"  sounding                         {channels_sounding}")
+    print(f"  sounding and changing            {channels_changing}"
+          f"  ({100 * channels_changing / max(1, channels_sounding):.1f}% of sounding)")
     print(f"mid-song change events             {changes_total}")
     print(f"  crossing a group boundary        {group_changes}")
     print(f"  same group, different member     {member_only}")
-    print(f"  on the drum lane (ch9 kit swap)  {drum_lane_changes}")
-    print(f"program changes on silent lanes    {dead_pcs}  (invisible to the representation)")
+    print(f"  on the drum channel (kit swap)   {drum_channel_changes}")
+    print(f"program changes on silent channels {dead_pcs}  (invisible to the representation)")
     if unmapped_all:
         print(f"unmapped melodic programs          {dict(unmapped_all)}")
-    if gap_ticks:
-        gap_ticks.sort()
-        n = len(gap_ticks)
-        print(f"gap to the change, quantized ticks "
-              f"min {gap_ticks[0]}  p50 {gap_ticks[n // 2]}  "
-              f"p90 {gap_ticks[min(n - 1, int(0.9 * n))]}  max {gap_ticks[-1]}")
+    if gap_musical_steps:
+        gap_musical_steps.sort()
+        n = len(gap_musical_steps)
+        print(f"gap to the change, musical steps   "
+              f"min {gap_musical_steps[0]}  p50 {gap_musical_steps[n // 2]}  "
+              f"p90 {gap_musical_steps[min(n - 1, int(0.9 * n))]}  max {gap_musical_steps[-1]}")
     if change_pos:
         # The window curriculum has never got past ~2.6 windows of 192 aligned grid ticks
         # (~500 grid ticks). One musical step spans >= 1 grid tick, so counting changes
-        # inside the first 500 *steps* is an upper bound on how many are ever trained.
+        # inside the first 500 *musical steps* is an upper bound on how many are ever trained.
         reach = 500
-        seen = sum(1 for tick, _ in change_pos if tick < reach)
+        seen = sum(1 for musical_step, _ in change_pos if musical_step < reach)
         frac = sorted(t / L for t, L in change_pos if L)
         n = len(frac)
         print()
         print(f"change position, fraction of song  min {frac[0]:.2f}  p50 {frac[n // 2]:.2f}"
               f"  max {frac[-1]:.2f}")
-        print(f"changes within the first {reach} steps   {seen} / {len(change_pos)}"
+        print(f"changes within the first {reach} musical steps   {seen} / {len(change_pos)}"
               f"  (upper bound on what the curriculum has ever reached)")
     print()
-    print("changes per sounding lane:")
-    for k in sorted(per_lane_counts):
-        print(f"  {k:3d}  {per_lane_counts[k]}")
+    print("changes per sounding channel:")
+    for k in sorted(per_channel_counts):
+        print(f"  {k:3d}  {per_channel_counts[k]}")
 
 
 if __name__ == "__main__":

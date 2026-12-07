@@ -10,22 +10,23 @@ files directly and reports what you would hear.
 The headline mode is `--against`, which scores a render against the ground-truth
 `quantized-song-*.mid` and splits its onsets into two populations:
 
-  * **spurious** — onsets on lanes that are SILENT in the reference span. Under the
+  * **spurious** — onsets on channels that are SILENT in the reference span. Under the
     `teacher-forced` render (real io in, the model's own answer out) these cannot be drift;
     they are the per-tick distribution's false positives, one number for "how much does
     silence leak".
-  * **voiced** — onsets on the lanes that genuinely sound. Read together they separate a
+  * **voiced** — onsets on the channels that genuinely sound. Read together they separate a
     threshold problem (spurious falls, voiced holds) from a knowledge problem (both fall).
 
-Only `teacher-forced` is directly comparable lane-by-lane. A **free-run** render invents its
-own arrangement, so which lanes it plays on is not required to match the reference — for
-those, read `total` and its ratio to the reference instead.
+Only `teacher-forced` is directly comparable channel by channel. A **free-run** render invents
+its own arrangement, so which channels it plays on is not required to match the reference —
+for those, read `total` and its ratio to the reference instead.
 
 **Phase markers are stripped.** `SmfState::emit_marker_note` writes a diagnostic note on ALL
 16 channels at once — C3 at the song start, C5 at the teacher->free-run switch, C4 at the end
 (`generation::MARKER_KEY_*`) — so a teacher-forced render carries 2 per channel and a free-run
-3. They are detected structurally (a marker key struck by every channel on the same tick), not
-by subtracting a hardcoded count, since which markers appear depends on the render mode.
+3. They are detected structurally (a marker key struck by every channel on the same MIDI
+tick), not by subtracting a hardcoded count, since which markers appear depends on the render
+mode.
 
 No third-party dependencies: the SMF parser below is ~60 lines and `mido` is not installed on
 the training host.
@@ -36,8 +37,8 @@ Usage
     scripts/midi_stat.py --against REF.mid FILE.mid...  # score renders against the truth
     scripts/midi_stat.py --against ART/quantized-song-0-0.mid ART/ar-sample-*/*.mid
 
-    # `quantization` (one grid tick, in MIDI ticks) sets the "1-tick note" threshold. It is
-    # read from a run's config when you point at one, else it defaults to 192.
+    # `quantization` (one musical step, in MIDI ticks) sets the "1-musical-step note"
+    # threshold. It is read from a run's config when you point at one, else it defaults to 192.
     scripts/midi_stat.py --config ART/ar-training_config.json --against ... ...
 """
 
@@ -53,8 +54,9 @@ from collections import defaultdict
 MARKER_KEYS = (48, 72, 60)  # C3 song start, C5 teacher->free-run switch, C4 end
 MARKER_CHANNELS = 16  # a marker is struck on ALL of them; a real unison never is
 
-# `NoteSequenceConfig::quantization`: one grid tick in MIDI ticks. A note this short lasted a
-# single tick — the shape a sampled false positive takes, since the next tick un-strikes it.
+# `NoteSequenceConfig::quantization`: one musical step in MIDI ticks. A note this short lasted
+# a single musical step — the shape a sampled false positive takes, since the next musical step
+# un-strikes it.
 DEFAULT_QUANTIZATION = 192
 
 
@@ -72,10 +74,11 @@ def _vlq(b, i):
 
 
 def parse(path):
-    """Read a Standard MIDI File into `(division, [(abs_tick, channel, kind, key, value)])`.
+    """Read a Standard MIDI File into `(division, [(abs_midi_tick, channel, kind, key, value)])`.
 
     `kind` is `"on"` / `"off"` / `"prog"`. Note-on with velocity 0 is folded into `"off"`
-    (the running-status idiom). Tracks are merged and the result is sorted by absolute tick.
+    (the running-status idiom). Tracks are merged and the result is sorted by absolute MIDI
+    tick.
     Meta and sysex events are skipped; controllers and pitch bend are parsed only far enough
     to advance past them.
     """
@@ -132,17 +135,17 @@ def parse(path):
     return division, events
 
 
-def marker_ticks(events):
-    """The `(tick, key)` pairs that are diagnostic phase markers, not music.
+def marker_midi_ticks(events):
+    """The `(midi_tick, key)` pairs that are diagnostic phase markers, not music.
 
     Structural, not a count: a marker is a marker key struck by every channel on the same
-    tick. Which markers a file carries depends on the render mode (a free-run has the extra
-    teacher->free-run C5), so subtracting a fixed number per channel silently miscounts.
+    MIDI tick. Which markers a file carries depends on the render mode (a free-run has the
+    extra teacher->free-run C5), so subtracting a fixed number per channel silently miscounts.
     """
     hits = defaultdict(set)
-    for tick, channel, kind, key, _v in events:
+    for midi_tick, channel, kind, key, _v in events:
         if kind == "on" and key in MARKER_KEYS:
-            hits[(tick, key)].add(channel)
+            hits[(midi_tick, key)].add(channel)
     return {tk for tk, chans in hits.items() if len(chans) >= MARKER_CHANNELS}
 
 
@@ -153,38 +156,38 @@ class SongStats:
         self.path = path
         self.quantization = quantization
         self.division, events = parse(path)
-        markers = marker_ticks(events)
+        markers = marker_midi_ticks(events)
 
         self.onsets = defaultdict(int)  # channel -> real (non-marker) note-ons
         self.programs = defaultdict(set)  # channel -> program numbers selected
         self.durations = defaultdict(list)  # channel -> note lengths in MIDI ticks
-        self.last_tick = 0
-        pending = defaultdict(list)  # (channel, key) -> onset ticks awaiting a note-off
+        self.last_midi_tick = 0
+        pending = defaultdict(list)  # (channel, key) -> onset MIDI ticks awaiting a note-off
 
-        for tick, channel, kind, key, _v in events:
-            self.last_tick = max(self.last_tick, tick)
+        for midi_tick, channel, kind, key, _v in events:
+            self.last_midi_tick = max(self.last_midi_tick, midi_tick)
             if kind == "prog":
                 self.programs[channel].add(key)
             elif kind == "on":
-                if (tick, key) in markers:
+                if (midi_tick, key) in markers:
                     continue
                 self.onsets[channel] += 1
-                pending[(channel, key)].append(tick)
+                pending[(channel, key)].append(midi_tick)
             elif kind == "off" and pending[(channel, key)]:
-                self.durations[channel].append(tick - pending[(channel, key)].pop(0))
+                self.durations[channel].append(midi_tick - pending[(channel, key)].pop(0))
 
     def total(self):
         return sum(self.onsets.values())
 
-    def voiced_lanes(self):
-        """Lanes bearing at least one real onset — 'this lane sounds in this span'."""
+    def voiced_channels(self):
+        """Channels bearing at least one real onset — 'this channel sounds in this span'."""
         return [c for c in range(16) if self.onsets[c] > 0]
 
     def all_durations(self):
         return [d for c in range(16) for d in self.durations[c]]
 
-    def one_tick_fraction(self):
-        """Share of notes lasting a single grid tick — the shape of a sampled false positive.
+    def one_musical_step_fraction(self):
+        """Share of notes lasting a single musical step — the shape of a sampled false positive.
 
         Returns `None` when nothing sounded (no notes to take a share of).
         """
@@ -203,8 +206,8 @@ def _pct(x):
 
 def print_table(stats):
     """Per-channel dump of one file."""
-    print(f"== {stats.path}  division={stats.division} last_tick={stats.last_tick}")
-    print(f"   {'lane':>4} {'onsets':>7} {'median dur':>11} {'1-tick':>7}  programs")
+    print(f"== {stats.path}  division={stats.division} last_midi_tick={stats.last_midi_tick}")
+    print(f"   {'chan':>4} {'onsets':>7} {'median dur':>11} {'1-musical-step':>14}  programs")
     for c in range(16):
         if not stats.onsets[c] and not stats.programs[c]:
             continue
@@ -213,28 +216,28 @@ def print_table(stats):
         short = sum(1 for x in d if x <= stats.quantization) / len(d) if d else None
         drum = " (drums)" if c == 9 else ""
         print(
-            f"   {c:>4} {stats.onsets[c]:>7} {median:>11} {_pct(short):>7}  "
+            f"   {c:>4} {stats.onsets[c]:>7} {median:>11} {_pct(short):>14}  "
             f"{sorted(stats.programs[c])}{drum}"
         )
     print(
-        f"   TOTAL {stats.total()} onsets on {len(stats.voiced_lanes())} lanes; "
-        f"1-tick {_pct(stats.one_tick_fraction())}"
+        f"   TOTAL {stats.total()} onsets on {len(stats.voiced_channels())} channels; "
+        f"1-musical-step {_pct(stats.one_musical_step_fraction())}"
     )
 
 
 def print_comparison(reference, renders):
     """Score each render against the ground truth. See the module docstring."""
-    voiced = reference.voiced_lanes()
+    voiced = reference.voiced_channels()
     quiet = [c for c in range(16) if c not in voiced]
     never = [c for c in range(16) if not reference.programs[c]]
     print(f"reference: {reference.path}")
-    print(f"   {reference.total()} onsets on lanes {voiced}")
+    print(f"   {reference.total()} onsets on channels {voiced}")
     print(f"   quiet in this span: {quiet}")
     print(f"   never instrumented: {never}")
     print()
     print(
         f"   {'render':<44} {'spurious':>9} {'voiced':>8} {'total':>7} "
-        f"{'vs ref':>8} {'1-tick':>7} {'lanes':>6}"
+        f"{'vs ref':>8} {'1-musical-step':>14} {'channels':>8}"
     )
     for r in renders:
         spurious = sum(r.onsets[c] for c in quiet)
@@ -245,11 +248,11 @@ def print_comparison(reference, renders):
             name = "..." + name[-41:]
         print(
             f"   {name:<44} {spurious:>9} {v:>8} {r.total():>7} {ratio:>7.2f}x "
-            f"{_pct(r.one_tick_fraction()):>7} {len(r.voiced_lanes()):>6}"
+            f"{_pct(r.one_musical_step_fraction()):>14} {len(r.voiced_channels()):>8}"
         )
     print(
         f"   {'(reference)':<44} {0:>9} {reference.total():>8} {reference.total():>7} "
-        f"{1.0:>7.2f}x {_pct(reference.one_tick_fraction()):>7} {len(voiced):>6}"
+        f"{1.0:>7.2f}x {_pct(reference.one_musical_step_fraction()):>14} {len(voiced):>8}"
     )
 
 

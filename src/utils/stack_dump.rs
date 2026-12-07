@@ -2,7 +2,7 @@
 //! serialization before a CUDA run.
 //!
 //! Parses the first corpus MIDI file, builds the musical-step note sequence, expands one
-//! note-bearing lane through [`expand_lane`] (the V2 stack representation), and prints the
+//! note-bearing channel through [`expand_lane`] (the V2 stack representation), and prints the
 //! first `MAX_TICKS` expanded ticks: the frozen-clock position, the stack bit, each
 //! finger's applied key + Phase-B held key, the restrike bits, and the instrument. A blank
 //! line separates musical steps (a run sharing one clock value), so multi-finger stacks
@@ -15,7 +15,7 @@ use midly::Smf;
 
 const MAX_TICKS: usize = 80;
 
-/// Dump the stacked grammar of the first note-bearing lane of the first song in the corpus
+/// Dump the stacked grammar of the first note-bearing channel of the first song in the corpus
 /// directory `corpus`.
 pub async fn stack_dump(
     corpus: &std::path::Path,
@@ -31,18 +31,18 @@ pub async fn stack_dump(
         let smf = Smf::parse(&bytes)?.make_static();
         let channels = notes_sequence(smf, note_sequence_config, io_config);
 
-        // first lane that sounds at least one note.
-        let lane_idx = (0..16)
+        // first channel that sounds at least one note.
+        let channel_idx = (0..16)
             .find(|&c| channels.channels[c].notes.iter().any(|t| t.has_any_note()))
             .unwrap_or(0);
-        let lane = &channels.channels[lane_idx].notes;
-        let expanded = expand_lane(lane, io_config, false);
+        let musical_steps = &channels.channels[channel_idx].notes;
+        let expanded = expand_lane(musical_steps, io_config, false);
         let positions = ClockCursor::default().positions_ticks(&expanded);
 
         let fingers = io_config.note_on_fingers;
         log::info!(
-            "=== stack grammar: {filename} lane {lane_idx} | {} musical steps → {} expanded ticks (showing {}) ===",
-            lane.len(),
+            "=== stack grammar: {filename} channel {channel_idx} | {} musical steps → {} expanded ticks (showing {}) ===",
+            musical_steps.len(),
             expanded.len(),
             expanded.len().min(MAX_TICKS),
         );

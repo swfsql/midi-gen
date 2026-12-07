@@ -48,11 +48,11 @@ pub struct RunConfig {
     pub randomize_seed: bool,
 
     /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
-    /// for the actual per-step rate; kept for back-compat of persisted configs.
+    /// for the actual per-training-step rate; kept for back-compat of persisted configs.
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
 
-    /// Learning-rate schedule driving the per-step rate passed to the optimizer
+    /// Learning-rate schedule driving the per-training-step rate passed to the optimizer
     /// (e.g. cosine annealing with linear warmup). Defaults to a constant rate so
     /// existing configs behave unchanged; override in the `_main/config` builder for
     /// warmup + cosine decay.
@@ -63,7 +63,7 @@ pub struct RunConfig {
     #[config(default = 600)]
     pub checkpoint_secs: u64,
 
-    /// How many historical per-step checkpoint pairs (`model-*`/`optim-*`) to
+    /// How many historical per-training-step checkpoint pairs (`model-*`/`optim-*`) to
     /// keep on disk; older ones are pruned after each save. The canonical
     /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
     #[config(default = 5)]
@@ -74,7 +74,7 @@ pub struct RunConfig {
     /// many seconds have elapsed since the process started, returning `Ok` so an outer
     /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
     /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
-    /// memory, and all run state — model/optim, the global step / LR / tau schedule, and
+    /// memory, and all run state — model/optim, the global training step / LR / tau schedule, and
     /// any per-lane ceiling — resumes from the latest checkpoint, so the restart is
     /// seamless. The cap is checked at the end of each checkpoint, so it fires within one
     /// `checkpoint_secs` of the limit (keep `checkpoint_secs` ≤ this). `None` (default) =
@@ -117,12 +117,12 @@ pub struct Resume {
     /// `= epoch`; `epoch == initial_epoch + 1` marks THIS process's first epoch (forces an
     /// initial checkpoint).
     pub initial_epoch: usize,
-    /// Global, 0-indexed optimizer step (drives the LR/tau schedules + checkpoint names).
+    /// Global, 0-indexed training step (drives the LR/tau schedules + checkpoint names).
     pub total_batch_iterations: usize,
 }
 
-/// Resume the epoch/step counters from the newest `{prefix}model-e{E}-it{S}` checkpoint (the
-/// model/optim *weights* themselves are loaded separately from the canonical copy). `None`
+/// Resume the epoch/training-step counters from the newest `{prefix}model-e{E}-it{S}`
+/// checkpoint (the model/optim *weights* themselves are loaded separately from the canonical copy). `None`
 /// (fresh run) starts at `(0, 0)`.
 pub fn resume(app_args: &AppArgs) -> Resume {
     let (epoch, total_batch_iterations) = match app_args.latest_checkpoint() {
@@ -177,8 +177,8 @@ pub fn checkpoint_due(
         || (first_window_of_epoch && (epoch == initial_epoch + 1 || epoch == num_epochs))
 }
 
-/// The shared 5-call checkpoint save sequence: a fresh per-step history pair
-/// (`model-{ckpt}`/`optim-{ckpt}`), the LR-schedule step, mirror into the canonical
+/// The shared 5-call checkpoint save sequence: a fresh per-training-step history pair
+/// (`model-{ckpt}`/`optim-{ckpt}`), the training-step record, mirror into the canonical
 /// `model`/`optim`, then prune older history beyond `history_limit` (the just-saved newest is
 /// never pruned). `ckpt = "e{epoch}-it{step}"`.
 pub fn save_checkpoint<M: Module>(

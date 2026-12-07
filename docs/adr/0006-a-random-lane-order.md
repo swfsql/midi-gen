@@ -4,7 +4,7 @@ The lane order `LaneOrder::Random` draws a new order of the 15 non-drum lanes
 each time it parses a song. Lane 9 never moves.
 
 The sorted order (by instrument program) leaked a target. The parse sets the
-first instrument of a channel from tick 0, so the sort key is the instrument
+first instrument of a channel from musical step 0, so the sort key is the instrument
 that the lead-in names. The lane index was then a code for the target of the
 instrument head. A random order removes the leak. The corpus is parsed again on
 each pass, so the random order costs nothing.

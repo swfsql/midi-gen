@@ -37,7 +37,7 @@ fn config_dim_is_zero_when_disabled_else_two_per_period() {
 }
 
 #[test]
-fn normal_ticks_advance_every_step() {
+fn normal_ticks_advance_every_musical_step() {
     let c = IoConfig::new();
     let mut cur = ClockCursor::default();
     // No stacks anywhere ⇒ plain piano-roll: one clock value per tick.
@@ -49,11 +49,12 @@ fn normal_ticks_advance_every_step() {
 fn a_stack_shares_one_clock_value_with_its_settled_tick() {
     let c = IoConfig::new();
     let mut cur = ClockCursor::default();
-    // step A (normal) | step B (stack of 3: two "more coming" then settled) | step C.
-    // Look-ahead bits: [false, true, true, false, false].
+    // musical step A (normal) | musical step B (stack of 3: two "more coming" then settled)
+    // | musical step C. Look-ahead bits: [false, true, true, false, false].
     let pos = cur.positions_ticks(&ticks(&c, &[false, true, true, false, false]));
     assert_eq!(vec![0, 1, 1, 1, 2], pos);
-    // 3 musical steps ⇒ 3 distinct clock values; each stack tick shares its step's value.
+    // 3 musical steps ⇒ 3 distinct clock values; each stack tick shares the value of its
+    // musical step.
     let mut distinct = pos.clone();
     distinct.dedup();
     assert_eq!(vec![0, 1, 2], distinct);

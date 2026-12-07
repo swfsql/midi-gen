@@ -4,11 +4,12 @@
 //! encoder/decoder (and, independently, to the AR), so the models get metrical
 //! position *without* the codebook having to carry it. Each enabled period `p`
 //! contributes a `[sin, cos]` pair of the integer phase `(t mod p)/p`, where `t`
-//! is the **duration-bearing tick index** — the null and instrument-change ticks
+//! is the **musical step index** — the null and instrument-change ticks
 //! (the MIDI-transparent instrument-(re)set protocol) do NOT advance `t`, mirroring
 //! generation's `inc_delta` skip. The bank of (co-prime, geometrically spread)
 //! periods lets the per-song SSM state lock onto whichever frequencies match that
-//! song's tempo (the grid is fixed wall-clock, so the per-song beat-in-ticks varies).
+//! song's tempo. The grid is fixed wall-clock, so the length of a beat in musical steps
+//! changes from song to song.
 //!
 //! The AE and AR each own an independent [`ClockConfig`] (so `{AE on, AR off}` and
 //! `{AE off, AR on}` are both valid). The integer `t mod p` is reduced *before* the
@@ -36,9 +37,10 @@ fn default_periods() -> Vec<usize> {
 pub struct ClockConfig {
     #[config(default = false)]
     pub enabled: bool,
-    /// Periods (in duration-bearing ticks) of the sin/cos bank. The default is a
-    /// geometric prime ladder spanning sub-beat → phrase (~2..160 ticks): the first
-    /// four primes verbatim (fine resolution for fast tempos) then ~1.65× steps.
+    /// Periods (in musical steps) of the sin/cos bank. The default is a geometric prime
+    /// ladder from sub-beat to phrase (~2..160 musical steps). It starts with the first four
+    /// primes (fine resolution for fast tempos), then grows by ~1.65× from one period to the
+    /// next.
     #[config(default = "default_periods()")]
     pub periods: Vec<usize>,
 }
@@ -56,7 +58,7 @@ impl ClockConfig {
 
 /// Integer-phase sin/cos clock for a sequence of per-tick absolute positions.
 ///
-/// `positions[i]` is the duration-bearing tick index of tick `i` (transparent
+/// `positions[i]` is the musical step index of tick `i` (transparent
 /// null/instrument ticks repeat the previous position — see [`ClockCursor`]).
 /// Returns `[1, positions.len(), 2*periods.len()]`, broadcast-concatenated over the
 /// batch by the caller. Phase is `(t mod p)` (integer) then divided, so it stays in
@@ -102,10 +104,10 @@ pub fn cat_clock2(x: Tensor<2>, clock: &Option<Tensor<2>>) -> Tensor<2> {
     }
 }
 
-/// Carried clock cursor: the next duration-bearing tick index plus whether the
-/// previous tick was the null marker (so the current one is the transparent
-/// instrument tick). Mirrors generation's `inc_delta` skip + `prev_all_null`, so the
-/// clock position means "duration-bearing ticks elapsed," identical in training and
+/// Carried clock cursor: the next musical step index, and whether the previous tick was
+/// the null marker. In that case the current tick is the transparent instrument tick.
+/// Mirrors generation's `inc_delta` skip + `prev_all_null`, so the
+/// clock position means "musical steps elapsed," identical in training and
 /// generation. Carried across patches (like the SSM caches) within one lane/song.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClockCursor {
@@ -146,7 +148,8 @@ impl ClockCursor {
             .iter()
             .map(|t| {
                 let clk = if self.prev_more {
-                    // previous said "more coming" → this tick continues the step (hold).
+                    // previous said "more coming" → this tick continues the musical step
+                    // (hold).
                     self.pos.saturating_sub(1)
                 } else {
                     let p = self.pos;

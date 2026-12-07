@@ -5,7 +5,7 @@
 //! each finger's key-sequence into a **narrow pitch band** (low per-finger softmax
 //! entropy), which is easier for the SSM/decoder and the codebook than sticky's
 //! history-arbitrary, wide per-finger range. This scans the corpus, runs **both** layouts
-//! over every lane, and reports each finger's key-distribution entropy (bits) and pitch
+//! over every channel, and reports each finger's key-distribution entropy (bits) and pitch
 //! spread (σ, semitones). Lower for `MovingHand` ⇒ the hypothesis holds and a single-song
 //! `on*`/ppl A/B is warranted; no narrowing ⇒ the idea is dead for an afternoon's cost.
 //!
@@ -16,16 +16,16 @@
 //! every chord change — so we expect MovingHand to rack up far more replacements than Sticky.
 //!
 //! It *also* reports **transition-symbol rarity** — a model-free proxy for the codebook
-//! (perplexity) demand. Each tick is encoded as a transposition-invariant symbol of its
-//! *change from the previous tick* (per-finger onset/move/release/hold, relativized so a
-//! transposed repeat collapses to one symbol); the corpus frequency table then gives each
-//! tick's self-information `−log₂ freq(symbol)`, the exact model-free analog of code
-//! self-information. Its bucket means decompose the "input-transition perplexity" across a
+//! (perplexity) demand. Each musical step is encoded as a transposition-invariant symbol of
+//! its *change from the previous musical step* (per-finger onset/move/release/hold,
+//! relativized so a transposed repeat collapses to one symbol); the corpus frequency table
+//! then gives each musical step's self-information `−log₂ freq(symbol)`, the exact
+//! model-free analog of code self-information. Its bucket means decompose the "input-transition perplexity" across a
 //! (churn × prior-occupancy) grid, the cheap no-forward gate on whether the peak-transition
 //! hypothesis holds and which idea owns the mass: rare mass in COLD-onset cells → pre-drift
 //! (C) reaches it; in WARM-dense cells → phantom-ticks (D) only; near-REST → parked-key (B).
 //! It's an UPPER BOUND on code rarity (the encoder/codebook may compress structured
-//! transitions away), so a forward `code_attribution` pass is the confirmation step.
+//! transitions away), so a forward `code_attribution` pass is the confirmation.
 //! No model, no tensors, read-only.
 
 use crate::song::io::IoConfig;
@@ -39,16 +39,16 @@ use midly::Smf;
 struct Stats {
     /// `[finger][key class]` note-slot counts (key 1..=128; rest ignored).
     hist: Vec<Vec<u64>>,
-    /// `[finger]` total tick-to-tick pitch movement: Σ|Δpitch| over consecutive notes on
-    /// the same finger (a re-press of a *different* key; a rest-gap or a same-key re-press
+    /// `[finger]` total musical-step-to-musical-step pitch movement: Σ|Δpitch| over
+    /// consecutive notes on the same finger (a re-press of a *different* key; a rest-gap or a same-key re-press
     /// costs 0 — the finger parks). This is exactly the objective MovingHand minimises.
     movement: Vec<f64>,
     /// `[finger]` number of re-presses that *could* move (a prior note existed on the
     /// finger), so `movement/moves` is the mean jump per re-press.
     moves: Vec<u64>,
-    /// `[finger]` count of readable ticks where the finger holds a real key (slot != rest).
+    /// `[finger]` count of readable musical steps where the finger holds a real key (slot != rest).
     active: Vec<u64>,
-    /// `[finger]` count of readable ticks where the finger is at rest (slot == rest).
+    /// `[finger]` count of readable musical steps where the finger is at rest (slot == rest).
     /// Together with `active` this gives the per-finger active fraction — and the corpus
     /// `rest/active` ratio is the gate pos-weight that *equalises* the active-vs-rest
     /// contribution of the gate×key gate BCE (`IoConfig::note_gate_pos_weight`; the gate
@@ -63,18 +63,18 @@ struct Stats {
     /// the per-finger active% column for that spread; under MovingHand the aggregate weight
     /// IS the per-finger target.
     rest: Vec<u64>,
-    /// `[finger]` count of **finger replacements** *initiated* by this finger: ticks where
-    /// this finger becomes active on a key that a **different** finger currently owns. A
+    /// `[finger]` count of **finger replacements** *initiated* by this finger: musical steps
+    /// where this finger becomes active on a key that a **different** finger currently owns. A
     /// finger owns a key from the moment it presses it until it presses a different key
     /// (moving on releases the old key) — and, since **rest is a secondary form of sustain**,
     /// ownership persists *through rests* (a resting finger keeps owning its last active key).
     /// So a replacement is one finger taking over the key another finger was holding /
-    /// sustaining. Counted **additively per tick** (N simultaneous takeovers ⇒ +N). This is
-    /// the cost sticky was built to minimise (sorted re-shuffles pitch↔finger every chord;
+    /// sustaining. Counted **additively per musical step** (N simultaneous takeovers ⇒ +N).
+    /// This is the cost sticky was built to minimise (sorted re-shuffles pitch↔finger every chord;
     /// sticky keeps them put), so MovingHand should show many more replacements than Sticky.
     replacements: Vec<u64>,
-    /// Total readable ticks scanned (denominator for the per-tick replacement rate).
-    ticks: u64,
+    /// Total readable musical steps scanned (denominator for the per-musical-step replacement rate).
+    musical_steps: u64,
 }
 
 impl Stats {
@@ -86,13 +86,14 @@ impl Stats {
             active: vec![0; fingers],
             rest: vec![0; fingers],
             replacements: vec![0; fingers],
-            ticks: 0,
+            musical_steps: 0,
         }
     }
 }
 
-/// Scan the corpus directory `corpus`, assign both finger layouts per lane, and report
-/// per-finger pitch-band + tick-to-tick movement statistics for each. See the module docs.
+/// Scan the corpus directory `corpus`, assign both finger layouts per channel, and report
+/// per-finger pitch-band + musical-step-to-musical-step movement statistics for each. See the
+/// module docs.
 pub async fn finger_bands(
     corpus: &std::path::Path,
     note_sequence_config: &NoteSequenceConfig,
@@ -164,8 +165,8 @@ pub async fn finger_bands(
     );
     log::info!(
         "=== finger replacements (one finger taking a key a DIFFERENT finger owns; rest = \
-         sustain; additive per tick; lower = better) === Sticky {:.0} total ({:.4}/tick) → \
-         MovingHand {:.0} total ({:.4}/tick) ({:+.1}% per-tick). The sorted→sticky cost: \
+         sustain; additive per musical step; lower = better) === Sticky {:.0} total ({:.4}/musical step) → \
+         MovingHand {:.0} total ({:.4}/musical step) ({:+.1}% per-musical-step). The sorted→sticky cost: \
          sticky keeps pitch↔finger put, sorted/MovingHand re-shuffles on every chord change.",
         s.5,
         s.6,
@@ -188,26 +189,26 @@ pub async fn finger_bands(
     Ok(())
 }
 
-/// Tally one lane's assigned finger slots: the per-finger key histogram, the tick-to-tick
-/// movement (Σ|Δpitch| across consecutive notes on the same finger, parking over rests/
-/// same-key for free), and finger replacements (one finger taking a key another finger
-/// owns; rest = sustain). `last` tracks each finger's last non-rest key; `prev` the previous
-/// tick's slot (to detect a re-press as `cur != prev`); `owned` tracks each finger's single
-/// currently-owned key for the replacement count, kept separate from `last` so the
+/// Tally one channel's assigned finger slots: the per-finger key histogram, the
+/// musical-step-to-musical-step movement (Σ|Δpitch| across consecutive notes on the same
+/// finger, parking over rests/same-key for free), and finger replacements (one finger taking
+/// a key another finger owns; rest = sustain). `last` tracks each finger's last non-rest
+/// key; `prev` the previous musical step's slot (to detect a re-press as `cur != prev`);
+/// `owned` tracks each finger's single currently-owned key for the replacement count, kept separate from `last` so the
 /// replacement bookkeeping (which clears a displaced finger's ownership) never disturbs the
 /// movement metric.
 fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
-    let mut last = vec![0usize; fingers]; // last non-rest key (0 = none yet this lane)
-    let mut prev = vec![0usize; fingers]; // previous tick's slot
+    let mut last = vec![0usize; fingers]; // last non-rest key (0 = none yet this channel)
+    let mut prev = vec![0usize; fingers]; // previous musical step's slot
     let mut owned = vec![0usize; fingers]; // each finger's currently-owned key (0 = none)
-    for tick in notes {
-        let Some(slots) = &tick.note_on_finger_slots else {
+    for musical_step in notes {
+        let Some(slots) = &musical_step.note_on_finger_slots else {
             continue;
         };
-        stats.ticks += 1;
-        // Finger-replacement pass (before this tick's ownership update, so it reads the
-        // owners established up to the *previous* tick). A finger going active on key `cur`
-        // that a *different* finger `g` still owns (currently or as a rest-sustained last
+        stats.musical_steps += 1;
+        // Finger-replacement pass (before this musical step's ownership update, so it reads
+        // the owners established up to the *previous* musical step). A finger going active on
+        // key `cur` that a *different* finger `g` still owns (currently or as a rest-sustained last
         // key) is a replacement, attributed to the taking finger; clearing `owned[g]` keeps
         // the single-owner-per-key invariant so a takeover is counted exactly once.
         for (f, &cur) in slots.iter().enumerate() {
@@ -250,10 +251,10 @@ fn accumulate(notes: &[SingleTickNotes], fingers: usize, stats: &mut Stats) {
     }
 }
 
-/// Per-finger entropy (bits) + pitch µ/σ + tick-to-tick movement + active/rest balance +
-/// finger replacements, plus the corpus aggregates. Returns `(count_weighted_entropy,
+/// Per-finger entropy (bits) + pitch µ/σ + musical-step-to-musical-step movement + active/rest
+/// balance + finger replacements, plus the corpus aggregates. Returns `(count_weighted_entropy,
 /// total_movement, mean_jump_per_repress, balancing_weight, active_fraction,
-/// total_replacements, replacements_per_tick)` where `balancing_weight = total_rest /
+/// total_replacements, replacements_per_musical_step)` where `balancing_weight = total_rest /
 /// total_active` (the `note_gate_pos_weight` that equalises the gate BCE).
 fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     log::info!("=== {name} per-finger pitch bands + movement ===");
@@ -316,7 +317,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     let jump = tot_move / tot_moves.max(1) as f64;
     let balance_w = tot_rest as f64 / tot_active.max(1) as f64;
     let afrac = tot_active as f64 / (tot_active + tot_rest).max(1) as f64;
-    let repl_per_tick = tot_repl as f64 / stats.ticks.max(1) as f64;
+    let repl_per_musical_step = tot_repl as f64 / stats.musical_steps.max(1) as f64;
     let repl_pct_active = tot_repl as f64 / tot_active.max(1) as f64 * 100.;
     log::info!(
         "  -- count-weighted entropy={went:.3} bits, TOTAL movement={tot_move:.0}, mean \
@@ -325,7 +326,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
         afrac_pct = afrac * 100.,
     );
     log::info!(
-        "  -- finger replacements: total={tot_repl}, {repl_per_tick:.4}/tick, \
+        "  -- finger replacements: total={tot_repl}, {repl_per_musical_step:.4}/musical step, \
          {repl_pct_active:.1}% of active note-slots (lower = cheaper for the SSM)"
     );
     (
@@ -335,7 +336,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
         balance_w,
         afrac,
         tot_repl as f64,
-        repl_per_tick,
+        repl_per_musical_step,
     )
 }
 
@@ -343,9 +344,9 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
 // Transition-symbol rarity (model-free codebook-demand proxy). See the module docs.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Coarse bass-register bin (5 bins over the 1..=128 key range; 5 = silent tick) appended to
-/// build the **register-folded** symbol variants. Each tick is counted in BOTH a shape-only
-/// (transposition-invariant) and a shape+register form, so one pass reports how much absolute
+/// Coarse bass-register bin (5 bins over the 1..=128 key range; 5 = silent musical step)
+/// appended to build the **register-folded** symbol variants. Each musical step is counted in
+/// BOTH a shape-only (transposition-invariant) and a shape+register form, so one pass reports how much absolute
 /// register inflates the perplexity — the cheap test for "is register (not transitions) the
 /// codebook-ppl driver." If `floor`'s ppl barely moves when register is folded in, register
 /// isn't the driver (the demand is carried state → only a forward pass can see it).
@@ -451,8 +452,8 @@ fn churn_label(c: usize) -> String {
 }
 
 /// One counted record: an interned symbol/event id + its (churn, prior-occupancy) grid bucket.
-/// Used for both the JOINT per-tick symbol (`recs`) and the PER-FINGER change events (`pf_recs`,
-/// many per tick), so the same `mass_grid`/`log_mass_grid` helpers serve both.
+/// Used for both the JOINT per-musical-step symbol (`recs`) and the PER-FINGER change events
+/// (`pf_recs`, many per musical step), so the same `mass_grid`/`log_mass_grid` helpers serve both.
 struct Rec {
     id: u32,
     churn: u8,
@@ -461,16 +462,17 @@ struct Rec {
 
 /// Per-layout transition accumulators.
 ///
-/// JOINT per-tick symbols (one per tick, the codebook-faithful granularity): the
-/// {finger-indexed `sensitive`, finger-sorted `floor`} shape symbol × {shape-only,
+/// JOINT per-musical-step symbols (one per musical step, the codebook-faithful granularity):
+/// the {finger-indexed `sensitive`, finger-sorted `floor`} shape symbol × {shape-only,
 /// shape+register}, plus the raw `absolute` slots. Shape-only is transposition-invariant; the
 /// `_reg` pair folds in absolute bass register (`floor_reg` vs `floor` isolates register's ppl
 /// inflation free of any layout artifact); `absolute` is the true stateless input ceiling.
 ///
-/// PER-FINGER change events (`per_finger`/`pf_recs`, one per moving finger ⇒ a multi-finger tick
-/// counts as a MULTIPLE): each onset/move is `(event_type, ABSOLUTE key)` — no relativization, no
-/// continuous-Δ assumption on the categorical key bins. Rests/holds aren't events. Its perplexity
-/// is the per-finger-movement demand, weighting busy ticks by how many fingers actually moved.
+/// PER-FINGER change events (`per_finger`/`pf_recs`, one per moving finger ⇒ a multi-finger
+/// musical step counts as a MULTIPLE): each onset/move is `(event_type, ABSOLUTE key)` — no
+/// relativization, no continuous-Δ assumption on the categorical key bins. Rests/holds aren't
+/// events. Its perplexity is the per-finger-movement demand, weighting busy musical steps by
+/// how many fingers actually moved.
 #[derive(Default)]
 struct TransStats {
     /// finger-indexed shape symbol (what the codebook sees) — layout-dependent.
@@ -481,29 +483,31 @@ struct TransStats {
     sensitive_reg: Interner,
     /// `floor` + absolute bass register.
     floor_reg: Interner,
-    /// raw per-tick `slots` (absolute keys, no relativization/quantization) — the true
+    /// raw per-musical-step `slots` (absolute keys, no relativization/quantization) — the true
     /// STATELESS input ceiling. If the realized codebook ppl ≫ this, the codebook ppl is
-    /// driven by carried state, not by any per-tick input property (the airtight closer).
+    /// driven by carried state, not by any per-musical-step input property (the airtight closer).
     absolute: Interner,
     /// per-finger onset/move events `(type, absolute key)` — one per moving finger.
     per_finger: Interner,
-    /// joint per-tick records (one per tick).
+    /// joint per-musical-step records (one per musical step).
     recs: Vec<Rec>,
-    /// per-finger change-event records (one per moving finger; tagged with its tick's buckets).
+    /// per-finger change-event records (one per moving finger; tagged with the buckets of its
+    /// musical step).
     pf_recs: Vec<Rec>,
 }
 
-/// Walk one lane, encoding each tick's transposition-invariant transition symbol. `prev`
-/// holds the previous tick's slots; the first readable tick has no genuine predecessor (the
-/// all-rest init is a lane boundary, not real silence) so it is skipped. Moves use the
-/// per-finger Δ (anchor-free); onsets reference the previous tick's bass when warm, else
-/// their own chord's bass when cold — both transposition-invariant. Sorting the per-finger
-/// bytes yields the layout-invariant "floor" symbol (musical content sans finger identity).
+/// Walk one channel, encoding each musical step's transposition-invariant transition symbol.
+/// `prev` holds the previous musical step's slots; the first readable musical step has no
+/// genuine predecessor (the all-rest init is a channel boundary, not real silence) so it is
+/// skipped. Moves use the per-finger Δ (anchor-free); onsets reference the previous musical
+/// step's bass when warm, else their own chord's bass when cold — both
+/// transposition-invariant. Sorting the per-finger bytes yields the layout-invariant "floor"
+/// symbol (musical content sans finger identity).
 fn accumulate_transitions(notes: &[SingleTickNotes], fingers: usize, stats: &mut TransStats) {
     let mut prev = vec![0usize; fingers];
     let mut have_prev = false;
-    for tick in notes {
-        let Some(slots) = &tick.note_on_finger_slots else {
+    for musical_step in notes {
+        let Some(slots) = &musical_step.note_on_finger_slots else {
             continue;
         };
         let prior_occ = prev.iter().filter(|&&k| k != 0).count();
@@ -512,7 +516,8 @@ fn accumulate_transitions(notes: &[SingleTickNotes], fingers: usize, stats: &mut
         let mut sens = vec![0u8; fingers];
         let mut n_onset = 0usize;
         let mut n_move = 0usize;
-        // per-finger change events for this tick: (type, ABSOLUTE key), one per moving finger.
+        // per-finger change events for this musical step: (type, ABSOLUTE key), one per moving
+        // finger.
         let mut pf_events: Vec<[u8; 2]> = Vec::new();
         for f in 0..fingers {
             let p = prev[f];
@@ -546,7 +551,8 @@ fn accumulate_transitions(notes: &[SingleTickNotes], fingers: usize, stats: &mut
             sens_reg.push(reg_byte);
             let mut floor_reg = floor.clone();
             floor_reg.push(reg_byte);
-            // raw absolute per-tick input (exact keys, no relativization) — stateless ceiling.
+            // raw absolute per-musical-step input (exact keys, no relativization) — stateless
+            // ceiling.
             let abs: Vec<u8> = slots.iter().map(|&k| k as u8).collect();
             let churn = n_onset + n_move;
             let churn_b = churn_bucket(churn) as u8;
@@ -655,7 +661,7 @@ fn log_mass_grid(name: &str, sum: &[Vec<f64>], cnt: &[Vec<u64>], total_mass: f64
     log::info!("  top mass cells ({name}): {}", top.join("  |  "));
 }
 
-/// Report the layout's perplexities — the JOINT per-tick symbols (shape-only / +register /
+/// Report the layout's perplexities — the JOINT per-musical-step symbols (shape-only / +register /
 /// absolute ceiling) and the PER-FINGER change-event statistic — each with its
 /// (churn × prior-occupancy) MASS grid. Returns `(ppl_sens, ppl_floor)` (shape-only joint) for
 /// the cross-layout verdict.
@@ -670,27 +676,27 @@ fn report_transitions(name: &str, stats: &TransStats) -> (f64, f64) {
     let reg_bits = ppl_floor_reg.max(1.0).log2() - ppl_floor.max(1.0).log2();
 
     log::info!(
-        "=== transition-symbol rarity ({name}) === JOINT per-tick ppl — shape-only: sensitive \
+        "=== transition-symbol rarity ({name}) === JOINT per-musical-step ppl — shape-only: sensitive \
          {ppl_sens:.1}, floor {ppl_floor:.1} (layout adds {:.2} bits); +register: sensitive \
          {ppl_sens_reg:.1}, floor {ppl_floor_reg:.1} (register adds {reg_bits:.2} bits over the \
          floor, layout-free). ABSOLUTE raw-slots ceiling (exact keys, no relativization): \
-         {ppl_abs:.1} = the true STATELESS per-tick input ppl; realized codebook ppl ≫ this ⇒ \
-         state-driven. {total} ticks. Grid = shape-only %mass (mean bits), WHERE the demand sits.",
+         {ppl_abs:.1} = the true STATELESS per-musical-step input ppl; realized codebook ppl ≫ this ⇒ \
+         state-driven. {total} musical steps. Grid = shape-only %mass (mean bits), WHERE the demand sits.",
         ppl_sens.max(1.0).log2() - ppl_floor.max(1.0).log2(),
     );
     let (jsum, jcnt, jtm) = mass_grid(&stats.recs, &stats.sensitive, total);
     log_mass_grid(name, &jsum, &jcnt, jtm);
 
     // Per-finger change-event statistic: one event per moving finger (multi-finger = multiple),
-    // absolute key, no relativization. Bucketed by the EVENT's tick (so a 5-move tick drops 5
-    // events into the churn-5 row). Perplexity is over the per-finger onset/move event alphabet.
+    // absolute key, no relativization. Bucketed by the EVENT's musical step (so a 5-move
+    // musical step drops 5 events into the churn-5 row). Perplexity is over the per-finger onset/move event alphabet.
     let total_pf = stats.pf_recs.len() as u64;
     let ppl_pf = stats.per_finger.entropy_bits(total_pf).exp2();
     log::info!(
         "=== per-finger change-event rarity ({name}) === per-finger-event ppl {ppl_pf:.1} over \
          {total_pf} onset/move events (each moving finger = 1 event ⇒ multi-finger churn counts \
          as a MULTIPLE; absolute key, no relativization/Δ on the categorical bins). Grid = %mass \
-         (mean bits) by the event's tick.",
+         (mean bits) by the event's musical step.",
     );
     let (psum, pcnt, ptm) = mass_grid(&stats.pf_recs, &stats.per_finger, total_pf);
     log_mass_grid(name, &psum, &pcnt, ptm);

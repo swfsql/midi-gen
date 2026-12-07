@@ -1,6 +1,6 @@
 # 02: Renames: musical step, MIDI tick, channel
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 Spec: `.scratch/docs-overhaul/spec.md`
 
@@ -57,3 +57,60 @@ not load. The next run needs a fresh `name--NNN` directory.
   rollout (`src/auto_regressive/generation/`).
 - Seams: "Song representation", "Aligned grid" and "Decode and generation" of
   `docs/agents/testing.md`.
+
+## Comments
+
+**2026-12-06, implementation.** One commit.
+
+- **`SingleTickNotes` stays.** The parse and the stack expansion share the
+  type. In the parse it holds a musical step, and after the expansion it holds
+  a tick. No type of the parse alone holds a musical step, so the rule does not
+  rename it. Its doc comment now says both.
+- **The parse keeps the MIDI tick.** `notes_sequence` wrote the musical step
+  into the MIDI-tick field of each merged event. The event now keeps its MIDI
+  tick (`MidiTickedEvent::abs_midi_tick_after_delta`), and the musical steps
+  are in a vector of their own. The values do not change. The tests of the
+  parse and of the grid pass as before.
+- **Two dead writes stay.** The quantize loop still writes
+  `abs_us_after_delta` and `inner.delta` in musical-step units, as at `HEAD`.
+  No code reads them after that loop, and a comment says so. A later ticket
+  can delete the two writes.
+- **`next_sticky_fingers`.** `step_sticky_fingers` used "step" for one
+  position of the sticky assignment, which is neither a musical step nor the
+  recurrent call. Its new name is `next_sticky_fingers`.
+- **The training step.** A comment that used "step" alone for a training step
+  now says "training step". These names stay: the training step counter
+  (`TrainingState::step`, `save_step`, `load_step`), the `-it{step}`
+  checkpoint names, `StepMetrics` and `CurriculumStep`. The table of this
+  ticket does not name the last two. A later ticket can rename them.
+- **Other steps stay.** "Graph step" (burn), "step size" and "micro-step"
+  (burn-mamba), "scale step" and "melodic steps" (music theory), and the steps
+  of `scripts/check.sh` are other terms.
+- **The generation config.** `GenerationConfig::max_steps` is now `max_ticks`,
+  and `MAX_STEPS` is now `MAX_TICKS`. No file holds a `GenerationConfig`, so
+  this rename does not break a run directory, and §History has no decoder
+  line for it.
+- **The sanity diagnostics read the parse.** So in `frame_analysis`,
+  `finger_bands`, `finger_count` and `stack_dump`, "lane" was a channel and
+  "tick" was a musical step. `scripts/midi_stat.py` reads `.mid` files, so its
+  "lanes" were channels. Its output headers changed (`chan`, `1-musical-step`,
+  `channels`), and the tables in `BACKLOG.md` follow.
+- **Open for a later ticket.** The glossary avoids "channel" for an io position,
+  and "lane slot". Some names still do that:
+  - `ChannelsNotes::channels` after the lane order,
+  - the `channels_*` locals of the decode in `generation`,
+  - the doc of `LANES` in `model/mod.rs` ("MIDI channels ('lanes')"),
+  - "lane slots" in `CLAUDE.md`.
+
+  Ticket 03 or 06 can take them.
+- **The review.** A standards agent and a spec agent reviewed the diff. This
+  commit fixes their findings:
+  - three leftover terms (`frame_analysis`, `BACKLOG.md`, ADR-0006),
+  - `next_sticky_fingers` and the comment on the quantize loop,
+  - a half-renamed paragraph of `CLAUDE.md` and two diagrams,
+  - ragged or over-width comment lines.
+- **The prose ratchet.** "Musical step" is longer than "step", so some
+  sentences went over the cap of 25 words. I split sentences until each changed
+  file had no more hard violations than at `HEAD`.
+- **The tests.** 284 tests before and after. Renamed tests keep their
+  assertions. `docs/agents/testing.md` names none of them.

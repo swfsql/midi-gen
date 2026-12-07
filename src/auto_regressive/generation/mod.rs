@@ -24,7 +24,7 @@ pub mod render;
 pub struct GenerationConfig {
     pub model: IoArConfig,
 
-    /// Mostly about how ticks are normalized in time and quantized.
+    /// Mostly about how MIDI ticks are normalized in time and quantized into musical steps.
     pub note_sequence_config: NoteSequenceConfig,
 
     /// The io layout the model was trained under.
@@ -35,9 +35,9 @@ pub struct GenerationConfig {
     pub batch_size: usize,
 
     /// How many ticks to free-run per song (after the teacher-forced seed). Ticks, not
-    /// musical steps — a stacked step spans several.
+    /// musical steps — a stacked musical step spans several.
     #[config(default = 32)]
-    pub max_steps: usize,
+    pub max_ticks: usize,
 
     // TODO: support batch_size (parallel generation)
     /// How many songs to generate. [`Self::batch_size`] doesn't increase the total amount of songs.
@@ -52,16 +52,16 @@ impl GenerationConfig {
     /// A rollout's max musical duration — the upper bound, reached only when every tick is
     /// its own musical step (a stack's continuation ticks add no duration).
     pub fn max_duration(&self) -> Duration {
-        let micros =
-            self.note_sequence_config.duration_per_tick().as_micros() * self.max_steps as u128;
+        let micros = self.note_sequence_config.duration_per_musical_step().as_micros()
+            * self.max_ticks as u128;
         Duration::from_micros(micros as u64)
     }
 
-    /// Adjusts [`Self::max_steps`] to be under `max_duration`.
+    /// Adjusts [`Self::max_ticks`] to be under `max_duration`.
     pub fn with_max_duration(mut self, max_duration: Duration) -> Self {
-        let max_steps =
-            max_duration.as_micros() / self.note_sequence_config.duration_per_tick().as_micros();
-        self.max_steps = max_steps as usize;
+        let max_ticks = max_duration.as_micros()
+            / self.note_sequence_config.duration_per_musical_step().as_micros();
+        self.max_ticks = max_ticks as usize;
         self
     }
 }
@@ -112,7 +112,7 @@ impl CleanMode {
 /// the frozen lanes' rows for the next input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TickSchedule {
-    /// The lane that changed, `None` if the step changes nothing anywhere.
+    /// The lane that changed, `None` if the musical step changes nothing anywhere.
     pub actor: Option<usize>,
     /// The slot it changed. `None` exactly when `actor` is.
     pub change: Option<crate::song::note_sequence::ChangeSlot>,
@@ -144,13 +144,13 @@ pub struct SmfState<'a> {
     /// bit instead).
     prev_all_null: Vec<bool>,
     /// **V2 generation** per-batch flag: whether any tick has been emitted yet, so the
-    /// per-musical-step clock advance (one quantization at each new step's first tick)
-    /// skips the very first tick. See the [`CleanMode::Generation`] branch of
+    /// per-musical-step clock advance (one quantization at the first tick of each new
+    /// musical step) skips the very first tick. See the [`CleanMode::Generation`] branch of
     /// `clean_decoded_latents`.
     seen_first: Vec<bool>,
     /// **V2 generation** per-batch: whether the PREVIOUS emitted tick's (look-ahead) global
     /// stack bit said "more coming". The musical-time delta advances at a tick iff this is
-    /// `false` (the previous tick settled ⇒ this tick starts a new step).
+    /// `false` (the previous tick settled ⇒ this tick starts a new musical step).
     prev_more: Vec<bool>,
     /// **V2 generation** Phase-B held keys: per `(batch, channel)`, each finger's last-
     /// struck key class (`1..=128`, `0` = never struck). Carried across the streaming
@@ -287,7 +287,7 @@ struct TickHeads {
     /// per-lane columns are collapsed by their mean logit.
     stack_bit: bool,
     /// Which lane changes at this tick, drawn from the 17-way acting categorical; `None`
-    /// when the step changes nothing anywhere. Every other lane is frozen.
+    /// when the musical step changes nothing anywhere. Every other lane is frozen.
     actor: Option<usize>,
     /// Which slot the acting lane changes. `None` exactly when `actor` is.
     change: Option<crate::song::note_sequence::ChangeSlot>,
@@ -524,7 +524,7 @@ fn decode_tick_heads(
     // global stack bit, STRICT `> 0.5`: the teacher-forced seed feeds real 0/1 io, where a
     // settled tick's stack value is exactly 0 → σ(0) = 0.5 and must decode as "settled" (a
     // `≥` froze the clock for the whole seed — no time advance, all notes piling onto one
-    // step).
+    // musical step).
     let stack_bit = d_stack.try_to_vec::<f32>().unwrap()[0] > 0.5;
     let (actor, change) = crate::sampling::schedule::collapse_schedule_host(
         &acting_flat,
@@ -660,9 +660,9 @@ impl<'a> SmfState<'a> {
     }
 
     /// Emit a **diagnostic phase marker** (MIDI-only, bypasses all decode state): one
-    /// step after the last event, `key` sounds on every channel for `hold_steps`
-    /// musical steps, with whatever instrument each channel has established (unset =
-    /// default piano; channel 9 = the GM percussion that key maps to). Channels whose
+    /// musical step after the last event, `key` sounds on every channel for
+    /// `hold_musical_steps` musical steps, with whatever instrument each channel has
+    /// established (unset = default piano; channel 9 = the GM percussion that key maps to). Channels whose
     /// `key` is currently sounding are skipped — the marker must never note-off a
     /// model-held note or perturb `active_notes` tracking mid-rollout. See
     /// [`MARKER_KEY_START`]/[`MARKER_KEY_SWITCH`]/[`MARKER_KEY_END`].
@@ -671,7 +671,7 @@ impl<'a> SmfState<'a> {
         ibatch: usize,
         quantization: usize,
         key: u8,
-        hold_steps: usize,
+        hold_musical_steps: usize,
     ) {
         let vel = u7::new(64);
         let key = u7::new(key);
@@ -679,7 +679,7 @@ impl<'a> SmfState<'a> {
             .map(u4::new)
             .filter(|&ch| !self.active_notes.contains(&(ibatch, ch, key)))
             .collect();
-        // one step after the last event, the marker on all (free) channels…
+        // one musical step after the last event, the marker on all (free) channels…
         self.inc_delta(ibatch, quantization as f64);
         for &channel in &channels {
             let event = TrackEvent {
@@ -692,7 +692,7 @@ impl<'a> SmfState<'a> {
             self.smfs[ibatch].tracks[0].push(event);
         }
         // …held, then released together.
-        self.inc_delta(ibatch, (hold_steps * quantization) as f64);
+        self.inc_delta(ibatch, (hold_musical_steps * quantization) as f64);
         for &channel in &channels {
             let event = TrackEvent {
                 delta: self.get_and_reset_delta(ibatch),
@@ -705,10 +705,10 @@ impl<'a> SmfState<'a> {
         }
     }
 
-    /// Close a rollout: end any still-sounding notes (one step after the last event),
-    /// then play the **end-of-song marker** ([`MARKER_KEY_END`], middle C, 4 steps) on
-    /// every channel — one shared pitch makes each channel's instrument audible at a
-    /// glance.
+    /// Close a rollout: end any still-sounding notes (one musical step after the last
+    /// event), then play the **end-of-song marker** ([`MARKER_KEY_END`], middle C, 4 musical
+    /// steps) on every channel — one shared pitch makes each channel's instrument audible at
+    /// a glance.
     pub fn emit_closing_diagnostic(&mut self, ibatch: usize, quantization: usize) {
         // settle pending musical time, then close dangling note-ons (sorted for a
         // deterministic event order).
@@ -1057,7 +1057,7 @@ impl<'a> SmfState<'a> {
                         self.inc_delta(ibatch, quantization as f64);
                     }
                     self.seen_first[ibatch] = true;
-                    // the step's continuation is one decoded global bit now, not a vote
+                    // the musical step's continuation is one decoded global bit now, not a vote
                     // across the lanes; stored for the next tick's advance decision.
                     self.prev_more[ibatch] = stack_bit;
                     schedules[ibatch] = TickSchedule {
@@ -1302,15 +1302,16 @@ impl<'a> SmfState<'a> {
                     // are exactly the ticks with no actor — so the actor is dropped.
                     //
                     // **The musical step is NOT settled with it.** The grid does imply
-                    // `no actor ⟹ stack = 0` (a step's `Σᵢ cᵢ` change-ticks tile it
-                    // completely, so a tick with no actor is a step that changes nothing
+                    // `no actor ⟹ stack = 0` (a musical step's `Σᵢ cᵢ` change-ticks tile it
+                    // completely, so a tick with no actor is a musical step that changes nothing
                     // anywhere, one tick wide), and settling therefore looks like the
                     // in-distribution choice. It is the wrong trade: it lets a CONTENT miss
                     // rewrite the CLOCK, which is what wrecked HAR-036's renders — the free
                     // run spent 220 musical steps on 256 ticks against the grid's 131, so the
                     // song raced past at ~1.6× with most of its events dropped. Both options
-                    // are off-distribution; this one keeps the model's own answer to "does
-                    // this step continue" and confines the damage to the tick that failed.
+                    // are off-distribution. This one keeps the model's own answer to "does
+                    // this musical step continue", and it confines the damage to the tick that
+                    // failed.
                     //
                     // A run of no-ops can then hold the clock, which is what the stack-runaway
                     // guard already bounds (`LANES · (1 + fingers)` ticks). Under the
@@ -1425,7 +1426,7 @@ impl<'a> SmfState<'a> {
 /// what training feeds.
 ///
 /// **`n_ticks` counts ticks of actual song.** The grid's opening is the per-lane instrument
-/// establishment, which under [`IoConfig::opening_lead_in`] is a whole synthetic step
+/// establishment, which under [`IoConfig::opening_lead_in`] is a whole synthetic musical step
 /// `LANES` ticks wide (one lane per tick); those ticks are *prepended on top of* `n_ticks`
 /// rather than eaten out of it, so the budget always buys the same amount of music however
 /// the opening is laid out. (The start latents cost no tick here — they sit below `in_proj`
@@ -1497,7 +1498,7 @@ pub fn generate_songs(
     out_dir: &std::path::Path,
     rng: &mut ChaCha8Rng,
 ) {
-    let total = seed_patches.len() + config.max_steps;
+    let total = seed_patches.len() + config.max_ticks;
     let stems: Vec<(DecodeSource, String)> = decodes
         .iter()
         .map(|&d| (d, decode_stem("generation", d)))
@@ -1572,8 +1573,8 @@ impl Rollout<'_> {
     /// decoded. True exactly when every input tick is real (`feed_real >= total`): the
     /// teacher-forced render and the ground-truth dump.
     ///
-    /// It has to. `step_pos` is a **counter**, so taking it from the decoded stack bits makes
-    /// one wrong bit offset the clock for the whole rest of the render — and at ~98% stack
+    /// It has to. `musical_step_pos` is a **counter**, so taking it from the decoded stack bits
+    /// makes one wrong bit offset the clock for the whole rest of the render — and at ~98% stack
     /// specificity that happens early. A teacher-forced render fed a drifting clock is not
     /// showing "the per-tick distribution with no drift"; it is showing the distribution under
     /// a progressively out-of-distribution clock.
@@ -1582,7 +1583,7 @@ impl Rollout<'_> {
     /// what lets the whole span resolve in one chunked `forward` (see the rollout's
     /// `chunked`) instead of `total` recurrent steps.
     ///
-    /// A free run must NOT do this: there the decode's own step count *is* the truth.
+    /// A free run must NOT do this: there the decode's own musical step count *is* the truth.
     fn timing_from_real_grid(&self) -> bool {
         self.feed_real >= self.total
     }
@@ -1593,9 +1594,10 @@ impl Rollout<'_> {
 /// real stack bits instead of the decoded ones — so the two cannot drift apart in definition.
 struct GridTiming {
     /// Musical-step index per tick — the clock position of the tick being predicted.
-    step_pos: Vec<usize>,
-    /// How many ticks into the current step, per tick (the stack-runaway guard's counter).
-    pos_in_step: Vec<usize>,
+    musical_step_pos: Vec<usize>,
+    /// How many ticks into the current musical step, per tick (the stack-runaway guard's
+    /// counter).
+    pos_in_musical_step: Vec<usize>,
     /// `[total · LANES]`: is this lane frozen (settled while another lane still stacks)?
     frozen: Vec<bool>,
     /// Per tick, "some non-frozen lane is still stacking" — the next tick's advance decision.
@@ -1609,8 +1611,8 @@ struct GridTiming {
 /// anything: the emitted notes still land at the grid's musical instant, and the bit is inert
 /// because a teacher-forced rollout never feeds its own output back
 /// (`last_clean_info` is unreachable while `feed_real >= total`). The model does see a
-/// stack-open followed immediately by the next step — out of distribution, but only in the
-/// render's MIDI, never in anything it conditions on.
+/// stack-open followed immediately by the next musical step — out of distribution, but only in
+/// the render's MIDI, never in anything it conditions on.
 fn real_grid_timing(
     real_ticks: &[Tensor<3>],
     total: usize,
@@ -1635,22 +1637,22 @@ fn real_grid_timing(
     let acting_host = read(acting_idx);
 
     let mut out = GridTiming {
-        step_pos: Vec::with_capacity(total),
-        pos_in_step: Vec::with_capacity(total),
+        musical_step_pos: Vec::with_capacity(total),
+        pos_in_musical_step: Vec::with_capacity(total),
         frozen: Vec::with_capacity(total * LANES),
         more: Vec::with_capacity(total),
     };
     let (mut prev_more, mut seen_first) = (false, false);
-    let (mut step_pos, mut pos_in_step) = (0usize, 0usize);
+    let (mut musical_step_pos, mut pos_in_musical_step) = (0usize, 0usize);
     for t in 0..total {
-        let new_step = !prev_more;
-        if new_step {
-            pos_in_step = 0;
+        let new_musical_step = !prev_more;
+        if new_musical_step {
+            pos_in_musical_step = 0;
         } else {
-            pos_in_step += 1;
+            pos_in_musical_step += 1;
         }
-        if seen_first && new_step {
-            step_pos += 1;
+        if seen_first && new_musical_step {
+            musical_step_pos += 1;
         }
         seen_first = true;
         // The grid carries one shared stack bit and one acting lane per tick, so both read
@@ -1658,8 +1660,8 @@ fn real_grid_timing(
         // simply "everyone but the actor", and a tick where nothing moves freezes all 16.
         prev_more = stack_host[t] > 0.5; // lane 0's column; all 16 agree by construction
         out.more.push(prev_more);
-        out.step_pos.push(step_pos);
-        out.pos_in_step.push(pos_in_step);
+        out.musical_step_pos.push(musical_step_pos);
+        out.pos_in_musical_step.push(pos_in_musical_step);
         let actor = (0..LANES).find(|&l| acting_host[l * total + t] > 0.5);
         out.frozen
             .extend((0..LANES).map(|l| Some(l) != actor));
@@ -1711,13 +1713,13 @@ fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device
 ///
 /// Restrike goes with them, but on its own schedule. It is a **pulse**, and the pulse's life
 /// is the musical STEP, not the tick: `logit_view` repeats a restrike while the row's own
-/// stack bit says the step continues and clears it at the boundary, and the aligned grid says
-/// the same thing from the other side — a lane keeps its bit on the settled row it froze on,
-/// and drops it once it is merely *waiting* out a later step
+/// stack bit says the musical step continues and clears it at the boundary, and the aligned
+/// grid says the same thing from the other side — a lane keeps its bit on the settled row it
+/// froze on, and drops it once it is merely *waiting* out a later musical step
 /// ([`RowOverlay::waiting`](crate::song::note_sequence::RowOverlay::waiting)). So the pulse is
 /// cleared on the non-acting lanes at the **first tick of a musical step** and left alone
-/// inside one; that is exactly "clear every lane that has not acted since this step began",
-/// because a lane that does act overwrites its whole row on the tick it acts.
+/// inside one; that is exactly "clear every lane that has not acted since this musical step
+/// began", because a lane that does act overwrites its whole row on the tick it acts.
 ///
 /// Clearing on every frozen tick instead — the obvious reading of "one-tick pulse" — throws
 /// away a live articulation the moment another lane takes its turn, which is most of them
@@ -1730,12 +1732,12 @@ fn force_settled(io: Tensor<3>, force: &[f32], stack_idx: usize, device: &Device
 /// [`RowOverlay`](crate::song::note_sequence::RowOverlay), which does the same job when the
 /// aligned grid writes a training row.
 ///
-/// `new_step` is one flag per decode: is this tick the first of a musical step?
+/// `new_musical_step` is one flag per decode: is this tick the first of a musical step?
 pub(crate) fn pin_schedule_columns(
     io: Tensor<3>,
     schedules: &[TickSchedule],
     frozen: &[bool],
-    new_step: &[bool],
+    new_musical_step: &[bool],
     decodes: usize,
     cfg: &IoConfig,
     device: &Device,
@@ -1747,7 +1749,7 @@ pub(crate) fn pin_schedule_columns(
     let dtype = io.dtype();
 
     assert_eq!(decodes, schedules.len());
-    assert_eq!(decodes, new_step.len());
+    assert_eq!(decodes, new_musical_step.len());
     let mut keep_restrike = vec![0.0f32; rows];
     let mut stack_col = vec![0.0f32; rows];
     let mut acting_col = vec![0.0f32; rows];
@@ -1757,8 +1759,9 @@ pub(crate) fn pin_schedule_columns(
             let row = b * LANES + l;
             stack_col[row] = if sched.more { 1.0 } else { 0.0 };
             if frozen[row] {
-                // a pulse survives the rest of the step it was struck in, and no longer.
-                keep_restrike[row] = if new_step[b] { 0.0 } else { 1.0 };
+                // a pulse survives the rest of the musical step it was struck in, and no
+                // longer.
+                keep_restrike[row] = if new_musical_step[b] { 0.0 } else { 1.0 };
                 continue;
             }
             keep_restrike[row] = 1.0;
@@ -1793,7 +1796,8 @@ pub(crate) fn pin_schedule_columns(
 /// ([`Rollout::timing_from_real_grid`]).
 ///
 /// Inputs are real ticks `0 .. total−1`; the primed row answers tick 0 and each input tick
-/// `i` answers target `i + 1`, carrying THAT tick's clock position (`step_pos[i + 1]`) — the
+/// `i` answers target `i + 1`, carrying THAT tick's clock position
+/// (`musical_step_pos[i + 1]`) — the
 /// output-aligned pairing training uses. Returns logits `[1, total, LANES · io_dim]` and the
 /// chain inputs, whose rows run `tick · LANES + lane`.
 ///
@@ -1809,11 +1813,11 @@ fn chunked_span(
     model: &IoAr,
     config: &GenerationConfig,
     real_ticks: &[Tensor<3>],
-    step_pos: &[usize],
+    musical_step_pos: &[usize],
     cursors: &mut ClassCursors,
     device: &Device,
 ) -> (Tensor<3>, ChainInputs) {
-    let total = step_pos.len();
+    let total = musical_step_pos.len();
     assert!(total >= 2, "a chunked span needs at least one input tick");
     assert!(real_ticks.len() >= total);
     let width = LANES * config.io.io_dim();
@@ -1821,7 +1825,11 @@ fn chunked_span(
         .map(|t| real_ticks[t].clone().reshape([1, 1, width]))
         .collect();
     let clock = config.model.clock.enabled.then(|| {
-        crate::song::clock::clock_signals(&config.model.clock.periods, &step_pos[1..total], device)
+        crate::song::clock::clock_signals(
+            &config.model.clock.periods,
+            &musical_step_pos[1..total],
+            device,
+        )
     });
     let caches = model.layers.zero_caches(1, device);
     assert_eq!(
@@ -1960,8 +1968,8 @@ pub(crate) fn rollout(
         // behaviour). It sounds nothing and holds no instrument, so every finger writes only
         // its rest sentinel and neither key sub-segment is touched — the row is identical
         // for the drum lane and the melodic ones, and one row can be expanded across all 16.
-        // Under the opening lead-in it carries stack bit **1**: the lead-in step continues
-        // into the per-lane instrument establishment, so a `0` would feed an
+        // Under the opening lead-in it carries stack bit **1**. The lead-in musical step
+        // continues into the per-lane instrument establishment, so a `0` would feed an
         // out-of-distribution "already settled".
         let null_io: Tensor<3> = {
             let mut null = SingleTickNotes::new(&config.io);
@@ -1988,22 +1996,22 @@ pub(crate) fn rollout(
         // start from something in-distribution. All zeros is not: it has no rest sentinels and
         // no instrument group, a row the data can never produce.
         let mut last_clean_info: Tensor<3> = null_io.clone();
-        let mut step_pos = vec![0usize; decodes]; // musical-step clock, per decode
-        // Stack-runaway guard: by data construction a step serializes at most one instrument
-        // change plus one change per finger, **per lane** — so with the lanes serialized the
-        // bound is `LANES · (1 + fingers)` global ticks, not `1 + fingers`. A free-run that
+        let mut musical_step_pos = vec![0usize; decodes]; // musical-step clock, per decode
+        // Stack-runaway guard: by data construction a musical step serializes at most one
+        // instrument change plus one change per finger, **per lane** — so with the lanes
+        // serialized the bound is `LANES · (1 + fingers)` global ticks, not `1 + fingers`. A free-run that
         // keeps sampling stack bit 1 would otherwise never settle: nothing renders and the
         // clock stays frozen for the rest of the rollout. At the cap the stack column is
         // forced to "settled".
         //
         // Serializing the lanes makes this guard ~16× looser, and that is a real cost of the
-        // change: under `Σ` **any** lane's spurious bit stalls the whole global step, where
-        // under `max` one lane's was bounded by the step's widest. The measured widest step
-        // over the corpus is 35 ticks, so the theoretical cap is far above anything the data
-        // produces and the guard is a backstop rather than a live constraint.
+        // change: under `Σ` **any** lane's spurious bit stalls the whole global musical step,
+        // where under `max` one lane's was bounded by the musical step's widest. The measured
+        // widest musical step over the corpus is 35 ticks, so the theoretical cap is far above
+        // anything the data produces and the guard is a backstop rather than a live constraint.
         let max_stack_ticks = LANES * (1 + config.io.note_on_fingers);
         let lead_in_stack_ticks = config.io.opening_lead_in.then_some(LANES);
-        let mut pos_in_step = vec![0usize; decodes];
+        let mut pos_in_musical_step = vec![0usize; decodes];
 
         // ---- timing, and (when it comes from the grid) the whole span in ONE forward ----
         let grid_timing = mode
@@ -2024,7 +2032,7 @@ pub(crate) fn rollout(
                 model,
                 config,
                 mode.real_ticks,
-                &timing.step_pos,
+                &timing.musical_step_pos,
                 &mut cursors,
                 device,
             )),
@@ -2059,22 +2067,22 @@ pub(crate) fn rollout(
                 // stays tick-aligned with the reference `.mid`.
                 Some(timing) => {
                     for b in 0..decodes {
-                        step_pos[b] = timing.step_pos[t];
-                        pos_in_step[b] = timing.pos_in_step[t];
+                        musical_step_pos[b] = timing.musical_step_pos[t];
+                        pos_in_musical_step[b] = timing.pos_in_musical_step[t];
                     }
                 }
                 // Free run: each decode runs its own musical-step clock off its OWN decoded
                 // stack bits, so the decodes diverge as soon as those bits do.
                 None => {
                     for b in 0..decodes {
-                        let new_step = !smfs.prev_more[b];
-                        if new_step {
-                            pos_in_step[b] = 0;
+                        let new_musical_step = !smfs.prev_more[b];
+                        if new_musical_step {
+                            pos_in_musical_step[b] = 0;
                         } else {
-                            pos_in_step[b] += 1;
+                            pos_in_musical_step[b] += 1;
                         }
-                        if smfs.seen_first[b] && new_step {
-                            step_pos[b] += 1;
+                        if smfs.seen_first[b] && new_musical_step {
+                            musical_step_pos[b] += 1;
                         }
                     }
                 }
@@ -2179,7 +2187,7 @@ pub(crate) fn rollout(
                 // One clock row per decode — `clock_signals` is position-major, so the
                 // `[1, decodes, 2K]` it returns reshapes straight into `[decodes, 2K]`.
                 let clock: Option<Tensor<2>> = clock_cfg.enabled.then(|| {
-                    crate::song::clock::clock_signals(&clock_cfg.periods, &step_pos, device)
+                    crate::song::clock::clock_signals(&clock_cfg.periods, &musical_step_pos, device)
                         .reshape([decodes, clock_cfg.dim()])
                 });
                 // the consumed tick is `t−1`: real while the grid still covers it (the same
@@ -2219,7 +2227,7 @@ pub(crate) fn rollout(
             };
 
             // stack-runaway guard (predicted ticks only — real ticks respect the cap by
-            // construction): the cap-th tick of a step must settle, so overwrite the
+            // construction): the cap-th tick of a musical step must settle, so overwrite the
             // predicted stack column (a logit here) with a hard "no more coming".
             //
             // Per decode: each runs its own musical-step clock, so they hit the cap on
@@ -2228,10 +2236,10 @@ pub(crate) fn rollout(
             let force: Vec<f32> = (0..decodes)
                 .flat_map(|b| {
                     let cap = match lead_in_stack_ticks {
-                        Some(n) if step_pos[b] == 0 => n,
+                        Some(n) if musical_step_pos[b] == 0 => n,
                         _ => max_stack_ticks,
                     };
-                    let hit = t >= mode.emit_real && pos_in_step[b] + 1 >= cap;
+                    let hit = t >= mode.emit_real && pos_in_musical_step[b] + 1 >= cap;
                     std::iter::repeat_n(if hit { 1.0f32 } else { 0.0 }, LANES)
                 })
                 .collect();
@@ -2309,19 +2317,19 @@ pub(crate) fn rollout(
                 last_clean_info.clone() * mask3.clone() + clean_info * (mask3.neg() + 1.);
             // …then pin the three columns a frozen row cannot carry over. They are properties
             // of the GLOBAL tick, not of the row that was stored: `acting` names whoever is
-            // moving now, `change` its slot, the stack bit counts down the shared step — and
-            // restrike is a one-tick pulse, so an inherited one would re-articulate a note
+            // moving now, `change` its slot, the stack bit counts down the shared musical step —
+            // and restrike is a one-tick pulse, so an inherited one would re-articulate a note
             // that was struck ticks ago. This is the io side of the same overlay the aligned
             // grid applies when it writes a training row (`RowOverlay`).
-            // `pos_in_step` was set at the top of this tick by whichever timing branch runs,
-            // and `0` is exactly "this tick opens a musical step" — which is when a frozen
+            // `pos_in_musical_step` was set at the top of this tick by whichever timing branch
+            // runs, and `0` is exactly "this tick opens a musical step" — which is when a frozen
             // lane's restrike pulse expires.
-            let new_step: Vec<bool> = pos_in_step.iter().map(|&p| p == 0).collect();
+            let new_musical_step: Vec<bool> = pos_in_musical_step.iter().map(|&p| p == 0).collect();
             last_clean_info = pin_schedule_columns(
                 last_clean_info,
                 &schedules,
                 &frozen,
-                &new_step,
+                &new_musical_step,
                 decodes,
                 &config.io,
                 device,
@@ -2367,7 +2375,7 @@ pub async fn generate(
     io: IoConfig,
     mut device: Device,
     app_args: &AppArgs,
-    max_steps: usize,
+    max_ticks: usize,
     items: usize,
     seed: u64,
 ) -> crate::Result<()> {
@@ -2383,7 +2391,7 @@ pub async fn generate(
 
         let gen_config = GenerationConfig::new(model_config, note_sequence_config, io)
             .with_batch_size(1)
-            .with_max_steps(max_steps)
+            .with_max_ticks(max_ticks)
             .with_items(items)
             .with_seed(seed);
 

@@ -69,7 +69,7 @@ fn sixteen_lane_song() -> Smf<'static> {
         track.push(ev(0, note(ch, channel_key(ch), true)));
     }
     for ch in 0..16 {
-        // the whole chord sounds for one quantized step, then releases together
+        // the whole chord sounds for one musical step, then releases together
         track.push(ev(
             if ch == 0 { 192 } else { 0 },
             note(ch, channel_key(ch), false),
@@ -94,7 +94,7 @@ fn lane_key(lane: &NoteSequence) -> Option<u8> {
     })
 }
 
-/// Which source channel ended up in each of the 16 lane slots, read back off the unique
+/// Which source channel ended up in each of the 16 lanes, read back off the unique
 /// per-channel keys of [`sixteen_lane_song`].
 fn placement(channels_notes: &ChannelsNotes) -> Vec<usize> {
     channels_notes

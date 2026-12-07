@@ -5,8 +5,8 @@
 //! ≤ `note_on_fingers` concrete key classes: a set-theoretic "hand position") plus
 //! per-finger **press** bits indexing into it, with keys DERIVED (frame position ×
 //! index) and never named in io — by running a deterministic bounded-lookahead frame
-//! segmentation over every note-bearing melodic lane and measuring whether the corpus
-//! has the **rare-command structure** the idea depends on. This is the step-zero
+//! segmentation over every note-bearing melodic channel and measuring whether the corpus
+//! has the **rare-command structure** the idea depends on. This is the first
 //! kill/green-light gate before any model rework (the same genre as `finger_bands`,
 //! whose transition-rarity numbers set the ppl strategy).
 //!
@@ -21,15 +21,15 @@
 //!      the frame: the hand shifts, evicting exactly enough positions from the opposite
 //!      edge (a pianist hand shift; degenerates to a move if it would evict the whole
 //!      hand). Slides close frame segments but NOT "hand-region runs" (below);
-//!   3. **move** — rebuild from this step's onsets + a **bounded-lookahead fill**
+//!   3. **move** — rebuild from this musical step's onsets + a **bounded-lookahead fill**
 //!      (earliest-first future onsets up to `F` positions — the hand pre-positions over
 //!      the upcoming material; this is where the deliberate, structured non-causality
-//!      lives). A lane's first placement is a move (counted, reported `lane-initial`).
+//!      lives). A channel's first placement is a move (counted, reported `channel-initial`).
 //! - **Alteration hatch** (on/off variant): an out-of-frame onset within ±1 semitone of
 //!   an *unused* frame position is absorbed as a per-finger alteration instead of
 //!   triggering an event (`p−1` preferred, deterministic). The **audit** classifies
-//!   each absorption against the lane's **core pc-set** (smallest pc set covering
-//!   ≥ `CORE_COVERAGE` of the lane's onset mass): in-core = the hatch is eating scale
+//!   each absorption against the channel's **core pc-set** (smallest pc set covering
+//!   ≥ `CORE_COVERAGE` of the channel's onset mass): in-core = the hatch is eating scale
 //!   material (⇒ must be first-class io or dropped), out-of-core = the intended
 //!   chromatic escape.
 //! - **Overflow**: more simultaneous onsets than `F` at a move drops the highest
@@ -37,15 +37,15 @@
 //!
 //! **Read the report as**: `ONSETS/EVENT` = how many notes each hand position serves —
 //! the headline; ≲ a few ⇒ frames churn like notes and V3 is dead, ≳ 10–50 with a
-//! factorable reusable alphabet ⇒ green light. **Hand-region runs** (onset-steps
+//! factorable reusable alphabet ⇒ green light. **Hand-region runs** (onset musical steps
 //! between MOVES; extends/slides don't close them) tell whether crawling melodies are
 //! served by cheap shifts instead of full rebuilds — iteration 1's short segment medians
 //! were the open caveat. The **factored vocab** line sizes the frame-command factors
 //! separately: pc-set (the set-class-flavored alphabet) × voicing (shape given pc-set —
 //! exact, since the shape determines its pc-set) × bass-octave anchor bits; iteration 1
 //! showed the flat shape vocab (12–19k) doesn't enumerate but pc-sets fold ~10×. The
-//! **per-lane** percentiles + the worst-lanes listing locate frame-hostile material
-//! (short-median lanes) and check for corpus bimodality.
+//! **per-channel** percentiles + the worst-channels listing locate frame-hostile material
+//! (short-median channels) and check for corpus bimodality.
 //!
 //! **Iteration 3** adds two spec-sizing readouts. (1) The **symmetry ladder**: the frame
 //! vocabulary re-interned under successively coarser folds — concrete → transposition
@@ -59,7 +59,7 @@
 //! would emit — extend = quant-binned signed interval(s) to the nearest pre-extend
 //! member; slide = direction + quant-binned interval(s) past the old edge; move
 //! (non-initial) = quant-binned Δbass + the new frame's binned shape — interned per
-//! class and reported as vocab / ppl / amortized bits per onset-step, plus the 4-way
+//! class and reported as vocab / ppl / amortized bits per onset musical step, plus the 4-way
 //! class-selection entropy (none/extend/slide/move): together the V3 event-io budget.
 //!
 //! **Iteration 4** tests the two-level (collection × window) hypothesis behind "group
@@ -73,38 +73,38 @@
 //! same analyzer re-run on pc space — collection = ≤K pitch classes, extend vs move
 //! (= MODULATION) events, lookahead fill — at K ∈ `COLLECTION_CAPS`, reporting
 //! modulation rarity and the collection-class vocabulary. The K=`CANONICAL_COLLECTION_CAP`
-//! tracker's per-step masks feed the per-variant **two-level probe**: the fraction of
+//! tracker's per-musical-step masks feed the per-variant **two-level probe**: the fraction of
 //! alterations and frame-stressing out-pitches that are in-collection — the mass that
 //! degree-indexed presses over a collection would absorb without chromatic machinery.
-//! Mask semantics: on a (non-initial) modulation step the PRE-move collection (a pitch
-//! only counts absorbable if it didn't itself require the modulation); the post-update
-//! collection otherwise; frame-initial events don't count out-pitches (lane seeds).
+//! Mask semantics: on a (non-initial) modulation musical step the PRE-move collection (a
+//! pitch only counts absorbable if it didn't itself require the modulation); the post-update
+//! collection otherwise; frame-initial events don't count out-pitches (channel seeds).
 //!
 //! **Iteration 5** re-expresses the window machinery in **DEGREE SPACE**: each pitch
-//! maps to `octave·|C| + rank(pc in C) + 1`, where `C` is the lane's SETTLED segment
+//! maps to `octave·|C| + rank(pc in C) + 1`, where `C` is the channel's SETTLED segment
 //! collection — the K=`CANONICAL_COLLECTION_CAP` tracker's segment-final mask (a
 //! backward pass replaces each accretion stage with its segment's fully-grown
-//! collection, so only real modulations (~1/lane) cause remapping; the ~2–3% chromatic
+//! collection, so only real modulations (~1/channel) cause remapping; the ~2–3% chromatic
 //! residue sits inside the K=9 slack and simply becomes extra degrees). The same
 //! extend/slide/move cascade + command accounting then runs on the degree line (hatch
 //! N/A — a scale step IS ±1 degree); the falsifiable prediction is that move/slide
 //! symbol ppls collapse and the frame-command budget drops well below pitch-space's
-//! ~0.83 b/onset-step. Also adds the **time-weighted occupancy** readout (onset-steps
-//! under each settled collection class), fixing iteration-4's accretion smear on the
-//! collection vocabulary. Design note (user, 2026-07-16): the lane↔collection
-//! correlation must NOT be baked in as per-lane metadata or specialized embeddings —
+//! ~0.83 b/onset musical step. Also adds the **time-weighted occupancy** readout (onset
+//! musical steps under each settled collection class), fixing iteration-4's accretion smear on the
+//! collection vocabulary. Design note (user, 2026-07-16): the channel↔collection
+//! correlation must NOT be baked in as per-channel metadata or specialized embeddings —
 //! the collection stays dynamic io the model reads/emits (like the instrument), so it
 //! can in principle be changed mid-stream; degrees here are relative to whatever
-//! collection is current, carrying no lane identity.
+//! collection is current, carrying no channel identity.
 //!
-//! **Iteration 6** adds the **SONG-level collection tracker**: all melodic lanes'
-//! onsets pooled per step (union, deduped) into one stream, tracked at the same K's —
-//! testing whether run 5's long-tailed per-lane occupancy is a sparse-lane SUBSET
-//! artifact (lanes realizing fragments of a shared ambient scale). Reports song-level
+//! **Iteration 6** adds the **SONG-level collection tracker**: all melodic channels'
+//! onsets pooled per musical step (union, deduped) into one stream, tracked at the same
+//! K's — testing whether run 5's long-tailed per-channel occupancy is a sparse-channel SUBSET
+//! artifact (channels realizing fragments of a shared ambient scale). Reports song-level
 //! modulation rarity + time-weighted occupancy, the per-song distinct-pc histogram
 //! (how chromatic songs are; whether the K caps bind at song level), and extends the
 //! per-variant two-level probe with a vs-SONG-collection column. MEASUREMENT only: per
-//! the user constraint (2026-07-17), V3 gets NO per-lane and NO per-song embeddings —
+//! the user constraint (2026-07-17), V3 gets NO per-channel and NO per-song embeddings —
 //! the collection stays dynamic in-stream io (like the instrument); pooling is the
 //! diagnostic's view, not an io shape.
 //!
@@ -112,10 +112,10 @@
 //! hatch grid; moves were k-invariant under hatch OFF (36010 — mathematically forced:
 //! eager earliest-first fill ≡ lazy extend accretion). Slides break that invariant by
 //! design (memberships diverge once evictions happen). Iteration-2 run: crawling
-//! confirmed (runs p50 ~20 ≫ segment p50 ~4; relocations ~1.3% of onset-steps), hatch
+//! confirmed (runs p50 ~20 ≫ segment p50 ~4; relocations ~1.3% of onset musical steps), hatch
 //! 81–84% in-core ⇒ alteration must be first-class io, and the LAZY inversion (small k +
 //! incremental commands beats eager prefill ⇒ near-causal analyzer). Iteration-3 run:
-//! frame-command budget 0.7–1.9 b/onset-step vs press ~4.9 b; set-class/prime vocab
+//! frame-command budget 0.7–1.9 b/onset musical step vs press ~4.9 b; set-class/prime vocab
 //! saturates at 324/203 across all variants (a corpus constant); interval binning free.
 //!
 //! Drums (ch9) are excluded (unpitched — frames are meaningless there; V3 keeps a
@@ -129,13 +129,14 @@ use midly::Smf;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Lookahead horizons (musical steps) for the move-rebuild fill. At the default
-/// quantization (192 ⇒ 100 ms/step, 120 bpm) these are ≈ 0.4 s / 1 bar / 4 bars.
+/// quantization (192 ⇒ 100 ms per musical step, 120 bpm) these are ≈ 0.4 s / 1 bar / 4
+/// bars.
 const LOOKAHEADS: [usize; 3] = [4, 20, 80];
 
-/// Onset-mass coverage defining a lane's **core pc-set** for the alteration audit.
+/// Onset-mass coverage defining a channel's **core pc-set** for the alteration audit.
 const CORE_COVERAGE: f64 = 0.90;
 
-/// Minimum lane onsets to qualify for the worst-lanes listing (tiny lanes have
+/// Minimum channel onsets to qualify for the worst-channels listing (tiny channels have
 /// trivially poor ratios — one initial move over a handful of notes).
 const WORST_MIN_ONSETS: u64 = 200;
 
@@ -146,7 +147,7 @@ const COLLECTION_CAPS: [usize; 2] = [7, 9];
 /// Lookahead (musical steps) for the collection tracker's modulation rebuilds.
 const COLLECTION_LOOKAHEAD: usize = 20;
 
-/// The tracker capacity whose per-step masks feed the per-variant two-level probe.
+/// The tracker capacity whose per-musical-step masks feed the per-variant two-level probe.
 const CANONICAL_COLLECTION_CAP: usize = 9;
 
 /// Transition rows (event class) and columns (old→new frame relation).
@@ -173,9 +174,9 @@ struct ShapeEntry {
     songs: HashSet<u32>,
 }
 
-/// Lane identity for the worst-lanes listing (built once; index-aligned with every
-/// variant's `FrameStats::lane_counts`).
-struct LaneMeta {
+/// Channel identity for the worst-channels listing (built once; index-aligned with every
+/// variant's `FrameStats::channel_counts`).
+struct ChannelMeta {
     song: String,
     channel: usize,
     instrument: String,
@@ -184,17 +185,17 @@ struct LaneMeta {
 /// Corpus accumulators for one analyzer configuration.
 #[derive(Default)]
 struct FrameStats {
-    /// Note-bearing melodic lanes analyzed.
-    lanes: u64,
+    /// Note-bearing melodic channels analyzed.
+    channels: u64,
     /// Musical steps scanned (including silent ones).
-    steps: u64,
-    /// Steps with ≥ 1 onset.
-    onset_steps: u64,
+    musical_steps: u64,
+    /// Musical steps with ≥ 1 onset.
+    onset_musical_steps: u64,
     /// Total struck keys.
     onsets: u64,
-    /// Frame rebuilds (includes each lane's initial placement — see `initial_moves`).
+    /// Frame rebuilds (includes each channel's initial placement — see `initial_moves`).
     moves: u64,
-    /// Lane-initial placements (subset of `moves`; no Δbass, no real "change").
+    /// Channel-initial placements (subset of `moves`; no Δbass, no real "change").
     initial_moves: u64,
     /// In-place frame growths.
     extends: u64,
@@ -206,7 +207,7 @@ struct FrameStats {
     slide_dist: f64,
     /// Out-of-frame onsets absorbed by the ±1 hatch (alteration variants only).
     alterations: u64,
-    /// Alterations whose absolute pitch class is in the lane's core pc-set (scale
+    /// Alterations whose absolute pitch class is in the channel's core pc-set (scale
     /// material — the hatch doing structural work, not chromatic escapes).
     alt_in_core: u64,
     /// Simultaneous onsets beyond `fingers` dropped at a move (highest-first).
@@ -214,9 +215,9 @@ struct FrameStats {
     /// Σ |Δ bass anchor| over non-initial moves (semitones) + its count.
     move_dist: f64,
     move_dist_n: u64,
-    /// Onset-steps served by each frame before ANY event changed it.
+    /// Onset musical steps served by each frame before ANY event changed it.
     seg_lens: Vec<u32>,
-    /// Onset-steps between MOVES (extends/slides don't close a hand-region run).
+    /// Onset musical steps between MOVES (extends/slides don't close a hand-region run).
     move_runs: Vec<u32>,
     /// `[size]` = frame events that produced a frame of that many positions.
     frame_size_hist: Vec<u64>,
@@ -246,15 +247,16 @@ struct FrameStats {
     /// Move command symbols, non-initial only (quant-binned Δbass + the new frame's
     /// binned shape) → count.
     cmd_move: HashMap<Vec<u8>, u64>,
-    /// Per onset-step press bitmask over frame positions → count.
+    /// Per onset musical step press bitmask over frame positions → count.
     press: HashMap<u16, u64>,
-    /// Per lane `(onsets, events)` — index-aligned with the driver's `LaneMeta` list.
-    lane_counts: Vec<(u64, u64)>,
+    /// Per channel `(onsets, events)` — index-aligned with the driver's `ChannelMeta` list.
+    channel_counts: Vec<(u64, u64)>,
     /// `[event class][relation]` transition counts: rows [`TR_EXTEND`]/[`TR_SLIDE`]/
     /// [`TR_MOVE`] (moves non-initial); columns same-shape(T) / same-necklace(rot) /
     /// same-prime(inv) / new-prime.
     trans: [[u64; 4]; 3],
-    /// Alterations whose pc is in the running collection at that step (two-level probe).
+    /// Alterations whose pc is in the running collection at that musical step (two-level
+    /// probe).
     alt_in_coll: u64,
     /// Frame-event out-pitches (post-hatch, non-initial events) + those in-collection.
     out_pitches: u64,
@@ -267,9 +269,9 @@ struct FrameStats {
 /// Corpus accumulators for one running-collection tracker capacity.
 #[derive(Default)]
 struct CollectionStats {
-    lanes: u64,
+    channels: u64,
     onsets: u64,
-    /// Collection rebuilds = MODULATIONS (includes each lane's initial, see `initial`).
+    /// Collection rebuilds = MODULATIONS (includes each channel's initial, see `initial`).
     moves: u64,
     initial: u64,
     /// In-place collection growths (a new degree admitted without a modulation).
@@ -279,19 +281,20 @@ struct CollectionStats {
     primes: HashMap<Vec<u8>, u64>,
     /// `[size]` = events that produced a collection of that many pcs.
     size_hist: Vec<u64>,
-    /// Time-weighted occupancy: onset-steps spent under each SETTLED segment
+    /// Time-weighted occupancy: onset musical steps spent under each SETTLED segment
     /// collection's class (necklace / prime) — the accretion-smear-free vocabulary.
     occupancy: HashMap<Vec<u8>, u64>,
     occupancy_prime: HashMap<Vec<u8>, u64>,
 }
 
-/// Per-step outputs of one [`track_collection`] pass over a lane.
+/// Per-musical-step outputs of one [`track_collection`] pass over a channel.
 struct CollectionTrace {
-    /// Probe masks for the two-level probe (PRE-move on non-initial modulation steps).
+    /// Probe masks for the two-level probe (PRE-move on non-initial modulation musical
+    /// steps).
     probe: Vec<u16>,
-    /// Post-update collection at each step.
+    /// Post-update collection at each musical step.
     post: Vec<u16>,
-    /// Whether a modulation (collection move) fired at this step.
+    /// Whether a modulation (collection move) fired at this musical step.
     moved: Vec<bool>,
 }
 
@@ -336,7 +339,7 @@ pub async fn frame_analysis(
             ));
         }
     }
-    let mut lane_meta: Vec<LaneMeta> = Vec::new();
+    let mut channel_meta: Vec<ChannelMeta> = Vec::new();
     let mut coll_stats: Vec<(usize, CollectionStats)> = COLLECTION_CAPS
         .iter()
         .map(|&k| (k, CollectionStats::default()))
@@ -345,7 +348,7 @@ pub async fn frame_analysis(
         .iter()
         .map(|&k| (k, CollectionStats::default()))
         .collect();
-    // [n] = songs whose melodic lanes use exactly n distinct pcs over the whole song.
+    // [n] = songs whose melodic channels use exactly n distinct pcs over the whole song.
     let mut song_pc_hist = [0u64; 13];
     let mut unmapped = 0u64;
     let mut song_count = 0u32;
@@ -359,19 +362,19 @@ pub async fn frame_analysis(
             let channels = notes_sequence(smf, note_sequence_config, io_config);
             let song_idx = song_count;
             song_count += 1;
-            // first pass: per-lane onsets + metadata (the lane analyses run after the
+            // first pass: per-channel onsets + metadata (the channel analyses run after the
             // song-level tracker so its masks exist).
-            let mut lanes: Vec<(Vec<Vec<usize>>, u16)> = Vec::new();
+            let mut melodic_channels: Vec<(Vec<Vec<usize>>, u16)> = Vec::new();
             for (ichannel, channel) in channels.channels.iter().enumerate() {
                 if ichannel == 9 || channel.notes.is_empty() {
                     continue; // drums are unpitched — frames are meaningless there.
                 }
-                let onsets = lane_onsets(channel.notes.iter().map(|t| t.note_on.as_slice()));
+                let onsets = channel_onsets(channel.notes.iter().map(|t| t.note_on.as_slice()));
                 if onsets.iter().all(|o| o.is_empty()) {
                     continue;
                 }
                 let core_pcs = core_pc_mask(&onsets, CORE_COVERAGE);
-                lane_meta.push(LaneMeta {
+                channel_meta.push(ChannelMeta {
                     song: filename.clone(),
                     channel: ichannel,
                     instrument: channel
@@ -381,14 +384,14 @@ pub async fn frame_analysis(
                         .map(|i| i.0.to_string())
                         .unwrap_or_else(|| "-".into()),
                 });
-                lanes.push((onsets, core_pcs));
+                melodic_channels.push((onsets, core_pcs));
             }
-            if lanes.is_empty() {
+            if melodic_channels.is_empty() {
                 continue;
             }
             // song-level pooled stream: the ambient-scale view (measurement only — io
             // stays in-stream; no per-song anything).
-            let pooled = pool_onsets(lanes.iter().map(|(o, _c)| o.as_slice()));
+            let pooled = pool_onsets(melodic_channels.iter().map(|(o, _c)| o.as_slice()));
             let mut song_masks: Vec<u16> = Vec::new();
             for (cap, cs) in song_coll_stats.iter_mut() {
                 let trace = track_collection(&pooled, *cap, COLLECTION_LOOKAHEAD, cs);
@@ -407,14 +410,14 @@ pub async fn frame_analysis(
                 .flatten()
                 .fold(0u16, |m, &p| m | 1 << ((p - 1) % 12));
             song_pc_hist[song_pcs.count_ones() as usize] += 1;
-            // second pass: per-lane trackers + analyses.
-            for (onsets, core_pcs) in &lanes {
+            // second pass: per-channel trackers + analyses.
+            for (onsets, core_pcs) in &melodic_channels {
                 let mut masks: Vec<u16> = Vec::new();
                 let mut canonical_finals: Vec<u16> = Vec::new();
                 for (cap, cs) in coll_stats.iter_mut() {
                     let trace = track_collection(onsets, *cap, COLLECTION_LOOKAHEAD, cs);
                     let finals = segment_final_masks(&trace);
-                    // time-weighted occupancy: onset-steps under the settled collection.
+                    // time-weighted occupancy: onset musical steps under the settled collection.
                     for (t, o) in onsets.iter().enumerate() {
                         if !o.is_empty() && finals[t] != 0 {
                             record_occupancy(finals[t], cs);
@@ -426,7 +429,7 @@ pub async fn frame_analysis(
                     }
                 }
                 for (params, stats) in variants.iter_mut() {
-                    analyze_lane(
+                    analyze_channel(
                         onsets,
                         *core_pcs,
                         &masks,
@@ -440,7 +443,7 @@ pub async fn frame_analysis(
                 unmapped += un;
                 let zeros = vec![0u16; donsets.len()];
                 for (params, stats) in degree_variants.iter_mut() {
-                    analyze_lane(&donsets, 0, &zeros, &zeros, song_idx, params, stats);
+                    analyze_channel(&donsets, 0, &zeros, &zeros, song_idx, params, stats);
                 }
             }
         }
@@ -449,16 +452,16 @@ pub async fn frame_analysis(
 
     log::info!("scanned {song_count} songs (ch9/drums excluded)");
     log::info!(
-        "=== running-collection tracker, per-LANE (the frame analyzer on pc space; \
-         lookahead {COLLECTION_LOOKAHEAD} steps; the K={CANONICAL_COLLECTION_CAP} masks \
-         feed the probe's LANE column) ===",
+        "=== running-collection tracker, per-CHANNEL (the frame analyzer on pc space; \
+         lookahead {COLLECTION_LOOKAHEAD} musical steps; the K={CANONICAL_COLLECTION_CAP} masks \
+         feed the probe's CHANNEL column) ===",
     );
     for (cap, cs) in &coll_stats {
         report_collections(*cap, cs);
     }
     log::info!(
-        "=== running-collection tracker, SONG-level (all melodic lanes pooled per step — \
-         tests the sparse-lane subset hypothesis; MEASUREMENT only, io stays in-stream; \
+        "=== running-collection tracker, SONG-level (all melodic channels pooled per musical step — \
+         tests the sparse-channel subset hypothesis; MEASUREMENT only, io stays in-stream; \
          the K={CANONICAL_COLLECTION_CAP} masks feed the probe's SONG column) ===",
     );
     for (cap, cs) in &song_coll_stats {
@@ -471,7 +474,7 @@ pub async fn frame_analysis(
         .map(|(n, &c)| format!("{n}:{c}"))
         .collect();
     log::info!(
-        "  song distinct-pc content (melodic lanes, whole song; pcs:songs): {}",
+        "  song distinct-pc content (melodic channels, whole song; pcs:songs): {}",
         pc_hist.join(" "),
     );
     let headlines: Vec<String> = variants
@@ -505,7 +508,7 @@ pub async fn frame_analysis(
         })
         .collect();
 
-    // frame-hostile lanes, flagship variant (k=20, hatch ON, slide ON): the material a
+    // frame-hostile channels, flagship variant (k=20, hatch ON, slide ON): the material a
     // V3 rework would struggle with — check for bimodality / a hostile genre before
     // committing.
     let flagship = variants
@@ -514,7 +517,7 @@ pub async fn frame_analysis(
         .expect("flagship variant is constructed above");
     let stats = &variants[flagship].1;
     let mut worst: Vec<(f64, usize)> = stats
-        .lane_counts
+        .channel_counts
         .iter()
         .enumerate()
         .filter(|(_i, (on, _ev))| *on >= WORST_MIN_ONSETS)
@@ -522,14 +525,14 @@ pub async fn frame_analysis(
         .collect();
     worst.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     log::info!(
-        "=== frame-hostile lanes (flagship k=20 hatch ON slide ON; lanes ≥{WORST_MIN_ONSETS} \
+        "=== frame-hostile channels (flagship k=20 hatch ON slide ON; channels ≥{WORST_MIN_ONSETS} \
          onsets, worst onsets/event; {} qualifying of {}) ===",
         worst.len(),
-        stats.lane_counts.len(),
+        stats.channel_counts.len(),
     );
     for (ratio, i) in worst.iter().take(12) {
-        let (on, ev) = stats.lane_counts[*i];
-        let m = &lane_meta[*i];
+        let (on, ev) = stats.channel_counts[*i];
+        let m = &channel_meta[*i];
         log::info!(
             "  {ratio:5.1} onsets/event  (onsets={on:>6}, events={ev:>5})  ch={:>2} instr={:>3}  {}",
             m.channel,
@@ -545,20 +548,22 @@ pub async fn frame_analysis(
         headlines.join("  |  "),
     );
     log::info!(
-        "=== degree-space verdict — ONSETS/EVENT @ frame-command b/onset-step (compare \
+        "=== degree-space verdict — ONSETS/EVENT @ frame-command b/onset musical step (compare \
          the pitch-space flagship ≈ 0.83 b) === {}",
         dheadlines.join("  |  "),
     );
     Ok(())
 }
 
-/// Per-STEP settled-collection masks for one lane's musical-step note-on multi-hots —
+/// Per-MUSICAL-STEP settled-collection masks for one channel's musical-step note-on multi-hots —
 /// the reference of the trainer's **in-mask probability mass** readout (the canonical
 /// K=[`CANONICAL_COLLECTION_CAP`] tracker + [`segment_final_masks`]). MEASUREMENT ONLY
 /// by the standing V3 io principle: these masks feed metrics, never io and never the
 /// loss — the model must DISCOVER the scale correlation, not be given it.
-pub(crate) fn settled_step_masks<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<u16> {
-    let onsets = lane_onsets(note_ons);
+pub(crate) fn settled_musical_step_masks<'a>(
+    note_ons: impl Iterator<Item = &'a [f32]>,
+) -> Vec<u16> {
+    let onsets = channel_onsets(note_ons);
     let mut stats = CollectionStats::default();
     let trace = track_collection(
         &onsets,
@@ -569,11 +574,11 @@ pub(crate) fn settled_step_masks<'a>(note_ons: impl Iterator<Item = &'a [f32]>) 
     segment_final_masks(&trace)
 }
 
-/// Per-step **onset** lists from a lane's musical-step note-on multi-hots: the keys
-/// active now that were not active at the previous step (ascending; index 0 = the rest
-/// sentinel, skipped). Sustains and restrikes are NOT onsets (a restrike keeps its key
-/// in both steps' active sets) — held-note pinning falls out of this for free.
-fn lane_onsets<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<Vec<usize>> {
+/// Per-musical-step **onset** lists from the note-on multi-hots of a channel. An onset is a
+/// key active now that was not active at the previous musical step (ascending; index 0 = the
+/// rest sentinel, skipped). Sustains and restrikes are NOT onsets: a restrike keeps its key
+/// in the active sets of both musical steps. Held-note pinning falls out of this for free.
+fn channel_onsets<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<Vec<usize>> {
     let mut prev: BTreeSet<usize> = BTreeSet::new();
     let mut out = Vec::new();
     for multi_hot in note_ons {
@@ -590,15 +595,15 @@ fn lane_onsets<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<Vec<usize>>
     out
 }
 
-/// The lane's **core pc-set** as a 12-bit mask: pitch classes taken in descending
-/// onset-count order (ascending pc as the tie-break) until ≥ `coverage` of the lane's
-/// onset mass is covered. Absolute pitch classes: key class `p` (1..=128) is MIDI key
+/// The channel's **core pc-set** as a 12-bit mask. It takes pitch classes in descending
+/// onset-count order (ascending pc as the tie-break) until they cover ≥ `coverage` of the
+/// onset mass of the channel. Absolute pitch classes: key class `p` (1..=128) is MIDI key
 /// `p−1`, so `pc = (p−1) % 12`.
 fn core_pc_mask(onsets: &[Vec<usize>], coverage: f64) -> u16 {
     let mut hist = [0u64; 12];
     let mut total = 0u64;
-    for step in onsets {
-        for &p in step {
+    for musical_step in onsets {
+        for &p in musical_step {
             hist[(p - 1) % 12] += 1;
             total += 1;
         }
@@ -618,12 +623,12 @@ fn core_pc_mask(onsets: &[Vec<usize>], coverage: f64) -> u16 {
     mask
 }
 
-/// Run the frame segmentation over one lane's per-step onset lists. `core_pcs` = the
-/// lane's core pc-set (alteration audit); `collection` = the canonical per-LANE
+/// Run the frame segmentation over one channel's per-musical-step onset lists. `core_pcs` = the
+/// channel's core pc-set (alteration audit); `collection` = the canonical per-CHANNEL
 /// running-collection masks and `song_collection` = the canonical SONG-level pooled
 /// masks (two-level probe, both columns). See the module docs for the event cascade;
 /// every branch here is pinned by a hand-derived test.
-fn analyze_lane(
+fn analyze_channel(
     onsets: &[Vec<usize>],
     core_pcs: u16,
     collection: &[u16],
@@ -636,23 +641,23 @@ fn analyze_lane(
     debug_assert!(onsets.len() <= song_collection.len() || song_collection.is_empty());
     let fingers = params.fingers;
     let mut frame: Vec<usize> = Vec::new(); // ascending, distinct key classes (1..=128)
-    let mut seg: u32 = 0; // onset-steps served by the current frame (any event closes)
-    let mut run: u32 = 0; // onset-steps since the last MOVE (hand-region run)
-    let mut lane_onset_count = 0u64;
-    let mut lane_events = 0u64;
+    let mut seg: u32 = 0; // onset musical steps served by the current frame (any event closes)
+    let mut run: u32 = 0; // onset musical steps since the last MOVE (hand-region run)
+    let mut channel_onset_count = 0u64;
+    let mut channel_events = 0u64;
     let mut any = false;
     for (t, onset) in onsets.iter().enumerate() {
-        stats.steps += 1;
+        stats.musical_steps += 1;
         if onset.is_empty() {
             continue; // silence: the hand stays put for free.
         }
         any = true;
-        stats.onset_steps += 1;
+        stats.onset_musical_steps += 1;
         stats.onsets += onset.len() as u64;
-        lane_onset_count += onset.len() as u64;
+        channel_onset_count += onset.len() as u64;
         let song_mask = song_collection.get(t).copied().unwrap_or(0);
 
-        // classify this step's onsets: in-frame / hatch-absorbed / genuinely out.
+        // classify this musical step's onsets: in-frame / hatch-absorbed / genuinely out.
         let mut out: Vec<usize> = Vec::new();
         let mut used = vec![false; frame.len()]; // positions claimed by in-frame onsets
         for &p in onset {
@@ -708,7 +713,7 @@ fn analyze_lane(
                 stats.seg_lens.push(seg);
             }
             seg = 0;
-            lane_events += 1;
+            channel_events += 1;
             let initial = frame.is_empty();
             let over = frame.len() + out.len() > fingers;
             // slide precondition: all out onsets beyond ONE edge, and the shift keeps
@@ -757,8 +762,9 @@ fn analyze_lane(
                 stats.slide_dist += (frame[0] as f64 - old_bass as f64).abs();
                 stats.trans[TR_SLIDE][relation(&old_sig, &frame_sig(&frame))] += 1;
             } else {
-                // move: rebuild from this step's onsets, then pre-position over the next
-                // `lookahead` steps' material (earliest-first) up to capacity.
+                // move: rebuild from this musical step's onsets, then pre-position over the
+                // material of the next `lookahead` musical steps (earliest-first) up to
+                // capacity.
                 if !initial {
                     stats.move_runs.push(run);
                 }
@@ -833,14 +839,14 @@ fn analyze_lane(
         run += 1;
     }
     if any {
-        stats.lanes += 1;
+        stats.channels += 1;
         if seg > 0 {
             stats.seg_lens.push(seg);
         }
         if run > 0 {
             stats.move_runs.push(run);
         }
-        stats.lane_counts.push((lane_onset_count, lane_events));
+        stats.channel_counts.push((channel_onset_count, channel_events));
     }
 }
 
@@ -907,10 +913,10 @@ fn relation(old: &(Vec<u8>, Vec<u8>, Vec<u8>), new: &(Vec<u8>, Vec<u8>, Vec<u8>)
     }
 }
 
-/// Run the running-collection tracker over one lane: the frame analyzer's extend/move
+/// Run the running-collection tracker over one channel: the frame analyzer's extend/move
 /// cascade on PC space (collection = bitmask of ≤ `cap` pitch classes; a move = a
-/// MODULATION, rebuilt from the step's pcs — dropping the highest on overflow — plus a
-/// lookahead fill). Returns the per-step [`CollectionTrace`] (probe masks with their
+/// MODULATION, rebuilt from the musical step's pcs — dropping the highest on overflow — plus a
+/// lookahead fill). Returns the per-musical-step [`CollectionTrace`] (probe masks with their
 /// pre-/post-move semantics, post-update masks, modulation flags) and accumulates the
 /// tracker's corpus stats.
 fn track_collection(
@@ -933,8 +939,8 @@ fn track_collection(
         if !onset.is_empty() {
             any = true;
             stats.onsets += onset.len() as u64;
-            let step_pcs = onset.iter().fold(0u16, |m, &p| m | 1 << ((p - 1) % 12));
-            let new = step_pcs & !c;
+            let musical_step_pcs = onset.iter().fold(0u16, |m, &p| m | 1 << ((p - 1) % 12));
+            let new = musical_step_pcs & !c;
             if new != 0 {
                 let initial = c == 0;
                 if !initial && (c | new).count_ones() as usize <= cap {
@@ -943,9 +949,9 @@ fn track_collection(
                     stats.extends += 1;
                     probe = c;
                 } else {
-                    // move (modulation): rebuild from this step's pcs + lookahead fill.
+                    // move (modulation): rebuild from this musical step's pcs + lookahead fill.
                     let before = c;
-                    let mut nc = step_pcs;
+                    let mut nc = musical_step_pcs;
                     while nc.count_ones() as usize > cap {
                         // overflow: drop the highest pc (deterministic; rare).
                         nc &= !(1 << (15 - nc.leading_zeros()));
@@ -976,34 +982,34 @@ fn track_collection(
         trace.moved.push(moved);
     }
     if any {
-        stats.lanes += 1;
+        stats.channels += 1;
     }
     trace
 }
 
-/// Pool several lanes' per-step onset lists into one SONG-level stream: per step, the
-/// union of all lanes' onsets (sorted, deduped). Lanes may be ragged; the pooled length
-/// is the longest lane's.
-fn pool_onsets<'a>(lanes: impl Iterator<Item = &'a [Vec<usize>]>) -> Vec<Vec<usize>> {
+/// Pool several channels' per-musical-step onset lists into one SONG-level stream: per
+/// musical step, the union of all channels' onsets (sorted, deduped). Channels may be ragged;
+/// the pooled length is the longest channel's.
+fn pool_onsets<'a>(channels: impl Iterator<Item = &'a [Vec<usize>]>) -> Vec<Vec<usize>> {
     let mut pooled: Vec<Vec<usize>> = Vec::new();
-    for lane in lanes {
-        if lane.len() > pooled.len() {
-            pooled.resize(lane.len(), Vec::new());
+    for channel in channels {
+        if channel.len() > pooled.len() {
+            pooled.resize(channel.len(), Vec::new());
         }
-        for (t, onset) in lane.iter().enumerate() {
+        for (t, onset) in channel.iter().enumerate() {
             pooled[t].extend_from_slice(onset);
         }
     }
-    for step in pooled.iter_mut() {
-        step.sort_unstable();
-        step.dedup();
+    for musical_step in pooled.iter_mut() {
+        musical_step.sort_unstable();
+        musical_step.dedup();
     }
     pooled
 }
 
-/// Per-step SETTLED segment collections: a backward pass replacing each accretion stage
-/// with its modulation segment's final (fully-grown) mask, so degree mappings only shift
-/// at real modulations, never at extends. A segment starts at each `moved` step.
+/// Per-musical-step SETTLED segment collections. A backward pass replaces each accretion
+/// stage with the final (fully-grown) mask of its modulation segment. So degree mappings only
+/// shift at real modulations, never at extends. A segment starts at each `moved` musical step.
 fn segment_final_masks(trace: &CollectionTrace) -> Vec<u16> {
     let n = trace.post.len();
     let mut finals = vec![0u16; n];
@@ -1020,7 +1026,7 @@ fn segment_final_masks(trace: &CollectionTrace) -> Vec<u16> {
     finals
 }
 
-/// Record one onset-step of time-weighted occupancy under a settled collection mask.
+/// Record one onset musical step of time-weighted occupancy under a settled collection mask.
 fn record_occupancy(mask: u16, stats: &mut CollectionStats) {
     debug_assert_ne!(0, mask);
     let pcs: Vec<u8> = (0..12u8).filter(|i| mask & (1 << i) != 0).collect();
@@ -1033,7 +1039,7 @@ fn record_occupancy(mask: u16, stats: &mut CollectionStats) {
     *stats.occupancy.entry(neck).or_insert(0) += 1;
 }
 
-/// Map a lane's onsets into DEGREE space against the settled segment collections:
+/// Map a channel's onsets into DEGREE space against the settled segment collections:
 /// pitch `p` (key class) → `octave·|C| + rank(pc in C) + 1` (1-based; monotone in
 /// pitch). Pcs outside the settled collection (overflow-dropped at a modulation) are
 /// skipped and counted as unmapped. Returns `(degree onsets, unmapped)`.
@@ -1044,7 +1050,7 @@ fn degree_onsets(onsets: &[Vec<usize>], finals: &[u16]) -> (Vec<Vec<usize>>, u64
     for (t, onset) in onsets.iter().enumerate() {
         let mask = finals[t];
         let n = mask.count_ones() as usize;
-        let mut step = Vec::with_capacity(onset.len());
+        let mut musical_step = Vec::with_capacity(onset.len());
         for &p in onset {
             let pc = (p - 1) % 12;
             if mask & (1 << pc) == 0 {
@@ -1052,9 +1058,9 @@ fn degree_onsets(onsets: &[Vec<usize>], finals: &[u16]) -> (Vec<Vec<usize>>, u64
                 continue;
             }
             let rank = (mask & ((1u16 << pc) - 1)).count_ones() as usize;
-            step.push((p - 1) / 12 * n + rank + 1);
+            musical_step.push((p - 1) / 12 * n + rank + 1);
         }
-        out.push(step);
+        out.push(musical_step);
     }
     (out, unmapped)
 }
@@ -1227,7 +1233,7 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
     let occ_top =
         |n: usize| occ.iter().take(n).sum::<u64>() as f64 / occ_total.max(1) as f64 * 100.;
     log::info!(
-        "       time-weighted occupancy (onset-steps under the SETTLED segment \
+        "       time-weighted occupancy (onset musical steps under the SETTLED segment \
          collection — accretion-smear-free): necklace vocab={} ppl {:.1} (top-1 {:.1}%, \
          top-3 {:.1}%, top-10 {:.1}%); prime vocab={} ppl {:.1}",
         stats.occupancy.len(),
@@ -1243,18 +1249,18 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
 /// Emit one DEGREE-SPACE configuration's slim report (only the fields that are
 /// meaningful on the degree line: events, segments/runs, degree-shapes, presses, and
 /// the command accounting — the pitch-semantic readouts (pc-sets, ladder, factored,
-/// two-level probe) don't apply). Returns `(onsets/event, frame-command b/onset-step)`
+/// two-level probe) don't apply). Returns `(onsets/event, frame-command b/onset musical step)`
 /// for the degree verdict line.
 fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     let events = stats.moves + stats.extends + stats.slides;
     let ope = stats.onsets as f64 / events.max(1) as f64;
     log::info!(
-        "=== degree-space [lookahead={} steps, slide {}] ===",
+        "=== degree-space [lookahead={} musical steps, slide {}] ===",
         params.lookahead,
         if params.slide { "ON" } else { "OFF" },
     );
     log::info!(
-        "  frame events={events} (moves={} [lane-initial {}], slides={}, extends={}) → \
+        "  frame events={events} (moves={} [channel-initial {}], slides={}, extends={}) → \
          ONSETS/EVENT={ope:.1} (onsets={})",
         stats.moves,
         stats.initial_moves,
@@ -1295,8 +1301,8 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
         stats.frame_size_hist.get(8).copied().unwrap_or(0) as f64 / events.max(1) as f64 * 100.,
         stats.press.len(),
     );
-    let os = stats.onset_steps.max(1) as f64;
-    let none = stats.onset_steps - (stats.moves + stats.extends + stats.slides);
+    let os = stats.onset_musical_steps.max(1) as f64;
+    let none = stats.onset_musical_steps - (stats.moves + stats.extends + stats.slides);
     let h_class: f64 = [none, stats.extends, stats.slides, stats.moves]
         .iter()
         .filter(|&&c| c > 0)
@@ -1316,7 +1322,7 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     log::info!(
         "  command accounting: class-select H={h_class:.3} b; extend vocab={} ppl {ppl_ce:.1}, \
          slide vocab={} ppl {ppl_cs:.1}, move[non-init] vocab={} ppl {ppl_cm:.1} → \
-         frame-command total ≈ {total:.3} b/onset-step (+ press {:.2} b)",
+         frame-command total ≈ {total:.3} b/onset musical step (+ press {:.2} b)",
         stats.cmd_extend.len(),
         stats.cmd_slide.len(),
         stats.cmd_move.len(),
@@ -1330,23 +1336,23 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
 fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     let events = stats.moves + stats.extends + stats.slides;
     let ope = stats.onsets as f64 / events.max(1) as f64;
-    let ospe = stats.onset_steps as f64 / events.max(1) as f64;
+    let ospe = stats.onset_musical_steps as f64 / events.max(1) as f64;
     log::info!(
-        "=== hand-frame analysis [lookahead={} steps, alteration hatch {}, slide {}] ===",
+        "=== hand-frame analysis [lookahead={} musical steps, alteration hatch {}, slide {}] ===",
         params.lookahead,
         if params.alteration { "ON" } else { "OFF" },
         if params.slide { "ON" } else { "OFF" },
     );
     log::info!(
-        "  lanes={}, musical steps={}, onset-steps={}, onsets={}",
-        stats.lanes,
-        stats.steps,
-        stats.onset_steps,
+        "  channels={}, musical steps={}, onset musical steps={}, onsets={}",
+        stats.channels,
+        stats.musical_steps,
+        stats.onset_musical_steps,
         stats.onsets,
     );
     log::info!(
-        "  frame events={events} (moves={} [lane-initial {}], slides={}, extends={}) → \
-         ONSETS/EVENT={ope:.1}, onset-steps/event={ospe:.1}",
+        "  frame events={events} (moves={} [channel-initial {}], slides={}, extends={}) → \
+         ONSETS/EVENT={ope:.1}, onset musical steps/event={ospe:.1}",
         stats.moves,
         stats.initial_moves,
         stats.slides,
@@ -1356,7 +1362,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     segs.sort_unstable();
     let seg_mean = segs.iter().map(|&s| s as f64).sum::<f64>() / segs.len().max(1) as f64;
     log::info!(
-        "  segments (onset-steps under one frame): mean={seg_mean:.1} p50={} p90={} p99={} max={}",
+        "  segments (onset musical steps under one frame): mean={seg_mean:.1} p50={} p90={} p99={} max={}",
         percentile(&segs, 0.50),
         percentile(&segs, 0.90),
         percentile(&segs, 0.99),
@@ -1366,7 +1372,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     runs.sort_unstable();
     let run_mean = runs.iter().map(|&s| s as f64).sum::<f64>() / runs.len().max(1) as f64;
     log::info!(
-        "  hand-region runs (onset-steps between MOVES; slides/extends crawl within a run): \
+        "  hand-region runs (onset musical steps between MOVES; slides/extends crawl within a run): \
          mean={run_mean:.1} p50={} p90={} p99={} max={}",
         percentile(&runs, 0.50),
         percentile(&runs, 0.90),
@@ -1417,7 +1423,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         rel_str(&stats.trans[TR_MOVE]),
     );
     log::info!(
-        "  two-level probe (K={CANONICAL_COLLECTION_CAP}): vs the LANE collection — \
+        "  two-level probe (K={CANONICAL_COLLECTION_CAP}): vs the CHANNEL collection — \
          alterations in-collection {:.1}% of {}, frame-event out-pitches {:.1}% of {}; \
          vs the SONG collection — alterations {:.1}%, out-pitches {:.1}%",
         stats.alt_in_coll as f64 / stats.alterations.max(1) as f64 * 100.,
@@ -1484,14 +1490,14 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     );
     let ppl_press = ppl(stats.press.values().copied());
     log::info!(
-        "  press patterns (per onset-step position bitmask): vocab={}, ppl={ppl_press:.1}",
+        "  press patterns (per onset musical step position bitmask): vocab={}, ppl={ppl_press:.1}",
         stats.press.len(),
     );
     // command accounting: the V3 event-io budget. Class selection (none/extend/slide/
-    // move — ≤1 event per onset-step, so the classes partition onset-steps) + each
-    // class's symbol alphabet, amortized to bits per onset-step.
-    let os = stats.onset_steps.max(1) as f64;
-    let none = stats.onset_steps - (stats.moves + stats.extends + stats.slides);
+    // move — ≤1 event per onset musical step, so the classes partition onset musical steps) + each
+    // class's symbol alphabet, amortized to bits per onset musical step.
+    let os = stats.onset_musical_steps.max(1) as f64;
+    let none = stats.onset_musical_steps - (stats.moves + stats.extends + stats.slides);
     let h_class: f64 = [none, stats.extends, stats.slides, stats.moves]
         .iter()
         .filter(|&&c| c > 0)
@@ -1508,7 +1514,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     let b_sli = amort(stats.slides, ppl_cs);
     let b_mov = amort(stats.moves - stats.initial_moves, ppl_cm);
     log::info!(
-        "  command accounting: class-select H={h_class:.3} b/onset-step (none {:.1}% / extend \
+        "  command accounting: class-select H={h_class:.3} b/onset musical step (none {:.1}% / extend \
          {:.1}% / slide {:.1}% / move {:.1}%); symbols: extend vocab={} ppl {ppl_ce:.1} \
          ({b_ext:.3} b), slide vocab={} ppl {ppl_cs:.1} ({b_sli:.3} b), move[non-init] \
          vocab={} ppl {ppl_cm:.1} ({b_mov:.3} b)",
@@ -1521,18 +1527,18 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         stats.cmd_move.len(),
     );
     log::info!(
-        "  frame-command total ≈ {:.3} b/onset-step (+ press {:.2} b = log2 press ppl)",
+        "  frame-command total ≈ {:.3} b/onset musical step (+ press {:.2} b = log2 press ppl)",
         h_class + b_ext + b_sli + b_mov,
         ppl_press.max(1.).log2(),
     );
     let mut ratios: Vec<f64> = stats
-        .lane_counts
+        .channel_counts
         .iter()
         .map(|(on, ev)| *on as f64 / (*ev).max(1) as f64)
         .collect();
     ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     log::info!(
-        "  per-lane onsets/event (unweighted over {} lanes): p10={:.1} p25={:.1} p50={:.1} \
+        "  per-channel onsets/event (unweighted over {} channels): p10={:.1} p25={:.1} p50={:.1} \
          p75={:.1} p90={:.1}",
         ratios.len(),
         fpercentile(&ratios, 0.10),

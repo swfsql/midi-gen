@@ -60,8 +60,8 @@
 //! all 16 lanes; it can only do so because holds and freezes cost nothing. The io tick is a
 //! hard 0/1 vector in exactly the logits' layout, so "the next tick repeats this one" is a
 //! *fixed* affine map ([`logit_view`]) scaled by a learnable per-slot `β` — not something
-//! the temporal path has to learn. From step 0 the model holds correctly and the temporal
-//! path owes only the transition deltas. Watch `acc_changed_*`, never the hold-inflated
+//! the temporal path has to learn. From training step 0 the model holds correctly and the
+//! temporal path owes only the transition deltas. Watch `acc_changed_*`, never the hold-inflated
 //! all-tick rate (see `regression::JointMetrics`).
 
 use crate::song::clock::{ClockConfig, cat_clock3};
@@ -87,12 +87,13 @@ pub(crate) const GATE_OPEN_BIAS: f32 = 4.0;
 /// init" costs exactly as many orders of magnitude of gradient as it buys in no-op-ness. What
 /// actually has to be absent at init is **structure**, and the zero-init weight already
 /// supplies that: at `b = −2` the term is a *constant* `softplus(−2) = 0.1269` on every slot,
-/// lane and tick, which is a bias — and the readout's own bias absorbs it in a step or two.
+/// lane and tick, which is a bias — and the readout's own bias absorbs it in a training step
+/// or two.
 /// Meanwhile `∂v/∂W = σ(−2)·q = 0.119·q ≠ 0`, so the weight moves immediately. This is why
 /// there is no learnable output scale here (the [`TiedOut`] / ReZero idiom): a scale init at 0
 /// would zero the weight's gradient too, and would hand the term's SIGN to one global scalar
-/// statistic in the first few steps — see [`IoArConfig::silence_veto`] for why the sign is the
-/// load-bearing part.
+/// statistic in the first few training steps — see [`IoArConfig::silence_veto`] for why the
+/// sign is the load-bearing part.
 pub(crate) const VETO_INIT_BIAS: f32 = -2.0;
 
 /// How many MIDI channels ("lanes") the model reads and writes per tick. Fixed by MIDI.
@@ -169,8 +170,8 @@ pub struct IoArConfig {
     /// Adopted from [`IoConfig::opening_lead_in`] (see [`Self::with_io_layout`]) — the only
     /// data-side fact the model needs, and only for the **pre-song rim row**: the stack bit
     /// the structural copy reads at the primed position, where there is no previous tick.
-    /// With the lead-in on, grid tick 0 opens a `LANES`-wide step, so "more ticks follow" is
-    /// `1`.
+    /// With the lead-in on, grid tick 0 opens a `LANES`-wide musical step, so "more ticks
+    /// follow" is `1`.
     #[config(default = true)]
     pub opening_lead_in: bool,
 
@@ -318,8 +319,8 @@ pub struct IoArConfig {
     /// tick already lives in the logits' layout, so the copy path is the fixed
     /// [`logit_view`] affine times a learnable per-slot `β` (per finger + instrument +
     /// stack), gated by `g_copy`. Holds and freezes — the overwhelming majority of
-    /// channel-ticks — are then correct from step 0 and the temporal path only owes the
-    /// transition deltas. Turning this off makes the temporal path re-derive identity
+    /// channel-ticks — are then correct from training step 0 and the temporal path only owes
+    /// the transition deltas. Turning this off makes the temporal path re-derive identity
     /// through state (the pre-rim behaviour). NOT record-compatible with `false`.
     #[config(default = true)]
     pub prev_copy: bool,
@@ -492,7 +493,7 @@ pub struct IoArConfig {
     /// tensor is `[batch, sequence, n_stream, d_model]`, so activation memory over a window
     /// scales with `n_stream`. Watch the 4.6 GB ceiling before raising it.
     ///
-    /// **Output scale**: every MGR step is a convex combination, so the stack's output stays
+    /// **Output scale**: every MGR update is a convex combination, so the stack's output stays
     /// `O(1)` where the additive skip grows it with depth. This model always runs `norm_f`
     /// (an [`RmsNorm`]) before the output rim, so the two are interchangeable there and no
     /// head has to be re-tuned for the switch — the caveat burn-stack's module docs raise for
@@ -1041,7 +1042,7 @@ impl IoArConfig {
         let early_out_tied = self.tie_rims.then(|| TiedOut::init(rim_out, true, device));
 
         // Both rim paths are gated from the LAST Mamba layer's output; init-open, so from
-        // step 0 the structural copy already contributes (holds are right immediately) and
+        // training step 0 the structural copy already contributes (holds are right immediately) and
         // training learns to CLOSE a path where it should not contribute.
         let (path_gate_proj, copy_scale) = if self.prev_copy {
             // From the shared state (per-lane columns) or from each lane's own query (one
@@ -1082,7 +1083,7 @@ impl IoArConfig {
         // The rectified veto: one slot per SIGMOID logit in a lane's row — each finger's
         // on-gate, each finger's restrike bit, the stack bit. Zero weight so it carries no
         // structure at init, and a bias that keeps `softplus`'s derivative alive so the weight
-        // moves on step 1 anyway (see `VETO_INIT_BIAS`).
+        // moves on training step 1 anyway (see `VETO_INIT_BIAS`).
         let veto_proj = self.silence_veto.then(|| {
             let slots = 2 * self.note_on_fingers + self.stack_bins;
             let mut lin = LinearConfig::new(d_q, slots)
@@ -1815,8 +1816,8 @@ impl IoAr {
 
     /// The **pre-song rim row**, `[batch, ticks, LANES · io_dim]`: the canonical empty tick —
     /// every finger resting, the no-instrument group, no restrike — with the stack bit set
-    /// iff the data carries the opening lead-in (grid tick 0 then opens a `LANES`-wide step,
-    /// so "more ticks follow" is `1`).
+    /// iff the data carries the opening lead-in (grid tick 0 then opens a `LANES`-wide musical
+    /// step, so "more ticks follow" is `1`).
     ///
     /// The rim is a function of *the previous tick*, and at a primed position there is no
     /// previous tick — so it reads this. It is a constant, never a grid tick and never a
@@ -1930,10 +1931,10 @@ impl IoAr {
 ///   instrument's group and member, and the `change` one-hot — feeds a *softmax*, which is
 ///   shift-invariant, so a one-hot passes through unchanged (`x ↦ x`);
 /// - stack and `acting` are single centered columns, so they map `x ↦ 2x − 1`;
-/// - **restrike is conditional**: the bits are per-musical-step, cleared whenever a new step
-///   opens, so the copy predicts them only while the step continues —
+/// - **restrike is conditional**: the bits are per-musical-step, cleared whenever a new
+///   musical step opens, so the copy predicts them only while the musical step continues —
 ///   `x ↦ 2·stack·x − 1`. The gate is the row's own stack bit, which says exactly whether
-///   the tick being predicted still belongs to this step, so the map stays a fixed,
+///   the tick being predicted still belongs to this musical step, so the map stays a fixed,
 ///   parameter-free function of the input row.
 ///
 /// Scaled by `β` this is an exact "hold" predictor, which is why the temporal path never
@@ -1982,8 +1983,8 @@ pub fn logit_view(
     // handled as one slice.
     let instrument = parts.pop().unwrap();
     // Restrike bits accumulate across a musical step and reset when the next one opens, so
-    // "repeat this row" means repeating them only while `stack` says the step continues:
-    // `stack·(2r − 1) + (1 − stack)·(−1)` = `2·stack·r − 1`.
+    // "repeat this row" means repeating them only while `stack` says the musical step
+    // continues: `stack·(2r − 1) + (1 − stack)·(−1)` = `2·stack·r − 1`.
     let restrike = parts
         .pop()
         .unwrap()

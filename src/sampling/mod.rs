@@ -706,7 +706,7 @@ pub mod schedule {
     /// and only if a lane acts at all.
     ///
     /// **Real io is not a logit read.** A hard row has `acting = 1` on exactly one lane, or
-    /// `0` everywhere when the step changes nothing — and `0` ties the constant `none`
+    /// `0` everywhere when the musical step changes nothing — and `0` ties the constant `none`
     /// logit, which an argmax would resolve to lane 0. So the real-io branch tests the
     /// column outright rather than ranking it.
     pub fn collapse_schedule_host<R: Rng + ?Sized>(

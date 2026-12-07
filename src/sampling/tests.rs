@@ -580,8 +580,8 @@ fn change_block(io: &IoConfig, lanes: usize, lane: usize, slot: usize) -> Vec<f3
 #[test]
 fn a_real_io_acting_row_names_its_lane_by_the_column_not_by_a_ranking() {
     // Real io is hard 0/1 and the 17th ("nothing moves") logit is a constant 0, so an argmax
-    // over the 16 columns plus that reference would resolve an ALL-ZERO row — a step where
-    // nothing changes — to lane 0 on the tie. The real-io branch must test the column.
+    // over the 16 columns plus that reference would resolve an ALL-ZERO row — a musical step
+    // where nothing changes — to lane 0 on the tie. The real-io branch must test the column.
     let io = IoConfig::new().with_note_on_fingers(2);
     let lanes = 16;
     let mut acting = vec![0f32; lanes];

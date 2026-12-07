@@ -396,9 +396,9 @@ pub(super) fn in_mask_mass_metric(
 /// This is what "did this tick change?" has to be asked of. The tail's three columns move on
 /// *every* lane at *every* tick by construction: the acting one-hot follows whichever lane
 /// is taking its turn, its `change` slot moves with it, and the global stack bit counts down
-/// the step. Comparing whole rows would therefore mark every lane-tick as changed and quietly
-/// flatten both the transition loss weight and the frontier's `changed` populations into
-/// no-ops. The musical content — onset, release, relocation, restrike, instrument change —
+/// the musical step. Comparing whole rows would therefore mark every lane-tick as changed and
+/// quietly flatten both the transition loss weight and the frontier's `changed` populations
+/// into no-ops. The musical content — onset, release, relocation, restrike, instrument change —
 /// is the thing those two are about, and it lives entirely in this prefix.
 pub(super) fn content_width(config: &IoConfig) -> usize {
     config.io_dim() - config.stack_width() - config.acting_width() - config.change_bins()
@@ -615,9 +615,9 @@ fn restrike_head(
 }
 
 /// Stack-bit head: one sigmoid bit per tick (1 = more stack ticks follow). Positives are
-/// rare (only ticks `2..c` of each `c ≥ 2` step), so a pos-weighted BCE fights the all-zero
-/// collapse — reuse the restrike helpers with an all-ones mask (the bit is meaningful on
-/// every tick, unlike restrike's active-only mask).
+/// rare (only ticks `2..c` of each `c ≥ 2` musical step), so a pos-weighted BCE fights the
+/// all-zero collapse — reuse the restrike helpers with an all-ones mask (the bit is
+/// meaningful on every tick, unlike restrike's active-only mask).
 fn stack_head(
     logits: Tensor<3>,
     targets: Tensor<3>,

@@ -95,7 +95,7 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
             training_config.io.clone(),
             device.clone(),
             app_args,
-            config::generation::a::MAX_STEPS,
+            config::generation::a::MAX_TICKS,
             config::generation::a::ITEMS,
             training_config.run.seed,
         )

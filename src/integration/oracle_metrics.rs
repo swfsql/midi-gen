@@ -23,8 +23,8 @@ use super::*;
 use crate::auto_regressive::model::regression::regression_loss;
 use crate::auto_regressive::model::{fold_lanes, logit_view};
 
-/// A song exercising every structure the frontier populations distinguish: a chord (a step
-/// that serializes into a stack), a lane that releases to **full silence** (an isolated
+/// A song exercising every structure the frontier populations distinguish: a chord (a musical
+/// step that serializes into a stack), a lane that releases to **full silence** (an isolated
 /// changed tick whose target has no active finger — the least-weighted target in the loss),
 /// a second melodic lane that keeps sounding across it, and the drum lane (scored against the
 /// flat percussion head instead of pitch class × octave).
@@ -33,7 +33,7 @@ fn mixed_song() -> Smf<'static> {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
         tracks: vec![vec![
             ev(0, tempo(500_000)),
-            ev(0, note(0, 60, true)), // ch0: a chord ⇒ a stacked step
+            ev(0, note(0, 60, true)), // ch0: a chord ⇒ a stacked musical step
             ev(0, note(0, 64, true)),
             ev(0, note(1, 67, true)), // ch1: one note, released early ⇒ isolated silence
             ev(0, note(9, 36, true)), // ch9: a drum hit

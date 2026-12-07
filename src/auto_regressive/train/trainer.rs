@@ -700,7 +700,7 @@ impl<'a> Env<'a> {
     }
 
     /// One window: slice + upload the grid, teacher-forced forward + the head stack, metrics,
-    /// backward + optimizer step, then the periodic checkpoint/sample. Returns `capped = true`
+    /// backward + optimizer update, then the periodic checkpoint/sample. Returns `capped = true`
     /// when `run_checkpoint` hit the `max_runtime_secs` finalize.
     #[allow(clippy::too_many_arguments)]
     fn train_window(
@@ -733,7 +733,7 @@ impl<'a> Env<'a> {
                 model.start_latents() + i * (t - 1)
             },
             cursors.stack,
-            "window {i}: the class-latent cursor is out of step with the windows fed so far"
+            "window {i}: the class-latent cursor does not match the windows fed so far"
         );
         // One extra leading prediction — the window's own opening tick, predicted from the
         // latents instead of from a tick — so the target range opens one tick earlier.
@@ -870,7 +870,7 @@ impl<'a> Env<'a> {
         let grads = loss.backward();
         let grads = burn::optim::GradientsParams::from_grads(grads, &model);
 
-        // per-step learning rate from the schedule (warmup + cosine decay).
+        // per-training-step learning rate from the schedule (warmup + cosine decay).
         let lr = self.config.run.lr.get_lr(st.total_batch_iterations);
 
         let curriculum = CurriculumStep {
@@ -896,7 +896,7 @@ impl<'a> Env<'a> {
             .expect("the loss metric must accept the window's loss");
         st.iter_speed_metric
             .update(&(), &st.metric_meta)
-            .expect("the iteration-speed metric must accept the step");
+            .expect("the iteration-speed metric must accept the training step");
         let pc = |(acc, count): (f32, f32)| if count >= 0.5 { acc * 100. } else { f32::NAN };
         log::info!(
             "e {}/{}; it {}/{max_window_index}; loss {:0>7.4}; joint act {:0>5.1}% sil {:0>5.1}%; \
@@ -963,7 +963,7 @@ impl<'a> Env<'a> {
             self.config.io.clone(),
         )
         .with_batch_size(1)
-        .with_max_steps(self.config.sample_max_steps)
+        .with_max_ticks(self.config.sample_max_ticks)
         .with_items(1)
         .with_seed(self.config.run.seed);
         let sample_dir = self.app_args.artifacts_path.join(format!(
@@ -1011,7 +1011,7 @@ impl<'a> Env<'a> {
         // you hear is the per-tick distribution with no drift. Song ticks — the opening
         // lead-in rides on top (`build_aligned_seed_patches`), exactly as it does in the
         // free-run sample's seed above, so the two renders stay tick-for-tick comparable.
-        let render_ticks = self.config.sample_seed_ticks + self.config.sample_max_steps;
+        let render_ticks = self.config.sample_seed_ticks + self.config.sample_max_ticks;
         if self.config.sample_teacher_forced {
             generation::render::render_teacher_forced(
                 &valid,

@@ -229,8 +229,8 @@ pub struct IoConfig {
     /// Loss weight on the rare **stack-bit** positives in the per-tick stack BCE. The
     /// stack bit is `1` on the frozen continuation ticks of a serialized multi-finger
     /// change (a "stack"), `0` on first-of-stack and normal ticks — so positives are rare
-    /// (only ticks `2..c` of each `c≥2` step). Up-weights them against the abundant `0`s
-    /// so the head doesn't collapse to all-zero (which would lose the clock-freeze
+    /// (only ticks `2..c` of each `c≥2` musical step). Up-weights them against the abundant
+    /// `0`s so the head doesn't collapse to all-zero (which would lose the clock-freeze
     /// grammar). `1.0` is a plain BCE; start near `restrike_pos_weight`. The logged
     /// stack recall is the collapse guard. See `loss::restrike` (reused).
     #[config(default = 6.0)]
@@ -348,7 +348,7 @@ impl IoConfig {
     /// [`crate::song::note_sequence`].
     ///
     /// On the aligned grid the bit is **global** — the lanes are serialized too, so "does
-    /// this step continue?" has one answer and every lane's column carries it.
+    /// this musical step continue?" has one answer and every lane's column carries it.
     pub const fn stack_width(&self) -> usize {
         1
     }

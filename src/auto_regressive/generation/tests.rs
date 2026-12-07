@@ -86,14 +86,15 @@ fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels()
     assert_eq!(1 + 16 + 16, events.len());
     assert!(st.active_notes.is_empty());
 
-    // dangling note-off: one step after the last event.
+    // dangling note-off: one musical step after the last event.
     assert_eq!(u28::new(q as u32), events[0].delta);
     assert!(matches!(
         events[0].kind,
         TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, .. } }
             if channel == u4::new(3) && key == u7::new(72)
     ));
-    // common note: channel i's on at index 1+i — first one a step later, rest simultaneous.
+    // common note: channel i's on at index 1+i — first one a musical step later, rest
+    // simultaneous.
     for i in 0..16u8 {
         let e = &events[1 + i as usize];
         assert_eq!(u28::new(if i == 0 { q as u32 } else { 0 }), e.delta);
@@ -103,7 +104,7 @@ fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels()
                 if channel == u4::new(i) && key == u7::new(60)
         ));
     }
-    // released together four steps later.
+    // released together four musical steps later.
     for i in 0..16u8 {
         let e = &events[17 + i as usize];
         assert_eq!(u28::new(if i == 0 { 4 * q as u32 } else { 0 }), e.delta);
@@ -145,7 +146,8 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
                 if key == u7::new(MARKER_KEY_SWITCH)
         ));
     }
-    // deltas: one step to the first on, `hold_steps` = 2 steps to the first off.
+    // deltas: one musical step to the first on, `hold_musical_steps` = 2 musical steps to the
+    // first off.
     assert_eq!(u28::new(q as u32), events[0].delta);
     assert_eq!(u28::new(0), events[1].delta);
     assert_eq!(u28::new(2 * q as u32), events[15].delta);
@@ -303,13 +305,13 @@ fn timing_tick(
 }
 
 #[test]
-fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_grid_columns() {
+fn grid_timing_reads_the_musical_step_clock_and_freeze_off_the_real_grid_columns() {
     // Hand-derived against the documented grammar. The stack bit is GLOBAL and the acting
     // column names the one lane allowed to move, so the freeze is simply "everyone else":
     //
-    //   tick 0: step continues, lane 0 acts   -> step 0, every lane but 0 frozen
-    //   tick 1: step ends,      lane 3 acts   -> still step 0, every lane but 3 frozen
-    //   tick 2: a fresh one-tick step, nobody -> step 1, all 16 frozen
+    //   tick 0: musical step continues, lane 0 acts -> musical step 0, all lanes but 0 frozen
+    //   tick 1: musical step ends,      lane 3 acts -> still musical step 0, all but 3 frozen
+    //   tick 2: a fresh one-tick musical step, nobody -> musical step 1, all 16 frozen
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let ticks = vec![
@@ -321,9 +323,10 @@ fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_grid_columns() {
     let acting_idx = change_idx - io.acting_width();
     let t = real_grid_timing(&ticks, 3, acting_idx - io.stack_width(), acting_idx);
 
-    // the musical-step clock freezes for the whole of the stacked step, then advances once.
-    assert_eq!(vec![0, 0, 1], t.step_pos);
-    assert_eq!(vec![0, 1, 0], t.pos_in_step);
+    // the musical-step clock freezes for the whole of the stacked musical step, then advances
+    // once.
+    assert_eq!(vec![0, 0, 1], t.musical_step_pos);
+    assert_eq!(vec![0, 1, 0], t.pos_in_musical_step);
     assert_eq!(vec![true, false, false], t.more);
     let frozen_at = |tick: usize| -> Vec<bool> { t.frozen[tick * LANES..(tick + 1) * LANES].to_vec() };
     assert_eq!(
@@ -334,7 +337,10 @@ fn grid_timing_reads_the_step_clock_and_freeze_off_the_real_grid_columns() {
         (0..LANES).map(|l| l != 3).collect::<Vec<_>>(),
         frozen_at(1)
     );
-    assert!(frozen_at(2).iter().all(|&f| f), "a step nothing moves in freezes every lane");
+    assert!(
+        frozen_at(2).iter().all(|&f| f),
+        "a musical step that nothing moves in freezes every lane"
+    );
 }
 
 #[test]
@@ -371,7 +377,8 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
     let model = model_cfg.clone().init(&device);
     let config = GenerationConfig::new(model_cfg, NoteSequenceConfig::new(), io.clone());
 
-    // a span whose steps have different widths, so `step_pos` is not just `0, 1, 2, …`.
+    // a span whose musical steps have different widths, so `musical_step_pos` is not just
+    // `0, 1, 2, …`.
     let ticks: Vec<Tensor<3>> = [
         (true, Some(0usize)),
         (false, Some(1)),
@@ -392,7 +399,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         &model,
         &config,
         &ticks,
-        &timing.step_pos,
+        &timing.musical_step_pos,
         &mut ClassCursors::stream(),
         &device,
     );
@@ -410,7 +417,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         } else {
             let clock = crate::song::clock::clock_signals(
                 &config.model.clock.periods,
-                &[timing.step_pos[t]],
+                &[timing.musical_step_pos[t]],
                 &device,
             )
             .reshape([1, config.model.clock.dim()]);
