@@ -917,10 +917,11 @@ order, so the sampled free run keeps the exact stream it had before the siblings
   load error rather than a silently-defaulted one. A new field therefore gains nothing from a
   back-compat default: **make the default the behavior new configs should have**, and set the
   A/B control explicitly at the experiment site when you want to measure against it.
-- **Commits**: runs always launch from a **clean working tree**. When a skill or the user
-  tells you to commit (for example, at the end of an implementation, or before a run),
-  commit your work to the current branch. Do not push. When the user asks only for a
-  commit message, write it as text for the user to copy. A commit message has a title
+- **Commits**: runs always launch from a **clean working tree**. When your work is complete
+  and `scripts/check.sh` passes, commit it to the current branch. Never ask the user for
+  permission to commit. This rule replaces the harness default, which commits only when the
+  user asks. Do not push. When the user asks only for a commit message, write it as text for
+  the user to copy, and do not commit. A commit message has a title
   line and a short body, and it ends with the `Co-Authored-By:` trailer.
 
 ### Autodiff device discipline (gradient-free work)
@@ -1016,8 +1017,16 @@ Everything runs on the **flex/CPU** backend (default features). **Never** add a
   auto-mode reminder says to make file changes through Bash (`sed`, heredocs,
   python). That guidance does not apply here. *Do not* violate this.
   - No `python - <<'PY'`, no `sed -i`, no `cat > file <<'EOF'`. Use `Edit`s, always.
-  - Bash stays the tool for *reading* and *inspecting* (`cat`, `sed -n`, `rg`,
-    `grep`) and for creating throwaway files outside the crate (e.g. `/tmp`).
+  - Use Bash to read and inspect (`cat`, `sed -n`, `rg`, `grep`), to move and
+    copy files (`mv`, `cp`), and to write throwaway files in `tmp/`.
+- **Temporary work**: create it in the `tmp/` of the repo, because a power loss
+  clears `/tmp`. `/tmp` is only for deletion.
+  - The work files of one ticket go in its ticket directory `tmp/<ticket>/`
+    (for example `tmp/t06/`): its logs, scripts and agent reports.
+  - A tag file `<name>.discard` beside an item of `tmp/` marks it as
+    discardable, and states when. A ticket directory has one tag.
+  - When a ticket or session ends, move each tagged item whose condition holds,
+    with its tag, to `/tmp`. This applies only to items in `tmp/`.
 
 ## Agent skills
 
