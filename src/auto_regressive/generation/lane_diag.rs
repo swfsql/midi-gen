@@ -17,12 +17,12 @@
 //! queries necessarily produce similar temporal logits — logit coherence is query coherence
 //! pushed through one fixed linear map.
 //!
-//! **The catch, which the analysis has to handle.** The final logits also carry the structural
+//! **The catch, which the analysis has to handle.** The final logits also carry the
 //! rim copy, `β ⊙ logit_view(io_t[c])`, which is a function of *lane c's own input io* and is
 //! therefore strongly lane-specific whatever the queries do. Raw cross-lane logit similarity
 //! would UNDERSTATE a collapse. The clean way around it needs no model change: compare lanes
 //! whose **input io is identical at that tick** (any two lanes resting with no instrument —
-//! abundant, since ~26% of lane slots never sound). There the copy term cancels exactly, so all
+//! abundant, since ~26% of lane slots never sound). There the rim copy cancels exactly, so all
 //! that is left in the difference is the temporal path. `scripts/lane_diag.py` does that.
 //!
 //! # Span, and what teacher-forcing can and cannot show

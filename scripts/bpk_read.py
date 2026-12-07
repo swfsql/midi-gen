@@ -4,14 +4,14 @@
 Small scalar parameters are often the fastest way to answer "what did the model actually
 decide?" — questions the loss curves cannot answer. Worked examples on this model:
 
-    copy_scale         [10]  per-rim-gate-slot beta on the structural rim copy. Init 6.0; if it
-                             GREW the copy is load-bearing, if it decayed the temporal path
+    rim_copy_scale     [10]  per-rim-gate-slot beta on the rim copy. Init 6.0; if it
+                             GREW the rim copy is load-bearing, if it decayed the temporal path
                              took over. A rest finger's note-gate floor is
-                             `sigmoid(-beta * g_copy)`, so this sets how quiet silence can
+                             `sigmoid(-beta * g_rim_copy)`, so this sets how quiet silence can
                              possibly be.
     sil_proj.bias      [8]   the memoryless silence veto's per-finger bias. `sigmoid(bias)`
                              near 1 means the silence gate sits wide open and is doing nothing.
-    rim_gate_proj.bias [2*slots]  first half g_tmp, second half g_copy.
+    rim_gate_proj.bias [2*slots]  first half g_tmp, second half g_rim_copy.
     *_tied.scale       [1]   the learnable output scale a weight tie keeps. Far from 1 means
                              the tie is fighting a magnitude mismatch between the rims.
 
@@ -28,13 +28,13 @@ ends at the last byte of the file.
 Usage
 -----
     scripts/bpk_read.py ART/ar-model.bpk                    # every tensor: shape + stats
-    scripts/bpk_read.py ART/ar-model.bpk copy_scale sil_     # substring filters, values shown
+    scripts/bpk_read.py ART/ar-model.bpk rim_copy_scale sil_ # substring filters, values shown
     scripts/bpk_read.py ART/ar-model.bpk --names             # names only
 
 As a module:
     from bpk_read import load, get
     blob, meta, base = load("ART/ar-model.bpk")
-    values, shape = get(blob, meta, base, "copy_scale")
+    values, shape = get(blob, meta, base, "rim_copy_scale")
 """
 
 import struct

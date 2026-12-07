@@ -29,7 +29,8 @@ use burn::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
 /// Render the model's next-tick predictions while it is fed the song's REAL grid at every
-/// tick — the drift-free quality readout. Written as `teacher-forced-0-0.mid`.
+/// tick. This render has no drift, so it shows the quality of each prediction. Written as
+/// `teacher-forced-0-0.mid`.
 ///
 /// `ticks` caps how much of the song is rendered, in ticks of **actual song** — the opening
 /// lead-in's establishment ticks are prepended on top (see

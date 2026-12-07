@@ -93,7 +93,7 @@ pub fn io() -> IoConfig {
         // …and spend that weight on CHANGE rather than on ON: a falling edge (the finger
         // sounded last tick, rests now) counts as a positive too. The pos-weight's negatives
         // otherwise lump held rests — abundant and free under the rim copy — with releases,
-        // which are rare, real work, and the one case the copy argues against; an onset was
+        // which are rare, real work, and the one case the rim copy argues against; an onset was
         // carrying 8× the gradient of the release mirroring it. 86 of one window's 181
         // changed lane-ticks are falling edges against 90 onsets. `false` is the A/B control.
         .with_note_gate_weight_covers_releases(true)
@@ -130,12 +130,12 @@ pub fn io() -> IoConfig {
         // from one state. Costs `LANES` ticks per song. What supervises the opening TICK is
         // the model's start latents (`start_latents`), not this. `false` is the A/B control.
         .with_opening_lead_in(true)
-        // Transition-weighted loss: most ticks are holds, which the structural rim copy
+        // Changed-tick-weighted loss: most ticks are holds, which the rim copy
         // reproduces for free, so a uniform per-tick mean would spend the gradient on
         // already-solved ticks. 4× re-concentrates it on onsets / releases / restrikes /
         // stack sub-changes / instrument changes. Folded into every output head's weighted mean, so
         // the total loss scale is preserved — only the per-tick shares shift.
-        .with_transition_loss_weight(4.0)
+        .with_changed_tick_loss_weight(4.0)
 }
 
 /// The default model config.
@@ -176,9 +176,9 @@ pub fn model_config() -> IoArConfig {
         .with_lane_factor_dim(Some(256))
         .with_lane_out_dim(Some(256))
         // ---- weight ties (see the `tie_*` docs; each is its own A/B knob) ----
-        // Tie each shared alphabet's readout to its embedding, so a coordinate — and an io
+        // Tie each shared alphabet's output map to its embedding, so a coordinate — and an io
         // feature — has ONE direction, trained by every occurrence of it as an input AND as a
-        // target. Weights only: each readout keeps its own bias and one learnable output
+        // target. Weights only: each output map keeps its own bias and one learnable output
         // scale (the input side reads hard 0/1 io, the output side emits logits).
         .with_tie_finger_alphabet(true)
         .with_tie_lane_alphabet(true)
@@ -186,9 +186,9 @@ pub fn model_config() -> IoArConfig {
         // subspace of the state across the whole Mamba stack, which is a much stronger claim
         // than tying a vocabulary. Its own A/B, so a regression is attributable.
         .with_tie_rims(false)
-        // The rim gates move off the shared state onto each lane's own query: one readout shared
+        // The rim gates move off the shared state onto each lane's own query: one projection shared
         // across the 16 lanes (~5k params instead of ~123k) instead of 16 lanes each learning
-        // their own temporal-vs-copy policy. Lane identity still enters — through the query.
+        // their own temporal-vs-rim-copy policy. Lane identity still enters — through the query.
         .with_rim_gate_from_query(true)
         // Addressing × decoding for the per-lane state rim, the answer to `LaneOrder::Random`
         // making the 15 non-drum lanes exchangeable (⇒ their per-lane rim blocks are 15 copies
@@ -198,12 +198,12 @@ pub fn model_config() -> IoArConfig {
         // 16-lane tick is summed into 128 numbers before it enters the state. `None` is the
         // A/B control; 384 (= d_model) is the invertible case the assert rejects.
         .with_lane_address_rank(Some(256))
-        // The structural rim copy: "the next tick repeats this one" is a fixed affine map of
+        // The rim copy: "the next tick repeats this one" is a fixed affine map of
         // the input, so holds and freezes are correct from training step 0 and the temporal
-        // path owes only the transition deltas. Load-bearing — see the model docs.
-        .with_prev_copy(true)
-        .with_copy_scale_init(6.0)
-        .with_copy_combiner(false)
+        // path owes only the changed ticks. Load-bearing — see the model docs.
+        .with_rim_copy(true)
+        .with_rim_copy_scale_init(6.0)
+        .with_rim_copy_combiner(false)
         // The rectified veto, read off each lane's own query (see `IoArConfig::silence_veto`).
         .with_silence_veto(true)
         // The scheduler → content chain: a zero-init correction added to the logits of the ONE
@@ -268,7 +268,7 @@ pub fn training_config() -> TrainingConfig {
         .with_active_channel_loss_weight(1.)
         // …and count the tick a lane RELEASES on as note-carrying, so the end of a note is
         // weighted like its start (`4 × 10` either way) instead of falling to the silence
-        // floor. It is the cell the structural copy argues against and `note_gate_pos_weight`
+        // floor. It is the cell the rim copy argues against and `note_gate_pos_weight`
         // biases away from, it is what a stuck note in free-running generation looks like,
         // and it is where HAR-030's frontier sat pinned one lane-tick short. `false` is the
         // A/B control.

@@ -66,8 +66,8 @@ pub struct TrainingConfig {
     pub max_consecutive_windows: usize,
 
     /// **Frontier threshold**: the window index advances once the frontier, the product of
-    /// the two transition-masked joint rates (stacked × isolated), clears this. Deliberately NOT
-    /// the all-tick or active rate — under the structural rim copy holds are free, so those are
+    /// the two changed-tick joint rates (stacked × isolated), clears this. Deliberately NOT
+    /// the all-tick or active rate — under the rim copy holds are free, so those are
     /// inflated and would run the frontier ahead of what the model can actually do. An empty
     /// population reads as 1.0, so a hold-only window never stalls the curriculum.
     #[config(default = 0.95)]
@@ -101,7 +101,7 @@ pub struct TrainingConfig {
     /// learn to predict silence too — only down-weighted so the abundant silence doesn't
     /// drown the sounding parts. `1.0` = uniform (no-op). Orthogonal to the io config's
     /// per-finger `note_gate_pos_weight` (this one is per lane-tick) and multiplicative with
-    /// its per-tick `transition_loss_weight`.
+    /// its per-tick `changed_tick_loss_weight`.
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 
@@ -109,17 +109,17 @@ pub struct TrainingConfig {
     ///
     /// It is the same weight, not a new one: a release is the end of a note, and keying the
     /// boost off the TARGET bearing a note put the two halves of a note's life on opposite
-    /// sides of a 10× gap. Crossed with `transition_loss_weight` the per-lane-tick weights
+    /// sides of a 10× gap. Crossed with `changed_tick_loss_weight` the per-lane-tick weights
     /// are `{sustain: A, onset: T·A, rest: 1, release: T}` — the release cell is the only one
-    /// that does not scale with `A`, and it is the cell the structural rim copy argues
-    /// *against* (the copy predicts "hold the note", so the temporal path must actively veto
+    /// that does not scale with `A`, and it is the cell the rim copy argues
+    /// *against* (the rim copy predicts "hold the note", so the temporal path must actively veto
     /// it) while `note_gate_pos_weight` biases the note gate toward ON. `true` makes it `T·A`, on
     /// par with the onset it mirrors.
     ///
     /// Measured motivation (HAR-030 @ e7528): the run's frontier population `changed_isolated`
     /// sat pinned one lane-tick short for thousands of training steps on exactly such a tick
-    /// — a phrase break of one musical step — where the model emitted the copy verbatim
-    /// (note-gate logit +5.8, rim gate `g_copy` wide open) while releasing the *same* lane and
+    /// — a phrase break of one musical step — where the model emitted the rim copy verbatim
+    /// (note-gate logit +5.8, rim gate `g_rim_copy` wide open) while releasing the *same* lane and
     /// finger correctly elsewhere.
     /// Release-to-silence is also what free-running generation fails at most visibly: a note
     /// that never ends is a stuck note.
@@ -146,7 +146,7 @@ pub struct TrainingConfig {
 /// window predicts it — bar window 0, where the start latents do). So consecutive windows
 /// have to **overlap by one tick**: the closing tick of window `i` is the opening input of
 /// window `i + 1`. Striding by the full `window_ticks` instead skipped it — the carried SSM
-/// state jumped two grid ticks where every trained transition is one, and the transition
+/// state jumped two grid ticks where every trained prediction spans one, and the prediction
 /// across the boundary was never scored.
 ///
 /// Three call sites read this arithmetic (the epoch loop's stop condition, the window's own

@@ -356,7 +356,7 @@ pub mod note_gate_key {
         (nll * weight).sum() / (total + div_eps(dtype))
     }
 
-    /// `P(true class)` per row, `[b, rows, 1]` — the soft confidence the accuracy readouts
+    /// `P(true class)` per row, `[b, rows, 1]` — the soft confidence the accuracy metrics
     /// average. Zero on rows whose target is all-zero (an unused axis).
     fn class_confidence(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<3> {
         let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
@@ -380,7 +380,7 @@ pub mod note_gate_key {
     ///   vocabulary, since a GM drum number names a sound rather than a pitch.
     ///
     /// `tick_weight` (optional) is a per-**tick** loss weight `[batch, sequence]`
-    /// (e.g. the transition weight, see `IoConfig::transition_loss_weight`),
+    /// (e.g. the changed-tick weight, see `IoConfig::changed_tick_loss_weight`),
     /// broadcast over each tick's fingers and folded into every weighted mean, so the
     /// normalization keeps the loss scale and only the per-tick shares shift. `None` is the
     /// plain unweighted path.
@@ -592,7 +592,7 @@ pub mod note_gate_key {
     /// (one lane of one song) has at least one active finger on at least one valid tick.
     ///
     /// Its complement is a lane that is silent for the whole window — the population the
-    /// sampled false-ON rate is worst on, and the one the aggregate readouts hide. Muted
+    /// sampled false-ON rate is worst on, and the one the aggregate metrics hide. Muted
     /// lanes are ~26% of the corpus's lane slots (4902 note-bearing lanes over 415 songs ⇒
     /// ~4.2 silent lanes per song) and carry `1/10`–`1/40` of a sounding lane's loss weight,
     /// so their note gate is the least supervised and the most audible.
@@ -619,7 +619,7 @@ pub mod note_gate_key {
         active.sum_dim(1).reshape([b, 1]).greater_elem(0.5).float()
     }
 
-    /// The note gate's **silence readout** over one population of folded rows. It holds the
+    /// The note gate's **silence metric** over one population of folded rows. It holds the
     /// total predicted ON mass on rest fingers, and the two populations that can normalize it.
     ///
     /// [`note_gate_specificity`] reports `1 − mass / rest_count`, which compresses the whole

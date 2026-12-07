@@ -72,11 +72,11 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         &model.member_cond.proj.as_ref().unwrap().weight,
     );
     has_grad("member_cond.bias", &model.member_cond.bias);
-    // the copy path's scale is trainable too (the rim gates decide *when* it applies).
-    let beta = model.copy_scale.as_ref().unwrap();
+    // the rim copy's scale is trainable too (the rim gates decide *when* it applies).
+    let beta = model.rim_copy_scale.as_ref().unwrap();
     assert!(
         beta.val().grad(&grads).is_some(),
-        "copy_scale got no gradient"
+        "rim_copy_scale got no gradient"
     );
 }
 
@@ -86,7 +86,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
     // replaces 16 independent rim blocks with a per-lane address into one shared bottleneck.
     // What must survive all of that: the loss still reaches every remaining weight, including
     // the ones that are now doing double duty (a tied map gets gradient from BOTH rims) and
-    // the per-readout scales that buy the output magnitude back.
+    // the per-output-map scales that buy the output magnitude back.
     let device = balanced_device();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
@@ -151,11 +151,11 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
         let tied = tied.as_ref().unwrap();
         assert!(
             tied.scale.val().grad(&grads).is_some(),
-            "the {name} readout's scale got no gradient"
+            "the {name} output map's scale got no gradient"
         );
         assert!(
             tied.bias.as_ref().unwrap().val().grad(&grads).is_some(),
-            "the {name} readout's bias got no gradient"
+            "the {name} output map's bias got no gradient"
         );
     }
 }
@@ -188,7 +188,7 @@ fn the_metric_populations_partition_the_window() {
     let targets = (LANES * (a.t_global() - 1 + primed)) as f32;
     // note-bearing + silent covers every lane-tick exactly once …
     assert_eq!(targets, n(&j.active_count) + n(&j.silent_count));
-    // … and so does the changed/stacked/isolated split of the transition population.
+    // … and so does the changed/stacked/isolated split of the changed-tick population.
     assert_eq!(
         n(&j.changed_count),
         n(&j.changed_stacked_count) + n(&j.changed_isolated_count)

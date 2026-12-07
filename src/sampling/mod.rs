@@ -630,7 +630,7 @@ pub mod fingers {
     ///
     /// The scheduler and the content heads are drawn independently from the logits of one
     /// tick, and nothing in the model ties them together: the `change` head names a slot, and
-    /// that slot's own note gate — whose marginal the structural rim copy pins to "hold", because
+    /// that slot's own note gate — whose marginal the rim copy pins to "hold", because
     /// 15 of 16 lanes really are holding — routinely answers "no change". The projection then
     /// has a tick that names a change and a lane tick that does not contain one, which the corpus
     /// never shows and which cost HAR-036 three quarters of its generated events (measured:

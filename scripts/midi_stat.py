@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-channel statistics for the renders in an artifacts dir — the *audible* readout.
+"""Per-channel statistics for the renders in an artifacts dir — the *audible* metrics.
 
 Why this exists: the TensorBoard frontier metrics all decode through an **argmax** at
 `note gate >= 0`, while generation **samples** `rng.random_bool(sigmoid(note gate))`. A note

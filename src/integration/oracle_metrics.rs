@@ -10,7 +10,7 @@
 //! ideal logits and every population, including the withheld `lead_in` one, must read exactly
 //! 1.0.
 //!
-//! The oracle is [`logit_view`] of the target io — the same fixed map the structural rim
+//! The oracle is [`logit_view`] of the target io — the same fixed map the rim
 //! copy uses to re-emit a tick — scaled up. It is not a model output and needs no weights:
 //! the rest sentinel becomes a positive note-gate logit, each one-hot passes straight through
 //! into its softmax, and the bits get centered, so every argmax lands on the target by
@@ -129,11 +129,11 @@ fn scored(io: &IoConfig, corrupt: Option<(usize, usize)>) -> crate::auto_regress
 }
 
 /// Host-side `(tick, lane, releases_to_silence, isolated)` of every **changed** target
-/// lane-tick past the lead-in — the transition-masked population the curriculum reads, and
+/// lane-tick past the lead-in — the changed-tick population the curriculum reads, and
 /// the one a stalled run pins one short.
 ///
 /// `releases_to_silence` marks the ticks whose target has no active finger at all: the release
-/// the structural copy argues against and the loss weighs least (`active_channel_loss_weight`
+/// the rim copy argues against and the loss weighs least (`active_channel_loss_weight`
 /// keys off the target bearing a note), so it is the coverage this file most needs to keep.
 /// `isolated` is the frontier's stack split — with the lanes serialized it means "this musical
 /// step is one global tick wide", i.e. exactly one change anywhere in the arrangement, which

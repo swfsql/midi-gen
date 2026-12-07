@@ -35,7 +35,7 @@ scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" "$ART/ar-sample-e*/
 
 # Each sample dir holds BOTH decodes of each render: the plain name is sampled, the `-argmax`
 # sibling is the deterministic one the frontier metrics actually score. Comparing the pair at
-# one checkpoint is the calibration readout — same model, same span, same span of truth, so
+# one checkpoint measures the calibration — same model, same span, same span of truth, so
 # the whole difference is the distribution's spread around its own mode.
 scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" \
   "$ART/ar-sample-e10595-it14006/teacher-forced-0-0.mid" \
@@ -51,7 +51,7 @@ scripts/tb_read.py "$ART/ar-tensorboard" note_on/gate joint/changed
 scripts/tb_read.py "$ART/ar-tensorboard" --trend note_on/gate/specificity   # is it rotting?
 
 # Learned scalars. Named tensors of <= 32 elements are printed outright.
-scripts/bpk_read.py "$ART/ar-model.bpk" copy_scale sil_proj.bias _tied.scale
+scripts/bpk_read.py "$ART/ar-model.bpk" rim_copy_scale sil_proj.bias _tied.scale
 scripts/bpk_read.py "$ART/ar-model.bpk" --names
 
 # Lane identity (open item 1). One run writes BOTH halves — the teacher-forced per-tick
@@ -87,7 +87,7 @@ the script's regression test if you edit it.
 **Guessed file offsets fail silently.** A `.bpk`'s `data_offsets` are relative to the start of
 the tensor blob, not the file, and the length prefix is not a plain u32. Guessing the blob base
 returns plausible-looking floats read out of a neighbouring tensor — a decayed-looking
-`copy_scale` that is really someone else's weights. `bpk_read.load` derives the base as
+`rim_copy_scale` that is really someone else's weights. `bpk_read.load` derives the base as
 `len(file) - max(end offset)`, which is exact. Likewise `midi_stat` strips the diagnostic phase
 markers structurally (a marker key struck by all 16 channels on one MIDI tick) rather than
 subtracting a fixed count per channel, because a free-run render carries the extra C5

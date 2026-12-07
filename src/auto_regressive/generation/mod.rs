@@ -307,7 +307,7 @@ struct TickOutputHeads {
 ///
 /// Only the **named** slot is ever re-decoded from these: the scheduler and the content
 /// heads are independent draws off the logits of one tick, and the content head's marginal is
-/// pinned to "hold" by the structural rim copy, so the two disagree often enough to cost most of a
+/// pinned to "hold" by the rim copy, so the two disagree often enough to cost most of a
 /// free run's events. Re-decoding the named slot with its no-op removed is the value half of
 /// the same legality projection the acting draw already applies to the structure (see
 /// [`crate::sampling::fingers::collapse_named_finger_host`]).
@@ -1187,7 +1187,7 @@ impl<'a> SmfState<'a> {
                     let mut slots = prev_slots.clone();
                     // Restrike is a **pulse**: it belongs to the tick that names it and is
                     // gone by the next one, so a projected lane tick never carries an inherited
-                    // one. The structural copy reads the same rule (see `logit_view`).
+                    // one. The rim copy reads the same rule (see `logit_view`).
                     let mut restrike_f = vec![false; fingers];
                     let mut instr_now = 0usize;
                     let source = sources[ibatch];
@@ -1210,7 +1210,7 @@ impl<'a> SmfState<'a> {
                     // The scheduler and the content heads are independent draws off the
                     // logits of one tick: the `change` head names a slot, and that slot's own
                     // output heads name a value, with nothing tying the two together. The
-                    // content head's marginal is pinned to "hold" by the structural rim copy —
+                    // content head's marginal is pinned to "hold" by the rim copy —
                     // 15 of 16 lanes really are holding — so the two disagree constantly, and the
                     // disagreement is not noise: on HAR-036, 88 of 248 teacher-forced change
                     // ticks decoded a no-op (79 of them missed onsets), and on every one of
@@ -1243,7 +1243,7 @@ impl<'a> SmfState<'a> {
                             // note that followed).
                             //
                             // What IS conditional is the exclusion. `instrument → other
-                            // instrument` is the one transition the corpus demonstrates (87
+                            // instrument` is the one instrument change the corpus demonstrates (87
                             // events); `none → instrument` and `instrument → none` occur zero
                             // times in 4902 sounding lanes. So only a lane that already holds
                             // an instrument is pushed off its current value; on its first turn
@@ -1421,9 +1421,9 @@ impl<'a> SmfState<'a> {
 /// establishment, which under [`IoConfig::opening_lead_in`] is a whole synthetic musical step
 /// `LANES` ticks wide (one lane per tick); those ticks are *prepended on top of* `n_ticks`
 /// rather than eaten out of it, so the budget always buys the same amount of music however
-/// the opening is laid out. (The start latents cost no tick here — they sit below `in_proj`
-/// and their readout predicts grid tick 0, so they occupy no grid position.) The returned
-/// vector is therefore `lead_in + n_ticks` long, clipped to the song.
+/// the opening is laid out. (The start latents cost no tick here. They sit below `in_proj`,
+/// and the output at the last one predicts grid tick 0, so they occupy no grid position.)
+/// The returned vector is therefore `lead_in + n_ticks` long, clipped to the song.
 ///
 /// The model is teacher-forced through that opening exactly as it was trained before it
 /// free-runs. A seedless rollout is in-distribution too — it opens on the primed start
@@ -1551,7 +1551,7 @@ pub(crate) struct Rollout<'a> {
     /// [`DecodeSource::RealIo`], exact on one-hots.
     ///
     /// Two decodes of one span answer different questions and neither subsumes the other.
-    /// **Sampled** is the honest readout: it is the model's actual distribution, and it is
+    /// **Sampled** is the honest render: it is the model's actual distribution, and it is
     /// what a listener hears — a note gate at `σ = 0.4` fires 40% of the time. **Greedy** is
     /// what every frontier metric scores (`note gate ≥ 0`, argmax on each softmax), so it is the
     /// render that should agree with the charts, and it isolates "is the mode right?" from "is the

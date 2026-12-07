@@ -39,5 +39,5 @@ A ticket can depend on a training run. Only the user runs it. A ticket with a ru
 
 After the run, read both runs with `scripts/tb_read.py`, and score their renders with `scripts/midi_stat.py --against`. Copy the numbers into a **Run result** under `## Comments` of the ticket.
 
-- Compare the transition-masked series, not the hold-inflated ones: `joint/changed`, not `joint/unmasked`.
+- Compare the changed-tick series, not the hold-inflated ones: `joint/changed`, not `joint/unmasked`.
 - One run on each side does not show the noise of a run. A run gate on a small difference needs a second run of `BASE`.

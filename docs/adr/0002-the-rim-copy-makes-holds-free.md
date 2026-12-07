@@ -13,7 +13,7 @@ path spends its capacity to learn the identity.
 
 ## Considered Options
 
-- No copy: the temporal path learns the identity.
+- No rim copy: the temporal path learns the identity.
 - A learned skip from the previous io (`prev_to_out`), and a learned delta on
   the rim copy (`combiner`). Both are optional terms beside the rim copy, not
   replacements for it.

@@ -47,7 +47,7 @@
 //! **per-channel** percentiles + the worst-channels listing locate frame-hostile material
 //! (short-median channels) and check for corpus bimodality.
 //!
-//! **Iteration 3** adds two spec-sizing readouts. (1) The **symmetry ladder**: the frame
+//! **Iteration 3** adds two spec-sizing metrics. (1) The **symmetry ladder**: the frame
 //! vocabulary re-interned under successively coarser folds — concrete → transposition
 //! (shape) → octave (bass-anchored pc-set) → rotation (set class, canonical
 //! cyclic-interval necklace) → inversion (prime form) — each rung's ppl drop = the bits
@@ -89,7 +89,7 @@
 //! extend/slide/move cascade + command accounting then runs on the degree line (hatch
 //! N/A — a scale step IS ±1 degree); the falsifiable prediction is that move/slide
 //! symbol ppls collapse and the frame-command budget drops well below pitch-space's
-//! ~0.83 b/onset musical step. Also adds the **time-weighted occupancy** readout (onset
+//! ~0.83 b/onset musical step. Also adds the **time-weighted occupancy** metric (onset
 //! musical steps under each settled collection class), fixing iteration-4's accretion smear on the
 //! collection vocabulary. Design note (user, 2026-07-16): the channel↔collection
 //! correlation must NOT be baked in as per-channel metadata or specialized embeddings —
@@ -221,7 +221,7 @@ struct FrameStats {
     move_runs: Vec<u32>,
     /// `[size]` = frame events that produced a frame of that many positions.
     frame_size_hist: Vec<u64>,
-    /// Concrete frames (absolute key tuples) → occurrence count (vocab size readout).
+    /// Concrete frames (absolute key tuples) → occurrence count (vocab size metric).
     concrete: HashMap<Vec<u8>, u64>,
     /// Shapes (successive intervals — transposition-invariant) → count + song set.
     shapes: HashMap<Vec<u8>, ShapeEntry>,
@@ -556,7 +556,7 @@ pub async fn frame_analysis(
 }
 
 /// Per-MUSICAL-STEP settled-collection masks for one channel's musical-step note-on multi-hots —
-/// the reference of the trainer's **in-mask probability mass** readout (the canonical
+/// the reference of the trainer's **in-mask probability mass** metric (the canonical
 /// K=[`CANONICAL_COLLECTION_CAP`] tracker + [`segment_final_masks`]). MEASUREMENT ONLY
 /// by the standing V3 io principle: these masks feed metrics, never io and never the
 /// loss — the model must DISCOVER the scale correlation, not be given it.
@@ -1248,7 +1248,7 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
 
 /// Emit one DEGREE-SPACE configuration's slim report (only the fields that are
 /// meaningful on the degree line: events, segments/runs, degree-shapes, presses, and
-/// the command accounting — the pitch-semantic readouts (pc-sets, ladder, factored,
+/// the command accounting — the pitch-semantic metrics (pc-sets, ladder, factored,
 /// two-level probe) don't apply). Returns `(onsets/event, frame-command b/onset musical step)`
 /// for the degree verdict line.
 fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {

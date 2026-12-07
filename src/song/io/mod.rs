@@ -50,7 +50,7 @@ pub enum FingerLayout {
 /// the codebase speaks.
 ///
 /// **Why factored.** A key's two coordinates are each learned from every note that shares
-/// them, instead of 128 unrelated readout columns — and the io shrinks from 1163 to 747
+/// them, instead of 128 unrelated output columns — and the io shrinks from 1163 to 747
 /// floats per lane-tick. The output heads are **chained**, not independent
 /// (`P(pc) · P(oct | pc)`, `P(group) · P(member | group)`, see
 /// `auto_regressive::model`): a product of two independent softmaxes is a rank-1 table, so
@@ -71,7 +71,7 @@ pub struct IoConfig {
     pub note_on_bins: usize,
 
     /// io axis: **pitch class** of a melodic key, `key % 12`. Half of the chained key
-    /// split, and the factor the `note_on/in_mask` readout reads directly (its mass on the
+    /// split, and the factor the `note_on/in_mask` metric reads directly (its mass on the
     /// running collection's pitch classes is now an exact marginal).
     #[config(default = 12)]
     pub key_pc_bins: usize,
@@ -142,7 +142,7 @@ pub struct IoConfig {
     /// io axis: the instrument **group** — no-instrument, the 16 GM families, drums (see
     /// [`crate::song::instruments::INSTRUMENT_GROUP_BINS`]). A program seen a handful of
     /// times inherits its family's statistics from this axis instead of owning a lone
-    /// readout column that rots.
+    /// output column that rots.
     #[config(default = "INSTRUMENT_GROUP_BINS")]
     pub instrument_group_bins: usize,
 
@@ -171,12 +171,12 @@ pub struct IoConfig {
     ///
     /// The pos-weight is a *class* rebalancer (rare actives against abundant rests) applied
     /// to a signal that also encodes *direction*. Its negatives lump two unlike things: a
-    /// silent finger staying silent — abundant, and free under the structural rim copy — and
-    /// a sounding finger letting go, which is rare, real work, and the one case the copy
+    /// silent finger staying silent — abundant, and free under the rim copy — and
+    /// a sounding finger letting go, which is rare, real work, and the one case the rim copy
     /// actively opposes (it predicts "hold the note"). So per event an onset carries
-    /// `note_gate_pos_weight`× the gradient of the release that mirrors it, and the copy
+    /// `note_gate_pos_weight`× the gradient of the release that mirrors it, and the rim copy
     /// leans the same way in both. This weights by **change** rather than by class, which is
-    /// what `transition_loss_weight` already does one level up at the tick.
+    /// what `changed_tick_loss_weight` already does one level up at the tick.
     ///
     /// Measured on `runescape-harmony.mid`'s first window: of 181 changed lane-ticks, 86
     /// carry a falling edge (31 of the 37 in the frontier's `isolated` population), against 90
@@ -265,11 +265,11 @@ pub struct IoConfig {
     #[config(default = 1.0)]
     pub instrument_member_loss_weight: f32,
 
-    /// **Transition-weighted loss**: per-tick loss weight on **transition**
+    /// **Changed-tick-weighted loss**: per-tick loss weight on **changed**
     /// ticks — ticks whose io CONTENT differs from the previous tick in the window
     /// (onset / release / relocation / restrike / instrument change) — with hold
     /// ticks (sustains / rests) staying at `1.0`. Most ticks are holds whose
-    /// prediction the structural rim copy reproduces for free, so a uniform per-tick mean
+    /// prediction the rim copy reproduces for free, so a uniform per-tick mean
     /// gives the rare events that actually move the model only a few percent of the
     /// gradient. The weight folds into every output head's *weighted mean* (note gate, key,
     /// restrike, instrument, stack), so the total loss scale barely changes — only the per-tick
@@ -277,11 +277,11 @@ pub struct IoConfig {
     /// "Content" excludes the scheduler tail (`stack | acting | change`) — see
     /// `regression::content_width`. Those three move on every lane at every tick by
     /// construction, so comparing the whole io would mark everything changed and flatten this
-    /// weight into a no-op. The first tick of each patch window counts as a transition (no
+    /// weight into a no-op. The first tick of each patch window counts as a changed tick (no
     /// previous tick to compare; it is also where the detached SSM state is coldest). `1.0`
     /// disables (byte-identical unweighted path).
     #[config(default = 1.0)]
-    pub transition_loss_weight: f32,
+    pub changed_tick_loss_weight: f32,
 }
 
 impl IoConfig {

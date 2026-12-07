@@ -369,7 +369,7 @@ fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
 fn a_named_resting_finger_strikes_even_when_its_note_gate_says_rest() {
     // The failure the constrained draw exists for. The scheduler named this finger, so the
     // grammar says it moves; its note gate nevertheless prefers rest (σ(−1.5) ≈ 0.18), which
-    // is what the structural rim copy pins every holding finger to. Unconstrained the finger
+    // is what the rim copy pins every holding finger to. Unconstrained the finger
     // emits nothing; constrained, the only no-op atom (stay resting) is gone and the key
     // head's own argmax is what is left.
     let io = toy_io(1);

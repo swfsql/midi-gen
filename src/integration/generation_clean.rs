@@ -597,7 +597,7 @@ fn poke_finger(host: &mut [f32], io: &IoConfig, lane: usize, f: usize, note_gate
 #[test]
 fn a_named_finger_strikes_even_when_its_own_note_gate_would_have_rested() {
     // The regression this whole change is about, end to end. The scheduler names lane 3's
-    // finger 0; that finger's note gate prefers rest, which is what the structural rim copy pins
+    // finger 0; that finger's note gate prefers rest, which is what the rim copy pins
     // every holding finger to and is why HAR-036 discarded three quarters of its own changes.
     // The grammar says a named change moves, so the projection must decode the slot from its
     // MOVING outcomes and the tick must come out as a real event.

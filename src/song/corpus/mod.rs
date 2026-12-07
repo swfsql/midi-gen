@@ -51,7 +51,7 @@ pub enum LaneOrder {
     /// at no extra cost. It removes both of [`Sorted`](Self::Sorted)'s shortcuts: the model
     /// can no longer read an instrument group (nor a register, which correlates with it) off
     /// a lane index, and must take both from the io. Expect the lead-in's
-    /// `instrument/{group,member}` readouts to look *worse* — that entropy is real and was
+    /// `instrument/{group,member}` metrics to look *worse* — that entropy is real and was
     /// previously being leaked through the lane numbering.
     Random,
 }

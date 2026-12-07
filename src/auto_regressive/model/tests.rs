@@ -171,13 +171,13 @@ fn logit_view_flips_the_rest_sentinel_and_centers_the_sigmoid_bits() {
 }
 
 #[test]
-fn structural_copy_decodes_back_to_its_own_input_tick() {
-    // The whole point of the copy path: scaled by β, the input tick's logit view decodes
+fn the_rim_copy_decodes_back_to_its_own_input_tick() {
+    // The whole point of the rim copy: scaled by β, the input tick's logit view decodes
     // (note-gate σ-threshold + key argmax + instrument argmax) to exactly that tick again — so a
     // hold is right with no temporal contribution at all.
     let device = Device::default();
     let io = tiny_io();
-    let cfg = tiny_config(&io).with_prev_copy(true);
+    let cfg = tiny_config(&io).with_rim_copy(true);
     let model = cfg.init(&device);
 
     let lane_ticks = vec![
@@ -186,9 +186,9 @@ fn structural_copy_decodes_back_to_its_own_input_tick() {
         lane_tick_io(&io, false, &[0, 4], &[0.0, 1.0], 1, Some(0), 0.0), // one finger resting
     ];
     let x = stack_2d(lane_ticks, io.io_dim(), &device);
-    let copy = model.rim_copy(x.clone());
+    let rim_copy = model.rim_copy(x.clone());
 
-    let logits = copy.clone().unsqueeze_dim::<3>(0);
+    let logits = rim_copy.clone().unsqueeze_dim::<3>(0);
     let targets = x.unsqueeze_dim::<3>(0);
     let [on_l, _re_l, g_l, m_l, _st_l, _ac_l, _ch_l] = io.split(logits);
     let [on_t, _re_t, g_t, m_t, _st_t, _ac_t, _ch_t] = io.split(targets);
@@ -208,7 +208,7 @@ fn structural_copy_decodes_back_to_its_own_input_tick() {
     assert_eq!(
         vec![1.0, 1.0, 1.0],
         ok,
-        "the copy path must re-emit its input tick"
+        "the rim copy must re-emit its input tick"
     );
 }
 
@@ -677,19 +677,19 @@ fn forward_regression_scores_every_lane_and_backpropagates() {
 }
 
 #[test]
-fn a_hold_only_window_is_already_correct_under_the_copy_path() {
-    // With `prev_copy` and the rim gates init-open, repeating one tick forever is predicted
+fn a_hold_only_window_is_already_correct_under_the_rim_copy() {
+    // With `rim_copy` and the rim gates init-open, repeating one tick forever is predicted
     // correctly from training step 0 — the property the whole design leans on. The `changed`
     // population is empty except for window tick 0, so it reads vacuously.
     let device = Device::default();
     let io = tiny_io();
     let cfg = tiny_config(&io)
-        .with_prev_copy(true)
-        // The veto stays ON: at init it is a flat `softplus(-2) = 0.127` against a copy that
+        .with_rim_copy(true)
+        // The veto stays ON: at init it is a flat `softplus(-2) = 0.127` against a rim copy that
         // holds at `β = 12`, so it cannot flip a hold. The multiplicative silence gate it
-        // replaced had to be switched off here — it scaled the copy itself.
+        // replaced had to be switched off here — it scaled the rim copy itself.
         .with_silence_veto(true)
-        .with_copy_scale_init(12.0);
+        .with_rim_copy_scale_init(12.0);
     let model = cfg.init(&device);
     let seq = 5;
     // one io per lane KIND: the drum lane names a vocabulary slot, the rest a pitch class
@@ -726,7 +726,7 @@ fn a_hold_only_window_is_already_correct_under_the_copy_path() {
 }
 
 /// The rectified veto lands on the **sigmoid** columns and nowhere else, points DOWN, and at
-/// init is the flat `softplus(VETO_INIT_BIAS)` — no structure, just a bias the readout absorbs.
+/// init is the flat `softplus(VETO_INIT_BIAS)` — no structure, just a bias the output rim absorbs.
 ///
 /// Differencing the same model against itself with `veto_proj` removed isolates the term
 /// exactly (every other weight is shared), so this pins the scatter layout, the sign and the
@@ -904,7 +904,7 @@ fn the_chained_correction_is_selected_by_the_first_factors_outcome() {
     // the rim copy off there is no `g_tmp` scaling, so the numbers are the table's own.
     let device = Device::default();
     let io = tiny_io();
-    let model = tiny_config(&io).with_prev_copy(false).init(&device);
+    let model = tiny_config(&io).with_rim_copy(false).init(&device);
     let (pc_bins, oct_bins) = (io.key_pc_bins, io.key_octave_bins);
     let width = io.note_on_finger_width();
 
@@ -981,7 +981,7 @@ fn the_generation_tables_are_total_even_for_a_bias_only_chained_head() {
     let cfg = tiny_config(&io)
         .with_octave_cond_rank(Some(0))
         .with_member_cond_rank(Some(0))
-        .with_prev_copy(false);
+        .with_rim_copy(false);
     let model = cfg.init(&device);
     let chain = ChainInputs {
         octave: None,
@@ -1078,7 +1078,7 @@ fn the_shared_finger_alphabet_treats_every_finger_the_same() {
 }
 
 #[test]
-fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
+fn the_tied_finger_output_map_is_exactly_the_embedding_transposed() {
     // The tie's arithmetic, pinned: `logits[f, c] = q_f · E_c`, the SAME direction the input
     // rim embeds coordinate `c` along. A transpose applied on the wrong side would still
     // typecheck (the map is square in shape terms) and would silently train a second,
@@ -1117,7 +1117,7 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
     };
     let y = expand(&model);
 
-    // at init the readout's scale is 1 and its bias 0, so it is EXACTLY `q · Eᵀ`.
+    // at init the output map's scale is 1 and its bias 0, so it is EXACTLY `q · Eᵀ`.
     for f in 0..fingers {
         let block = f * (1 + d_f);
         let q = stack_2d(
@@ -1142,9 +1142,9 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
     assert_eq!(0.0, y[0]);
     assert_eq!(1.0, y[width]);
 
-    // ---- the insurance scalar: one param that rescales the whole tied readout ----
+    // ---- the insurance scalar: one param that rescales the whole tied output map ----
     // The input side reads hard 0/1 io and the output side emits logits; the tie pins the
-    // weight magnitude to the input side's, so the readout owns a scale to buy it back.
+    // weight magnitude to the input side's, so the output map owns a scale to buy it back.
     let tied = model.finger_unembed_tied.as_mut().unwrap();
     tied.scale = Param::from_tensor(Tensor::<1>::ones([1], &device).mul_scalar(2.0));
     let doubled = expand(&model);
@@ -1162,11 +1162,11 @@ fn the_tied_finger_readout_is_exactly_the_embedding_transposed() {
 }
 
 #[test]
-fn the_tied_readout_trains_the_embedding_it_reuses() {
+fn the_tied_output_map_trains_the_embedding_it_reuses() {
     // The point of the tie, and the thing a "share the weights" refactor can silently lose:
     // gradient arriving at the OUTPUT rim must land on the input rim's weight. Here the input
     // rim is not exercised at all — the queries are a constant — so every bit of this
-    // gradient came through the readout.
+    // gradient came through the output map.
     let device = Device::default().autodiff();
     let io = tiny_io();
     let d_f = 4;
@@ -1182,7 +1182,7 @@ fn the_tied_readout_trains_the_embedding_it_reuses() {
     let e = model.finger_embed.as_ref().unwrap().weight.val();
     let g = e
         .grad(&grads)
-        .expect("the tied readout must train the embedding it reuses");
+        .expect("the tied output map must train the embedding it reuses");
     assert!(g.abs().max().into_scalar::<f32>() > 0.0);
 }
 
@@ -1205,7 +1205,7 @@ fn the_tied_lane_alphabet_and_state_rim_own_exactly_one_weight_each() {
     assert!(model.lane_out.is_none());
     assert!(model.early_out_proj.is_none());
     assert_eq!([f_io, d_l], model.lane_in.as_ref().unwrap().weight.dims());
-    // the lane readout's own bias is the full factored io width …
+    // the lane output map's own bias is the full factored io width …
     assert_eq!(
         [f_io],
         model
@@ -1238,9 +1238,9 @@ fn the_tied_lane_alphabet_and_state_rim_own_exactly_one_weight_each() {
 }
 
 #[test]
-fn the_rim_gate_from_query_is_one_readout_shared_across_the_lanes() {
+fn the_rim_gate_from_query_is_one_projection_shared_across_the_lanes() {
     // `rim_gate_from_query` moves the arbitration off the shared state (16 per-lane column
-    // blocks) onto each lane's own query (one readout for all 16). Lane identity still
+    // blocks) onto each lane's own query (one projection for all 16). Lane identity still
     // reaches it — through the query `early_out_proj` already made lane-specific.
     let device = Device::default();
     let io = tiny_io();
@@ -1254,7 +1254,7 @@ fn the_rim_gate_from_query_is_one_readout_shared_across_the_lanes() {
     assert_eq!(
         [d_q, 2 * slots],
         model.rim_gate_proj.as_ref().unwrap().weight.dims(),
-        "one rim-gate readout, not one per lane"
+        "one rim-gate projection, not one per lane"
     );
 
     // the dense control still spends a column block per lane.
@@ -1267,7 +1267,7 @@ fn the_rim_gate_from_query_is_one_readout_shared_across_the_lanes() {
         dense.rim_gate_proj.as_ref().unwrap().weight.dims()
     );
 
-    // and the diagnostic means still come back as `[mean g_tmp, mean g_copy]` in [0, 1].
+    // and the diagnostic means still come back as `[mean g_tmp, mean g_rim_copy]` in [0, 1].
     let lane_ticks: Vec<Vec<f32>> = (0..LANES)
         .map(|i| {
             lane_tick_io(
@@ -1464,7 +1464,7 @@ fn name_slot(lane_io: &mut [f32], io: &IoConfig, slot: usize) {
 fn the_named_slot_correction_is_a_no_op_at_init() {
     // Zero-init, so the model opens at the plain marginal and pays weight decay for every
     // departure from it. The existing zero-init check never named a slot, so the mask alone
-    // would have hidden a nonzero readout; here lane 3 really is the actor.
+    // would have hidden a nonzero correction; here lane 3 really is the actor.
     let device = Device::default();
     let io = tiny_io();
     let cfg = tiny_config(&io);
@@ -1530,7 +1530,7 @@ fn the_named_slot_correction_reaches_only_the_slot_the_scheduler_named() {
     // conditional correction into the marginal every other lane is read as.
     let device = Device::default();
     let io = tiny_io();
-    let model = tiny_config(&io).with_prev_copy(false).init(&device); // no rim gate to scale it
+    let model = tiny_config(&io).with_rim_copy(false).init(&device); // no rim gate to scale it
     let io_dim = io.io_dim();
     let width = io.note_on_finger_width();
     let restrike_at = io.note_on_width();

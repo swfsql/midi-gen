@@ -12,7 +12,7 @@ octave note-on, restrike, chained instrument group × member, stack bit, and the
 scheduler naming which lane changes and in which slot — which the named slot's own content
 then chains off in turn). The serialization is **global**: a
 tick carries at most one change, of one lane. The sequence opens
-on **learnable start latents** whose readout predicts the song's first tick, so generation
+on **learnable start latents** whose output predicts the song's first tick, so generation
 bootstraps seedlessly from the model itself. The SSM core comes from the sibling crate
 [`burn-mamba`](../burn-mamba/CLAUDE.md) (a git pin in `Cargo.toml`; its working tree is at
 `../burn-mamba`) on the [Burn](https://github.com/tracel-ai/burn/) framework. burn-mamba
@@ -119,12 +119,12 @@ src/
 │  ├─ finger_count.rs    # `--stage sanity`: corpus max simultaneous note-on
 │  ├─ frame_analysis     # `--stage sanity`: V3 hand-frame feasibility;
 │  │                     #   settled_musical_step_masks =
-│  │                     #   the in-mask-mass readout's reference
+│  │                     #   the in-mask-mass metric's reference
 │  ├─ quantization.rs
 │  ├─ sanity.rs          # DENY_NAN/DENY_INF finite guards (`san`)
 │  └─ stack_dump.rs      # `--stage sanity`: stacked-grammar dump for one song
 ├─ cli                   # AppArgs (pico-args); checkpoint prune/load; model+optim records
-├─ loss                  # bce / nll / note_gate_key / restrike output heads + accuracy readouts
+├─ loss                  # bce / nll / note_gate_key / restrike output heads + accuracy metrics
 ├─ sampling              # DecodeSource (Sampled/Greedy/RealIo) + host/tensor decode;
 │                        #   schedule = the acting-lane × change-slot collapse;
 │                        #   collapse_named_{finger,instrument}_host = the NAMED slot, drawn
@@ -173,14 +173,14 @@ it, the *representation itself* carries that role: a musical step where `c` fing
 is **serialized into `c` ticks, one change each**, so every tick is one atomic command and
 the model's job per tick is small.
 
-- **Holds are free, transitions are the work.** The overwhelming majority of channel-ticks
+- **Holds are free, changed ticks are the work.** The overwhelming majority of channel-ticks
   repeat the previous tick (sustains, rests, and the per-lane freezes the alignment
-  introduces). The **structural rim copy** predicts those exactly, with no parameters and
+  introduces). The **rim copy** predicts those exactly, with no parameters and
   no state (see §Formulas), so the temporal path only ever owes the *deltas*. This is why
   one `d_model` vector can serve all 16 lanes.
 - **Therefore: never read the hold-inflated metrics.** The `joint/unmasked` chart
-  (`active` / `silent`) is ~free under the copy. The honest numbers are the
-  **transition-masked** `joint/changed` chart (`all`, split `stacked` / `isolated`), and the
+  (`active` / `silent`) is ~free under the rim copy. The honest numbers are the
+  **changed-tick** `joint/changed` chart (`all`, split `stacked` / `isolated`), and the
   curriculum reads those alone — minus the opening lead-in, which is withheld onto the
   same chart's `lead_in` series because its targets are irreducibly random under
   `LaneOrder::Random` (see §Formulas → Frontier metrics).
@@ -198,8 +198,8 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
 ```
 
 - **The model** (`auto_regressive/model`, `IoAr`): shared finger embed → shared lane embed →
-  `in_proj` → `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane readout → shared
-  finger readout → the chained heads' corrections, arbitrated against the structural copy by
+  `in_proj` → `Layers<Mamba3>` → `RmsNorm` → per-lane queries → shared lane output map →
+  shared finger output map → the chained heads' corrections, arbitrated against the rim copy by
   two rim gates. Three levels of parameter sharing (coordinate alphabet across fingers *and*
   lanes; io alphabet across the 16 lane slots; identity kept in the per-lane columns of
   `in_proj`/`early_out_proj` and the per-finger position in the io). **Factoring the key
@@ -210,9 +210,9 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   two maps can be **tied across the rims** (`E' = Eᵀ`, `lane_out = lane_inᵀ`) so a coordinate
   / io feature is ONE direction, trained by every occurrence of it as an input *and* as a
   target; likewise the state rim (`early_out_proj` = `in_proj`'s lane rowsᵀ). A tie shares
-  **weights only** — the readout keeps its own bias and one learnable output scale (`TiedOut`)
+  **weights only** — the output map keeps its own bias and one learnable output scale (`TiedOut`)
   — and there is exactly one `Param` per pair, read transposed at the use site. Plus
-  `rim_gate_from_query` (the rim gates read each lane's own query, one readout for all 16 instead
+  `rim_gate_from_query` (the rim gates read each lane's own query, one projection for all 16 instead
   of per-lane columns off `d_model`) and `lane_address_rank` (the per-lane rim blocks factor
   into a per-lane address into ONE shared `r`-wide bottleneck).
 - **The loss** (`model/regression.rs`): the 16 lanes are folded into the batch axis
@@ -232,7 +232,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   factor being the 16 lanes' `acting` columns read as ONE 17-way categorical (16 lanes + "no
   lane moves"), the second a per-lane `1 + fingers`-way softmax masked to the acting lane. The
   bit output heads are pos-weighted against all-zero collapse (with logged recall), and everything
-  folds in the per-tick **transition weight** (`IoConfig::transition_loss_weight`: changed
+  folds in the per-tick **changed-tick weight** (`IoConfig::changed_tick_loss_weight`: changed
   ticks > holds; `1.0` = off), which reads the io's musical CONTENT only — the scheduler tail
   moves on every lane at every tick by construction (`regression::content_width`).
 - **The grid** (`train/aligned`): the 16 lanes expand independently and are *ragged*, and the
@@ -268,7 +268,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   either way). So a spurious event has to *displace* a real one rather than ride alongside it.
   **The projection covers the VALUE as well as the structure.** The scheduler and the content
   heads are independent draws off the logits of one tick, and the content head's marginal is
-  pinned to "hold" by the structural copy — 15 of 16 lanes really are holding — so the two disagree
+  pinned to "hold" by the rim copy — 15 of 16 lanes really are holding — so the two disagree
   constantly: measured on HAR-036, 88 of 248 teacher-forced change ticks decoded a slot that
   moves nothing, 79 of them missed onsets, and on every one of those the pitch-class head had
   already named the right class while only the note gate refused (median logit −1.22). Since
@@ -280,7 +280,7 @@ MIDI (.mid) ──parse(midly)──► quantized musical steps ──expand_lan
   (a hard io names its own coordinates and the grid already guarantees the move). The
   instrument's decode is constrained only where the lane already holds one, which is also the
   one lane-tick that lifts the emitter's instrument lock: `instrument → other instrument` is
-  the only instrument transition the corpus demonstrates, and the scheduler naming the slot is
+  the only instrument change the corpus demonstrates, and the scheduler naming the slot is
   exactly the signal the lock used to stand in for.
   What is left over — an instrument with nowhere to move, a finger whose whole key
   distribution names no MIDI key — is reported as the **hold** it is (no actor), but the
@@ -307,7 +307,7 @@ f_io  = fingers·(1 + d_f) + tail = 8·(1 + 48) + 45 = 437  # the factored view,
 coords= 1 + pc + octave + drum − 1 = 88                   # what d_f compresses
 ```
 
-**Input and output share the `io` layout exactly** — that is what makes the structural copy
+**Input and output share the `io` layout exactly** — that is what makes the rim copy
 a fixed map, and what makes tying the two rims possible at all (§Weight ties). Every loss is a
 **weighted mean** `wmean[w](v) = Σ w·v / Σ w` — re-weighting shifts per-element shares, not
 the scale.
@@ -323,14 +323,14 @@ x       = RmsNorm( mamba([S_0 … S_{k-1} | in_proj([u_t[0] … u_t[15] | clock_
                                                # predicting tick 0 against the pre-song io
 q_t[ch] = early_out_proj(x)[ch]                # d_model → 16·d_q; the chain's CONTEXT
 y_t[ch] = expand_fingers(lane_out(q_t[ch]))    # Linear(d_q → f_io), then E' per finger → io
-g_tmp, g_copy = σ(rim_gate_proj(x))            # 2 × 16 × (fingers+2) slots, init-open
+g_tmp, g_rim_copy = σ(rim_gate_proj(x))        # 2 × 16 × (fingers+2) slots, init-open
                                                # any of the three maps above may be a TIED
                                                # transpose, and the rim gate may read q_t[ch]
                                                # instead of x — see §Weight ties
 v_t[ch]       = softplus(veto_proj(q_t[ch]))   # RECTIFIED VETO, 2·fingers+1 slots, NO RIM GATE
-copy_t[ch]    = β ⊙ logit_view(io_t[ch])       # STRUCTURAL copy — see below
+rim_copy_t[ch] = β ⊙ logit_view(io_t[ch])      # the RIM COPY — see below
               [+ expand_nobias(combiner(P_t[ch]))]        # optional zero-init delta
-y_t[ch] = g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] − scatter(v_t[ch])
+y_t[ch] = g_tmp ⊙ y_t[ch] + g_rim_copy ⊙ rim_copy_t[ch] − scatter(v_t[ch])
         [+ prev_to_out(P_t[ch])]                          # optional always-on skip
 ```
 
@@ -344,26 +344,26 @@ is a fix for something the multiplicative silence gate it replaces could not do.
 
 - **Additive and rectified.** Scaling a logit by `σ ∈ (0, 1)` can only shrink it toward `0`,
   and `σ(0) = 0.5` — so the old "fully closed" was *maximum uncertainty*, not silence: on a
-  resting finger sitting at the copy's `ℓ ≈ −9` it **raised** the on-probability ~4000×, and
+  resting finger sitting at the rim copy's `ℓ ≈ −9` it **raised** the on-probability ~4000×, and
   the most it could ever win against a false positive was a coin flip. `−softplus` is off most
   of the time and unbounded when on, so it can push a logit past the boundary.
-- **Outside the rim gates.** No rim gate scales it. `g_copy` runs wide open and the copy insists on
-  holding; the temporal path can argue only through `g_tmp`, which is attenuable on that very
-  slot. This is the one term that can oppose a wide-open copy unconditionally — which is what
-  "release a note the copy is holding" needs. The fixed sign is load-bearing: a *bidirectional*
-  term outside the rim gates, on the note-gate column, would simply take that column out of the
-  rim gates, and the copy's free holds would go with it.
+- **Outside the rim gates.** No rim gate scales it. `g_rim_copy` runs wide open and the rim copy
+  insists on holding; the temporal path can argue only through `g_tmp`, which is attenuable on
+  that very slot. This is the one term that can oppose a wide-open rim copy unconditionally — which
+  is what "release a note the rim copy is holding" needs. The fixed sign is load-bearing: a
+  *bidirectional* term outside the rim gates, on the note-gate column, would simply take that
+  column out of the rim gates, and the rim copy's free holds would go with it.
 - **Read off `q_t[ch]`, not `P_t[ch]`.** Cross-lane onset bleed is time-locked to *another*
   lane onsetting this tick; a function of this lane's own previous io is identical on both
   populations. That lives in the state alone. Reading `q` is also cheaper (`d_q < f_io`) and
-  non-redundant — "was this finger resting?" is already what `copy_t` encodes structurally.
+  non-redundant — "was this finger resting?" is already what `rim_copy_t` encodes structurally.
 
 The note gate and restrike take **separate** slots per finger rather than sharing one: they encode
 different predicates (existence vs articulation-given-existence) over different populations —
 restrike's loss is masked to target-active fingers — so one shared scalar would let the
 abundant sustain-without-restrike population push the veto *up* on the note gate of a correctly
 sounding note. Init is `W = 0`, `b = −2`: no structure, a flat `softplus(−2) = 0.127` the
-readout's own bias absorbs, and `∂v/∂W = σ(−2)·q ≠ 0` so the weight moves on step 1. There is
+output rim's own bias absorbs, and `∂v/∂W = σ(−2)·q ≠ 0` so the weight moves on step 1. There is
 deliberately **no** learnable output scale (the `TiedOut` / ReZero idiom): `softplus' = σ`, so
 in the left tail the value and the gradient are the same number and "exact no-op at init"
 would cost as much gradient as it bought, while a scale init at 0 would hand the term's sign
@@ -372,7 +372,7 @@ to one global scalar statistic. Inert under `bypass`.
 **`E_finger` / `E'` = the shared coordinate alphabet** (`finger_factor_dim`, `Some(48)`):
 one bias-free `Linear(coords → d_f)` in and one `Linear(d_f → coords)` out, applied to every
 finger of every lane, with the note-gate column and the tail left dense. `logits[f, c] = q_f · E'_c`
-— so a coordinate is ONE readout direction and the finger only supplies register/context. The
+— so a coordinate is ONE output direction and the finger only supplies register/context. The
 compression **is** the sharing: at `d_f = coords` the map is invertible and each finger's
 downstream weights undo it, so `d_f < coords` is asserted. The two maps are exact transposes
 in shape, and `tie_finger_alphabet` makes them one weight (below).
@@ -414,7 +414,7 @@ to one wide one:
 Δoct[f] = (code(q)·U_oct)[pc_f] + A_oct[pc_f]     code(q) = V·q (rank r) or q (full)
 Δmem    = (code(q)·U_mem)[group] + A_mem[group]
 y[finger f's octave sub-segment] += g_tmp[f] · Δoct[f]    # temporal CONTENT, rides g_tmp
-y[member segment]                += g_tmp[instr] · Δmem   #  ⇒ the copy stays an exact hold
+y[member segment]                += g_tmp[instr] · Δmem   #  ⇒ the rim copy stays an exact hold
 ```
 
 `U`/`A` are **zero-init**, so training starts at the plain independent product `P(a)·P(b)`
@@ -450,7 +450,7 @@ right class while only the note gate refused, at a median logit of −1.22. In t
 134 of 176 named changes discarded, ~20 onsets against the grid's ~98, and 220 musical steps
 spent on 256 ticks against 131.
 
-So the base logits stay the marginal — which is what the structural copy is cheap at, what
+So the base logits stay the marginal — which is what the rim copy is cheap at, what
 `joint/changed` scores, and what the other fifteen lanes need — and the zero-init correction,
 trained only on the ticks where the slot really is named, carries the difference. It is not a
 `ChainCond` table: the delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide vector
@@ -473,8 +473,9 @@ stack, acting     : x ↦ 2x − 1         # single centered columns
 restrike          : x ↦ 2·stack·x − 1  # CONDITIONAL — see below
 ```
 
-Scaled by the learnable per-slot `β` this is an **exact hold predictor**, which is why the
-temporal path never has to learn identity, and why holds/freezes are correct from step 0.
+Scaled by the learnable per-slot `β` this is the **rim copy**, which predicts each hold
+exactly. That is why the temporal path never has to learn identity, and why holds/freezes
+are correct from step 0.
 
 Restrike is the one conditional row, and it is still parameter-free. The bits are **pulses**,
 and a pulse's life is the musical STEP: a restrike belongs to the step it is struck in and is
@@ -487,7 +488,7 @@ io would drift off-distribution from tick 1.
 
 **All three places that write a restrike bit have to agree on that, and two of them used to be
 wrong in opposite directions.** The grid left a lane asserting its pulse for as long as it then
-sat *waiting* out a later step, which made the copy wrong on a recurring pattern; generation
+sat *waiting* out a later step, which made the rim copy wrong on a recurring pattern; generation
 cleared it the moment any other lane took a turn, which threw away live articulations once the
 lanes were serialized. Both now expire it exactly at the step boundary (`LaneTickOverlay::waiting`
 and `pin_schedule_columns`' `new_musical_step`), and the round-trip test
@@ -505,7 +506,7 @@ sidecar with them; the clock is **output-aligned** (input tick `i` is paired wit
 clock — its position is 0 by construction):
 
 ```text
-tick_w     = (changed_from_prev_tick ? transition_loss_weight : 1) · valid · extra_weight
+tick_w     = (changed_from_prev_tick ? changed_tick_loss_weight : 1) · valid · extra_weight
 mel / drum = active·tick_w on a melodic lane / on lane 9      # disjoint by construction
 note gate  = wmean[(active OR falling ? gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
              # falling = active on the PREVIOUS tick, rest now (note_gate_weight_covers_releases)
@@ -534,20 +535,20 @@ is the note's work, not the silence around it.
 
 The finger-level one is the general case. `note_gate_pos_weight` is a **class** rebalancer
 (rare actives vs abundant rests) applied to a signal that also encodes **direction**: its
-negatives lump "silent finger stays silent" — abundant, free under the copy — with "sounding
-finger lets go", which is rare, real work, and the one case the copy actively opposes. So per
+negatives lump "silent finger stays silent" — abundant, free under the rim copy — with "sounding
+finger lets go", which is rare, real work, and the one case the rim copy actively opposes. So per
 event an onset carried `gate_pos_w`× the gradient of the release mirroring it. Counting a
 **falling edge** (active on the previous tick, rest now) as a positive weights by *change*
-rather than by class — what `transition_loss_weight` already does one level up. Falling edges
+rather than by class — what `changed_tick_loss_weight` already does one level up. Falling edges
 and onsets occur at comparable rates (census in `BACKLOG.md`), so the two halves of a note's
 life were an order of magnitude apart in weight. Only the note-gate term moves (a released finger
 rests, and the which-note losses are rest-masked); a window's first tick has no predecessor in
 the loss's view and never counts as falling.
 
 The lane-level one is the special case where the lane goes *fully* silent. Crossed
-with the transition weight `T`, the per-lane-tick weights are `{sustain: A, onset: T·A,
+with the changed-tick weight `T`, the per-lane-tick weights are `{sustain: A, onset: T·A,
 rest: 1, release: T}` — keying `A` off the TARGET bearing a note put a note's *end* 10× below
-its *start*, on the one cell the structural copy argues against (it predicts "hold the note")
+its *start*, on the one cell the rim copy argues against (it predicts "hold the note")
 and `note_gate_pos_weight` biases away from. The knob counts the tick a lane goes fully silent
 as active too (`T·A`, on par with its onset); the silence *after* it stays at 1, and a partial
 release is unaffected (its target still sounds ⇒ already `A`). This is generation's most
@@ -593,7 +594,7 @@ that read them **deadlocked every song at window 0**. They stay fully weighted i
 the frontier just stops reading them, and `lead_in` keeps them visible. Expect it LOW under `Random`;
 that is the point, not a regression.
 
-Plus the **in-mask probability mass** readout
+Plus the **in-mask probability mass** metric
 (`note_on/in_mask`): the pitch-class softmax's mass on the classes inside the lane's settled
 running collection (`utils/frame_analysis::settled_musical_step_masks`) — "did the model DISCOVER
 the scale by itself?". Under the factored layout this is **exact**: the mask's axis and the
@@ -812,7 +813,7 @@ start latents open the first window and only that one (asserted per window again
 form). The **final partial window is kept** — a **tail fill** completes it to the exact shape
 (repeat the last real tick, the same freeze the grid uses), and the tail-fill targets have zero
 weight in every output head, so song endings train. The window curriculum grows from 1 toward
-`max_consecutive_windows` as the transition-masked joint rates clear `frontier_threshold`.
+`max_consecutive_windows` as the changed-tick joint rates clear `frontier_threshold`.
 
 **Consecutive windows OVERLAP BY ONE TICK** — the stride is `window_ticks − 1`, and all three
 sites that need it read `TrainingConfig::{window_start, song_windows, window_budget}`. A
@@ -820,7 +821,7 @@ sites that need it read `TrainingConfig::{window_start, song_windows, window_bud
 a *target only* and the opening tick an *input only* (bar window 0, where the start latents
 predict it). So the next window has to open **on** that closing tick, or the fed stream skips
 it — which is what striding by the full `t` did: the carried SSM state jumped two grid ticks at
-every boundary where every trained transition is one tick wide, and the transition across the
+every boundary where every trained prediction is one tick wide, and the prediction across the
 boundary was never scored (~60 such jumps per epoch at `window_ticks = 512`, cap 60). Pinned by
 `train::tests::windows_overlap_by_one_tick_so_the_fed_stream_is_contiguous` and, end to end, by
 `integration::ar_regression::consecutive_windows_prime_only_the_first`. Note the class-latent
@@ -838,7 +839,7 @@ AR-only the training distribution *is* the generated distribution, so anything d
 off-marginal is a distributional commitment rather than free robustness. Rare classes are
 covered by parameterization instead — a program seen a handful of times inherits its
 family's statistics from the `group × member` split's group axis, rather than owning a lone
-readout column with nothing to train it.
+output column with nothing to train it.
 
 **Diagnostics per checkpoint** (`generation/render.rs`), all through the *same* rollout
 loop so they cannot disagree on timing/cleaning/freeze: the free-run sample

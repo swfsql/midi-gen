@@ -87,7 +87,7 @@ struct StepMetrics {
     note_gate_specificity: (f32, f32),
     /// The same specificity split by lane kind: rows that sound somewhere in this window vs
     /// rows silent throughout. They are trained on opposite ends of a ~320× weight tilt
-    /// (`note_gate_pos_weight` × `active_channel_loss_weight` × `transition_loss_weight` on
+    /// (`note_gate_pos_weight` × `active_channel_loss_weight` × `changed_tick_loss_weight` on
     /// an onset, against `1` on a muted lane's held rest), so the aggregate above averages
     /// two different populations.
     note_gate_specificity_voiced: (f32, f32),
@@ -128,7 +128,7 @@ struct StepMetrics {
     acting_acc: f32,
     acting_acc_moving: (f32, f32),
     change_acc: (f32, f32),
-    /// `[mean g_tmp, mean g_copy]` — the rim-gate engagement diagnostic.
+    /// `[mean g_tmp, mean g_rim_copy]` — the rim-gate engagement diagnostic.
     rim_gate_means: Option<(f32, f32)>,
 }
 
@@ -263,7 +263,7 @@ impl StepMetrics {
         let per_tick = |mass: f32| if grid_ticks >= 0.5 { mass / grid_ticks } else { 0. };
         let false_ons_voiced = per_tick(voiced_mass);
         let false_ons_muted = per_tick(muted_mass);
-        // `1 − mass / rest_count`, skipped on an empty population like every other readout (a
+        // `1 − mass / rest_count`, skipped on an empty population like every other metric (a
         // window whose lanes all sound has no muted population at all).
         let spec = |mass: f32, rest: f32| (if rest >= 0.5 { 1. - mass / rest } else { 1. }, rest);
         let note_gate_specificity_voiced = spec(voiced_mass, voiced_rest);
@@ -308,8 +308,8 @@ impl StepMetrics {
         }
     }
 
-    /// The **frontier**: the product of the two transition-masked joint rates. Holds
-    /// are free under the structural copy, so only the changed populations measure genuine
+    /// The **frontier**: the product of the two changed-tick joint rates. Holds
+    /// are free under the rim copy, so only the changed populations measure genuine
     /// work; an empty population (`count == 0`) reads as 1.0 so a hold-only window never
     /// stalls the frontier.
     fn frontier(&self) -> f32 {
@@ -325,9 +325,9 @@ impl StepMetrics {
     /// dashboard by the tag prefix before the first `/`.
     ///
     /// Grouping rule: series share a chart only when they share a **unit and a range** —
-    /// nats vs percent, chance floor, hold-inflated vs transition-masked — and only when
+    /// nats vs percent, chance floor, hold-inflated vs changed-tick — and only when
     /// reading them against each other means something (an output head's recall/specificity pair,
-    /// the frontier's three transition splits). Everything in `[0, 1]` is logged as a
+    /// the frontier's three changed-tick splits). Everything in `[0, 1]` is logged as a
     /// percentage, so no two planes disagree on scale.
     fn scalar_planes(
         &self,
@@ -351,8 +351,8 @@ impl StepMetrics {
                 "loss/bit",
                 plane(&[("restrike", self.loss_restrike), ("stack", self.loss_stack)]),
             ),
-            // THE honest joint rates: holds are free under the structural copy, so only
-            // the transition-masked populations measure work. The curriculum reads this chart.
+            // THE honest joint rates: holds are free under the rim copy, so only
+            // the changed-tick populations measure work. The curriculum reads this chart.
             (
                 "joint/changed",
                 counted(&[
@@ -388,7 +388,7 @@ impl StepMetrics {
                     ("spec_muted", self.note_gate_specificity_muted),
                 ]),
             ),
-            // THE silence readout: expected spurious note-ons per GRID tick under a sampled
+            // THE silence metric: expected spurious note-ons per GRID tick under a sampled
             // decode — a count, so it gets its own chart rather than joining the percentages
             // above. `voiced + muted = all` by construction.
             //
@@ -458,7 +458,7 @@ impl StepMetrics {
                 series.insert("all".into(), self.acting_acc * 100.);
                 series
             }),
-            // the curriculum's decision variable: the PRODUCT of the two transition-masked
+            // the curriculum's decision variable: the PRODUCT of the two changed-tick
             // rates (an empty population counts as 1.0, so this is not read off the
             // `joint/changed` chart), against the threshold it has to clear.
             (
@@ -483,10 +483,11 @@ impl StepMetrics {
         ];
         // rim-gate engagement: both halves start at the init-open bias, and divergence is
         // learned path arbitration. Means of sigmoids, so percent like every other rate.
-        if let Some((tmp, copy)) = self.rim_gate_means {
+        if let Some((tmp, rim_copy)) = self.rim_gate_means {
             planes.push((
                 "rim_gate/mean",
-                plane(&[("temporal", tmp * 100.), ("copy", copy * 100.)]),
+                // The series name "copy" is a frozen TensorBoard tag. It is the rim copy.
+                plane(&[("temporal", tmp * 100.), ("copy", rim_copy * 100.)]),
             ));
         }
         // a chart whose every population was empty this window has nothing to write.
@@ -495,7 +496,7 @@ impl StepMetrics {
     }
 }
 
-/// The window curriculum's per-window readouts. They live on the trainer's loop rather than
+/// The window curriculum's per-window metrics. They live on the trainer's loop rather than
 /// on the output heads, so they reach [`StepMetrics::scalar_planes`] as an argument.
 #[derive(Clone, Copy)]
 struct CurriculumStep {
@@ -516,7 +517,7 @@ fn plane(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
     pairs.iter().map(|(k, v)| ((*k).into(), *v)).collect()
 }
 
-/// One chart's series as percentages, dropping every counted readout whose population
+/// One chart's series as percentages, dropping every counted metric whose population
 /// was empty this window (`count == 0` reads a vacuous 1.0, not a real 100%).
 fn counted(pairs: &[(&str, (f32, f32))]) -> HashMap<String, f32> {
     pairs
@@ -859,7 +860,7 @@ impl<'a> Env<'a> {
             st.total_batch_iterations
         );
 
-        // Window curriculum: advance only when the model actually predicts the TRANSITION
+        // Window curriculum: advance only when the model actually predicts the CHANGED
         // ticks well (see `TrainingConfig::frontier_threshold`).
         if m.frontier() >= self.config.frontier_threshold {
             *max_window_index += 1;
@@ -980,7 +981,7 @@ impl<'a> Env<'a> {
         // Both renders below write one `.mid` per decode of the model's own logits, from a
         // SINGLE rollout each: the decodes ride the model batch, so two renders cost one
         // sequence of `step` calls rather than two. `Sampled` keeps the historical file name
-        // and is the honest readout (it is the distribution, and it is what a listener hears
+        // and is the honest render (it is the distribution, and it is what a listener hears
         // — a note gate at σ = 0.4 fires 40% of the time); `Greedy` writes a `-argmax` sibling and
         // is what every frontier metric scores, so it is the render that should agree with
         // the charts. The gap between the two is calibration, which no single render shows.

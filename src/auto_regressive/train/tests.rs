@@ -96,7 +96,7 @@ fn windows_overlap_by_one_tick_so_the_fed_stream_is_contiguous() {
     // The stride contract, hand-derived. A `t`-tick window feeds its first `t - 1` ticks and
     // targets its last `t - 1`, so window `i + 1` has to OPEN on window `i`'s closing tick —
     // the one that window only ever saw as a target. Striding by `t` skipped it, which put a
-    // two-tick jump in the carried SSM state at every boundary and left the transition across
+    // two-tick jump in the carried SSM state at every boundary and left the prediction across
     // it unscored.
     let cfg = TrainingConfig::new(
         NoteSequenceConfig::new(),

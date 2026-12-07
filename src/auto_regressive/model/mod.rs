@@ -14,11 +14,12 @@
 //! x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
 //! q_t[ch] = early_out_proj(x)[ch]                            # the chain's context    → d_q
 //! y_t[ch] = expand_fingers(lane_out(q_t[ch]))                                         → io
-//! g_tmp, g_copy = σ(rim_gate_proj(x))                       # 2 × 16 × (fingers+2), init-open
+//! g_tmp, g_rim_copy = σ(rim_gate_proj(x))                   # 2 × 16 × (fingers+2), init-open
 //! v_t[ch]       = softplus(veto_proj(q_t[ch]))               # rectified veto, 2·f+1 slots
 //!                                                            #   (no rim gate scales it)
-//! copy_t[ch]    = β ⊙ logit_view(io_t[ch])  [+ expand_nobias(combiner(P_t[ch]))]
-//! y_t[ch] = g_tmp ⊙ y_t[ch] + g_copy ⊙ copy_t[ch] − scatter(v_t[ch])  [+ prev_to_out(P_t[ch])]
+//! rim_copy_t[ch] = β ⊙ logit_view(io_t[ch])  [+ expand_nobias(combiner(P_t[ch]))]
+//! y_t[ch] = g_tmp ⊙ y_t[ch] + g_rim_copy ⊙ rim_copy_t[ch] − scatter(v_t[ch])
+//!           [+ prev_to_out(P_t[ch])]
 //! y_t[ch][octave | member] += g_tmp ⊙ ChainCond(q_t[ch], first factor)   # see `ChainCond`
 //! ```
 //!
@@ -33,7 +34,7 @@
 //! **Either alphabet's two maps can also be TIED across the rims**
 //! ([`IoArConfig::tie_finger_alphabet`], [`IoArConfig::tie_lane_alphabet`]), so a coordinate —
 //! or an io feature — is one direction rather than two, trained by every occurrence of it as
-//! an input *and* as a target. A tie shares weights only: the readout keeps its own bias and
+//! an input *and* as a target. A tie shares weights only: the output map keeps its own bias and
 //! one learnable output scale ([`TiedOut`]). The state rim can be tied the same way
 //! ([`IoArConfig::tie_rims`]), and the rim gates can be lifted off the state onto each lane's
 //! own query ([`IoArConfig::rim_gate_from_query`]) so 16 lanes stop learning 16 arbitration
@@ -61,7 +62,7 @@
 //! hard 0/1 vector in exactly the logits' layout, so "the next tick repeats this one" is a
 //! *fixed* affine map ([`logit_view`]) scaled by a learnable per-slot `β` — not something
 //! the temporal path has to learn. From training step 0 the model holds correctly and the
-//! temporal path owes only the transition deltas. Watch `acc_changed_*`, never the hold-inflated
+//! temporal path owes only the changed ticks. Watch `acc_changed_*`, never the hold-inflated
 //! all-tick rate (see `regression::JointMetrics`).
 
 use crate::song::clock::{ClockConfig, cat_clock3};
@@ -87,7 +88,7 @@ pub(crate) const RIM_GATE_OPEN_BIAS: f32 = 4.0;
 /// init" costs exactly as many orders of magnitude of gradient as it buys in no-op-ness. What
 /// actually has to be absent at init is **structure**, and the zero-init weight already
 /// supplies that: at `b = −2` the term is a *constant* `softplus(−2) = 0.1269` on every slot,
-/// lane and tick, which is a bias — and the readout's own bias absorbs it in a training step
+/// lane and tick, which is a bias — and the output rim's own bias absorbs it in a training step
 /// or two.
 /// Meanwhile `∂v/∂W = σ(−2)·q = 0.119·q ≠ 0`, so the weight moves immediately. This is why
 /// there is no learnable output scale here (the [`TiedOut`] / ReZero idiom): a scale init at 0
@@ -169,7 +170,7 @@ pub struct IoArConfig {
 
     /// Adopted from [`IoConfig::opening_lead_in`] (see [`Self::with_io_layout`]) — the only
     /// data-side fact the model needs, and only for the **pre-song io**: the stack bit
-    /// the structural copy reads at the primed position, where there is no previous tick.
+    /// the rim copy reads at the primed position, where there is no previous tick.
     /// With the lead-in on, grid tick 0 opens a `LANES`-wide musical step, so "more ticks
     /// follow" is `1`.
     #[config(default = true)]
@@ -229,13 +230,13 @@ pub struct IoArConfig {
     #[config(default = "None")]
     pub lane_out_dim: Option<usize>,
 
-    /// **Tie the shared finger alphabet's two maps**: the readout becomes `E' = Eᵀ`, so a
+    /// **Tie the shared finger alphabet's two maps**: the output map becomes `E' = Eᵀ`, so a
     /// coordinate has ONE direction in the alphabet, trained by every strike of it as an
     /// input *and* as a target. The textbook tied embedding, one level down: the sharing
     /// argument [`Self::finger_factor_dim`] makes across fingers and lanes, extended across
     /// the two rims.
     ///
-    /// Only the **weights** are shared. The readout keeps its own per-coordinate bias and a
+    /// Only the **weights** are shared. The output map keeps its own per-coordinate bias and a
     /// single learnable output scale ([`TiedOut`]) — the input side reads hard 0/1 io while
     /// the output side emits logits, and the tie pins the weight magnitude to the input
     /// side's. Requires [`Self::finger_factor_dim`]. NOT record-compatible across the switch.
@@ -248,7 +249,7 @@ pub struct IoArConfig {
     ///
     /// Composes with [`Self::tie_finger_alphabet`]: with both on, the code a tick is embedded
     /// to and the query that re-emits it live in the same basis, so "the next tick repeats
-    /// this one" is the identity direction there — the property the structural copy already
+    /// this one" is the identity direction there — the property the rim copy already
     /// exploits, now reachable by the temporal path.
     ///
     /// Requires `lane_factor_dim == lane_out_dim` (both `Some`), and **couples them
@@ -259,7 +260,7 @@ pub struct IoArConfig {
     /// **Tie the state rim**: `early_out_proj` becomes `in_proj`'s lane rows, transposed —
     /// *the residual-stream direction a lane writes into is the direction it is read from*.
     /// The clock rows (input-only, so they have no output counterpart) and both biases stay
-    /// untied, and the readout keeps its own scale.
+    /// untied, and the tied `early_out_proj` keeps its own scale.
     ///
     /// This is a **stronger claim** than the two alphabet ties above: those tie a vocabulary
     /// (the same io language at both ends), this ties the read/write subspace of the state
@@ -277,7 +278,7 @@ pub struct IoArConfig {
     /// 2·16·rim_gate_slots)`, per-lane columns).
     ///
     /// `rim_gate_proj` is otherwise the last rim component that spends per-lane columns of
-    /// its own: 16 lanes each learn their own temporal-vs-copy arbitration policy from
+    /// its own: 16 lanes each learn their own temporal-vs-rim-copy arbitration policy from
     /// scratch. Everything else on the rim already obeys the rule that makes lane sharing
     /// safe — *anything computed from a lane's own code or query can be shared across lanes,
     /// because lane identity was already injected by `in_proj` / `early_out_proj`* (the
@@ -315,28 +316,28 @@ pub struct IoArConfig {
     #[config(default = "None")]
     pub lane_address_rank: Option<usize>,
 
-    /// **Structural rim copy** — "the next tick repeats this one", for free. The input io
-    /// tick already lives in the logits' layout, so the copy path is the fixed
+    /// **Rim copy** — "the next tick repeats this one", for free. The input io
+    /// tick already lives in the logits' layout, so the rim copy is the fixed
     /// [`logit_view`] affine times a learnable per-slot `β` (per finger + instrument +
-    /// stack), scaled by the rim gate `g_copy`. Holds and freezes — the overwhelming majority of
-    /// channel-ticks — are then correct from training step 0 and the temporal path only owes
-    /// the transition deltas. Turning this off makes the temporal path re-derive identity
+    /// stack), scaled by the rim gate `g_rim_copy`. Holds and freezes — the overwhelming
+    /// majority of lane ticks — are then correct from training step 0 and the temporal path
+    /// only owes the changed ticks. Turning this off makes the temporal path re-derive identity
     /// through state (the pre-rim behaviour). NOT record-compatible with `false`.
     #[config(default = true)]
-    pub prev_copy: bool,
+    pub rim_copy: bool,
 
-    /// Initial value of the copy path's per-slot `β`. Sets how sharp the "same again"
+    /// Initial value of the rim copy's per-slot `β`. Sets how sharp the "same again"
     /// prediction starts: a sigmoid column reads `σ(±β)`, a key softmax puts `e^β/(e^β + 127)`
     /// on the held key (≈0.76 at 6.0). Trainable — this is only the starting point.
     #[config(default = 6.0)]
-    pub copy_scale_init: f32,
+    pub rim_copy_scale_init: f32,
 
-    /// Add a learnable **delta** on top of the structural copy: a zero-init
+    /// Add a learnable **delta** on top of the rim copy: a zero-init
     /// `Linear(factored → factored)` (shared over lanes) whose output is expanded through
-    /// the shared key readout *without* its per-key bias (the temporal path adds `b_k`
-    /// once). Starts as an exact no-op. Requires [`Self::prev_copy`].
+    /// the shared finger output map *without* its per-key bias (the temporal path adds `b_k`
+    /// once). Starts as an exact no-op. Requires [`Self::rim_copy`].
     #[config(default = false)]
-    pub copy_combiner: bool,
+    pub rim_copy_combiner: bool,
 
     /// **Rectified veto**: a one-directional, additive correction that no rim gate scales,
     /// `−softplus(Linear(d_q → 2·fingers + stack))` read off each lane's own query, subtracted
@@ -346,11 +347,12 @@ pub struct IoArConfig {
     /// **This replaces a multiplicative silence gate, which could not veto anything.** The old form
     /// scaled the *combined* rim output by `σ ∈ (0, 1)`, and scaling a logit only shrinks it
     /// toward **0** — where `σ(0) = 0.5`. So "fully closed" was maximum uncertainty, not
-    /// silence: on a resting finger sitting at the copy's `ℓ ≈ −9` it *raised* the on-probability
-    /// by ~4000×, and the best it could ever win on a false positive was a coin flip. Worse, on
-    /// the softmax segments `×g` is a **temperature** (closing made the key more random), and it
-    /// landed before [`IoAr::condition_logits`], so a closing silence gate flattened the
-    /// octave/member *base* while leaving the zero-init chain correction at full size —
+    /// silence: on a resting finger sitting at the rim copy's `ℓ ≈ −9` it *raised* the
+    /// on-probability by ~4000×, and the best it could ever win on a false positive was a coin
+    /// flip. Worse, on the softmax segments `×g` is a **temperature** (closing made the key more
+    /// random), and it landed before [`IoAr::condition_logits`], so a closing silence gate
+    /// flattened the octave/member *base* while leaving the zero-init chain correction at full
+    /// size —
     /// desynchronising the two factors of a chained head. The optimizer pinned it open in every
     /// run, which was the correct response to the shape rather than a verdict on the idea.
     ///
@@ -359,20 +361,20 @@ pub struct IoArConfig {
     /// - **Additive and rectified.** `softplus ≥ 0` subtracted, so the term is off most of the
     ///   time and unbounded when on — it can push a logit past the decision boundary, which is
     ///   what "veto" has to mean.
-    /// - **Outside the rim gates.** No rim gate scales it. `g_copy` runs wide open and the copy
-    ///   insists on holding (a sounding finger keeps sounding, a restrike repeats); the temporal
-    ///   path can only argue with it through `g_tmp`, which is attenuable on that very slot. A
-    ///   downward term outside the rim gates is the one thing that can oppose a wide-open copy
-    ///   unconditionally — and "release a note the copy insists on holding" is the free run's
-    ///   most audible failure. Note the sign is what keeps this from degenerating: a
+    /// - **Outside the rim gates.** No rim gate scales it. `g_rim_copy` runs wide open and the
+    ///   rim copy insists on holding (a sounding finger keeps sounding, a restrike repeats); the
+    ///   temporal path can only argue with it through `g_tmp`, which is attenuable on that very
+    ///   slot. A downward term outside the rim gates is the one thing that can oppose a wide-open
+    ///   rim copy unconditionally — and "release a note the rim copy insists on holding" is the
+    ///   free run's most audible failure. Note the sign is what keeps this from degenerating: a
     ///   *bidirectional* term outside the rim gates, on the note-gate column, would simply take
-    ///   that column out of the rim gates, and the copy's free holds
+    ///   that column out of the rim gates, and the rim copy's free holds
     ///   (the property the whole design leans on) would go with it.
     /// - **Read off `q`, not the input tick.** Cross-lane onset bleed is time-locked to
     ///   *another* lane onsetting this tick; a function of this lane's own previous io is
     ///   identical on both populations and cannot express it. That information is in the state
     ///   and nowhere else. Reading `q` is also strictly cheaper (`d_q < f_io`) and non-redundant
-    ///   — "was this finger resting?" is already what `copy_t` encodes structurally.
+    ///   — "was this finger resting?" is already what `rim_copy_t` encodes structurally.
     ///
     /// **Every sigmoid slot gets one; the softmax segments get nothing, because there is nothing
     /// to give them.** A uniform additive shift on a softmax is the exact identity, so a per-slot
@@ -407,7 +409,7 @@ pub struct IoArConfig {
     /// while only the note gate refused, at a median logit of −1.22.
     ///
     /// This is the same construction as [`Self::octave_cond_rank`] / [`Self::member_cond_rank`],
-    /// one level up: the base logits stay the marginal — which is what the structural copy is
+    /// one level up: the base logits stay the marginal — which is what the rim copy is
     /// cheap at, what `joint/changed` scores, and what the other fifteen lanes need — and a
     /// **zero-init** correction, trained only on the ticks where the slot really is named, carries
     /// "and given you are the change, here is the difference". Training therefore starts at the
@@ -416,7 +418,7 @@ pub struct IoArConfig {
     /// The selector is the target tick in training and the drawn `(acting, change)` at generation,
     /// exactly as the other two chains do it — and both are already columns of the io, so no
     /// new plumbing carries them. It is temporal CONTENT, so it rides `g_tmp` and vanishes
-    /// wherever the rim defers to the copy; the copy stays an exact hold predictor.
+    /// wherever the rim defers to the rim copy; the rim copy still predicts each hold exactly.
     ///
     /// The decode-time legality projection
     /// ([`crate::sampling::fingers::collapse_named_finger_host`]) stays either way — removing an
@@ -429,13 +431,13 @@ pub struct IoArConfig {
     pub named_cond: bool,
 
     /// Always-on bias-free `Linear(factored_io → io)` skip from the input tick straight to
-    /// the logits, added outside the rim gates. Overlaps the copy path; default off.
+    /// the logits, added outside the rim gates. Overlaps the rim copy; default off.
     #[config(default = false)]
     pub prev_to_out: bool,
 
     /// Diagnostic: bypass the temporal stack entirely, predicting the next tick from the
-    /// current one with the memoryless rim alone (copy + skip). The "can a stateless
-    /// copy+delta model do it?" baseline. Requires [`Self::prev_to_out`].
+    /// current one with the memoryless rim alone (rim copy + skip). The "can a stateless
+    /// rim copy + delta model do it?" baseline. Requires [`Self::prev_to_out`].
     #[config(default = false)]
     pub bypass: bool,
 
@@ -487,8 +489,8 @@ pub struct IoArConfig {
     /// layer's contribution. MGR keeps several streams with *different* gate biases, i.e.
     /// several depth timescales at once — an early stream that barely updates carries the
     /// stack input (the lane codes and the clock) up unchanged while a fast one does the
-    /// per-layer work. That is the same "inertia buys continuity" argument the structural rim
-    /// copy makes along *time*, applied along *depth*.
+    /// per-layer work. That is the same "inertia buys continuity" argument the rim copy makes
+    /// along *time*, applied along *depth*.
     ///
     /// **Cost**: `2 · d_model + n_stream` parameters per layer — negligible — but the streams
     /// tensor is `[batch, sequence, n_stream, d_model]`, so activation memory over a window
@@ -633,8 +635,8 @@ impl IoArConfig {
     ///
     /// `acting` and `change` name one event too, but they get **separate** slots: `acting`
     /// is one column read jointly across the lanes and `change` is a per-lane softmax
-    /// segment, so their copy scales `β` want to differ (the copy is informative for a lane
-    /// mid-run of its own changes and near-useless the tick its turn ends).
+    /// segment, so the two want different rim copy scales `β`. The rim copy is informative for a
+    /// lane mid-run of its own changes and near-useless the tick its turn ends.
     pub const fn rim_gate_slots(&self) -> usize {
         self.note_on_fingers + 4
     }
@@ -659,7 +661,7 @@ impl IoArConfig {
     fn assert_sharing(&self) {
         assert!(
             !self.tie_finger_alphabet || self.finger_factor_dim.is_some(),
-            "tie_finger_alphabet ties the finger alphabet's readout to its embedding, so \
+            "tie_finger_alphabet ties the finger alphabet's output map to its embedding, so \
              there has to be one (finger_factor_dim)"
         );
         if self.tie_lane_alphabet {
@@ -848,28 +850,28 @@ pub struct ChainInputs {
     pub member: Option<Tensor<2>>,
     /// The temporal path's per-slot rim gate `g_tmp`, `[lane_ticks, rim_gate_slots]`. A
     /// correction is temporal content, so it rides this rim gate and vanishes wherever the rim
-    /// defers to the structural copy. `None` when the rim copy is off (the temporal path is then
+    /// defers to the rim copy. `None` when the rim copy is off (the temporal path is then
     /// the whole output).
     pub temporal_rim_gate: Option<Tensor<2>>,
     /// The **named-slot** correction, `[lane_ticks, io_dim]`, already expanded to the io
     /// width and already scaled by the rim gate `g_tmp` (see [`IoArConfig::named_cond`]).
-    /// Unlike the two `ChainCond` tables this is a plain readout, not a per-outcome table: the
-    /// delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide vector carries every
-    /// outcome at once and the selector only has to mask it. `None` when the knob is off or under
-    /// [`IoArConfig::bypass`].
+    /// Unlike the two `ChainCond` tables this is the output of one plain map, not a per-outcome
+    /// table: the delta for slot `s` lives in slot `s`'s own columns, so ONE io-wide vector
+    /// carries every outcome at once and the selector only has to mask it. `None` when the knob
+    /// is off or under [`IoArConfig::bypass`].
     pub named: Option<Tensor<2>>,
 }
 
 /// The output side of a **tied pair**: `y = scale · (x · Wᵀ) + bias`, where `W` is the paired
-/// *input* map's weight `[in, out]` and this readout runs `out → in`.
+/// *input* map's weight `[in, out]` and this output map runs `out → in`.
 ///
-/// A tie shares **weights only**. Two things stay private to the readout:
+/// A tie shares **weights only**. Two things stay private to the output map:
 /// - its **bias**, which has no counterpart on the input side at all (zero-init: a logit bias
 ///   of 0 is the neutral start, and every output head downstream is either a softmax or a
 ///   sigmoid);
 /// - one learnable **scale**, init `1`. The input side sees hard 0/1 io while the output
 ///   side emits logits, and the tie pins the weight magnitude to whatever the input side
-///   wants; a single scalar per tied readout buys the output magnitude back and removes the
+///   wants; a single scalar per tied output map buys the output magnitude back and removes the
 ///   failure mode outright.
 ///
 /// The weight is never stored here — it is read from the owning map at use site
@@ -877,9 +879,9 @@ pub struct ChainInputs {
 /// sees exactly one entry for it.
 #[derive(Module, Debug)]
 pub struct TiedOut {
-    /// Per-output bias `[out]`, zero-init. `None` for a bias-free readout.
+    /// Per-output bias `[out]`, zero-init. `None` for a bias-free output map.
     pub bias: Option<Param<Tensor<1>>>,
-    /// The readout's own output scale `[1]`, init `1`.
+    /// The output map's own output scale `[1]`, init `1`.
     pub scale: Param<Tensor<1>>,
 }
 
@@ -894,7 +896,7 @@ impl TiedOut {
     /// `x [lane_ticks, out] · Wᵀ` for the paired weight `w [in, out]`, scaled and (optionally)
     /// biased — the transposed twin of `Linear::forward` on that same `w`.
     ///
-    /// `bias = false` drops `b` for callers that add it themselves once (the copy combiner
+    /// `bias = false` drops `b` for callers that add it themselves once (the rim copy combiner
     /// rides on top of a path that already carries it).
     fn forward(&self, x: Tensor<2>, w: Tensor<2>, bias: bool) -> Tensor<2> {
         let y = x.matmul(w.transpose()) * self.scale.val().unsqueeze_dim::<2>(0);
@@ -909,13 +911,13 @@ impl TiedOut {
 pub struct IoAr {
     /// Shared finger embedding `E: Linear(coords → d_f)` (bias-free), applied to every
     /// finger of every lane. `None` under the dense layout. Under
-    /// [`IoArConfig::tie_finger_alphabet`] this is also the **readout**, transposed.
+    /// [`IoArConfig::tie_finger_alphabet`] this is also the **output map**, transposed.
     pub finger_embed: Option<Linear>,
-    /// Shared finger readout `E': Linear(d_f → coords)` (per-coordinate bias). `None` when
+    /// Shared finger output map `E': Linear(d_f → coords)` (per-coordinate bias). `None` when
     /// tied to [`Self::finger_embed`] (then [`Self::finger_unembed_tied`] carries the bias
     /// and the scale) or when there is no alphabet.
     pub finger_unembed: Option<Linear>,
-    /// The finger readout's own bias + scale under [`IoArConfig::tie_finger_alphabet`].
+    /// The finger output map's own bias + scale under [`IoArConfig::tie_finger_alphabet`].
     pub finger_unembed_tied: Option<TiedOut>,
     /// Chains the **octave** logits on the pitch class (see [`ChainCond`]).
     pub octave_cond: ChainCond,
@@ -927,7 +929,7 @@ pub struct IoAr {
     /// Shared per-lane output map (see [`IoArConfig::lane_out_dim`]). `None` when tied to
     /// [`Self::lane_in`] or when there is no lane alphabet.
     pub lane_out: Option<Linear>,
-    /// The lane readout's own bias + scale under [`IoArConfig::tie_lane_alphabet`].
+    /// The lane output map's own bias + scale under [`IoArConfig::tie_lane_alphabet`].
     pub lane_out_tied: Option<TiedOut>,
     /// The state write: `[rim_in_width | clock] → d_model`. Under
     /// [`IoArConfig::tie_rims`] its lane rows are also the state **read**, transposed.
@@ -945,20 +947,20 @@ pub struct IoAr {
     /// when tied — [`IoArConfig::tie_rims`] makes it [`Self::lane_addr_in`] transposed.
     pub lane_addr_out: Option<Param<Tensor<3>>>,
     /// The rim gates, init-open: the first half scales the temporal content, the second half
-    /// the copy path. `d_model → 2·16·rim_gate_slots` (per-lane columns) or, under
+    /// the rim copy. `d_model → 2·16·rim_gate_slots` (per-lane columns) or, under
     /// [`IoArConfig::rim_gate_from_query`], `d_q → 2·rim_gate_slots` shared across the lanes.
-    /// Either way the *decision* comes from state and the copy *content* is memoryless.
+    /// Either way the *decision* comes from state and the rim copy's *content* is memoryless.
     pub rim_gate_proj: Option<Linear>,
-    /// The copy path's per-slot scale `β` `[rim_gate_slots]` (see [`IoArConfig::prev_copy`]).
-    pub copy_scale: Option<Param<Tensor<1>>>,
-    /// Optional zero-init learned delta on the copy path (see
-    /// [`IoArConfig::copy_combiner`]).
+    /// The rim copy's per-slot scale `β` `[rim_gate_slots]` (see [`IoArConfig::rim_copy`]).
+    pub rim_copy_scale: Option<Param<Tensor<1>>>,
+    /// Optional zero-init learned delta on the rim copy (see
+    /// [`IoArConfig::rim_copy_combiner`]).
     pub combiner: Option<Linear>,
-    /// Optional **named-slot** correction readout, `d_q → factored_io`, zero-init weight and
+    /// Optional **named-slot** correction map, `d_q → factored_io`, zero-init weight and
     /// bias (see [`IoArConfig::named_cond`]). Its output is expanded through the shared finger
     /// alphabet and masked to the slot the scheduler named.
     pub named_out: Option<Linear>,
-    /// Optional rectified veto readout, `d_q → 2·fingers + stack` (see
+    /// Optional rectified veto map, `d_q → 2·fingers + stack` (see
     /// [`IoArConfig::silence_veto`]). Zero-init weight, bias `VETO_INIT_BIAS`.
     pub veto_proj: Option<Linear>,
     /// Optional always-on input→logits skip (see [`IoArConfig::prev_to_out`]).
@@ -1006,7 +1008,7 @@ impl IoArConfig {
         let finger_embed = self
             .finger_factor_dim
             .map(|d_f| LinearConfig::new(coords, d_f).with_bias(false).init(device));
-        // Tied: the readout IS `finger_embed` transposed, and owns only its bias + scale.
+        // Tied: the output map IS `finger_embed` transposed, and owns only its bias + scale.
         let finger_unembed = self
             .finger_factor_dim
             .filter(|_| !self.tie_finger_alphabet)
@@ -1047,11 +1049,11 @@ impl IoArConfig {
         let early_out_tied = self.tie_rims.then(|| TiedOut::init(rim_out, true, device));
 
         // The rim gates of both rim paths read the LAST Mamba layer's output; init-open, so from
-        // training step 0 the structural copy already contributes (holds are right immediately) and
+        // training step 0 the rim copy already contributes (holds are right immediately) and
         // training learns to CLOSE a path where it should not contribute.
-        let (rim_gate_proj, copy_scale) = if self.prev_copy {
+        let (rim_gate_proj, rim_copy_scale) = if self.rim_copy {
             // From the shared state (per-lane columns) or from each lane's own query (one
-            // readout, shared across the 16 lanes) — see `rim_gate_from_query`.
+            // projection, shared across the 16 lanes) — see `rim_gate_from_query`.
             let (rim_gate_in, rim_gate_out) = match self.rim_gate_from_query {
                 true => (d_q, 2 * slots),
                 false => (d_model, 2 * LANES * slots),
@@ -1062,16 +1064,16 @@ impl IoArConfig {
             let bias = Tensor::<1>::ones([rim_gate_out], device).mul_scalar(RIM_GATE_OPEN_BIAS);
             rim_gate.bias = Some(Param::from_tensor(bias));
             let scale = Param::from_tensor(
-                Tensor::<1>::ones([slots], device).mul_scalar(self.copy_scale_init),
+                Tensor::<1>::ones([slots], device).mul_scalar(self.rim_copy_scale_init),
             );
             (Some(rim_gate), Some(scale))
         } else {
             (None, None)
         };
-        let combiner = (self.copy_combiner).then(|| {
+        let combiner = (self.rim_copy_combiner).then(|| {
             assert!(
-                self.prev_copy,
-                "copy_combiner is a delta ON the structural copy path (prev_copy)"
+                self.rim_copy,
+                "rim_copy_combiner is a delta on the rim copy, so it needs rim_copy"
             );
             LinearConfig::new(f_io, f_io)
                 .with_initializer(Initializer::Zeros)
@@ -1166,7 +1168,7 @@ impl IoArConfig {
             lane_addr_in,
             lane_addr_out,
             rim_gate_proj,
-            copy_scale,
+            rim_copy_scale,
             combiner,
             named_out,
             veto_proj,
@@ -1254,17 +1256,17 @@ fn embed_fingers(embed: Option<&Linear>, fingers: usize, width: usize, x: Tensor
 }
 
 /// Expand the factored per-lane output back to full io logits through the shared finger
-/// readout (identity when `d_f` is `None`): per finger `[note gate | query(d_f)] →
+/// output map (identity when `d_f` is `None`): per finger `[note gate | query(d_f)] →
 /// [note gate | coords]` with `logits[f, c] = q_f · E'_c (+ b_c)`.
 ///
-/// `readout` is the shared map itself — its own `Linear`, or the transposed embedding under
+/// `output_map` is the shared map itself — its own `Linear`, or the transposed embedding under
 /// [`IoArConfig::tie_finger_alphabet`] — applied to every finger of every lane at once.
 fn expand_fingers(
     d_f: Option<usize>,
     fingers: usize,
     width: usize,
     y: Tensor<2>,
-    readout: impl FnOnce(Tensor<2>) -> Tensor<2>,
+    output_map: impl FnOnce(Tensor<2>) -> Tensor<2>,
 ) -> Tensor<2> {
     let Some(d_f) = d_f else {
         return y;
@@ -1278,7 +1280,7 @@ fn expand_fingers(
         .reshape([lane_ticks * fingers, 1 + d_f]);
     let tail = y.narrow(1, finger_blocks_w, total - finger_blocks_w);
     let note_gate = finger_blocks.clone().narrow(1, 0, 1); // per-finger logit, kept dense
-    let c = readout(finger_blocks.narrow(1, 1, d_f));
+    let c = output_map(finger_blocks.narrow(1, 1, d_f));
     assert_eq!([lane_ticks * fingers, coords], c.dims());
     let note_on = Tensor::cat(vec![note_gate, c], 1).reshape([lane_ticks, fingers * width]);
     Tensor::cat(vec![note_on, tail], 1)
@@ -1299,11 +1301,11 @@ impl IoAr {
         )
     }
 
-    /// The shared finger readout applied to `[lane_ticks·fingers, d_f]` queries: its own weights,
-    /// or `E`'s transposed under [`IoArConfig::tie_finger_alphabet`]. `bias = false` drops the
-    /// per-coordinate bias — the temporal path adds it once and the copy delta is additive on
-    /// top.
-    fn finger_readout(&self, q: Tensor<2>, bias: bool) -> Tensor<2> {
+    /// The shared finger output map applied to `[lane_ticks·fingers, d_f]` queries: its own
+    /// weights, or `E`'s transposed under [`IoArConfig::tie_finger_alphabet`]. `bias = false`
+    /// drops the per-coordinate bias — the temporal path adds it once and the rim copy's delta
+    /// is additive on top.
+    fn finger_output_map(&self, q: Tensor<2>, bias: bool) -> Tensor<2> {
         match (&self.finger_unembed, &self.finger_unembed_tied) {
             (Some(lin), _) if bias => lin.forward(q),
             (Some(lin), _) => q.matmul(lin.weight.val()),
@@ -1311,7 +1313,7 @@ impl IoAr {
                 let e = self
                     .finger_embed
                     .as_ref()
-                    .expect("a tied finger readout reuses the embedding it is tied to");
+                    .expect("a tied finger output map reuses the embedding it is tied to");
                 tied.forward(q, e.weight.val(), bias)
             }
             (None, None) => q,
@@ -1324,21 +1326,21 @@ impl IoAr {
             self.fingers,
             self.finger_width,
             y,
-            |q| self.finger_readout(q, bias),
+            |q| self.finger_output_map(q, bias),
         )
     }
 
-    /// The shared lane readout applied to `[lane_ticks, d_q]` queries: its own weights, or
+    /// The shared lane output map applied to `[lane_ticks, d_q]` queries: its own weights, or
     /// `lane_in`'s transposed under [`IoArConfig::tie_lane_alphabet`]. Identity under the
     /// dense layout.
-    fn lane_readout(&self, q: Tensor<2>) -> Tensor<2> {
+    fn lane_output_map(&self, q: Tensor<2>) -> Tensor<2> {
         match (&self.lane_out, &self.lane_out_tied) {
             (Some(lin), _) => lin.forward(q),
             (None, Some(tied)) => {
                 let lane_in = self
                     .lane_in
                     .as_ref()
-                    .expect("a tied lane readout reuses the embedding it is tied to");
+                    .expect("a tied lane output map reuses the embedding it is tied to");
                 tied.forward(q, lane_in.weight.val(), true)
             }
             (None, None) => q,
@@ -1400,8 +1402,8 @@ impl IoAr {
             + self.change_bins
     }
 
-    /// Broadcast a per-slot vector `[lane_ticks, rim_gate_slots]` (a rim gate, or the copy scale
-    /// `β`) to the full io width: each
+    /// Broadcast a per-slot vector `[lane_ticks, rim_gate_slots]` (a rim gate, or the rim copy
+    /// scale `β`) to the full io width: each
     /// finger's scalar over its key block **and** its restrike bit, then one scalar over
     /// **both** instrument axes (group and member name one event, so they share a rim gate), one
     /// over the stack bit, one over the `acting` column and one over the `change` one-hot —
@@ -1512,13 +1514,13 @@ impl IoAr {
         ))
     }
 
-    /// The **structural copy** logits: the input io tick reinterpreted as "predict this
+    /// The **rim copy** logits: the input io tick reinterpreted as "predict this
     /// same tick again", scaled by the learnable per-slot `β`. See [`logit_view`].
     fn rim_copy(&self, io: Tensor<2>) -> Tensor<2> {
         let scale = self
-            .copy_scale
+            .rim_copy_scale
             .as_ref()
-            .expect("the copy path requires copy_scale (prev_copy)");
+            .expect("the rim copy needs rim_copy_scale, so set rim_copy");
         let view = logit_view(
             io,
             self.fingers,
@@ -1577,8 +1579,8 @@ impl IoAr {
         let mut d_oct = self.octave_cond.gather(chain.octave.clone(), sel_pc);
         if let Some(g) = &chain.temporal_rim_gate {
             // The correction is temporal CONTENT, so it rides `g_tmp`: where the rim hands
-            // the tick to the structural copy the correction switches off with it, and the
-            // copy stays an exact hold predictor no matter what the interaction learns.
+            // the tick to the rim copy the correction switches off with it, and the rim
+            // copy still predicts each hold exactly, whatever the interaction learns.
             d_oct = d_oct * g.clone().narrow(1, 0, f).reshape([lane_ticks, f, 1]);
         }
         let d_oct = d_oct.reshape([lane_ticks * f, oct]);
@@ -1688,7 +1690,7 @@ impl IoAr {
     /// `x` is the last Mamba layer's (normed) output `[b, seq, d_model]`; `io_flat` the RAW
     /// input io `[b·seq·lanes, io]`. Returns the io logits `[b, seq, lanes·io]`, the
     /// [`ChainInputs`] the chained heads need once their first factors are known, and the
-    /// diagnostic `[2]` rim-gate means (`[mean g_tmp, mean g_copy]`, inner backend, over the
+    /// diagnostic `[2]` rim-gate means (`[mean g_tmp, mean g_rim_copy]`, inner backend, over the
     /// pre-broadcast slot scalars) when the rim is on.
     ///
     /// The logits are **unconditioned**: the octave and member segments still need
@@ -1735,7 +1737,7 @@ impl IoAr {
                 self.octave_cond.code(q_lane.clone()),
                 self.member_cond.code(q_lane.clone()),
             );
-            let y = self.lane_readout(q_lane.clone());
+            let y = self.lane_output_map(q_lane.clone());
             (self.expand_fingers(y, true), code, Some(q_lane))
         };
 
@@ -1743,9 +1745,9 @@ impl IoAr {
         let mut rim_gate_means = None;
         let mut g_tmp_io: Option<Tensor<2>> = None;
         if let Some(rim_gate_proj) = &self.rim_gate_proj {
-            let (g_tmp_slots, g_copy_slots, means) = if self.rim_gate_from_query {
-                // One readout shared across the 16 lanes, read off each lane's own query:
-                // `[lane_ticks, 2·slots]`, first half temporal, second copy.
+            let (g_tmp_slots, g_rim_copy_slots, means) = if self.rim_gate_from_query {
+                // One projection shared across the 16 lanes, read off each lane's own query:
+                // `[lane_ticks, 2·slots]`, first half temporal, second the rim copy.
                 let q = q_lane
                     .clone()
                     .expect("rim_gate_from_query reads the rim gates off the temporal query");
@@ -1785,18 +1787,18 @@ impl IoAr {
             rim_gate_means = Some(means);
             temporal_rim_gate = Some(g_tmp_slots.clone());
             let g_tmp = self.expand_slots(g_tmp_slots);
-            let g_copy = self.expand_slots(g_copy_slots);
-            let mut copy = self.rim_copy(io_flat);
+            let g_rim_copy = self.expand_slots(g_rim_copy_slots);
+            let mut rim_copy = self.rim_copy(io_flat);
             if let Some(combiner) = &self.combiner {
-                copy = copy + self.expand_fingers(combiner.forward(p_flat.clone()), false);
+                rim_copy = rim_copy + self.expand_fingers(combiner.forward(p_flat.clone()), false);
             }
             g_tmp_io = Some(g_tmp.clone());
-            y = y * g_tmp + copy * g_copy;
+            y = y * g_tmp + rim_copy * g_rim_copy;
         }
 
         // The named-slot correction (see `IoArConfig::named_cond`), scaled by the rim gate
-        // `g_tmp` with the rest of the temporal content so the copy stays an exact hold
-        // predictor. It is NOT added here: the selector that picks its slot is an outcome this
+        // `g_tmp` with the rest of the temporal content so the rim copy still predicts each
+        // hold exactly. It is NOT added here: the selector that picks its slot is an outcome this
         // forward does not have, so it rides
         // `ChainInputs` to `condition_logits` / `cond_tables` exactly as the other two chains do.
         // The bias is dropped in the expansion — the base logits already carry it once, and this
@@ -1812,7 +1814,7 @@ impl IoAr {
             _ => None,
         };
         // The rectified veto, OUTSIDE both rim gates: this is the only term that can oppose a
-        // wide-open `g_copy`. It touches sigmoid columns only, and `condition_logits` touches
+        // wide-open `g_rim_copy`. It touches sigmoid columns only, and `condition_logits` touches
         // the octave and member segments only, so the two are disjoint and their order is
         // immaterial. Inert under `bypass`, which runs no temporal query at all.
         if let Some(q) = &q_lane
@@ -1844,7 +1846,7 @@ impl IoAr {
     ///
     /// The rim is a function of *the previous tick*, and at a primed position there is no
     /// previous tick — so it reads this. It is a constant, never a grid tick and never a
-    /// target: it costs no tick, is never scored, and only tells the structural copy "hold
+    /// target: it costs no tick, is never scored, and only tells the rim copy "hold
     /// the silence", which is right for every lane the opening has not reached yet.
     fn pre_song_io(
         &self,
@@ -1882,7 +1884,7 @@ impl IoAr {
     }
 
     /// The rim's lane ticks, one per (batch, tick, lane): `p_flat` the factored embedding (what the
-    /// memoryless rim paths read) and `io_flat` the RAW io (what the structural copy and the
+    /// memoryless rim paths read) and `io_flat` the RAW io (what the rim copy and the
     /// chain's selectors read).
     fn rim_lane_ticks(&self, io: Tensor<3>) -> (Tensor<2>, Tensor<2>) {
         let [_b, _seq, width] = io.dims();
@@ -1955,18 +1957,18 @@ impl IoAr {
 ///   shift-invariant, so a one-hot passes through unchanged (`x ↦ x`);
 /// - stack and `acting` are single centered columns, so they map `x ↦ 2x − 1`;
 /// - **restrike is conditional**: the bits are per-musical-step, cleared whenever a new
-///   musical step opens, so the copy predicts them only while the musical step continues —
-///   `x ↦ 2·stack·x − 1`. The factor is the lane tick's own stack bit, which says exactly
-///   whether the tick being predicted still belongs to this musical step, so the map stays a
-///   fixed, parameter-free function of the input io.
+///   musical step opens. So the rim copy predicts them only while the musical step
+///   continues — `x ↦ 2·stack·x − 1`. The factor is the lane tick's own stack bit, which
+///   says exactly whether the tick being predicted still belongs to this musical step, so
+///   the map stays a fixed, parameter-free function of the input io.
 ///
-/// Scaled by `β` this is an exact "hold" predictor, which is why the temporal path never
-/// has to learn identity. Pure elementwise arithmetic on the input — no parameters.
+/// Scaled by `β` this is the rim copy, which predicts each hold exactly, so the temporal path
+/// never has to learn identity. Pure elementwise arithmetic on the input — no parameters.
 ///
 /// The chained corrections never touch it: they are temporal content that the rim gate `g_tmp`
 /// scales (see
 /// `IoAr::apply_chain_cond`), so no interaction the octave or member head learns can
-/// erode the copy.
+/// erode the rim copy.
 ///
 /// # Shapes
 ///   - io `[lane_ticks, fingers·finger_width + fingers + groups + members + stack + acting +

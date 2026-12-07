@@ -43,7 +43,7 @@ pub(super) fn tiny_mamba3(d_model: usize) -> Mamba3Config {
 }
 
 /// A tiny model at the given io layout: 1 Mamba layer, `d_model = 2`, both lane rims
-/// factored, the structural copy on, and both chained heads at a small interaction rank.
+/// factored, the rim copy on, and both chained heads at a small interaction rank.
 /// The clock stays default-disabled. A chunk length of 2, so a window of a few ticks already
 /// crosses chunk boundaries and the scan's padding.
 pub(super) fn tiny_io_ar_config(io: &IoConfig) -> IoArConfig {

@@ -37,7 +37,7 @@ Five measurements, in order of how directly they answer the question.
 
 1. IDENTICAL-INPUT PAIRS — the clean one.
    Output tick `t` is predicted from input tick `t-1`. Everything memoryless in the model
-   (the structural copy `β ⊙ logit_view(io)`, the silence gate) is a function of that lane's
+   (the rim copy `β ⊙ logit_view(io)`, the silence gate) is a function of that lane's
    own input io, so two lanes whose input io is *byte-identical* share those terms
    exactly. Any difference left in their output logits therefore comes only from their
    queries. Resting lanes with no instrument are abundant (~26% of lane slots never sound),
@@ -61,7 +61,7 @@ Five measurements, in order of how directly they answer the question.
    are meaningless rather than informative.
 
 4. RAW CROSS-LANE LOGIT COHERENCE — context only.
-   Includes the copy term, which is lane-specific by construction and so *understates*
+   Includes the rim copy, which is lane-specific by construction and so *understates*
    collapse. Reported before and after removing each tick's cross-lane mean.
 
 5. STATIC READ-MAP COHERENCE (with `--model`) — the mechanism, from the weights alone.
@@ -224,7 +224,7 @@ def instrument_ok(pred, tgt, meta, mem_cond=None, sel_group=None):
 
 
 def section_identical_pairs(meta, logits, targets):
-    print("\n== 1. identical-input lane pairs (the copy cancels; only queries remain)")
+    print("\n== 1. identical-input lane pairs (the rim copy cancels, so only queries remain)")
     print("   (raw rim output: the note-gate columns are exact, the octave/member segments are\n    the chain's unfinished first factor)")
     lanes, note_gates = meta["lanes"], note_gate_cols(meta)
     n_pairs = 0
@@ -390,7 +390,7 @@ def section_cross_lane(meta, logits, targets, oct_cond, mem_cond):
 
 
 def section_raw_coherence(meta, logits):
-    print("\n== 4. raw cross-lane logit coherence (context: includes the lane-specific copy)")
+    print("\n== 4. raw cross-lane logit coherence (context: includes the lane-specific rim copy)")
     print("   (raw rim output, unconditioned — see section 1)")
     melodic = [c for c in range(meta["lanes"]) if c != meta["drum_lane"]]
     Y = logits[:, melodic]  # [T, 15, io]
@@ -435,7 +435,7 @@ def free_run_sections(meta, targets, predicted):
     print("   onsets per lane: " + ", ".join(f"{c}:{counts[c]}" for c in melodic if counts[c]))
     print(f"   busy {busy}   sparse {sparse}")
 
-    print("\n== F2. onsets per lane over time (the drain / hand-off readout)")
+    print("\n== F2. onsets per lane over time (the drain / hand-off metric)")
     nwin = 8
     edges = np.linspace(seed, nT, nwin + 1).astype(int)
     print("   lane |" + "".join(f"{edges[i]:>6}" for i in range(nwin)))

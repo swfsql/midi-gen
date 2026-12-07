@@ -138,7 +138,7 @@ pub(crate) struct ArGridPlan {
     pub(crate) musical_steps: Vec<Vec<MusicalStepSpan>>,
     /// Per lane, per expanded tick, the settled-collection pitch-class bitmask (bit `p` =
     /// pitch class `p` is in the lane's running collection). **Metric-only** — it feeds the
-    /// in-mask-mass readout and never the io or the loss (the standing V3 io principle:
+    /// in-mask-mass metric and never the io or the loss (the standing V3 io principle:
     /// io carries codec-minimal MIDI-derivable content, never analyzer annotations).
     pub(crate) tick_masks: Vec<Vec<u16>>,
     pub(crate) n_musical_steps: usize,
@@ -190,8 +190,9 @@ impl ArGridPlan {
     /// How many global ticks the **opening lead-in** spends before the song's first musical
     /// step — `D(0)` (= `LANES`: one instrument establishment per lane) when the lead-in is
     /// on, `0` when it is off. A tick budget that means "this much actual song" has to be
-    /// widened by this. (The start latents cost no tick at all: they open the sequence below
-    /// `in_proj` and their readout predicts grid tick 0, so they add no grid position.)
+    /// widened by this. (The start latents cost no tick at all. They open the sequence below
+    /// `in_proj`, and the output at the last one predicts grid tick 0, so they add no grid
+    /// position.)
     pub(crate) fn lead_in_ticks(&self, io: &IoConfig) -> usize {
         if io.opening_lead_in && self.n_musical_steps > 0 {
             self.d_of(0)
@@ -455,7 +456,7 @@ impl AlignedSong {
     }
 
     /// [`Self::window_active`], completed to `len` ticks by a tail fill of zeros: a tail-fill
-    /// tick is neither active nor a transition, so every masked metric excludes it
+    /// tick is neither active nor a changed tick, so every masked metric excludes it
     /// automatically.
     pub(crate) fn window_active_filled(&self, start: usize, real: usize, len: usize) -> Vec<f32> {
         let mut out = self.window_active(start, real);
@@ -464,7 +465,7 @@ impl AlignedSong {
     }
 
     /// [`Self::window_collection`], completed to `len` ticks by a tail fill of zeros (an
-    /// all-zero mask reads as "no reference here" and is excluded from the in-mask readout).
+    /// all-zero mask reads as "no reference here" and is excluded from the in-mask metric).
     pub(crate) fn window_collection_filled(
         &self,
         start: usize,

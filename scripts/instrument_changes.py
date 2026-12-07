@@ -9,7 +9,7 @@
 #   * a program change with no note after it is invisible;
 #   * a channel with no notes at all is "no-instrument" (group 0) for the whole song, and a
 #     channel with notes carries an instrument from musical step 0 — so the io can never show
-#     a none -> instrument or instrument -> none transition;
+#     a none -> instrument or instrument -> none change;
 #   * a channel *can* change from one instrument to another mid-song, and that is what this
 #     script counts.
 #

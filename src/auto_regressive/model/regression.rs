@@ -49,12 +49,12 @@ pub struct NoteOnHead {
     pub rest_acc: Tensor<1>,
     /// Number of rest fingers averaged over (`0` ⇒ skip logging).
     pub rest_count: Tensor<1>,
-    /// The note gate's silence readout on the rows that **sound somewhere in this window**, and
+    /// The note gate's silence metric on the rows that **sound somewhere in this window**, and
     /// on the rows that are **silent throughout** — the split
     /// [`rest_acc`](Self::rest_acc) averages away.
     ///
     /// A muted lane's rest fingers carry `1/10`–`1/40` of a sounding lane's loss weight
-    /// (`active_channel_loss_weight` × `transition_loss_weight`) while a sounding finger's
+    /// (`active_channel_loss_weight` × `changed_tick_loss_weight`) while a sounding finger's
     /// note gate additionally carries `note_gate_pos_weight`, so the two populations are trained
     /// on opposite ends of a ~320× tilt and cannot be read as one number. See
     /// [`loss::note_gate_key::NoteGateSilence`] for why the raw mass is kept rather than a
@@ -66,7 +66,7 @@ pub struct NoteOnHead {
     /// missed notes, the part that drags the joint `act` half while the key head reads high.
     pub note_gate_recall: Tensor<1>,
     pub note_gate_recall_count: Tensor<1>,
-    /// **In-mask probability mass** (readout ONLY — the reference masks touch neither io nor
+    /// **In-mask probability mass** (metric ONLY — the reference masks touch neither io nor
     /// the loss, per the V3 io principle): over active fingers on ticks that carry a
     /// settled-collection mask, the key softmax's total mass on keys whose pitch class is in
     /// the mask. Measures whether the model DISCOVERED the running scale by itself. A random
@@ -79,7 +79,7 @@ pub struct NoteOnHead {
 /// Frontier **joint** correctness across the output heads (note-on fingers AND the chained
 /// instrument, per tick),
 /// split into its note-bearing/silent populations, their settled-tick variants, and the
-/// transition-masked populations. Metric-only and entirely on the inner backend.
+/// changed-tick populations. Metric-only and entirely on the inner backend.
 pub struct JointMetrics {
     /// Per-tick **joint** correctness over the **note-bearing** ticks (≥1 active finger):
     /// fraction where every note-on finger AND the instrument are argmax-correct
@@ -101,7 +101,7 @@ pub struct JointMetrics {
     pub silent_settled_count: Tensor<1>,
     /// Per-tick joint correctness over **changed** ticks (the target differs from the
     /// previous tick; window tick 0 counts as changed). **This is the honest rate**: under
-    /// the structural rim copy every hold is right for free, so the populations above are
+    /// the rim copy every hold is right for free, so the populations above are
     /// hold-inflated. The curriculum reads the two splits below, never those.
     pub changed_acc: Tensor<1>,
     pub changed_count: Tensor<1>,
@@ -177,8 +177,8 @@ pub struct RegressionOutputIo {
     /// The serialized grammar's **scheduler**: which lane moves at this tick, and which of
     /// its slots. See [`SchedulerHead`].
     pub schedule: SchedulerHead,
-    /// Diagnostic rim-gate means `[2]` = `[mean g_tmp, mean g_copy]`. Set by the forward
-    /// wrapper; `None` when the rim copy is off. Tracks copy-path engagement.
+    /// Diagnostic rim-gate means `[2]` = `[mean g_tmp, mean g_rim_copy]`. Set by the forward
+    /// wrapper; `None` when the rim copy is off. Tracks how much the output rim uses the rim copy.
     pub rim_gate_means: Option<Tensor<1>>,
 }
 
@@ -219,7 +219,7 @@ fn note_on_head(
     targets_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
     // Settled-collection pc masks `[b, seq, 12]` (inner backend, metric-only) for the
-    // in-mask-mass readout; `None` ⇒ the readout is skipped (count 0).
+    // in-mask-mass metric; `None` ⇒ the metric is skipped (count 0).
     collection_m: Option<Tensor<3>>,
     valid_m: Option<Tensor<2>>,
     // Drum-lane flag per batch row, twice: the loss term's constant and the metrics' copy.
@@ -326,7 +326,7 @@ fn key_layout(config: &IoConfig) -> loss::note_gate_key::KeyLayout {
 /// mask; empty population ⇒ vacuous `(1.0, 0)`.
 ///
 /// The factored layout makes this **exact**: the mask's axis and the output head's axis are the
-/// same 12 pitch classes, so the readout is a dot product rather than the old sum over the
+/// same 12 pitch classes, so the metric is a dot product rather than the old sum over the
 /// 128 keys sharing an in-mask class. The drum lane is excluded — it has no pitch classes.
 pub(super) fn in_mask_mass_metric(
     logits_m: Tensor<3>,
@@ -390,7 +390,7 @@ pub(super) fn in_mask_mass_metric(
 /// tick's io content differs from the previous tick in ANY output head (onset / release /
 /// restrike / stack sub-change / instrument change), `0.0` on holds. Window tick 0 counts as
 /// changed (no previous tick to compare — also where the detached SSM state is coldest).
-/// Shared by the transition loss weight (on the loss device) and the transition-masked joint
+/// Shared by the changed-tick loss weight (on the loss device) and the changed-tick joint
 /// populations (on the inner backend) so the two definitions can never drift.
 /// The io's **content** prefix — everything before the scheduler tail, i.e. `note_on |
 /// restrike | group | member`.
@@ -399,7 +399,7 @@ pub(super) fn in_mask_mass_metric(
 /// *every* lane at *every* tick by construction: the acting one-hot follows whichever lane
 /// is taking its turn, its `change` slot moves with it, and the global stack bit counts down
 /// the musical step. Comparing the whole io would therefore mark every lane tick as changed.
-/// That would quietly flatten both the transition loss weight and the frontier's `changed`
+/// That would quietly flatten both the changed-tick loss weight and the frontier's `changed`
 /// populations into no-ops. The musical content — onset, release, relocation, restrike,
 /// instrument change — is the thing those two are about, and it lives entirely in this prefix.
 pub(super) fn content_width(config: &IoConfig) -> usize {
@@ -482,9 +482,9 @@ pub(super) fn joint_metrics(
     };
     let active_settled = active.clone() * settled.clone();
     let silent_settled = silent.clone() * settled;
-    // TRANSITION-masked populations: `changed` restricts the joint rate to ticks whose target
-    // differs from the previous tick, where a correct answer is genuine work regardless of the
-    // model's internal copy mode (holds are free under the structural rim copy). A changed tick
+    // CHANGED-tick populations: `changed` restricts the joint rate to ticks whose target
+    // differs from the previous tick, where a correct answer is genuine work regardless of how
+    // much the model leans on the rim copy (holds are free under the rim copy). A changed tick
     // is `stacked` iff it sits inside a multi-tick stack — own stack bit 1 (mid-stack) OR the
     // previous tick's bit 1 (the settled tick of a stack); window tick 0's previous bit is
     // unknown ⇒ treated 0. `isolated` is the complement.
@@ -856,7 +856,7 @@ fn scheduler_head(
 /// - `loss_weight` `[b, seq, 1]`: any extra non-negative per-tick weight (the trainer's
 ///   active-channel weighting). Loss only — metrics stay unweighted so they remain readable
 ///   rates.
-/// - `collection_m` `[b, seq, 12]`: settled-collection pc masks for the in-mask readout,
+/// - `collection_m` `[b, seq, 12]`: settled-collection pc masks for the in-mask metric,
 ///   already on the INNER backend (metric-only by the V3 io principle: never conditions the
 ///   model, never enters the loss).
 /// - `frontier_mask_m` `[b, seq, 1]`: `1.0` on ticks the frontier reads, `0.0` on
@@ -899,7 +899,7 @@ pub fn regression_loss(
     // run on plain copies: an untracked op on autodiff still registers a graph step that only
     // a backward frees. The forward tensors are taken down ONCE (`inner()`, which leaves a
     // plain tensor as it is) and every metric derives from the `_m` copies.
-    // Transitions are asked of the musical content only — see `content_width`.
+    // Changed ticks are asked of the musical content only — see `content_width`.
     let content_w = content_width(config);
 
     // Targets for the LOSS: plain constants (the caller builds a window's constants plain), so
@@ -923,19 +923,19 @@ pub fn regression_loss(
         change_logits,
     ] = config.split(logits.clone());
 
-    // Per-tick **transition weight** `[b, seq, 1]`: a tick whose io content differs from the
-    // previous tick weighs `transition_loss_weight`, a hold tick weighs 1.0 — most ticks are
+    // Per-tick **changed-tick weight** `[b, seq, 1]`: a tick whose io content differs from the
+    // previous tick weighs `changed_tick_loss_weight`, a hold tick weighs 1.0 — most ticks are
     // holds the rim copy reproduces for free, so this re-concentrates the gradient on the
     // rare events that actually move the model. A loss-only constant, derived from the targets.
-    let transition_weight: Option<Tensor<3>> = (config.transition_loss_weight != 1.0).then(|| {
+    let changed_tick_weight: Option<Tensor<3>> = (config.changed_tick_loss_weight != 1.0).then(|| {
         let changed = changed_tick_mask(targets_io.clone().narrow(2, 0, content_w)); // [b, seq]
-        let w = changed * (config.transition_loss_weight - 1.) + 1.;
+        let w = changed * (config.changed_tick_loss_weight - 1.) + 1.;
         san(&w);
         w.reshape([batch_size, sequence_len, 1])
     });
     // Fold in the tail-fill validity mask and the caller's extra weighting; both are
     // loss-only constants (like the targets).
-    let tick_weight: Option<Tensor<3>> = [transition_weight, valid_mask.clone(), loss_weight]
+    let tick_weight: Option<Tensor<3>> = [changed_tick_weight, valid_mask.clone(), loss_weight]
         .into_iter()
         .flatten()
         .reduce(|a, b| a * b);
@@ -960,9 +960,9 @@ pub fn regression_loss(
         change_m,
     ] = config.split(logits.inner());
     let targets_m = targets_io.inner();
-    // Plain changed mask for the transition-masked joint populations (the same helper as the
+    // Plain changed mask for the changed-tick joint populations (the same helper as the
     // loss weight, on the metric copy; computed unconditionally — the metric exists even
-    // at `transition_loss_weight` 1.0).
+    // at `changed_tick_loss_weight` 1.0).
     let changed_m = changed_tick_mask(targets_m.clone().narrow(2, 0, content_w));
     let [
         tgt_on_m,

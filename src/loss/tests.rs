@@ -215,7 +215,7 @@ mod numeric {
             None,
         );
         assert!((scalar(loss) - 3.0 * LN2).abs() < TOL);
-        // and the joint confidence readout is the PRODUCT of the two factors.
+        // and the joint confidence metric is the PRODUCT of the two factors.
         let (acc, count) = note_gate_key::key_acc_active(logits, targets, TOY_CHAIN, None);
         assert!((scalar(acc) - 0.25).abs() < TOL);
         assert_eq!(1.0, scalar(count));
@@ -263,7 +263,7 @@ mod numeric {
         );
         assert!((scalar(drum) - 2.0 * LN2).abs() < TOL);
 
-        // the per-factor readout reports the split: the drum population has the count, the
+        // the per-factor metric reports the split: the drum population has the count, the
         // melodic factors are empty (count 0 ⇒ callers skip logging them).
         let [(_, pc_count), (_, oct_count), (drum_acc, drum_count)] =
             note_gate_key::key_factor_acc(logits, drum_t, TOY_CHAIN, Some(drum_mask));
@@ -283,7 +283,7 @@ mod numeric {
         assert!((scalar(loss) - LN2).abs() < TOL);
     }
 
-    // ---- accuracy readouts ----
+    // ---- accuracy metrics ----
 
     #[test]
     fn bce_acc_target_is_half_at_a_zero_logit() {
@@ -615,7 +615,7 @@ mod numeric {
     fn a_rows_only_onset_landing_on_the_tail_fill_reads_as_muted() {
         // Row 0's single active finger is on tick 0; zeroing tick 0's validity leaves the row
         // with nothing sounding, so it joins the muted population — the same freeze/tail-fill
-        // rule every other windowed readout follows.
+        // rule every other windowed metric follows.
         let (_, targets) = two_lane_window();
         let valid = Tensor::<2>::from_floats([[0., 1.], [1., 1.]], &Device::default());
         let got = note_gate_key::voiced_row_mask(targets, TOY_TWO.fingers, Some(valid));
