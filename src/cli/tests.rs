@@ -1,10 +1,10 @@
-//! Tests for CLI parsing + artifact/checkpoint bookkeeping.
+//! Tests for the CLI parse and for the files of the artifacts directory.
 //!
 //! The pure parts (`Stage::parse`, `prefix`, `parse_ckpt`) are exact string logic. The
-//! checkpoint helpers (`latest_checkpoint`, `prune_checkpoints`) drive the graceful-restart
-//! loop that sheds the long-run RAM leak, so we exercise them against a real temp
-//! artifacts directory: the newest training step must be found, and pruning must keep exactly the
-//! newest `limit` snapshots (model + optim) by mtime.
+//! checkpoint functions (`latest_checkpoint`, `prune_checkpoints`) drive the restart loop,
+//! which frees the host RAM that a long run leaks. Thus the tests run them on a real
+//! temporary artifacts directory. `latest_checkpoint` must find the newest training step.
+//! The prune must keep exactly the newest `limit` snapshots (model + optim), by mtime.
 
 use super::*;
 use burn::module::Param;
@@ -21,7 +21,7 @@ fn stage_parse_accepts_aliases_and_rejects_junk() {
 fn parse_ckpt_reads_epoch_and_step() {
     assert_eq!(Some((0, 10)), parse_ckpt("e0-it10"));
     assert_eq!(Some((3, 4200)), parse_ckpt("e3-it4200"));
-    // malformed forms are rejected (no panic).
+    // a malformed name gives `None` (no panic).
     assert_eq!(None, parse_ckpt("model"));
     assert_eq!(None, parse_ckpt("e1"));
     assert_eq!(None, parse_ckpt("ex-ity"));
@@ -72,7 +72,8 @@ fn a_stage_that_reads_songs_stops_without_the_corpus_flag() {
 
 #[test]
 fn a_stage_that_reads_no_song_needs_no_corpus() {
-    // Inference is seedless, and with no flag the binary only prints the help.
+    // Inference starts from the start latents, so it reads no song. With no flag, the binary
+    // only prints the help.
     for stage in [&["--inference"][..], &[]] {
         let args = [stage, &["-a", "art"]].concat();
         let args = parse(&args).unwrap_or_else(|e| panic!("{stage:?}: {e}"));
@@ -89,7 +90,7 @@ fn prefix_tracks_the_stage() {
     assert_eq!("", sanity.prefix());
 }
 
-/// Unique temp dir removed on drop.
+/// A unique temporary directory, which the drop deletes.
 struct TmpDir(std::path::PathBuf);
 impl TmpDir {
     fn new(tag: &str) -> Self {
@@ -123,7 +124,7 @@ fn latest_checkpoint_finds_the_highest_step() {
     write_ckpt(&d.0, "e0-it10", std::time::UNIX_EPOCH);
     write_ckpt(&d.0, "e1-it250", std::time::UNIX_EPOCH);
     write_ckpt(&d.0, "e1-it90", std::time::UNIX_EPOCH);
-    // a canonical (non-history) file must be ignored (no `-it` training-step suffix).
+    // the search must ignore a canonical (non-history) file (no `-it` training-step suffix).
     std::fs::write(d.0.join(format!("ar-{MODEL_NAME}.{RECORD_EXT}")), b"x").unwrap();
 
     assert_eq!(Some((1, 250)), args_in(&d.0).latest_checkpoint());
@@ -154,7 +155,7 @@ fn prune_checkpoints_keeps_the_newest_limit_by_mtime() {
                 .join(format!("ar-{OPTIM_NAME}-{ckpt}.{RECORD_EXT}"))
                 .exists()
     };
-    assert!(!exists("e0-it10"), "oldest pair should be pruned");
+    assert!(!exists("e0-it10"), "the prune must delete the oldest pair");
     assert!(exists("e0-it20"));
     assert!(exists("e0-it30"));
 }
@@ -169,15 +170,15 @@ fn prune_checkpoints_limit_zero_is_a_noop() {
 
 // ---- ParamId persistence across relaunches ----------------------------------------
 //
-// Optimizer state is keyed by `ParamId`, and `init()` mints fresh random ids on every
-// process launch — so a resumed run only keeps its AdamW state if `load_record` restores
-// each param's persisted id. Burn used to discard them (the workaround this crate carried
-// until burn PR #5177 fixed it upstream): every restart-loop relaunch orphaned the whole
-// loaded state (silent moment reset) and each checkpoint re-saved the dead entries
-// alongside the new cohort — the optim record grew by ~2× model size per relaunch (seen
-// live: ALL-021 at 1.13 GB = 8 dead cohorts). These tests pin the restored behaviour.
+// `ParamId` keys the optimizer state, and `init()` mints new random ids in each new
+// process. Thus a resumed run keeps its AdamW state only if `load_record` restores the
+// persisted id of each param. Without that, each relaunch of the restart loop orphans the
+// whole loaded state, a silent reset of the moments. Each checkpoint then saves the dead
+// entries again, next to the new ones. The optim record then grows by ~2× the model size
+// at each relaunch. These tests pin the restore of the ids.
 
-/// One-param model + config, the minimal unit the generic load/save helpers accept.
+/// A model and config with one param: the minimal unit that the generic load and save
+/// functions accept.
 #[derive(Module, Debug)]
 struct TinyModel {
     w: Param<Tensor<1>>,
@@ -195,8 +196,8 @@ impl ModelConfigExt for TinyConfig {
     }
 }
 
-/// One AdamW training step on `loss = sum(w)` (gradient of ones), creating/advancing the
-/// optimizer state for `w`.
+/// One AdamW training step on `loss = sum(w)` (a gradient of ones). It creates or advances
+/// the optimizer state of `w`.
 fn step_once(model: TinyModel, optim: &mut ModuleOptimizer) -> TinyModel {
     let loss = model.w.val().sum();
     let grads = loss.backward();
@@ -204,8 +205,8 @@ fn step_once(model: TinyModel, optim: &mut ModuleOptimizer) -> TinyModel {
     optim.step(1e-2, model, grads)
 }
 
-/// Read the optim record file back and return `(tensor param_ids, momentum time)` —
-/// the on-disk facts the growth bug corrupted.
+/// Read the optim record file and return `(tensor param_ids, momentum time)`: the facts on
+/// disk that show an orphaned state or a growth of the record.
 fn optim_file_facts(dir: &std::path::Path) -> (Vec<Option<u64>>, u64) {
     let path = dir.join(format!("ar-{OPTIM_NAME}.{RECORD_EXT}"));
     let reader = burn_pack::Reader::from_file(&path).unwrap();
@@ -234,11 +235,11 @@ fn load_model_restores_persisted_param_ids() {
     let saved_id = model.w.id;
     args.save_model(&model);
 
-    // A fresh `init()` mints a new random id; loading must restore the persisted one
-    // (the optimizer state is keyed by it).
+    // A new `init()` mints a new random id. The load must restore the persisted id, because
+    // it keys the optimizer state.
     let loaded: TinyModel = args.load_model(&TinyConfig {}, &device).unwrap();
     assert_eq!(saved_id, loaded.w.id);
-    // The value loaded alongside it.
+    // The load also restores the value.
     let w: Vec<f32> = loaded.w.val().into_data().iter::<f32>().collect();
     assert_eq!(vec![1.0, 2.0], w);
 }
@@ -263,9 +264,9 @@ fn optim_state_survives_relaunch_without_growing() {
     assert_eq!(vec![Some(live_id); 2], ids);
     assert_eq!(1, time);
 
-    // Two simulated restart-loop relaunches: the state must be re-associated (time
-    // keeps counting), not orphaned (a fresh state restarts at time = 1) — and the
-    // record must not grow (unfixed, each pass appended 2 more dead tensors).
+    // Two simulated relaunches of the restart loop. The state must stay with its param (the
+    // time counter continues), not become orphaned (a new state has time = 1). The
+    // record must not grow (an orphaned state adds 2 dead tensors at each pass).
     for relaunch in 1..=2u64 {
         let model = args.load_or_save_model(&TinyConfig {}, &device);
         assert_eq!(

@@ -7,44 +7,47 @@ pub(crate) const DECODE_ON_AUTODIFF: &str = "a forward-only decode must not run 
     no backward frees its graph steps, so they accumulate at each tick. Decode on \
     `model.valid()`.";
 
-/// How decoded output-head values arrive and are collapsed to discrete events — the decode
-/// mode shared by the cleaning stage ([`SmfState::clean_decoded_ticks`]) and the
-/// host-side collapse primitives here.
+/// The **decode source**: the kind of values that a decode reads, and the rule that collapses
+/// them to discrete events. The legality projection ([`SmfState::clean_decoded_ticks`]) and
+/// the host-side collapse functions of this module share it.
 ///
 /// [`SmfState::clean_decoded_ticks`]: crate::auto_regressive::generation::SmfState::clean_decoded_ticks
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeSource {
-    /// Decoder **logits**, stochastic draw (the generation free-run): sigmoid output heads are
-    /// `Bernoulli(σ(logit))`, categorical output heads are softmax-weighted draws.
+    /// The **logits** of the model, with a random draw (for example, the free run). A sigmoid
+    /// output head draws `Bernoulli(σ(logit))`. A categorical output head draws from its
+    /// softmax.
     Sampled,
-    /// Decoder **logits**, argmax everywhere (the reconstruction faithfulness
-    /// decode and any deterministic dump of decoder output).
+    /// The **logits** of the model, with an argmax on each output head. It is the decode of
+    /// each deterministic render.
     Greedy,
-    /// **Real 0/1 io** (teacher-forced seed / pre-song io / ground-truth dumps)
-    /// rather than decoder logits: the note-gate column is the io convention's
-    /// **REST sentinel** (`1` = resting) — the INVERSE of the decoder's note-gate
-    /// logit — and is decoded as such (see [`fingers::collapse_on_and_restrike_host`]).
-    /// Real io is always decoded greedily (exact on one-hots), and its output heads are
-    /// already 0/1 distributions, so the instrument softmax is skipped.
+    /// The **real 0/1 io**, not logits: the real ticks of a rollout, for example a
+    /// teacher-forced input, the pre-song io or a ground-truth render. The note-gate column
+    /// is the **rest sentinel** of the io (`1` = resting). It is the INVERSE of the note-gate
+    /// logit, and the decode reads it as such (see [`fingers::collapse_on_and_restrike_host`]).
+    /// The decode of real io is always greedy, which is exact on one-hots. Its output heads
+    /// are already 0/1 distributions, and the greedy pick applies no softmax.
     RealIo,
 }
 
 impl DecodeSource {
-    /// Deterministic collapse (argmax / thresholds)? Only [`Self::Sampled`] draws.
+    /// Whether the collapse is deterministic (an argmax or a threshold). Only
+    /// [`Self::Sampled`] draws.
     pub fn is_greedy(self) -> bool {
         !matches!(self, Self::Sampled)
     }
 
-    /// Is the input real 0/1 io (REST-sentinel note-gate read) instead of decoder logits?
+    /// Whether the input is real 0/1 io, with the rest-sentinel read of the note gate, and not
+    /// logits.
     pub fn is_real_io(self) -> bool {
         matches!(self, Self::RealIo)
     }
 }
 
-/// Argmax of a slice, returning the **first** index on ties. `std`'s `Iterator::max_by`
-/// returns the *last* maximum on ties, so we fold with a strict `>` to keep the earliest
-/// (the documented greedy-decode contract). NaNs never win (`v > best` is false for NaN),
-/// so ties among real values resolve to the lowest index. Empty slice → `0`.
+/// The argmax of a slice. A tie gives the **first** index, which is the contract of the greedy
+/// decode. `std`'s `Iterator::max_by` gives the *last* maximum on a tie, so this fold uses a
+/// strict `>`. A NaN never wins, because `v > best_v` is false for NaN. An empty slice gives
+/// `0`.
 fn argmax_first(vals: &[f32]) -> usize {
     let mut best = 0usize;
     let mut best_v = f32::NEG_INFINITY;
@@ -57,10 +60,12 @@ fn argmax_first(vals: &[f32]) -> usize {
     best
 }
 
+/// Bernoulli draws from a tensor of probabilities or of sigmoid logits.
 pub mod binary_classification {
     use super::*;
 
-    /// Binary classification.
+    /// Draw one `bool` for each element of `tensor`. The probability is `σ(x)` when
+    /// `apply_sigmoid` is set, else `x`.
     ///
     /// # Shapes
     ///   - Input tensor `[batch_size]`.
@@ -70,8 +75,8 @@ pub mod binary_classification {
         apply_sigmoid: bool,
         rng: &mut R,
     ) -> Vec<bool> {
-        // materialize the whole batch to host once, instead of one device->host
-        // sync per element (which makes large patches pathologically slow).
+        // move the whole batch to the host in one sync. One device-to-host sync for each
+        // element makes a large batch very slow.
         let probabilities = if apply_sigmoid {
             burn::tensor::activation::sigmoid(tensor)
         } else {
@@ -86,7 +91,7 @@ pub mod binary_classification {
             .collect()
     }
 
-    /// Binary classification.
+    /// Draw one `bool` from the one element of `tensor`, as [`binary_class_batch`] does.
     ///
     /// # Shapes
     ///   - Input tensor `[1]`.
@@ -106,16 +111,17 @@ pub mod binary_classification {
     }
 }
 
+/// Categorical picks from a tensor or from a host slice: an argmax, or a draw in proportion to
+/// the weights.
 pub mod categorical {
     use super::*;
 
-    /// Multinominal classification.
+    /// Pick one class for each row of `tensor`.
     ///
-    /// `greedy = true` takes the **argmax** of each row (deterministic, ties → first
-    /// index) — the faithful "what did the model predict" decode used for
-    /// reconstruction. `greedy = false` draws each row from its distribution (used
-    /// for generation, where diversity is wanted). Argmax is invariant to the
-    /// softmax, so `apply_softmax` only matters for the sampling branch.
+    /// `greedy = true` takes the **argmax** of each row. It is deterministic, and a tie gives
+    /// the first index. It gives the class that the model predicts. `greedy = false` draws
+    /// each row from its distribution, for a varied generation. The softmax does not change
+    /// the argmax, so `apply_softmax` matters only for the draw.
     ///
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
@@ -136,16 +142,16 @@ pub mod categorical {
             !probabilities.device().is_autodiff(),
             "{DECODE_ON_AUTODIFF}"
         );
-        // materialize the whole batch to host once, then pick each row.
+        // move the whole batch to the host in one sync, then pick each row.
         let flat = probabilities.into_data().try_to_vec::<f32>().unwrap();
         multinomial_pick_host(&flat, batch_size, num_classes, greedy, rng)
     }
 
-    /// Host-side multinomial pick over a row-major `[batch_size, num_classes]` slice
-    /// that has ALREADY been materialized to CPU. Split out from
-    /// [`multinomial_class_batch`] so several output heads can share ONE device sync
-    /// (a single [`burn::tensor::Transaction`]) and then each run its host-side pick
-    /// here. `greedy` = argmax (ties → first index); else a weight-proportional draw.
+    /// The host-side pick of [`multinomial_class_batch`], on a row-major
+    /// `[batch_size, num_classes]` slice that is ALREADY on the host. Thus several output heads
+    /// can share ONE device sync (a single [`burn::tensor::Transaction`]), and then each runs
+    /// its pick here. `greedy` takes the argmax, and a tie gives the first index. Else the pick
+    /// draws in proportion to the weights.
     pub fn multinomial_pick_host<R: Rng + ?Sized>(
         flat: &[f32],
         batch_size: usize,
@@ -171,7 +177,8 @@ pub mod categorical {
             .collect()
     }
 
-    /// Multinominal classification.
+    /// Draw one class from `tensor`, in proportion to its probabilities. The softmax comes
+    /// first when `apply_softmax` is set.
     ///
     /// # Shapes
     ///   - Input tensor `[num_classes]`.
@@ -197,29 +204,31 @@ pub mod categorical {
     }
 }
 
-/// Host-side collapse of the **chained instrument head**, `P(group) · P(member | group)`.
+/// Host-side collapse of the **chained instrument output heads**,
+/// `P(group) · P(member | group)`.
 pub mod instrument {
     use super::*;
     use crate::song::instruments::{GROUP_NONE, InstrumentPick, instrument_from_group_member};
     use crate::song::io::IoConfig;
 
-    /// Draw each channel's instrument class (`0` = none, `n` = [`InstrumentIndex`]`(n − 1)`)
+    /// Draw the instrument class of each lane (`0` = none, `n` = [`InstrumentIndex`]`(n − 1)`)
     /// from the group and member logits.
     ///
-    /// The group goes first; its outcome then corrects the member logits before they are
-    /// normalized, so the pair is drawn from the true joint rather than from a product of
-    /// marginals. Two outcomes decode to `0`:
-    /// - the group is [`GROUP_NONE`] — no instrument, and the member is not even consulted;
-    /// - the `(group, member)` cell is **impossible** (15 of the 144 have no program behind
-    ///   them — Synth Lead 5..7, Sound Effects 4..7, …). The conditional head learns to
-    ///   leave them empty, so this is a safety net; a stray decodes as "no selection", which
-    ///   the cleaner then resolves by holding whatever the channel already had.
+    /// The group draw comes first. Its outcome corrects the member logits before the softmax.
+    /// Thus the pair comes from the true joint, not from a product of marginals. Two outcomes
+    /// decode to `0`:
+    /// - The group is [`GROUP_NONE`]: no instrument. The decode does not read the member.
+    /// - The `(group, member)` cell is **impossible**. 15 of the 144 cells have no program
+    ///   (Synth Lead 5..7, Sound Effects 4..7, …). The chained output head learns to leave
+    ///   them empty, so this branch is a safety net. A stray sample decodes as "no
+    ///   selection". The legality projection then keeps the instrument that the lane already
+    ///   has.
     ///
     /// # Shapes
     ///   - `group_flat` `[channels, io.instrument_group_bins]` raw
     ///   - `member_flat` `[channels, io.instrument_member_bins]` raw
-    ///   - `member_cond` `[channels, groups, members]` — the chained correction per group
-    ///     ([`IoAr::cond_tables`]); `None` on real io
+    ///   - `member_cond` `[channels, groups, members]`: the chained correction of each group
+    ///     ([`IoAr::cond_tables`]). `None` on real io.
     ///   - output `[channels]` class indices
     ///
     /// [`InstrumentIndex`]: crate::song::instruments::InstrumentIndex
@@ -266,32 +275,34 @@ pub mod instrument {
             .collect()
     }
 
-    /// Decode the **named** instrument — the [`ChangeSlot::Instrument`] tick — from the same
-    /// `P(group) · P(member | group)` joint, with every outcome that would leave the lane
-    /// holding what it already holds removed. The instrument twin of
-    /// [`super::fingers::collapse_named_finger_host`], and it exists for the same reason: the
-    /// scheduler named the slot, so the grammar guarantees the slot moves.
+    /// Decode the **named** instrument (a [`ChangeSlot::Instrument`] tick) from the same
+    /// `P(group) · P(member | group)` joint. The decode removes each outcome that keeps the
+    /// instrument that the lane already holds. It is the instrument twin of
+    /// [`super::fingers::collapse_named_finger_host`], for the same reason: the scheduler
+    /// named this change slot, so the grammar guarantees that the named slot moves.
     ///
-    /// `held_class` is what the lane holds now, and `None` means it holds nothing YET — its
-    /// opening turn, where every outcome moves it (including `none`: "this lane is unused" is
-    /// part of the arrangement the model chooses). Nothing is excluded there, but the
-    /// correction is still applied — which is the whole point, since the base logits are the
-    /// marginal over "what does this lane hold", and on a corpus where most lanes hold nothing
-    /// that marginal says `none` for everybody.
+    /// `held_class` is the class that the lane holds now. `None` means that the lane holds
+    /// nothing YET. This is its first turn, where each outcome moves it, `none` included:
+    /// "this lane is unused" is part of the arrangement that the model chooses.
     ///
-    /// `settle` maps a decoded class to the class the lane would actually end up holding —
-    /// the caller owns that policy (channel 9 upgrades to a kit, a drum program on a melodic
-    /// lane is ignored, and a `none` decode holds the previous instrument), and folding it in
-    /// here is what makes the exclusion exact: without it, the abundant `none` outcome would
-    /// resolve straight back to the held instrument and be a no-op all over again.
+    /// The decode then removes no outcome, but it still applies the correction. The correction
+    /// is necessary there. The base logits are the marginal over "what does this lane hold".
+    /// On a corpus where most lanes hold nothing, that marginal says `none` for each lane.
     ///
-    /// Returns the **decoded** class (`0` = none), so the caller's own resolution is
-    /// unchanged, or `None` when no outcome moves the lane.
+    /// `settle` maps a decoded class to the class that the lane then holds. The caller owns
+    /// that policy. On channel 9, a melodic class becomes a kit. A melodic lane ignores a drum
+    /// program. A `none` decode keeps the previous instrument.
+    ///
+    /// The exclusion is exact only with `settle`. Without it, the frequent `none` outcome
+    /// resolves back to the held instrument, and the decode gives a no-op again.
+    ///
+    /// It returns the **decoded** class (`0` = none), so the caller resolves it as usual. It
+    /// returns `None` when no outcome moves the lane.
     ///
     /// # Shapes
     ///   - `group_logits` `[io.instrument_group_bins]` raw, `member_logits`
     ///     `[io.instrument_member_bins]` raw
-    ///   - `member_cond` `[groups · members]` — this lane's chained member correction
+    ///   - `member_cond` `[groups · members]`: the chained member correction of this lane
     ///
     /// [`ChangeSlot::Instrument`]: crate::song::note_sequence::ChangeSlot::Instrument
     #[allow(clippy::too_many_arguments)]
@@ -340,7 +351,7 @@ pub mod instrument {
         if let Some(held) = held_class {
             for (class, w) in atoms.iter_mut() {
                 if settle(*class) == held {
-                    *w = 0.; // holds what it already holds — the no-op
+                    *w = 0.; // the no-op: the lane keeps what it holds
                 }
             }
         }
@@ -349,18 +360,20 @@ pub mod instrument {
     }
 }
 
+/// Host-side collapse of the note-on and restrike output heads of each finger, and the pick
+/// functions that the other collapses of this module share.
 pub mod fingers {
     use super::*;
     use crate::song::instruments::{DRUM_LANE, drum_key};
     use crate::song::io::IoConfig;
 
-    /// Numerically-plain logistic sigmoid for a single host-side logit.
+    /// The plain logistic sigmoid of one host-side logit.
     fn sigmoid_f32(x: f32) -> f32 {
         1.0 / (1.0 + (-x).exp())
     }
 
-    /// Softmax of raw logits, host-side (shifted by the max for numerical stability).
-    /// Empty ⇒ empty.
+    /// The host-side softmax of raw logits, shifted by the max for numerical stability. An
+    /// empty slice gives an empty result. A max that is not finite gives all zeros.
     pub(super) fn softmax_host(logits: &[f32]) -> Vec<f64> {
         let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
@@ -376,10 +389,10 @@ pub mod fingers {
         w
     }
 
-    /// Pick one atom out of a weighted set: the heaviest when greedy (ties → first index,
-    /// matching [`argmax_first`]), else a weight-proportional draw. `None` when every
-    /// weight is zero — the constrained draws below use that to say "there is nothing left
-    /// to pick", rather than silently returning index 0.
+    /// Pick one atom of a weighted set. When `greedy` is set, it picks the heaviest atom, and a
+    /// tie gives the first index, as in [`argmax_first`]. Else it draws in proportion to the
+    /// weights. It gives `None` when each weight is zero. The constrained draws below use
+    /// `None` to say "nothing is left to pick", instead of a silent index 0.
     pub(super) fn pick_weighted<R: Rng + ?Sized>(
         weights: &[f64],
         greedy: bool,
@@ -404,8 +417,9 @@ pub mod fingers {
             .and_then(|s| s.iter().next())
     }
 
-    /// Pick one class from raw logits: argmax (ties → first index) when greedy, else a
-    /// softmax-weighted draw (shifted by the max for numerical stability). Empty ⇒ `0`.
+    /// Pick one class from raw logits. When `greedy` is set, it takes the argmax, and a tie
+    /// gives the first index. Else it draws from the softmax, shifted by the max for numerical
+    /// stability. A greedy pick on an empty slice gives `0`.
     pub(super) fn pick_class<R: Rng + ?Sized>(logits: &[f32], greedy: bool, rng: &mut R) -> usize {
         if greedy {
             return argmax_first(logits);
@@ -419,55 +433,56 @@ pub mod fingers {
             .unwrap()
     }
 
-    /// Host-side collapse of the per-finger note-on head — read as a **note-gate×key split**
-    /// (Ladder-A · Step A) — together with the per-finger restrike head, into the two
-    /// key-aligned per-channel multi-hots the MIDI-emitting decode consumes. Inputs are
-    /// **raw logits** (no pre-applied activation): each finger's `classes = 1 + 128`
-    /// values are a sigmoid **note gate** (column 0) + 128 **key** logits (columns 1..). The
-    /// caller reads the note-on, restrike (and instrument) output heads in a single device
-    /// sync and hands the raw logits here.
+    /// Host-side collapse of the note-on and restrike output heads of each finger. It reads
+    /// the note-on output head as a **note gate × key split**. It gives the two key-aligned
+    /// multi-hots of each lane that the MIDI-writing decode reads. The inputs are
+    /// **raw logits**, with no activation. Each finger has `io.note_on_finger_width()` values:
+    /// a sigmoid **note gate** (column 0), then the pitch-class, octave and drum-key logits.
+    /// The caller reads the note-on, restrike and instrument output heads in one device sync,
+    /// and gives the raw logits to this function.
     ///
-    /// Per finger: it sounds iff the note gate is on, where the **note-gate read depends on
+    /// A finger sounds only when its note gate is on. The **read of the note gate depends on
     /// the input domain** ([`DecodeSource`]):
-    /// - [`DecodeSource::Greedy`] — decoder LOGITS: column 0 is the note-gate logit (BCE
-    ///   target = active); `σ(note gate) > 0.5` ⇔ `note gate > 0` (STRICT — `0.0` decodes OFF).
-    /// - [`DecodeSource::Sampled`] — decoder LOGITS: `Bernoulli(σ(note gate))`.
-    /// - [`DecodeSource::RealIo`] — REAL 0/1 io: column 0 is the io convention's
-    ///   **REST sentinel** (`1` = resting) — the INVERSE of the note-gate logit — so the
-    ///   finger sounds iff `col0 < 0.5`. Reading real io through the logit branch
-    ///   fired every resting finger (its all-zero unknown-key block argmax'd to key 0
-    ///   — the "continuous C0" artifact) and dropped every active one. Real io is
-    ///   always decoded greedily — a mixed "sampled real io" state is unrepresentable.
+    /// - [`DecodeSource::Greedy`], LOGITS: column 0 is the note-gate logit (the BCE target is
+    ///   "sounds"). `σ(note gate) > 0.5` ⇔ `note gate > 0`, STRICT: `0.0` decodes OFF.
+    /// - [`DecodeSource::Sampled`], LOGITS: `Bernoulli(σ(note gate))`.
+    /// - [`DecodeSource::RealIo`], REAL 0/1 io: column 0 is the **rest sentinel** of the io
+    ///   (`1` = resting), the INVERSE of the note-gate logit. Thus the finger sounds only when
+    ///   `col0 < 0.5`. A logit read of real io would fire each resting finger and drop each
+    ///   sounding finger. The decode of real io is always greedy. [`DecodeSource`] cannot
+    ///   express a sampled decode of real io.
     ///
-    /// The key pick is greedy = argmax (exact on one-hots), sampled = softmax-weighted
-    /// draw — over the **chain** on melodic lanes (pitch class, then the octave logits that
-    /// pitch class corrects) and over the flat drum vocabulary on lane 9. The emitted class
-    /// is `key + 1`, so index 0 stays the unused rest slot and the `channels * note_on_bins`
-    /// layout is unchanged. The restrike bit applies to the key that finger picked; the
-    /// strict `> 0` threshold is exact on both domains (real-io `0` = no restrike). Rest
-    /// fingers emit nothing. Two fingers landing on the same key collapse to one note,
-    /// OR-ing their restrike bits.
+    /// The greedy key pick is an argmax, which is exact on one-hots. The sampled key pick
+    /// draws from the softmax. On a melodic lane, the pick follows the **chain**: the pitch
+    /// class, then the octave logits that the pitch class corrects. On lane 9, the pick reads
+    /// the flat drum vocabulary. The output class is `key + 1`. Thus class 0 stays the rest
+    /// class, and the output keeps the `channels * note_on_bins` layout.
     ///
-    /// Besides the two key-aligned multi-hots, the **per-finger slot assignment** the
-    /// decode itself produced is returned (class index per finger, `0` = rest): the
-    /// key-indexed collapse above is lossy about *which* finger played what, and the
-    /// generation cleaning needs that identity to re-encode the tick in the model's own
-    /// finger layout rather than re-deriving one (see
-    /// `crate::auto_regressive::generation::reconcile_finger_slots`). Slots are reported
-    /// **as decoded**, duplicates included: two fingers on one key is a legal transient
-    /// mid-stack state (`expand_lane` emits it on a register re-rank), so whether a
-    /// collision survives is the cleaning's call — it is the side that knows the tick's
-    /// stack bit — not this decode's.
+    /// The restrike bit applies to the key that the finger picked. The strict `> 0` threshold
+    /// is exact on both domains (a real-io `0` is no restrike). A resting finger gives
+    /// nothing. Two fingers on the same key collapse to one note, with the OR of their
+    /// restrike bits.
+    ///
+    /// It also returns the class that the decode gives **each finger** (`0` = rest). The
+    /// key-indexed multi-hots lose *which* finger played which key. The legality projection
+    /// needs that identity to encode the tick again in the finger layout of the model (see
+    /// `crate::auto_regressive::generation::reconcile_finger_slots`). It does not derive a new
+    /// layout.
+    ///
+    /// The classes are **as decoded**, duplicates included. Two fingers on one key is a legal
+    /// state in the middle of a stack: `expand_lane` gives it on a register re-rank.
+    /// The legality projection knows the stack bit of the tick, so it decides whether a
+    /// collision stays. This decode does not.
     ///
     /// # Shapes
     ///   - `on_logits_flat` `[channels*fingers, io.note_on_finger_width()]` raw, note gate at
     ///     column 0
     ///   - `restrike_logits_flat` `[channels*fingers]` raw sigmoid logits
-    ///   - `octave_cond` `[channels*fingers, pc_bins, octave_bins]` — the chained octave
-    ///     correction for every pitch class ([`IoAr::cond_tables`]). `None` on real io,
-    ///     where the io already names its coordinates.
-    ///   - output.0 note-on `[channels * note_on_bins]`, output.1 restrike likewise,
-    ///     output.2 finger slots `[channels * fingers]` (class indices, `0` = rest)
+    ///   - `octave_cond` `[channels*fingers, pc_bins, octave_bins]`: the chained octave
+    ///     correction for each pitch class ([`IoAr::cond_tables`]). `None` on real io, where
+    ///     the io already names its coordinates.
+    ///   - output.0 note-on `[channels * note_on_bins]`, output.1 restrike in the same shape,
+    ///     output.2 the finger classes `[channels * fingers]` (`0` = rest)
     ///
     /// [`IoAr::cond_tables`]: crate::auto_regressive::model::IoAr::cond_tables
     pub fn collapse_on_and_restrike_host<R: Rng + ?Sized>(
@@ -490,25 +505,25 @@ pub mod fingers {
         for row in 0..channels * fingers {
             let base = row * width;
             let channel = row / fingers;
-            // note gate: is this finger on? (domain-dependent read — see the doc above)
+            // the note gate of this finger. The read depends on the domain (see the doc above).
             let note_gate_logit = on_logits_flat[base];
             let note_gate_on = match source {
-                // col0 is the io REST sentinel: 0 = active, 1 = rest
+                // col0 is the rest sentinel of the io: 0 = sounds, 1 = rest
                 DecodeSource::RealIo => note_gate_logit < 0.5,
-                // σ(note gate) > 0.5, STRICT: exactly-0 decodes as rest
+                // σ(note gate) > 0.5, STRICT: an exact 0 decodes as rest
                 DecodeSource::Greedy => note_gate_logit > 0.0,
                 DecodeSource::Sampled => {
                     rng.random_bool(sigmoid_f32(note_gate_logit).to_f64().clamp(0., 1.))
                 }
             };
             if !note_gate_on {
-                continue; // rest finger emits nothing
+                continue; // a resting finger gives nothing
             }
-            // which key? The drum lane reads one flat vocabulary slot; every other lane
-            // reads the CHAIN — pitch class first, then the octave whose logits that pitch
-            // class corrects. Drawing the octave from the corrected row is what keeps the
-            // sampled joint faithful: with two independent draws a model split between C2
-            // and D4 would emit C4 and D2 half the time.
+            // the key. The drum lane reads one entry of its flat vocabulary. Each other lane
+            // reads the CHAIN: the pitch class first, then the octave whose logits that pitch
+            // class corrects. The draw of the octave from the corrected logits keeps the
+            // sampled joint true. With two independent draws, a model split between C2 and D4
+            // would give C4 and D2 half the time.
             let key = if channel == DRUM_LANE {
                 let slot = pick_class(
                     &on_logits_flat[base + io.drum_key_offset()..base + width],
@@ -517,7 +532,7 @@ pub mod fingers {
                 );
                 match drum_key(slot) {
                     Some(key) => key as usize,
-                    // outside the corpus's vocabulary — nothing to sound.
+                    // outside the vocabulary of the corpus: nothing sounds.
                     None => continue,
                 }
             } else {
@@ -542,22 +557,22 @@ pub mod fingers {
                 };
                 let key = octave * pc_bins + pc;
                 // The pitch-class × octave grid is wider than the 128 MIDI keys, so its last
-                // few cells name nothing. The conditioned octave head learns to leave them
-                // empty; a sampled stray is dropped rather than folded onto a real key.
+                // few cells name nothing. The chained octave output head learns to leave them
+                // empty. The decode drops a sampled stray. It does not fold it onto a real key.
                 if key >= classes - 1 {
                     continue;
                 }
                 key
             };
             let class = key + 1; // 1..=128
-            // the slot is the finger's own pick (collisions preserved); the note-on
-            // multi-hot merges them into the single sounding note.
+            // `slots` keeps the own pick of each finger, collisions included. The note-on
+            // multi-hot merges a collision into the one sounding note.
             slots[row] = class;
             on[channel * classes + class] = true;
-            // restrike bit for the key this finger picked.
+            // the restrike bit of the key that this finger picked.
             let rp = restrike_logits_flat[row];
             let strike = if greedy {
-                rp > 0.0 // σ(restrike) > 0.5, STRICT: real-io 0 must decode as no-restrike
+                rp > 0.0 // σ(restrike) > 0.5, STRICT: a real-io 0 must decode as no restrike
             } else {
                 rng.random_bool(sigmoid_f32(rp).to_f64().clamp(0., 1.))
             };
@@ -568,17 +583,19 @@ pub mod fingers {
         (on, restrike, slots)
     }
 
-    /// One finger's outcome as `(class, restrike)` — `class` `0` = rest, else `key + 1`.
-    /// The `bool` is the restrike bit that rides the strike.
+    /// The outcome of one finger, as `(class, restrike)`. `class` is `0` for rest, else
+    /// `key + 1`. The `bool` is the restrike bit of the strike.
     pub type FingerOutcome = (usize, bool);
 
-    /// The per-finger key distribution as `(class, probability)` pairs, over the classes the
-    /// lane can actually name. Melodic lanes enumerate the CHAIN's joint —
-    /// `P(pitch class) · P(octave | pitch class)`, each octave row corrected exactly as
-    /// [`collapse_on_and_restrike_host`] corrects it before drawing — and the drum lane its
-    /// flat vocabulary. Cells that name no MIDI key (the pitch-class × octave grid overruns
-    /// 128, and `DRUM_KEYS` is shorter than its segment) are **dropped** rather than folded
-    /// onto a neighbour, exactly as the unconstrained decode drops them.
+    /// The key distribution of one finger, as `(class, probability)` pairs over the classes
+    /// that the lane can name. A melodic lane lists the joint of the CHAIN,
+    /// `P(pitch class) · P(octave | pitch class)`. It corrects the octave logits of each
+    /// pitch class exactly as [`collapse_on_and_restrike_host`] does before its draw. The drum
+    /// lane lists its flat vocabulary.
+    ///
+    /// Some cells name no MIDI key: the pitch-class × octave grid is wider than 128, and
+    /// `DRUM_KEYS` is shorter than its segment. This function **drops** them. It does not
+    /// fold them onto a neighbour, the same as the unconstrained decode.
     fn key_distribution(
         on_logits: &[f32],
         octave_cond: Option<&[f32]>,
@@ -622,44 +639,48 @@ pub mod fingers {
         out
     }
 
-    /// Decode the **named** finger — the one slot the scheduler said changes at this tick —
-    /// from the same distribution [`collapse_on_and_restrike_host`] uses, with the single
+    /// Decode the **named** finger, the one change slot that the scheduler names at this tick.
+    /// It uses the same distribution as [`collapse_on_and_restrike_host`], with the one
     /// **no-op atom removed**.
     ///
     /// # Why this exists
     ///
-    /// The scheduler and the content heads are drawn independently from the logits of one
-    /// tick, and nothing in the model ties them together: the `change` head names a slot, and
-    /// that slot's own note gate — whose marginal the rim copy pins to "hold", because
-    /// 15 of 16 lanes really are holding — routinely answers "no change". The projection then
-    /// has a tick that names a change and a lane tick that does not contain one, which the corpus
-    /// never shows and which cost HAR-036 three quarters of its generated events (measured:
-    /// 88 of 248 teacher-forced change ticks were no-ops, 79 of them missed onsets, and on
-    /// every one of those the pitch-class head already named the right class).
+    /// The scheduler and the content output heads are independent draws from the logits of
+    /// one tick. Nothing in the model ties them together. The `change` output head names a
+    /// change slot. The note gate of that slot often answers "no change", because the rim
+    /// copy pins its marginal to "hold": 15 of 16 lanes hold.
     ///
-    /// So the projection projects the **value** too, not just the structure. `expand_lane`
-    /// only names a finger whose key moves or which re-articulates, so "the named finger
-    /// moves" is a property of the grammar and conditioning on it is a legality projection
-    /// of exactly the kind the acting draw already is — not a thumb on the scale.
+    /// The projection then has a tick that names a change and a lane tick with no change. The
+    /// corpus never shows that tick. On a teacher-forced render, 88 of 248 change ticks
+    /// decoded such a no-op (`BACKLOG.md` §Measured evidence). 79 of them were missed onsets.
+    /// On each of those, the pitch-class output head named the right class.
+    ///
+    /// Thus the projection projects the **value** too, not only the structure. `expand_lane`
+    /// names only a finger whose key moves or which strikes again, so "the named finger moves"
+    /// is a property of the grammar. The condition on it is a legality projection of the same
+    /// kind as the acting draw. It does not bias the model.
     ///
     /// # The outcome set
     ///
-    /// A finger's next state is `rest` or `(key, restrike)`, with the model's own weights
-    /// `P(rest) = 1 − σ(g)` and `P(key, r) = σ(g) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`, where `g` is
-    /// the note-gate logit.
-    /// Exactly one atom is a no-op — `(prev_class, false)`, or `rest` when the finger is
-    /// already resting — and it is dropped before the draw. Everything else keeps its
-    /// relative weight, so greedy stays "the model's most likely *change*" and sampled stays
-    /// the model's own conditional. Dropped invalid keys lose their mass rather than
-    /// donating it to `rest`, which is what the unconstrained decode does too.
+    /// The next state of a finger is `rest` or `(key, restrike)`, with the own weights of the
+    /// model: `P(rest) = 1 − σ(g)` and
+    /// `P(key, r) = σ(g) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`. Here `g` is the note-gate logit.
     ///
-    /// Returns `None` when nothing is left to pick (every key cell invalid and the finger
-    /// already resting) — the caller then leaves the lane alone.
+    /// Exactly one atom is a no-op: `(prev_class, false)`, or `rest` when the finger already
+    /// rests. The decode drops it before the draw. Each other atom keeps its relative weight.
+    /// Thus greedy stays "the most likely *change* of the model", and sampled stays the own
+    /// conditional of the model. A dropped invalid key loses its mass, and does not give it to
+    /// `rest`. The unconstrained decode does the same.
+    ///
+    /// It returns `None` when nothing is left to pick: each key cell is invalid, and the finger
+    /// already rests. The caller then does not change the lane.
     ///
     /// # Shapes
-    ///   - `on_logits` `[io.note_on_finger_width()]` — this finger's logits, raw, note gate at 0
-    ///   - `restrike_logit` — this finger's raw sigmoid logit
-    ///   - `octave_cond` `[pc_bins · octave_bins]` — this finger's chained octave correction
+    ///   - `on_logits` `[io.note_on_finger_width()]`: the raw logits of this finger, note gate
+    ///     at 0
+    ///   - `restrike_logit`: the raw sigmoid logit of this finger
+    ///   - `octave_cond` `[pc_bins · octave_bins]`: the chained octave correction of this
+    ///     finger
     #[allow(clippy::too_many_arguments)]
     pub fn collapse_named_finger_host<R: Rng + ?Sized>(
         on_logits: &[f32],
@@ -676,11 +697,11 @@ pub mod fingers {
         let p_re = f64::from(sigmoid_f32(restrike_logit));
         let keys = key_distribution(on_logits, octave_cond, drum_lane, io);
 
-        // atoms, in a fixed order so the greedy tie-break is deterministic: rest first,
-        // then the keys in class order, each as (no restrike, restrike).
+        // the atoms, in a fixed order, so the greedy tie-break is deterministic. Rest comes
+        // first, then the keys in class order, each as (no restrike, restrike).
         let mut atoms: Vec<(FingerOutcome, f64)> = Vec::with_capacity(1 + 2 * keys.len());
         if prev_class != 0 {
-            atoms.push(((0, false), 1. - p_on)); // release — the no-op only when already resting
+            atoms.push(((0, false), 1. - p_on)); // the release: a no-op only on a resting finger
         }
         for (class, p) in keys {
             if class != prev_class {
@@ -693,27 +714,28 @@ pub mod fingers {
     }
 }
 
+/// Host-side collapse of the **scheduler**: the acting lane of a tick, and its named slot.
 pub mod schedule {
     use super::*;
     use crate::song::io::IoConfig;
     use crate::song::note_sequence::ChangeSlot;
 
-    /// Collapse the **scheduler** of one tick: which lane changes, and which of its
+    /// Collapse the **scheduler** of one tick: which lane changes, and which of its change
     /// slots.
     ///
-    /// `acting` is the 16 lanes' `acting` columns in lane order, read as ONE categorical
-    /// with a 17th "no lane moves" outcome whose logit is a constant `0` (see
-    /// `IoConfig::acting_width`). Drawing from the joint is the whole point of serializing
-    /// the lanes — two lanes cannot come out of one draw, so a spurious event has to
-    /// displace the real one instead of joining it.
+    /// `acting` holds the `acting` columns of the 16 lanes, in lane order. The decode reads
+    /// them as ONE categorical, with a 17th "no lane moves" outcome whose logit is a constant
+    /// `0` (see `IoConfig::acting_width`). The draw from the joint is the purpose of the lane
+    /// serialization. One draw cannot give two lanes. Thus a false event must take the place
+    /// of the real one, and cannot join it.
     ///
-    /// `change_flat` is `[lanes · change_bins]`; only the acting lane's segment is read,
-    /// and only if a lane acts at all.
+    /// `change_flat` is `[lanes · change_bins]`. The decode reads only the segment of the
+    /// acting lane, and only when a lane acts.
     ///
-    /// **Real io is not a logit read.** A hard io has `acting = 1` on exactly one lane, or
-    /// `0` everywhere when the musical step changes nothing — and `0` ties the constant `none`
-    /// logit, which an argmax would resolve to lane 0. So the real-io branch tests the
-    /// column outright rather than ranking it.
+    /// **Real io is not a logit read.** A hard io has `acting = 1` on exactly one lane, or `0`
+    /// on each lane when the musical step changes nothing. A `0` ties the constant `none`
+    /// logit, and an argmax resolves that tie to lane 0. Thus the real-io branch tests the
+    /// column directly, and does not rank it.
     pub fn collapse_schedule_host<R: Rng + ?Sized>(
         acting: &[f32],
         change_flat: &[f32],
@@ -727,7 +749,7 @@ pub mod schedule {
         let actor = if source.is_real_io() {
             acting.iter().position(|&v| v > 0.5)
         } else {
-            // the 17th outcome sits at index `lanes`, logit 0.
+            // the 17th outcome is at index `lanes`, with logit 0.
             let mut with_none = acting.to_vec();
             with_none.push(0.0);
             let pick = super::fingers::pick_class(&with_none, source.is_greedy(), rng);

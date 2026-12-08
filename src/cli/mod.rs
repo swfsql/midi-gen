@@ -1,10 +1,10 @@
-//! CLI plumbing for midi-gen, adapted from `burn-mamba/examples/common/cli.rs`.
+//! The command line of midi-gen, and the files of the artifacts directory.
 //!
-//! Parses arguments into [`AppArgs`] (including a [`Stage`] selector, since
-//! midi-gen is a single binary with several tasks), manages the artifacts
-//! directory, and loads/saves the training config, model config, model weights,
-//! and optimizer state. Model and optimizer state is persisted with the burnpack
-//! [`store`](burn::store) format.
+//! [`AppArgs`] holds the parsed arguments. Its [`Stage`] selects the task, because
+//! midi-gen is one binary with several tasks. This module also manages the artifacts
+//! directory. It loads and saves the training config, the model config, the model
+//! weights and the optimizer state. The model and the optimizer state persist in the
+//! burnpack [`store`](burn::store) format.
 
 use burn::module::Module;
 use burn::optim::{AdamWConfig, ModuleOptimizer};
@@ -13,9 +13,9 @@ use burn::store::ModuleRecord;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// A model config that can build its module on a device — the seam the generic
-/// load/save helpers use to stay model-agnostic. Mirrors the burn-mamba
-/// `ModelConfigExt`.
+/// A model config that can build its module on a device. The generic load and save
+/// functions use this seam, so they do not depend on the model. Its `Model` and `init`
+/// match those of `burn_stack::modules::ModelConfigExt`.
 pub trait ModelConfigExt: Config {
     /// The module type this config builds.
     type Model: Module;
@@ -30,12 +30,12 @@ impl ModelConfigExt for crate::auto_regressive::model::IoArConfig {
     }
 }
 
-/// Which stage/task the binary runs (single binary, several tasks).
+/// The task that the binary runs. midi-gen is one binary with several tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// The io autoregressor. `--training` trains it; `--inference` generates `.mid`.
+    /// The io autoregressor. `--training` trains it, and `--inference` generates `.mid` files.
     Ar,
-    /// Sanity dumps (corpus diagnostics) — no training.
+    /// The sanity dumps (corpus diagnostics), with no training.
     Sanity,
 }
 
@@ -49,50 +49,54 @@ impl Stage {
     }
 }
 
-/// The `--help` text describing every flag and the train/infer/config flow.
+/// The `--help` text: each flag, and the flow of the training, the inference and the
+/// configs.
 pub const HELP: &str = "\
 midi-gen
 
 Generate MIDI songs with a Mamba-3 autoregressor over a stacked note
-representation. Models, optimizers, and configurations are persisted in an
-artifacts directory.
+representation. An artifacts directory holds the models, the optimizers and the
+configurations.
 
 USAGE:
     midi-gen [OPTIONS] [-- <EXTRA_ARGS>...]
 
-When neither --training nor --inference is provided, the program exits after
-handling configuration logic.
+When you give neither --training nor --inference, the program reads the
+configurations, then stops.
 
 FLAGS:
     -h, --help                  Show this help message and exit
 
 OPTIONS:
-    -s, --stage <STAGE>         Which stage to run: ar | sanity (default: ar)
+    -s, --stage <STAGE>         The stage to run: ar | sanity (default: ar)
     -t, --training              Run training (creates or updates model / optimizer)
     -i, --inference             Run inference (generate .mid) after training (if both
                                 flags) or immediately
-        --lane-diag             Diagnostic: dump one teacher-forced span's per-lane logits
-                                + targets as .npy into <artifacts>/lane-diag/, then exit.
-                                Reads a trained checkpoint; trains nothing, writes no .mid.
-                                Analyse with scripts/lane_diag.py
-    -r, --remove-artifacts      Delete existing model and optimizer files from the
-                                artifacts directory before training
+        --lane-diag             Diagnostic: dump the per-lane logits and targets of one
+                                teacher-forced span as .npy into <artifacts>/lane-diag/,
+                                and the free-run dump into <artifacts>/lane-diag-free/.
+                                Then exit. It reads a trained checkpoint. It trains
+                                nothing and writes no .mid. Analyse the dumps with
+                                scripts/lane_diag.py
+    -r, --remove-artifacts      Before training, delete the model, optimizer and
+                                training-state files and the checkpoint history from
+                                the artifacts directory
     -c, --training-config <PATH>
                                 Load training configuration from this file
                                 (overrides any config in the artifacts directory)
     -m, --model-config <PATH>   Load model configuration from this file
                                 (overrides any config in the artifacts directory)
     -a, --artifacts-path <PATH>
-                                Directory where configurations, model weights, and
-                                optimizer state are saved and loaded. Created if
-                                missing. Defaults to a fresh temporary directory
-                                (path will be printed).
+                                The directory that holds the configurations, the
+                                model weights and the optimizer state. The program
+                                creates it if it is missing. The default is a new
+                                temporary directory, and the program prints its path.
         --corpus <DIR>          The directory of the songs. The stage reads each
                                 *.mid file in it. --training, --lane-diag and
                                 --stage sanity need it.
 
 ARGS:
-    -- <EXTRA_ARGS>             All arguments after -- are forwarded verbatim.
+    -- <EXTRA_ARGS>             The program keeps all arguments after -- as given.
 ";
 
 /// Why [`AppArgs::parse`] stops.
@@ -108,35 +112,35 @@ pub enum ArgsError {
     MissingCorpus,
 }
 
-/// Parsed command-line arguments. For field descriptions, see [`HELP`].
+/// The parsed command-line arguments. [`HELP`] describes each field.
 #[derive(Debug)]
 pub struct AppArgs {
-    /// Which stage/task to run.
+    /// The stage to run.
     pub stage: Stage,
     /// Whether to run training.
     pub training: bool,
     /// Whether to run inference.
     pub inference: bool,
-    /// Run the lane-identity dump instead of training/inference.
+    /// Whether to run the lane-identity dump, in place of the training and the inference.
     /// See `auto_regressive::generation::lane_diag`.
     pub lane_diag: bool,
-    /// Whether to delete existing model/optim artifacts before training.
+    /// Whether to delete the old model and optimizer artifacts before training.
     pub remove_artifacts: bool,
-    /// Optional path to load the training config from.
+    /// The optional path of the training config to load.
     pub training_config: Option<PathBuf>,
-    /// Optional path to load the model config from.
+    /// The optional path of the model config to load.
     pub model_config: Option<PathBuf>,
-    /// Directory for configs, model weights, and optimizer state.
+    /// The directory of the configs, the model weights and the optimizer state.
     pub artifacts_path: PathBuf,
     /// The corpus directory: the stage reads each `*.mid` file in it. Read it with
     /// [`Self::corpus`].
     corpus: Option<PathBuf>,
-    /// Arguments after `--`, forwarded verbatim to downstream processing.
+    /// The arguments after `--`, as given. No code of this crate reads them.
     pub extra_args: Vec<OsString>,
 }
 
 impl AppArgs {
-    /// Parse [`AppArgs`] from `std::env::args_os` (handles `--`, `-h/--help`).
+    /// Parse [`AppArgs`] from `std::env::args_os`. It handles `--` and `-h/--help`.
     pub fn parse() -> Result<Self, ArgsError> {
         // Skip the executable path.
         Self::parse_from(std::env::args_os().skip(1).collect())
@@ -149,7 +153,7 @@ impl AppArgs {
         // Find and process `--`.
         let extra_args = if let Some(dash_dash) = args.iter().position(|arg| arg == "--") {
             let later_args = args.drain(dash_dash + 1..).collect();
-            args.pop(); // remove the `--`
+            args.pop(); // drop the `--`
             later_args
         } else {
             Vec::new()
@@ -171,7 +175,7 @@ impl AppArgs {
             pargs.opt_value_from_os_str(["-c", "--training-config"], parse_path)?;
         let model_config = pargs.opt_value_from_os_str(["-m", "--model-config"], parse_path)?;
         let corpus = pargs.opt_value_from_os_str("--corpus", parse_path)?;
-        // must parse flags after values
+        // the flags must parse after the values
         let training = pargs.contains(["-t", "--training"]);
         let inference = pargs.contains(["-i", "--inference"]);
         let lane_diag = pargs.contains("--lane-diag");
@@ -225,9 +229,10 @@ impl AppArgs {
             .expect("this stage reads songs and needs --corpus <dir>")
     }
 
-    /// Filename prefix for this stage's artifacts, so a run and the sanity dumps can share
-    /// one artifacts directory without clobbering each other. Applied to every persisted
-    /// model/config/optim/state file and every created sub-directory (`{prefix}sample-…`).
+    /// The file name prefix of the artifacts of this stage. Thus a run and the sanity dumps can
+    /// share one artifacts directory, and neither writes over the files of the other. Each
+    /// persisted model, config, optimizer and state file has the prefix. So do the
+    /// sub-directories of a training run (`{prefix}sample-…`, `{prefix}tensorboard`).
     pub fn prefix(&self) -> &'static str {
         match self.stage {
             Stage::Ar => "ar-",
@@ -235,7 +240,9 @@ impl AppArgs {
         }
     }
 
-    /// Create the artifacts directory (removing model/optim first if requested).
+    /// Create the artifacts directory. With `--remove-artifacts` and `--training`, first
+    /// delete the old model and optimizer artifacts (see the free function
+    /// `create_artifact_dir`).
     pub fn create_artifact_dir(&self) {
         create_artifact_dir(
             &self.artifacts_path,
@@ -252,7 +259,7 @@ impl AppArgs {
         save_config(&path, training_config, "training config")
     }
 
-    /// Load the training config (from `--training-config` or the artifacts dir).
+    /// Load the training config, from `--training-config` or from the artifacts directory.
     pub fn load_training_config<C: Config>(&self) -> Option<C> {
         self.training_config
             .as_ref()
@@ -273,7 +280,7 @@ impl AppArgs {
         save_config(&path, model_config, "model config")
     }
 
-    /// Load the model config (from `--model-config` or the artifacts dir).
+    /// Load the model config, from `--model-config` or from the artifacts directory.
     pub fn load_model_config<C: ModelConfigExt>(&self) -> Option<C> {
         self.model_config
             .as_ref()
@@ -309,7 +316,7 @@ impl AppArgs {
         )
     }
 
-    /// Load the model if saved, otherwise initialise a new one and save it.
+    /// Load the saved model. If there is none, initialise a new model and save it.
     pub fn load_or_save_model<C: ModelConfigExt>(
         &self,
         model_config: &C,
@@ -332,34 +339,34 @@ impl AppArgs {
         )
     }
 
-    /// Save model weights into the artifacts directory under a custom base name
-    /// (e.g. a per-checkpoint `model-e{epoch}-it{step}`), stage-prefixed like the
-    /// canonical [`MODEL_NAME`] file but kept separate from it. The written file is
-    /// marked **read-only** — history checkpoints are immutable snapshots (only
-    /// `prune_checkpoints` removes them; unlinking is unaffected by file perms).
+    /// Save the model weights into the artifacts directory, under a custom base name (for
+    /// example `model-e{epoch}-it{step}` for one checkpoint). The name has the stage prefix,
+    /// as the canonical [`MODEL_NAME`] file has, but it is a separate file. The function marks
+    /// the file **read-only**, because a history checkpoint is an immutable snapshot. Only
+    /// `prune_checkpoints` deletes it. The file permissions do not stop a delete.
     pub fn save_model_as(&self, name: &str, model: &impl Module) {
         let base = format!("{}{name}", self.prefix());
         save_model(&self.artifacts_path, &base, model);
         set_readonly(&record_path(&self.artifacts_path.join(&base)));
     }
 
-    /// Save optimizer state into the artifacts directory under a custom base name
-    /// (e.g. a per-checkpoint `optim-e{epoch}-it{step}`), stage-prefixed like the
-    /// canonical [`OPTIM_NAME`] file but kept separate from it. Written read-only
-    /// (see [`Self::save_model_as`]).
+    /// Save the optimizer state into the artifacts directory, under a custom base name (for
+    /// example `optim-e{epoch}-it{step}` for one checkpoint). The name has the stage prefix,
+    /// as the canonical [`OPTIM_NAME`] file has, but it is a separate file. The file is
+    /// read-only (see [`Self::save_model_as`]).
     pub fn save_optim_as(&self, name: &str, optim: &ModuleOptimizer) {
         let base = format!("{}{name}", self.prefix());
         save_optim(&self.artifacts_path, &base, optim);
         set_readonly(&record_path(&self.artifacts_path.join(&base)));
     }
 
-    /// Keep at most `limit` historical checkpoint pairs in the artifacts dir,
-    /// deleting the oldest (by file mtime). History files are the per-training-step
-    /// `{prefix}model-*` / `{prefix}optim-*` binaries written by
-    /// [`Self::save_model_as`] / [`Self::save_optim_as`]; the canonical
-    /// `{prefix}model` / `{prefix}optim` files are **never** touched. `limit == 0`
-    /// disables pruning (keep all history). Scans the directory each call, so it
-    /// also reclaims history left by an earlier (resumed) run.
+    /// Keep at most `limit` history checkpoint pairs in the artifacts directory, and delete
+    /// the oldest pairs (by file mtime). The history files are the `{prefix}model-*` and
+    /// `{prefix}optim-*` files of each checkpoint, which [`Self::save_model_as`] and
+    /// [`Self::save_optim_as`] write. This function **never** touches the canonical
+    /// `{prefix}model` and `{prefix}optim` files. `limit == 0` turns the prune off and keeps
+    /// all the history. Each call reads the directory again, so it also deletes the history
+    /// of an earlier run in the same directory.
     pub fn prune_checkpoints(&self, limit: usize) {
         if limit == 0 {
             return;
@@ -368,9 +375,9 @@ impl AppArgs {
         let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
         let suffix = format!(".{ext}");
 
-        // Collect history model files as (ckpt_name, mtime). The trailing `-` in
-        // `model_prefix` excludes the canonical `{prefix}model.{ext}` (a separate
-        // copy, not a history file) and the `{prefix}model_config.json` files.
+        // Collect the history model files as (ckpt_name, mtime). The trailing `-` of
+        // `model_prefix` excludes the canonical `{prefix}model.{ext}` (a separate file, not a
+        // history file) and the `{prefix}model_config.json` file.
         let read = match std::fs::read_dir(&self.artifacts_path) {
             Ok(r) => r,
             Err(e) => {
@@ -400,9 +407,9 @@ impl AppArgs {
         if ckpts.len() <= limit {
             return;
         }
-        // Oldest first; drop everything beyond the newest `limit`. The newest
-        // (the one mirrored into the canonical files) is always within `limit`
-        // (>= 1 here), so it is never removed.
+        // Oldest first. Delete each pair that is older than the newest `limit` pairs. The
+        // newest pair (the one that the canonical files copy) is always among them, because
+        // `limit >= 1` here. Thus the prune never deletes it.
         ckpts.sort_by_key(|(_, mtime)| *mtime);
         let remove_count = ckpts.len() - limit;
         for (ckpt, _) in ckpts.into_iter().take(remove_count) {
@@ -418,15 +425,14 @@ impl AppArgs {
         }
     }
 
-    /// Mirror the newest checkpoint pair `{prefix}model-{ckpt}` /
-    /// `{prefix}optim-{ckpt}` into the canonical `{prefix}model` / `{prefix}optim`
-    /// files, so loading the canonical name always yields the newest weights.
+    /// Copy the newest checkpoint pair, `{prefix}model-{ckpt}` and `{prefix}optim-{ckpt}`,
+    /// onto the canonical `{prefix}model` and `{prefix}optim` files. Thus a load of the
+    /// canonical name always gives the newest weights.
     ///
-    /// Implemented as a plain **file copy** (not a symlink) to stay portable:
-    /// Windows symlink creation needs a special privilege, whereas a copy works
-    /// everywhere and keeps the canonical files self-contained. The canonical
-    /// files are the mutable "latest" pointer; the history snapshots stay
-    /// read-only and immutable.
+    /// It is a plain **file copy**, not a symlink, so that it is portable. On Windows, a
+    /// symlink needs a special privilege. A copy works on each platform, and each canonical
+    /// file is complete by itself. The canonical files are the mutable "latest" pointer. The
+    /// history snapshots stay read-only and immutable.
     pub fn update_canonical(&self, ckpt: &str) {
         let ext = RECORD_EXT;
         for base in [MODEL_NAME, OPTIM_NAME] {
@@ -436,23 +442,23 @@ impl AppArgs {
             let dst = self
                 .artifacts_path
                 .join(format!("{}{base}.{ext}", self.prefix()));
-            // Remove any existing canonical first: a prior copy may have inherited
-            // the source's read-only bit, which would make `copy` fail to truncate
-            // it (unlinking ignores the read-only bit).
+            // Delete the old canonical file first. An earlier copy may have the read-only bit
+            // of its source, and then `copy` cannot truncate it. A delete ignores the
+            // read-only bit.
             std::fs::remove_file(&dst).ok();
             if let Err(e) = std::fs::copy(&src, &dst) {
                 log::warn!("update_canonical: copy {src:?} -> {dst:?} failed: {e}");
                 continue;
             }
-            // Keep the canonical writable — only the history snapshots are frozen.
+            // Keep the canonical file writable. Only the history snapshots are read-only.
             set_writable(&dst);
         }
     }
 
-    /// Scan the artifacts dir for per-training-step history checkpoints
-    /// `{prefix}model-e{epoch}-it{step}.{ext}` and return the `(epoch, step)` of
-    /// the newest (largest `step`), or `None` when there is no history to resume
-    /// from. Used to continue a run started against a pre-existing directory.
+    /// Search the artifacts directory for the history checkpoints
+    /// `{prefix}model-e{epoch}-it{step}.{ext}`. Return the `(epoch, step)` of the newest
+    /// (the largest `step`), or `None` when there is no history to resume from. A run on an
+    /// existing directory uses it to continue.
     pub fn latest_checkpoint(&self) -> Option<(usize, usize)> {
         let ext = RECORD_EXT;
         let model_prefix = format!("{}{MODEL_NAME}-", self.prefix());
@@ -476,9 +482,9 @@ impl AppArgs {
         best
     }
 
-    /// Persist the current global training step (the optimizer-step counter that
-    /// drives the LR schedule) so a future run can resume the schedule. Writes the
-    /// canonical [`TRAINING_STATE_FILE`] (latest training step).
+    /// Save the current global training step: the optimizer counter that drives the LR
+    /// schedule. Thus a later run can resume the schedule. It writes the canonical
+    /// [`TRAINING_STATE_FILE`].
     pub fn save_step(&self, step: usize) {
         let path = self
             .artifacts_path
@@ -503,7 +509,7 @@ impl AppArgs {
         )
     }
 
-    /// Load the optimizer if saved, otherwise initialise a new one and save it.
+    /// Load the saved optimizer. If there is none, initialise a new optimizer and save it.
     pub fn load_or_save_optim(&self, optim_config: &AdamWConfig) -> ModuleOptimizer {
         self.load_optim(optim_config).unwrap_or_else(|| {
             println!("Initializing new optim");
@@ -514,30 +520,28 @@ impl AppArgs {
     }
 }
 
-/// `pico-args` value parser turning an `OsStr` into a `PathBuf`.
+/// The `pico-args` value parser that turns an `OsStr` into a `PathBuf`.
 pub fn parse_path(s: &std::ffi::OsStr) -> Result<std::path::PathBuf, &'static str> {
     Ok(s.into())
 }
 
-/// Parse a checkpoint stem `e{epoch}-it{step}` (as written by the training loops)
-/// into `(epoch, step)`. Returns `None` for any other shape.
+/// Parse a checkpoint stem `e{epoch}-it{step}`, the name that the training loop writes,
+/// into `(epoch, step)`. Any other shape gives `None`.
 fn parse_ckpt(ckpt: &str) -> Option<(usize, usize)> {
     let (epoch, step) = ckpt.strip_prefix('e')?.split_once("-it")?;
     Some((epoch.parse().ok()?, step.parse().ok()?))
 }
 
-/// Create the artifacts directory; when `delete` is set, remove any existing
-/// (stage-`prefix`ed) `model`/`optim`/`training_state` files first — including
-/// the per-training-step checkpoint history (`model-*`/`optim-*`), so a wiped run does
-/// not accidentally resume from a stale epoch.
+/// Create the artifacts directory. When `delete` is set, first delete the `model`, `optim`
+/// and `training_state` files with the stage `prefix`. This includes the checkpoint history
+/// (`model-*` and `optim-*`), so that a wiped run does not resume from an old epoch.
 pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
     if delete {
         let model = record_path(&artifact_dir.join(format!("{prefix}{MODEL_NAME}")));
         let optim = record_path(&artifact_dir.join(format!("{prefix}{OPTIM_NAME}")));
         let state = artifact_dir.join(format!("{prefix}{TRAINING_STATE_FILE}"));
-        // AE lane-sampler state (plain text, persists across restarts): wipe it too so a
-        // reused dir can't resume the hunter from a stale catalog/scores against a fresh
-        // model. Harmless no-ops when the files are absent (e.g. the AR stage).
+        // No code of this crate writes these two files, but an old run directory can hold
+        // them. The delete does nothing when a file is absent.
         let lane_scores = artifact_dir.join(format!("{prefix}{LANE_SCORES_FILE}"));
         let lane_catalog = artifact_dir.join(format!("{prefix}{LANE_CATALOG_FILE}"));
         println!("removing {model:?}, {optim:?} and {state:?}");
@@ -547,7 +551,7 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
         std::fs::remove_file(&lane_scores).ok();
         std::fs::remove_file(&lane_catalog).ok();
 
-        // Also clear the history pairs so `latest_checkpoint` finds nothing.
+        // Also delete the history pairs, so that `latest_checkpoint` finds nothing.
         let model_hist = format!("{prefix}{MODEL_NAME}-");
         let optim_hist = format!("{prefix}{OPTIM_NAME}-");
         if let Ok(read) = std::fs::read_dir(artifact_dir) {
@@ -568,41 +572,38 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
 pub const TRAINING_CONFIG_FILE: &str = "training_config.json";
 /// Filename for the persisted model config.
 pub const MODEL_CONFIG_FILE: &str = "model_config.json";
-/// Filename for the persisted mutable training state (the global training-step
-/// counter that drives the LR schedule), enabling schedule-resume.
+/// Filename for the persisted mutable training state: the global training step that drives
+/// the LR schedule. A resumed run reads it to resume the schedule.
 pub const TRAINING_STATE_FILE: &str = "training_state.json";
-/// Filename for the AE per-lane loss "ceiling" scores
-/// (`crate::auto_encoder::lane_score::LaneScores`) — mutable training state that
-/// persists across the periodic restart, wiped on `-r` alongside model/optim/state.
+/// Filename of the lane scores. [`create_artifact_dir`] deletes it on `-r`, with the model,
+/// optimizer and state files. No code of this crate writes it.
 pub const LANE_SCORES_FILE: &str = "lane_scores.csv";
-/// Filename for the AE loss-hunting sampler's lane catalog
-/// (`crate::auto_encoder::lane_hunter::LaneHunter`) — same lifecycle as
-/// [`LANE_SCORES_FILE`].
+/// Filename of the lane catalog. It has the same lifecycle as [`LANE_SCORES_FILE`].
 pub const LANE_CATALOG_FILE: &str = "lane_catalog.csv";
 
-/// Mutable training state persisted alongside the model checkpoints.
+/// The mutable training state that persists next to the model checkpoints.
 ///
-/// Currently just the global training-step counter (the input to the LR
-/// schedule). Kept as its own JSON so a future run can resume the schedule
-/// without re-deriving the training step from epoch/patch bookkeeping.
+/// It holds only the global training step, the input of the LR schedule. It is a separate
+/// JSON file, so a later run can resume the schedule. The run does not derive the training
+/// step again from other counters.
 #[derive(Config, Debug)]
 pub struct TrainingState {
-    /// Global, 0-indexed training step reached at the last checkpoint.
+    /// The global training step (from 0) at the last checkpoint.
     pub step: usize,
 }
 /// Base filename (without extension) for the persisted model weights.
 pub const MODEL_NAME: &str = "model";
 /// Base filename (without extension) for the persisted optimizer state.
 pub const OPTIM_NAME: &str = "optim";
-/// Canonical burnpack file extension appended to the model/optim records.
+/// The burnpack file extension of the model and optimizer records.
 ///
-/// `ModuleRecord`/`ModuleOptimizer` save/load auto-append this when the path
-/// carries no extension; spelling it out lets the existence checks, pruning, and
-/// canonical-copy logic match the files actually written.
+/// The save and the load of `ModuleRecord` and `ModuleOptimizer` append it when the path
+/// has no extension. With this constant, the existence checks, the prune and the canonical
+/// copy match the files on disk.
 pub const RECORD_EXT: &str = "bpk";
 
-/// Append the recorder's file extension to a base path (avoids relying on the
-/// unstable `Path::with_added_extension`).
+/// Append the record file extension to a base path. It does not use the unstable
+/// `Path::with_added_extension`.
 fn record_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".");
@@ -610,16 +611,16 @@ fn record_path(base: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Mark a file read-only (best-effort; logs a warning on failure). Used for the
-/// immutable per-training-step history checkpoints. Note unlinking the file later (e.g. in
-/// `prune_checkpoints`) is governed by directory write permission, not this bit.
-/// `set_readonly`/`set_writable` are cross-platform (std maps the bit per OS).
+/// Mark a file read-only, with best effort: a failure logs a warning. The immutable history
+/// checkpoints use it. A later delete of the file (for example in `prune_checkpoints`)
+/// depends on the write permission of the directory, not on this bit. `set_readonly` and
+/// `set_writable` work on each OS, because std maps the bit for each OS.
 fn set_readonly(path: &Path) {
     set_perms_readonly(path, true);
 }
 
-/// Clear the read-only bit (best-effort). Used for the canonical "latest" copies,
-/// which `update_canonical` overwrites each checkpoint.
+/// Clear the read-only bit, with best effort. The canonical "latest" files use it, because
+/// `update_canonical` writes them again at each checkpoint.
 fn set_writable(path: &Path) {
     set_perms_readonly(path, false);
 }
@@ -662,14 +663,14 @@ pub fn save_model(artifact_dir: &Path, name: &str, model: &impl Module) {
     model
         .clone()
         .into_record()
-        .save(path) // ext added automatically
+        .save(path) // the save appends the extension
         .expect("Failed to save the model");
 }
 
 /// Load model weights from `artifact_dir`/`name`, or `None` if absent.
 ///
-/// `load_record` restores each parameter's persisted `ParamId`, so the ParamId-keyed
-/// optimizer state stays associated across process relaunches.
+/// `load_record` restores the persisted `ParamId` of each parameter. `ParamId` keys the
+/// optimizer state, so that state stays with its parameter across process relaunches.
 pub fn load_model<C: ModelConfigExt>(
     artifact_dir: &Path,
     name: &str,
@@ -681,7 +682,8 @@ pub fn load_model<C: ModelConfigExt>(
     let exists = std::fs::exists(&path_ext).expect("failed to check model path");
     if exists {
         println!("Loading model from {path_ext:?}");
-        let record = ModuleRecord::load(path).expect("Failed to load the model record"); // ext added automatically
+        // the load appends the extension
+        let record = ModuleRecord::load(path).expect("Failed to load the model record");
         let model = model_config.init(device).load_record(record);
         Some(model)
     } else {
@@ -694,13 +696,13 @@ pub fn save_optim(artifact_dir: &Path, name: &str, optim: &ModuleOptimizer) {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
     println!("Saving optim to {path_ext:?}");
-    optim.save(path).expect("Failed to save the optim"); // ext added automatically
+    optim.save(path).expect("Failed to save the optim"); // the save appends the extension
 }
 
 /// Load optimizer state from `artifact_dir`/`name`, or `None` if absent.
 ///
-/// Optimizer state is keyed by `ParamId`; [`load_model`] preserves the persisted ids,
-/// so the loaded state lands on the resumed model's parameters.
+/// `ParamId` keys the optimizer state. [`load_model`] keeps the persisted ids, so the loaded
+/// state goes to the parameters of the resumed model.
 pub fn load_optim(
     artifact_dir: &Path,
     name: &str,
