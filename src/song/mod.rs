@@ -1,5 +1,5 @@
-//! The **MIDI data representation** — everything between a `.mid` file and the tensor the
-//! model consumes, shared by training, generation and the `--stage sanity` diagnostics.
+//! The **MIDI data representation**: all the code between a `.mid` file and the tensor that the
+//! model reads. Training, generation and the `--stage sanity` diagnostics share it.
 //!
 //! - [`note_sequence`]: parse (`midly`) → quantized musical steps → moving-hand finger
 //!   assignment → the stack expansion (`expand_lane`) → `to_tensor`.
@@ -11,6 +11,8 @@
 
 pub mod clock;
 pub mod corpus;
+/// The program ↔ class tables, the group × member axes of the instrument, the drum keys
+/// (`DRUM_KEYS`) and the drum lane (`DRUM_LANE`).
 pub mod instruments;
 pub mod io;
 pub mod note_sequence;

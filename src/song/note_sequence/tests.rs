@@ -1,16 +1,17 @@
 //! Tests for the note-sequence representation.
 //!
-//! The centrepiece is [`expand_lane`] — the V2 stack serialization that turns a
-//! simultaneous multi-finger change into a run of atomic single-change ticks with a
-//! look-ahead stack bit. Its invariants are subtle and load-bearing for both the AE
-//! grammar and generation freeze:
-//!   - exactly one **settled** tick (stack bit `0`) per musical step,
-//!   - the settled tick reconstructs the note content of the musical step,
-//!   - a cold chord serializes instrument-first then fingers ascending,
-//!   - Phase-B held keys persist across rests.
+//! The main subject is [`expand_lane`]: the stack serialization. It turns a change of many
+//! fingers at once into a run of ticks with one change each, and a look-ahead stack bit.
+//! Its invariants are subtle, and the stacked grammar and the generation freeze depend on
+//! them:
+//!   - exactly one **settled** tick (stack bit `0`) for each musical step,
+//!   - the settled tick holds the note content of the musical step again,
+//!   - a cold chord serializes the instrument first, then the fingers in ascending order,
+//!   - the held keys persist across rests.
 //!
-//! We also pin [`sorted_finger_slots`], the [`SingleTickNotes::to_tensor`] io layout
-//! (stack bit + Phase-B overlay), and the tick predicates.
+//! The tests also pin [`sorted_finger_slots`], the io layout of
+//! [`SingleTickNotes::to_tensor`] (the stack bit and the held-key overlay), and the tick
+//! predicates.
 
 use super::*;
 
@@ -18,8 +19,8 @@ fn cfg() -> IoConfig {
     IoConfig::new()
 }
 
-/// A musical step: an instrument plus a set of sounding keys (finger slots left `None`
-/// so `expand_lane` derives them via the pitch sort).
+/// A musical step: an instrument and a set of sounding keys. The finger slots stay `None`,
+/// so `expand_lane` takes them from the pitch sort.
 fn musical_step(c: &IoConfig, instr: Option<usize>, keys: &[u8]) -> SingleTickNotes {
     let mut t = SingleTickNotes::new(c);
     t.set_instrument(instr.map(InstrumentIndex));
@@ -53,7 +54,7 @@ fn sorted_finger_slots_drops_highest_pitched_overflow() {
     for &c in &[11usize, 21, 31] {
         multi[c] = 1.;
     }
-    // only 2 fingers ⇒ the highest class (31) is dropped.
+    // only 2 fingers ⇒ the function drops the highest class (31).
     assert_eq!(vec![11, 21], sorted_finger_slots(&multi, 2));
 }
 
@@ -89,7 +90,7 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
     let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
     assert_eq!(vec![true, true, true, false], bits);
 
-    // instrument is slotted first, so every emitted tick already carries it.
+    // the instrument applies first, so each emitted tick already carries it.
     assert!(
         out.iter()
             .all(|t| t.get_instrument() == Some(InstrumentIndex(0)))
@@ -106,14 +107,14 @@ fn expand_lane_serializes_a_cold_chord_instrument_first_then_fingers() {
 #[test]
 fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment() {
     let c = cfg();
-    // the same cold chord as above, now with the opening lead-in prepended.
+    // the same cold chord as above, with the opening lead-in before it.
     let lane = vec![musical_step(&c, Some(0), &[60, 64, 67])];
     let out = expand_lane(&lane, &c, true);
 
-    // Two ticks, whatever the lane index: a pre-turn lane tick and the establishment that
-    // names the lane's one change in the opening musical step. Spreading the 16 lanes out over
-    // 16 global ticks is the GRID's job now — it serializes them like the changes of any
-    // other musical step.
+    // Two ticks, whatever the lane index: a pre-turn lane tick and the instrument tick. The
+    // instrument tick names the one change of the lane in the opening musical step. The GRID
+    // spreads the 16 lanes over 16 global ticks. It serializes them as it serializes the
+    // changes of any other musical step.
     let bits: Vec<bool> = out[..2].iter().map(|t| t.stack_bit).collect();
     assert_eq!(vec![true, false], bits);
     assert!(out[0].is_empty());
@@ -122,8 +123,8 @@ fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment(
     assert_eq!(Some(InstrumentIndex(0)), out[1].get_instrument());
     assert!(!out[1].has_any_note());
 
-    // the lead-in CONSUMED the establishment: the song's first musical step is now the 3 finger
-    // strikes alone (one fewer tick than the un-prepended expansion's 4).
+    // the lead-in CONSUMED the instrument set. The first musical step of the song is the 3
+    // finger strikes alone: one tick less than the 4 of the expansion with no lead-in.
     let song_ticks = &out[2..];
     assert_eq!(3, song_ticks.len());
     assert_eq!(
@@ -138,20 +139,20 @@ fn expand_lane_lead_in_waits_its_turn_and_consumes_the_instrument_establishment(
 #[test]
 fn expand_lane_lead_in_on_a_lane_that_names_no_instrument_is_a_plain_null_tick() {
     let c = cfg();
-    // an unused lane still takes its turn — "this lane is silent" is part of the opening
-    // arrangement — so it emits the lead-in shape with `none` as its establishment.
+    // an unused lane still takes its turn: "this lane is silent" is part of the opening
+    // arrangement. So it emits the lead-in shape, with `none` as its instrument.
     let lane = vec![musical_step(&c, None, &[]), musical_step(&c, None, &[])];
     let out = expand_lane(&lane, &c, true);
-    // the pre-turn lane tick + its own (empty) establishment, then the song's 2 changeless musical
-    // steps.
+    // the pre-turn lane tick and its own (empty) instrument tick, then the 2 musical steps of
+    // the song with no change.
     assert_eq!(2 + 2, out.len());
     assert!(out.iter().all(|t| t.is_empty()));
     assert_eq!(
         vec![true, false, false, false],
         out.iter().map(|t| t.stack_bit).collect::<Vec<_>>()
     );
-    // it still NAMES a change, so it still costs the grid one global tick: "this lane is
-    // unused" is a decision the opening arrangement has to make.
+    // it still NAMES a change, so it still costs the grid one global tick. "This lane is
+    // unused" is a decision of the opening arrangement.
     assert_eq!(
         vec![None, Some(ChangeSlot::Instrument), None, None],
         out.iter().map(|t| t.change).collect::<Vec<_>>()
@@ -165,7 +166,7 @@ fn expand_lane_settled_ticks_reconstruct_the_original_musical_steps() {
         musical_step(&c, Some(0), &[]),           // instrument set, silent
         musical_step(&c, Some(0), &[60]),         // single note
         musical_step(&c, Some(0), &[60, 64, 67]), // cold chord
-        musical_step(&c, Some(0), &[60]),         // release two voices
+        musical_step(&c, Some(0), &[60]),         // release two fingers
         musical_step(&c, Some(0), &[]),           // release all
     ];
     let out = expand_lane(&lane, &c, false);
@@ -174,8 +175,8 @@ fn expand_lane_settled_ticks_reconstruct_the_original_musical_steps() {
     let settled: Vec<&SingleTickNotes> = out.iter().filter(|t| !t.stack_bit).collect();
     assert_eq!(lane.len(), settled.len());
 
-    // and each settled tick reproduces the note-on + instrument of its musical step (polyphony is
-    // within the finger budget, so nothing is dropped).
+    // and each settled tick gives again the note-on and the instrument of its musical step. The
+    // chords fit the fingers, so no key drops.
     for (orig, got) in lane.iter().zip(settled.iter()) {
         assert_eq!(orig.note_on, got.note_on);
         assert_eq!(orig.get_instrument(), got.get_instrument());
@@ -194,7 +195,7 @@ fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
     assert!(!last.stack_bit); // settled rest tick
     // no fingers sounding...
     assert_eq!(vec![0; 8], last.note_on_finger_slots.clone().unwrap());
-    // ...but each finger still remembers its last-struck key (Phase-B).
+    // ...but each finger still holds its last struck key (the held key).
     assert_eq!(
         vec![61, 65, 68, 0, 0, 0, 0, 0],
         last.note_on_finger_held.clone().unwrap()
@@ -204,8 +205,8 @@ fn expand_lane_carries_phase_b_held_keys_across_a_rest() {
 #[test]
 fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
     let c = cfg();
-    // build a 2-note sustain WITHOUT a chord onset (one note per musical step), then release
-    // both at once — so the only stack under test is the simultaneous *release* (c = 2).
+    // build a sustain of 2 notes WITHOUT a chord onset (one note for each musical step). Then
+    // release both at once. So the only stack under test is the release at once (c = 2).
     let lane = vec![
         musical_step(&c, None, &[60]),     // strike C            → finger0, normal tick
         musical_step(&c, None, &[60, 64]), // add E (finger1)     → 1 change, normal tick
@@ -214,16 +215,16 @@ fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
     let out = expand_lane(&lane, &c, false);
     assert_eq!(4, out.len()); // 1 + 1 + 2
 
-    // only the release musical step stacks; its continuation tick carries the look-ahead bit.
+    // only the release musical step stacks. Its first tick carries the look-ahead bit.
     let bits: Vec<bool> = out.iter().map(|t| t.stack_bit).collect();
     assert_eq!(vec![false, false, true, false], bits);
 
     let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
-    // releases apply one-per-tick in ascending finger order: finger0 (C) lets go first while
-    // finger1 (E) still sustains, then finger1 releases on the settled tick.
+    // the releases apply one for each tick, in ascending finger order. finger0 (C) releases
+    // first while finger1 (E) still sustains. Then finger1 releases on the settled tick.
     assert_eq!(vec![0, 65, 0, 0, 0, 0, 0, 0], slots(2)); // finger0 released, finger1 (E=64) held
     assert_eq!(vec![0, 0, 0, 0, 0, 0, 0, 0], slots(3)); // settled: silence
-    // Phase-B: the settled rest tick still remembers both last-struck keys.
+    // the held keys: the settled rest tick still holds both last struck keys.
     assert_eq!(
         vec![61, 65, 0, 0, 0, 0, 0, 0],
         out[3].note_on_finger_held.clone().unwrap()
@@ -233,8 +234,8 @@ fn expand_lane_serializes_two_simultaneous_releases_lowest_finger_first() {
 #[test]
 fn expand_lane_treats_a_single_finger_relocation_as_one_tick() {
     let c = cfg();
-    // one melodic voice C → D. It is the same (lowest) finger relocating, i.e. ONE change,
-    // so it must NOT split — a relocation-strike is a single atomic event.
+    // one melodic finger C → D. The same (lowest) finger moves, so it is ONE change, and it
+    // must NOT split. A relocation strike is one atomic event.
     let lane = vec![
         musical_step(&c, None, &[60]), // C on finger0
         musical_step(&c, None, &[62]), // D on finger0 (relocation)
@@ -246,21 +247,21 @@ fn expand_lane_treats_a_single_finger_relocation_as_one_tick() {
     let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
     assert_eq!(vec![61, 0, 0, 0, 0, 0, 0, 0], slots(0)); // C (60→class61)
     assert_eq!(vec![63, 0, 0, 0, 0, 0, 0, 0], slots(1)); // D (62→class63)
-    // Phase-B held key moved with the relocation.
+    // the held key moved with the relocation.
     assert_eq!(63, out[1].note_on_finger_held.clone().unwrap()[0]);
 }
 
 #[test]
 fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
     let c = cfg();
-    // "release C, strike D" with nothing else sounding: the register relabel re-ranks the
-    // surviving note back onto finger0, so what sounds like release+strike (two events)
-    // collapses to a single finger0 relocation ⇒ ONE tick, not a stack. (Contrast with the
-    // simultaneous-release test: whether events split is decided by slot changes after the
-    // register relabel, not by counting note-ons/offs.)
+    // "release C, strike E" with nothing else sounding. The register relabel ranks the
+    // surviving note back onto finger0. So a release and a strike (two events) become one
+    // relocation of finger0 ⇒ ONE tick, not a stack. Compare the test of the release at once:
+    // the slot changes after the register relabel decide the split, not a count of note-ons
+    // and note-offs.
     let lane = vec![
         musical_step(&c, None, &[60]), // C on finger0
-        musical_step(&c, None, &[64]), // release C, strike E — E re-ranks onto finger0
+        musical_step(&c, None, &[64]), // release C, strike E: E ranks onto finger0
     ];
     let out = expand_lane(&lane, &c, false);
     assert_eq!(2, out.len());
@@ -274,16 +275,18 @@ fn expand_lane_folds_a_release_plus_higher_strike_into_one_relocation() {
 #[test]
 fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
     let c = cfg();
-    // Release the lowest note while striking one ABOVE the sustained note, forcing a full
-    // register re-rank: {C,E} → {E,G} relabels E from finger1 down to finger0 while G takes
-    // finger1, so BOTH finger0 and finger1 change slot ⇒ a 2-tick stack.
+    // Release the lowest note and strike one ABOVE the sustained note. This forces a full
+    // register re-rank. {C,E} → {E,G} moves E from finger1 down to finger0, and G takes
+    // finger1. So BOTH finger0 and finger1 change slot ⇒ a 2-tick stack.
     //
-    // Stack ordering is finger-INDEXED (ascending): at the intermediate tick finger0 has
-    // advanced to its new key (E) while finger1 still holds its previous key (also E, since
-    // the re-rank shifted the register down one) — so two fingers momentarily report the
-    // SAME key. This is ACCEPTED, not a bug: avoiding it would require abandoning the simple
-    // finger-indexed stack order, and the collision only ever lands on a non-rendered
-    // intermediate tick (the settled tick is collision-free and reconstructs correctly).
+    // The stack order follows the finger INDEX (ascending). At the intermediate tick, finger0
+    // is at its new key (E), and finger1 still holds its previous key. That key is also E,
+    // because the re-rank moved the register down by one. So two fingers show the SAME key for
+    // one tick. We ACCEPT this: it is not a bug. To prevent it, the stack order must stop
+    // following the finger index.
+    //
+    // The collision lands only on an intermediate tick, which does not render. The settled
+    // tick has no collision and gives the musical step correctly.
     let lane = vec![
         musical_step(&c, None, &[60]),     // C            → finger0
         musical_step(&c, None, &[60, 64]), // add E        → finger1 (slots [61,65])
@@ -298,11 +301,11 @@ fn expand_lane_rerank_may_transiently_collide_two_fingers_on_one_key() {
 
     let slots = |i: usize| out[i].note_on_finger_slots.clone().unwrap();
     // intermediate stack tick: finger0 → E (class65 = key64), finger1 still at its prev key,
-    // which is ALSO class65 — the accepted transient two-fingers-one-key collision.
+    // which is ALSO class65. This is the accepted short collision of two fingers on one key.
     assert_eq!(vec![65, 65, 0, 0, 0, 0, 0, 0], slots(2));
     // but the note-on multi-hot is a plain single key (key64 = class65 on), never doubled.
     assert_eq!(1., out[2].note_on[65]);
-    assert_eq!(0., out[2].note_on[0]); // not the rest sentinel — a note is sounding
+    assert_eq!(0., out[2].note_on[0]); // not the rest sentinel: a note sounds
     // settled tick is collision-free: E on finger0, G (67→class68) on finger1.
     assert_eq!(vec![65, 68, 0, 0, 0, 0, 0, 0], slots(3));
 }
@@ -346,8 +349,8 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     assert_eq!(1., v[pc(1, 70)]);
     assert_eq!(1., v[oct(1, 70)]);
 
-    // finger2 never struck ⇒ sentinel on + coordinates ALL-ZEROES ("position unknown" as
-    // no signal, not uniform — uniform key bins dragged instrument accuracy down).
+    // finger2 never struck ⇒ sentinel on, and coordinates ALL-ZEROES. "Position unknown" is
+    // no signal, not a uniform value. Uniform key bins drag the instrument accuracy down.
     assert_eq!(1., v[2 * width]);
     assert_eq!(
         vec![0.; width - 1],
@@ -358,8 +361,8 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
     // the tail of the io is `[… | stack | acting | change]`.
     let stack_at = c.io_dim() - c.change_bins() - c.acting_width() - c.stack_width();
     assert_eq!(1., v[stack_at]);
-    // this tick names no change, so it is not acting and its change segment is all-zero —
-    // the same shape a `none` instrument group leaves its member segment in.
+    // this tick names no change, so it does not act, and its change segment is all-zero. A
+    // `none` instrument group leaves its member segment in the same shape.
     assert_eq!(0., v[stack_at + 1]);
     assert_eq!(vec![0.; c.change_bins()], v[stack_at + 2..].to_vec());
 
@@ -389,9 +392,9 @@ fn to_tensor_lays_out_stack_bit_and_phase_b_held_keys() {
 
 #[test]
 fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
-    // The drum lane is excluded from the pitch-class × octave split: a GM percussion number
-    // names a sound, not a pitch, so lane 9 writes one slot of `DRUM_KEYS` and leaves the
-    // melodic coordinates zero. The same finger, same key, decoded two ways by lane.
+    // The drum lane does not use the pitch-class × octave split. A GM percussion number names
+    // a sound, not a pitch. So lane 9 writes one slot of `DRUM_KEYS` and leaves the melodic
+    // coordinates zero. The same finger and the same key give two encodings, by lane.
     let c = cfg();
     let width = c.note_on_finger_width();
     let device = Device::default();
@@ -430,8 +433,8 @@ fn to_tensor_writes_the_drum_lane_as_a_flat_vocabulary_slot() {
         "a melodic lane names no drum slot"
     );
 
-    // A key the corpus never plays on ch9 has no slot: the finger degrades to REST rather
-    // than aliasing onto a neighbouring percussion sound.
+    // A key that the corpus never plays on ch9 has no slot. The finger becomes a REST, and
+    // it does not alias onto a neighbouring percussion sound.
     let unplayed = 30usize;
     assert_eq!(
         None,
@@ -475,8 +478,8 @@ fn to_tensor_writes_the_instrument_as_group_and_member() {
         crate::song::instruments::InstrumentPick::Instrument(instrument)
     );
 
-    // No-instrument writes group 0 and leaves the member segment ALL-ZERO — there is no
-    // member to name, and the member loss is masked there.
+    // No-instrument writes group 0 and leaves the member segment ALL-ZERO. There is no
+    // member to name, and the loss masks the member there.
     let mut t0 = SingleTickNotes::new(&c);
     t0.set_instrument(None);
     let v0: Vec<f32> = t0
@@ -518,7 +521,7 @@ fn empty_and_note_predicates() {
     assert!(!noted.is_empty());
     assert!(noted.has_any_note());
 
-    // same_content ignores finger-slot bookkeeping, compares musical content only.
+    // same_content ignores the finger slots. It compares only the musical content.
     let mut a = SingleTickNotes::new(&c);
     a.set_on(u7::new(60));
     let mut b = SingleTickNotes::new(&c);
@@ -545,7 +548,7 @@ fn sticky_fingers_keep_a_held_key_on_its_finger() {
     let mut lane = vec![
         musical_step(&c, None, &[60]),     // 60 → finger0
         musical_step(&c, None, &[60, 64]), // 64 fills the next free finger (1)
-        musical_step(&c, None, &[64]),     // 60 released — 64 STAYS on finger1 (sticky)
+        musical_step(&c, None, &[64]),     // 60 released: 64 STAYS on finger1 (sticky)
     ];
     assign_sticky_fingers(&mut lane, &c);
     assert_eq!(
@@ -566,7 +569,7 @@ fn sticky_fingers_keep_a_held_key_on_its_finger() {
 #[test]
 fn moving_hand_relabels_fingers_by_register() {
     let c = cfg();
-    // two disjoint keys alternating; onset order (70 first) differs from pitch order.
+    // two disjoint keys alternate. The onset order (70 first) is not the pitch order.
     let mut lane = vec![
         musical_step(&c, None, &[70]),
         musical_step(&c, None, &[60]),
@@ -614,9 +617,9 @@ fn note_sequence_config_timing_matches_the_documented_grid() {
 // MIDI merge/parse (merge_events)
 // ---------------------------------------------------------------------------
 
-/// The multi-track merge that turns a raw `Smf` into a single delta-resolved event
-/// stream. We hand-build tiny `Smf`s so MIDI tick/µs accumulation, tempo changes, and the
-/// cross-track delta subtraction are all exactly predictable.
+/// The multi-track merge that turns a raw `Smf` into one event stream with resolved deltas.
+/// The tests build tiny `Smf`s by hand. So the sums of MIDI ticks and µs, the tempo changes and
+/// the delta subtraction across tracks are all exactly predictable.
 mod merge {
     use super::*;
     use midly::{Format, Header, Timing, TrackEvent, TrackEventKind};
@@ -665,7 +668,7 @@ mod merge {
             ev(0, eot()),
         ]]);
         let res = merge_events(s);
-        // tempo + 2 notes are kept; EndOfTrack is dropped.
+        // the merge keeps the tempo and the 2 notes. It drops EndOfTrack.
         assert_eq!(3, res.len());
         assert_eq!(0, midi_ticks(&res[0]));
         assert_eq!(480, midi_ticks(&res[1]));
@@ -691,8 +694,8 @@ mod merge {
 
     #[test]
     fn interleaves_two_tracks_by_global_midi_tick() {
-        // track0 fires at MIDI tick 0, track1 at MIDI tick 480 — the merge must subtract the
-        // consumed delta from the other track so the global MIDI tick stays monotonic.
+        // track0 fires at MIDI tick 0, track1 at MIDI tick 480. The merge must subtract the
+        // consumed delta from the other track, so that the global MIDI tick stays monotonic.
         let s = smf(vec![
             vec![ev(0, note_on(0, 60)), ev(960, eot())],
             vec![ev(480, note_on(1, 67)), ev(480, eot())],

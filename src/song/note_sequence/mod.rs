@@ -1,15 +1,16 @@
 //! The **note sequence**: from a parsed MIDI file to the stacked ticks of each lane and their
 //! io.
 //!
-//! [`notes_sequence`] reads a parsed `.mid` (a `midly` `Smf`) into quantized **musical steps**. For each
-//! musical step and each of the 16 channels, it keeps one [`SingleTickNotes`]: a 129-wide
-//! note-on multi-hot, a 129-wide note-off-after multi-hot and a one-hot instrument. The note-off
-//! stays inside this module, where it gives the restrikes. [`NoteSequenceConfig`] sets the
-//! quantization, the TPQN and the tempo.
+//! [`notes_sequence`] reads a parsed `.mid` (a `midly` `Smf`) into quantized **musical
+//! steps**. For each musical step and each of the 16 channels, it keeps one
+//! [`SingleTickNotes`]: a 129-wide note-on multi-hot, a 129-wide note-off-after multi-hot and a
+//! one-hot instrument. The note-off stays inside this module, where it gives the restrikes.
+//! [`NoteSequenceConfig`] sets the quantization, the TPQN and the tempo.
 //!
 //! **Fingers.** In each lane, [`assign_moving_hand_fingers`] gives each sounding key to one of
 //! `note_on_fingers` fingers (ADR-0012). [`assign_sticky_fingers`] is the causal layout that
-//! `FingerLayout::Sticky` selects. Generation keeps the finger slots of its own decode.
+//! `FingerLayout::Sticky` selects. Generation keeps the finger slots of its own decode
+//! (`reconcile_finger_slots`).
 //!
 //! **The stack expansion** ([`expand_lane`]). The model does not read musical steps. A musical
 //! step in which `c` change slots of a lane move becomes a stack of `c` ticks, one change in
@@ -17,9 +18,9 @@
 //! Each tick names its change ([`SingleTickNotes::change`]). The io carries that name as the
 //! `acting` column and the `change` one-hot.
 //!
-//! The stack bit ([`SingleTickNotes::stack_bit`]) is
-//! 1 when more ticks of the musical step follow. It is per lane on the stream of one lane, and
-//! global on the grid. [`expand_lane`] also writes the part of each lane in the lead-in.
+//! The stack bit ([`SingleTickNotes::stack_bit`]) is 1 when more ticks of the musical step
+//! follow. It is per lane on the stream of one lane, and global on the grid. [`expand_lane`]
+//! also writes the part of each lane in the lead-in.
 //!
 //! **The io writer** ([`SingleTickNotes::write_io`]) writes the layout of [`IoConfig`]. A
 //! resting finger carries its last struck key as an input, and all zeros before its first
@@ -38,34 +39,38 @@ use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use rand_distr::num_traits::Zero;
 use std::collections::{HashMap, HashSet};
 
+/// The notes of one song: one [`NoteSequence`] for each of the 16 channels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelsNotes {
+    /// The note sequence of each channel, by channel index.
+    /// [`smf_to_channels_notes`](crate::song::corpus::smf_to_channels_notes) puts each channel
+    /// in a lane, and there the index is the lane.
     pub channels: [NoteSequence; 16],
 
-    /// Canonical per-song id (filename hash), stamped by `midi_reader_worker` so the
-    /// AE's channel-by-channel training can key per-channel loss scores by
-    /// `(song, channel)` (see `crate::auto_encoder::lane_score::LaneId`). Defaults to `0`
-    /// at the content-only construction sites (reconstruction / sanity dumps) that never
-    /// score channels; only the training reader sets the real hash.
+    /// The id of the song: a hash of its file name
+    /// ([`song_hash`](crate::song::corpus::song_hash)). The training reader
+    /// ([`midi_reader_worker`](crate::song::corpus::midi_reader_worker)) writes it. The other
+    /// construction sites leave it at `0`.
     pub song_id: u64,
 }
 
-/// Which slot of a lane's io one tick changes — the atomic command of the stacked
-/// representation (see [`SingleTickNotes::change`]).
+/// The change slot that one tick changes in the io of its lane: the atomic command of the
+/// stacked grammar (see [`SingleTickNotes::change`]).
 ///
-/// Apply order inside a musical step is exactly this enum's order: the instrument first
-/// (the notes depend on it), then the changed fingers ascending.
+/// The apply order inside a musical step is the order of this enum. The instrument comes
+/// first, because the notes depend on it. The changed fingers follow in ascending order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeSlot {
-    /// The lane's instrument — **both** io axes, since `group` and `member` name one event.
+    /// The instrument of the lane. It covers **both** io axes, because `group` and `member`
+    /// name one event.
     Instrument,
-    /// One note-on finger: a strike, a relocation, a release or a re-articulation.
+    /// One note-on finger: a strike, a relocation, a release or a restrike.
     Finger(usize),
 }
 
 impl ChangeSlot {
-    /// This slot's column in the io's `change` one-hot: the instrument first, then the
-    /// fingers ascending (see [`IoConfig::change_bins`]).
+    /// The column of this slot in the `change` one-hot of the io: the instrument first, then
+    /// the fingers in ascending order (see [`IoConfig::change_bins`]).
     pub const fn index(self) -> usize {
         match self {
             Self::Instrument => 0,
@@ -73,7 +78,7 @@ impl ChangeSlot {
         }
     }
 
-    /// The inverse of [`Self::index`]; `None` for a column outside the segment.
+    /// The inverse of [`Self::index`]. It gives `None` for a column outside the segment.
     pub const fn from_index(index: usize, fingers: usize) -> Option<Self> {
         match index {
             0 => Some(Self::Instrument),
@@ -83,43 +88,47 @@ impl ChangeSlot {
     }
 }
 
-/// The io columns the **aligned grid** owns rather than the gathered tick: whether this lane
-/// is the one acting at this global tick, whether the musical step continues past it, and
-/// whether the restrike **pulse** of the lane tick has expired (see
-/// [`SingleTickNotes::write_io_with`]).
+/// The io columns that the **grid** owns, and not the gathered lane tick. They tell three
+/// things:
 ///
-/// Every other per-tick view is a pure gather off `AlignedGrid::locals`, and these cannot be:
-/// a lane waiting its turn — or already settled while another lane still moves — shows a lane
-/// tick that *did* name a change when it was current, and the stack bit is one global answer
-/// rather than sixteen. So the grid recomputes them per `(tick, lane)` and hands them here,
-/// upstream of the io writer, which is where the loss and the metrics read them from.
+/// - whether this lane is the acting lane at this global tick,
+/// - whether the musical step continues after this tick,
+/// - whether the restrike **pulse** of the lane tick expired (see
+///   [`SingleTickNotes::write_io_with`]).
+///
+/// Each other view of a tick is a pure gather from `AlignedGrid::locals`, but these cannot be.
+/// A waiting lane or a frozen lane shows a lane tick that *did* name a change when it was
+/// current. The stack bit is one global answer, not sixteen. So the grid computes them again
+/// for each `(tick, lane)` and gives them to the io writer here. The loss and the metrics read
+/// them from the io.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneTickOverlay {
-    /// Is this lane the one changing at this global tick?
+    /// Whether this lane is the acting lane at this global tick.
     pub acting: bool,
-    /// Do more ticks of this musical step follow?
+    /// Whether more ticks of this musical step follow.
     pub stack_bit: bool,
-    /// Is this lane **waiting** its turn — showing a lane tick from an EARLIER musical step?
+    /// Whether this lane is a **waiting** lane: it shows a lane tick of an EARLIER musical step.
     ///
-    /// Then its restrike bits are stale and must be dropped. A restrike is a one-tick pulse
-    /// belonging to the tick that names it, and that is the rule the rim copy reads
-    /// (`logit_view` repeats a restrike only while the lane tick's own stack bit says the musical
-    /// step continues, and clears it at the boundary). Without this the rim copy is *wrong* on a
-    /// real recurring pattern — a lane that re-articulates and then waits out the next musical
-    /// step keeps asserting the pulse for as many ticks as the wait lasts — and generation's
-    /// carried lane tick, which drops it, would disagree with the grid it is supposed to
-    /// reproduce.
+    /// Then its restrike bits are stale, and the io writer drops them. A restrike is a pulse of
+    /// one tick that belongs to the tick that names it. The rim copy reads the same rule.
+    /// `logit_view` repeats a restrike only while the stack bit of the lane tick says that the
+    /// musical step continues. It clears the restrike at the boundary.
     ///
-    /// A lane that already acted **in this musical step** is not waiting: its settled tick
-    /// belongs to the current musical step and its pulse is still live, which is what makes a
-    /// stack of changes inside one lane read as one articulation.
+    /// Without this flag, the rim copy is *wrong* on a real recurring pattern. A lane
+    /// restrikes, then waits through the next musical step, and its restrike bit stays set for
+    /// each tick of the wait. Generation drops the pulse from its carried lane tick, so it then
+    /// disagrees with the grid that it must reproduce.
+    ///
+    /// A frozen lane (it acted **in this musical step**) is not waiting. Its settled tick
+    /// belongs to the current musical step, and its pulse is still live. This is why a stack of
+    /// changes in one lane reads as one articulation.
     pub waiting: bool,
 }
 
 impl LaneTickOverlay {
-    /// The tick's own bookkeeping, for the ragged (un-aligned) uses: a tick acts iff it
-    /// names a change, and nothing is waiting outside the aligned grid.
-    /// [`SingleTickNotes::write_io`] is exactly this.
+    /// The columns that the tick gives itself, for the uses outside the grid. A tick acts if
+    /// and only if it names a change. No lane waits outside the grid.
+    /// [`SingleTickNotes::write_io`] uses exactly this.
     pub fn of(tick: &SingleTickNotes) -> Self {
         Self {
             acting: tick.change.is_some(),
@@ -140,99 +149,103 @@ pub struct SingleTickNotes {
 
     /// Either 0. or 1.
     ///
-    /// A `note_off_after` at time=T closes a previously open note-on from time=T-1 and before.
-    /// If both `note_on` and `note_off_after` happens at the same time=T,
-    /// then the `note_off_after` closes a previously opened `note_on` (from time=T-1 and earlier),
-    /// and the current `note_on` opens a new note.
+    /// A `note_off_after` at time T closes a note-on that opened at time T-1 or earlier. A
+    /// `note_on` and a `note_off_after` can occur at the same time T. Then the `note_off_after`
+    /// closes the earlier note (from time T-1 or before), and the `note_on` opens a new note.
     ///
-    /// Shape: [ [`IoConfig::note_on_bins`] ] (shares the note-on 129-key space).
-    /// It is not an output head. The restrike bit ([`Self::to_tensor`]) is derived from it.
+    /// Shape: [ [`IoConfig::note_on_bins`] ]. It shares the 129-key space of the note-on.
+    /// It is not an output head. The restrike bit ([`Self::to_tensor`]) comes from it.
     pub note_off_after: Vec<f32>,
 
     /// Either 0. or 1.
-    /// One-hot encoding for classification, sums to 1.
+    /// A one-hot for classification. Its sum is 1.
     ///
-    /// This is similar to [`InstrumentIndex`], but in here the first index,
-    /// when set, is reserved to represent a "no-instrument" class.
+    /// It is similar to [`InstrumentIndex`], but here the first index is the "no-instrument"
+    /// class.
     ///
     /// Shape: [ [`IoConfig::instrument_bins`] ].
     pub instrument: Vec<f32>,
 
-    /// Precomputed per-finger assignment for the note-on head: class indices (`0` =
-    /// rest), length [`IoConfig::note_on_fingers`]. `Some` once the lane was passed
-    /// through the layout selected by [`crate::song::io::FingerLayout`]
-    /// ([`assign_sticky_fingers`] / [`assign_moving_hand_fingers`]), or — at generation
-    /// — taken from the decode itself
-    /// (`crate::auto_regressive::generation::reconcile_finger_slots`); then
-    /// [`Self::to_tensor`] writes these slots (and derives the restrike bits off them)
-    /// instead of the per-tick pitch sort. `None` (ad-hoc null/seed ticks built off the
-    /// parse path) → fall back to the per-tick pitch sort (`sorted_finger_slots`).
+    /// The key of each note-on finger, as class indices (`0` = rest). Its length is
+    /// [`IoConfig::note_on_fingers`].
+    ///
+    /// It is `Some` after the layout that [`crate::song::io::FingerLayout`] selects
+    /// ([`assign_sticky_fingers`] or [`assign_moving_hand_fingers`]). At generation, it comes
+    /// from the decode itself (`crate::auto_regressive::generation::reconcile_finger_slots`).
+    /// Then [`Self::to_tensor`] writes these slots, and takes the restrike bits from them. When
+    /// it is `None` (a tick built outside the parse path, such as the pre-song io),
+    /// [`Self::to_tensor`] uses the pitch sort of the tick (`sorted_finger_slots`).
     pub note_on_finger_slots: Option<Vec<usize>>,
 
-    /// **Phase-B held keys** for the note-on head's *input* encoding: per finger, the
-    /// finger's last-struck key class (`1..=128`, `0` = never struck yet / no held key),
-    /// length [`IoConfig::note_on_fingers`]. Set by the stack-expansion pass
-    /// ([`expand_lane`]); `Some` only on expanded (AE-lane) ticks. When `Some`,
-    /// [`Self::to_tensor`] overlays the held key onto a **rest** finger's key channel
-    /// (the note-gate column stays `rest`, key carries the held position) — the input-only held-key
-    /// signal. `None` (parse/seed/AR ticks) → no overlay (bare rest sentinel, the
-    /// pre-Phase-B behavior).
+    /// The **held key** of each finger, for the *input* encoding of the note-on segment: the
+    /// last struck key class of the finger (`1..=128`, `0` = not struck yet). Its length is
+    /// [`IoConfig::note_on_fingers`].
+    ///
+    /// The stack expansion ([`expand_lane`]) and the generation re-encode set it. When it is
+    /// `Some`, [`Self::to_tensor`] writes the held key into the key columns of a **resting**
+    /// finger. The note-gate column stays at `rest`, and the key columns show the held position.
+    /// This signal is input only. When it is `None` (a parse tick), there is no overlay: a
+    /// resting finger writes only its rest sentinel.
     pub note_on_finger_held: Option<Vec<usize>>,
 
-    /// **Which slot this tick changes** — the atomic command the tick carries, written to
-    /// the io as the `acting` column plus the `change` one-hot (see
+    /// **The change slot that this tick changes**: the atomic command of the tick. The io
+    /// carries it as the `acting` column and the `change` one-hot (see
     /// [`IoConfig::change_bins`]).
     ///
-    /// The stacked representation's whole premise is that a tick applies **one** change;
-    /// this names it outright instead of leaving the model to recover it by diffing the lane
-    /// tick against the previous one. `None` = this tick changes nothing — a hold, a rest, or a
-    /// lane waiting its turn / already settled inside a globally serialized musical step.
-    /// The io then writes a `0` acting column and an **all-zero** `change` segment, exactly
-    /// the way a `none` instrument group leaves its member segment empty (and the change
-    /// loss is masked there for the same reason: there is nothing to name).
+    /// The premise of the stacked grammar is that a tick applies **one** change. This field
+    /// names that change, so the model does not have to find it from a diff of the lane tick
+    /// against the previous one. `None` means that this tick changes nothing: a hold, a rest, a
+    /// waiting lane or a frozen lane. The io then writes a `0` acting column and an
+    /// **all-zero** `change` segment. A `none` instrument group leaves its member segment empty
+    /// in the same way. The loss masks the change there for the same reason: there is nothing
+    /// to name.
     ///
-    /// Set by the stack-expansion pass ([`expand_lane`]) and by the generation re-encode;
-    /// `None` on parse / seed ticks, which carry no stack grammar.
+    /// The stack expansion ([`expand_lane`]) and the generation re-encode set it. It is `None`
+    /// on the parse ticks, which carry no stack grammar.
     pub change: Option<ChangeSlot>,
 
-    /// **Stack bit** (look-ahead): `1` iff **more stack ticks follow** this one — i.e. this
-    /// is NOT the settled/last tick of a serialized multi-change musical step (a "stack");
-    /// `false` on the last tick of a musical step and on normal single ticks. An input
-    /// feature *and* a sigmoid output head (see [`IoConfig::stack_width`]). Drives the positional clock
-    /// ([`crate::song::clock::ClockCursor::positions_ticks`]): the clock advances at a tick
-    /// iff the PREVIOUS tick's stack bit was `0`, so a stack is known at its first tick and
-    /// there is no circularity.
+    /// **Stack bit** (look-ahead): `1` if and only if **more ticks of the stack follow** this
+    /// one. So it is `false` on the settled tick of a musical step, which is the last tick of
+    /// its stack or its only tick. It is an input feature *and* a sigmoid output head (see
+    /// [`IoConfig::stack_width`]).
     ///
-    /// **Per-lane on an expanded lane, GLOBAL on the aligned grid.** [`expand_lane`] sets it
-    /// per lane (that lane's own serialized run), which is what
-    /// `segment_musical_steps` reads to cut
-    /// a lane into musical steps. The grid then serializes the *lanes* too, so a musical
-    /// step spans `Σᵢ cᵢ` ticks and the question "does this musical step continue?" is one
-    /// global answer: the aligned io writer overlays it onto **every** lane's column (see
-    /// [`LaneTickOverlay`]), and the model predicts one shared value. `false` on parse/seed ticks
-    /// (no stacks there).
+    /// It drives the positional clock ([`crate::song::clock::ClockCursor::positions_ticks`]).
+    /// The clock advances at a tick if and only if the stack bit of the PREVIOUS tick was `0`.
+    /// So the stack bit announces a stack at its first tick, and there is no circularity.
+    ///
+    /// **Per lane on an expanded lane, GLOBAL on the grid.** [`expand_lane`] sets it for each
+    /// lane, from the serialized run of that lane. `segment_musical_steps` reads it to cut a
+    /// lane into musical steps. It is `false` on the parse ticks, which have no stacks.
+    ///
+    /// The grid also serializes the *lanes*, so a musical step spans `Σᵢ cᵢ` ticks. Then "does
+    /// this musical step continue" has one global answer. The io writer of the grid writes it
+    /// into the column of **each** lane (see [`LaneTickOverlay`]), and the model predicts one
+    /// shared value.
     pub stack_bit: bool,
 }
 
+/// The notes of one channel, in time order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoteSequence {
     /// A sequence of [`SingleTickNotes`]: one for each musical step in the parse, and one for
     /// each tick after the stack expansion.
-    ///
-    /// A fully silent `Notes` is represented by `None`.
     pub notes: Vec<SingleTickNotes>,
 }
 
+/// One note of the parse: its channel, its key, its start and length in musical steps, and
+/// its instrument.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NoteEvent {
+    /// The MIDI channel of the note.
     pub channel: u4,
+    /// The MIDI key of the note.
     pub key: u7,
-    /// In musical steps. The default should be 1.
+    /// The length of the note, in musical steps. The parse starts it at 1.
     pub duration: u28,
     /// The musical step of the note-on.
     pub abs_musical_step: u28,
 
-    /// The instrument this is being played on.
+    /// The instrument that plays the note.
     pub instrument: Option<InstrumentIndex>,
 }
 
@@ -243,19 +256,19 @@ pub struct NoteEvent {
 ///   - quantization==256 -> 133.33 ms/musical step, 450 musical steps/min.
 ///   - quantization==192 -> 100.00 ms/musical step, 600 musical steps/min (default).
 ///   - quantization==64 -> 33.33 ms/musical step, 1800 musical steps/min.
-///   - quantization==32 -> 16.17 ms/musical step, 3711 musical steps/min.
-///   - quantization==19 -> 9.90 ms/musical step, 6061 musical steps/min.
-///   - quantization==2 -> 1.04 ms/musical step, 57692 musical steps/min.
-///   - quantization==1 -> 0.52 ms/musical step, 115385 musical steps/min.
+///   - quantization==32 -> 16.67 ms/musical step, 3600 musical steps/min.
+///   - quantization==19 -> 9.90 ms/musical step, 6063 musical steps/min.
+///   - quantization==2 -> 1.04 ms/musical step, 57600 musical steps/min.
+///   - quantization==1 -> 0.52 ms/musical step, 115200 musical steps/min.
 /// - For tempo==180bpm -> 333msPQN:
-///   - quantization==256 -> 177.6 ms/musical step, 338 musical steps/min.
-///   - quantization==288 -> 99.9 ms/musical step 601 musical steps/min.
-///   - quantization==256 -> 88.8 ms/musical step 676 musical steps/min.
-///   - quantization==64 -> 22.2 ms/musical step 2703 musical steps/min.
-///   - quantization==32 -> 11.1 ms/musical step 5405 musical steps/min.
-///   - quantization==29 -> 10.06 ms/musical step 5964 musical steps/min.
-///   - quantization==3 -> 1.04 ms/musical step 57692 musical steps/min.
-///   - quantization==1 -> 0.35 ms/musical step 171429 musical steps/min.
+///   - quantization==512 -> 177.78 ms/musical step, 337.5 musical steps/min.
+///   - quantization==288 -> 100.00 ms/musical step, 600 musical steps/min.
+///   - quantization==256 -> 88.89 ms/musical step, 675 musical steps/min.
+///   - quantization==64 -> 22.22 ms/musical step, 2700 musical steps/min.
+///   - quantization==32 -> 11.11 ms/musical step, 5400 musical steps/min.
+///   - quantization==29 -> 10.07 ms/musical step, 5959 musical steps/min.
+///   - quantization==3 -> 1.04 ms/musical step, 57600 musical steps/min.
+///   - quantization==1 -> 0.35 ms/musical step, 172800 musical steps/min.
 ///
 /// See also [`Self::musical_steps_per_minute`] and [`Self::duration_per_musical_step`].
 #[derive(Config, Debug, PartialEq)]
@@ -280,29 +293,29 @@ pub struct NoteSequenceConfig {
 }
 
 impl ChannelsNotes {
+    /// Renders the musical steps of the 16 channels as a MIDI file with one track, at the
+    /// tempo and the timing of `config`.
     pub fn to_smf(&self, config: &NoteSequenceConfig) -> Smf<'_> {
         let ibatch = 0;
         let mut state = SmfState::new(ibatch + 1, config);
 
         let notes_len = self.channels[0].notes.len();
-        // A transparent instrument-(re)set block (a fully-null musical step across all 16
-        // channels, then an instrument musical step) renders with no clock advance and no
-        // note events (held notes survive); only the program changes are emitted, at the
-        // instrument musical step. The all-channels-null musical step is the marker; the
-        // musical step right after it is the instrument musical step. See
-        // `insert_instrument_change_ticks`.
+        // A transparent instrument block renders with no clock advance and no note events.
+        // The block is a musical step that is null in all 16 channels, then an instrument
+        // musical step. Held notes continue through it. This function emits only the program
+        // changes, at the instrument musical step. The all-null musical step is the marker,
+        // and the musical step after it is the instrument musical step.
         let mut prev_all_null = false;
         for imusical_step in 0..notes_len {
             assert_eq!(ibatch, 0);
             let all_null = (0..16).all(|c| self.channels[c].notes[imusical_step].is_empty());
             if all_null {
                 prev_all_null = true;
-                continue; // transparent null musical step: no events, no clock.
+                continue; // the all-null musical step: no events and no clock advance.
             }
             let instrument_only = core::mem::take(&mut prev_all_null);
-            // let () = state.inc_delta(ibatch, 1.);
             for ichannel in 0..16 {
-                // TODO: consider optimizing the layout to [imusical_step][ichannel]
+                // TODO: optimize the layout to [imusical_step][ichannel].
                 let channel = &self.channels[ichannel];
                 let musical_step_notes = &channel.notes[imusical_step];
 
@@ -317,7 +330,6 @@ impl ChannelsNotes {
                     let key = key - 1; // real MIDI key
                     let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                     if state.active_notes.contains(&set_key) {
-                        // log::info!("musical step: {imusical_step}; key: {key}; note-off (1)");
                         state.active_notes.remove(&set_key);
                         let event = MidiMessage::NoteOff {
                             key: u7::new(key as u8),
@@ -333,8 +345,7 @@ impl ChannelsNotes {
                         };
                         state.smfs[ibatch].tracks[0].push(event);
                     } else {
-                        // log::info!("musical step: {imusical_step}; key: {key}; ignored note-off (1)");
-                        // ignore this note-off as the key's note-on wasn't active
+                        // ignore this note-off: the note-on of the key is not active
                     }
                 } // note-off loop
 
@@ -344,19 +355,13 @@ impl ChannelsNotes {
                 match (instr.map(|instr| instr.is_drum()), ichannel == 9) {
                     (Some(true), true) => {} // ok (drum on ch 9)
                     (Some(false), true) => {
-                        // not ok (non-drum on ch 9)
-                        // assume to be a drum instrument
+                        // not ok (non-drum on ch 9): use it as a drum instrument
                         instr = Some(InstrumentIndex::from_drum_program(u7::new(
                             instr.unwrap().0 as u8,
                         )));
-                        // log::warn!("non-drum on ch 9; instr: {instr:?}; ichannel: {ichannel}");
-                        // placeholder: disable channel
-                        // instr = None;
                     }
                     (Some(true), false) => {
-                        // not ok (drum on non-ch 9)
-                        // log::warn!("drum on non-ch 9");
-                        // placeholder: disable channel
+                        // not ok (drum on a channel other than 9): disable the channel
                         instr = None;
                     }
                     (Some(false), false) => {} // ok (non-drum on non-ch 9)
@@ -364,9 +369,8 @@ impl ChannelsNotes {
                 };
                 let previous = state.active_instruments.insert(instr_key, instr).flatten();
                 if previous != instr {
-                    // instrument has changed
+                    // the instrument changed
                     if let Some(instr) = instr {
-                        // log::info!("instrument set");
                         let event = MidiMessage::ProgramChange {
                             program: instr.non_drum_program().or(instr.drum_program()).unwrap(),
                         };
@@ -380,30 +384,24 @@ impl ChannelsNotes {
                         };
                         state.smfs[ibatch].tracks[0].push(event);
                     } else {
-                        // log::info!("instrument unset");
-                        // if no-instrument is selected, we don't need to emit a program change.
+                        // no-instrument needs no program change
                     }
                 } // instrument
-                // TODO: if this is the first iteration, maybe have a constant set of activated
-                // instruments is better.
 
-                // TODO: should some heuristic be taken for unset instruments?
-                // placeholder: only allow note-on events for channels that has some instrument
-                //
-                // note: disallow note-ons for the prediction of the first iteration.
+                // only a channel with an instrument emits note-on events
                 if instrument_only {
-                    // transparent instrument musical step: emit no note events so held notes
-                    // are not cut (only the program change above is emitted).
+                    // the instrument musical step of a transparent block: emit no note event,
+                    // so that the held notes continue. The program change above is the only
+                    // event.
                 } else if instr.is_some() {
                     // loop over the note-on keys
                     for (key, note_on) in musical_step_notes.note_on.iter().enumerate().skip(1) {
                         let key = key - 1; // real MIDI key (index 0 is the "no-note" sentinel)
                         let set_key = (ibatch, u4::new(ichannel as u8), u7::new(key as u8));
                         match (state.active_notes.contains(&set_key), *note_on) {
-                            (false, 0.) => {} // keep non note-on
+                            (false, 0.) => {} // no note before, and no note now
                             (false, 1.) => {
                                 // new note-on
-                                // log::error!("musical step: {imusical_step}; key: {key}; new note-on");
                                 state.active_notes.insert(set_key);
                                 let event = MidiMessage::NoteOn {
                                     key: u7::new(key as u8),
@@ -420,9 +418,7 @@ impl ChannelsNotes {
                                 state.smfs[ibatch].tracks[0].push(event);
                             }
                             (true, 0.) => {
-                                // log::info!("musical step: {imusical_step}; key: {key}; note-off (2)");
-                                // new (implicit) note-off
-                                // the note-on is no longer active, so it's the same as a note-off
+                                // new (implicit) note-off: the key stops sounding
                                 state.active_notes.remove(&set_key);
                                 let event = MidiMessage::NoteOff {
                                     key: u7::new(key as u8),
@@ -439,21 +435,19 @@ impl ChannelsNotes {
                                 state.smfs[ibatch].tracks[0].push(event);
                             }
                             (true, 1.) => {
-                                // log::info!("musical step: {imusical_step}; key: {key}; keep note-on");
-                                // keep note-on
-                                // note: no need to emit any new MIDI event
+                                // the note continues: no new MIDI event
                             }
-                            other => panic!("invalid note_on: {other:?}"),
+                            other => panic!("The note-on value is not 0 or 1: {other:?}."),
                         }
                     }
                 }
                 // note-on loop
                 else if ichannel == 0 {
-                    log::warn!("no instrument set!");
+                    log::warn!("Channel 0 has no instrument.");
                 }
             }
             if !instrument_only {
-                // transparent instrument musical step adds no duration.
+                // the instrument musical step of a transparent block adds no time.
                 let () = state.inc_delta(ibatch, config.quantization as f64);
             }
         }
@@ -473,17 +467,17 @@ impl ChannelsNotes {
     }
 }
 
-/// Per-tick **pitch-sorted** finger assignment of a 129-class multi-hot (index 0 =
-/// "no note" rest sentinel, indices `1..=128` = MIDI key `k-1`): returns `fingers`
+/// The **pitch-sorted** finger assignment of one tick, from a multi-hot of 129 classes (index 0
+/// = the "no note" rest sentinel, indices `1..=128` = MIDI key `k-1`). It returns `fingers`
 /// class indices (`0` = rest).
 ///
-/// Active key-classes are sorted ascending and assigned to successive fingers;
-/// fingers beyond the number of active keys get the rest class (index 0). If there
-/// are more active keys than fingers, the highest-pitched overflow is dropped. The
-/// non-sticky fallback used by ad-hoc null/seed ticks (the parse path uses
-/// [`assign_sticky_fingers`] instead).
+/// The sounding key classes go to successive fingers, in ascending order. The fingers after
+/// the last sounding key get the rest class (index 0). If there are more sounding keys than
+/// fingers, the function drops the highest-pitched overflow. A tick with no finger slots (a
+/// tick built outside the parse path) uses this assignment. The parse path uses the layout
+/// that [`IoConfig::finger_layout`] selects.
 fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
-    // active key-classes (skip the rest sentinel at 0), sorted ascending by index.
+    // the sounding key classes (skip the rest sentinel at 0), in ascending index order.
     let mut active: Vec<usize> = multi_hot
         .iter()
         .enumerate()
@@ -492,27 +486,27 @@ fn sorted_finger_slots(multi_hot: &[f32], fingers: usize) -> Vec<usize> {
         .map(|(i, _v)| i)
         .collect();
     active.sort_unstable();
-    // unused fingers fall back to the rest class (index 0).
+    // an unused finger takes the rest class (index 0).
     (0..fingers)
         .map(|f| active.get(f).copied().unwrap_or(0))
         .collect()
 }
 
-/// Write one note-on finger's key coordinates into its io block.
+/// Writes the key coordinates of one note-on finger into its io block.
 ///
-/// `class` is the note class (`0` = rest, `1..=128` = MIDI key `class - 1`); `block` is
-/// that finger's `[rest/note gate | pitch class | octave | drum key]` slice. Returns whether a
-/// sounding key was written — the caller sets the rest sentinel and may overlay a Phase-B
-/// held key when it did not.
+/// `class` is the note class (`0` = rest, `1..=128` = MIDI key `class - 1`). `block` is the
+/// `[rest/note gate | pitch class | octave | drum key]` slice of that finger. It returns
+/// whether it wrote a sounding key. When it did not, the caller sets the rest sentinel, and
+/// can then write a held key.
 ///
 /// The two lane kinds use disjoint sub-segments of the same block:
-/// - **melodic** — `pitch class = key % key_pc_bins`, `octave = key / key_pc_bins`, the
-///   chained split. The pitch-class axis size *is* the modulus, so a toy config stays
+/// - **melodic**: `pitch class = key % key_pc_bins`, `octave = key / key_pc_bins`, the
+///   chained split. The size of the pitch-class axis *is* the modulus, so a toy config stays
 ///   self-consistent.
-/// - **drum** — one flat [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. A key the
-///   corpus never plays has no slot, and the finger degrades to **rest**: dropping the hit
-///   is honest, whereas aliasing it onto a neighbouring vocabulary entry would emit a
-///   different percussion sound.
+/// - **drum**: one flat [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. A key that
+///   the corpus never plays has no slot, and the finger becomes a **rest**. To drop the hit is
+///   honest. To alias it onto a neighbouring entry of the vocabulary gives a different
+///   percussion sound.
 fn write_finger_key(block: &mut [f32], class: usize, config: &IoConfig, drum_lane: bool) -> bool {
     debug_assert_eq!(block.len(), config.note_on_finger_width());
     if class == 0 {
@@ -537,8 +531,8 @@ fn write_finger_key(block: &mut [f32], class: usize, config: &IoConfig, drum_lan
     }
 }
 
-/// Active key-classes of a 129-wide multi-hot (`1..=128`), ascending; skips the
-/// rest sentinel at index 0. A `BTreeSet` so iteration is sorted ascending.
+/// The sounding key classes of a 129-wide multi-hot (`1..=128`), in ascending order. It skips
+/// the rest sentinel at index 0. The `BTreeSet` keeps the iteration in ascending order.
 fn active_keys(multi_hot: &[f32]) -> std::collections::BTreeSet<usize> {
     multi_hot
         .iter()
@@ -549,13 +543,14 @@ fn active_keys(multi_hot: &[f32]) -> std::collections::BTreeSet<usize> {
         .collect()
 }
 
-/// One position of **sticky** finger assignment: a musical step in the parse, a tick at
-/// generation. `active` is the set of active key-classes (`1..=128`, iterated ascending);
-/// `prev` is the previous position's per-finger class assignment (`0` = rest). A key that
-/// was on the previous position
-/// keeps its finger; remaining active keys fill the free fingers in ascending
-/// order; overflow (more keys than fingers) drops the highest-pitched unassigned
-/// keys (matching [`sorted_finger_slots`]). Returns the new per-finger assignment.
+/// One position of the **sticky** finger assignment: one musical step of the parse. `active`
+/// is the set of sounding key classes (`1..=128`, in ascending order). `prev` is the class of
+/// each finger at the previous position (`0` = rest).
+///
+/// A key that sounded at the previous position keeps its finger. The other sounding keys fill
+/// the free fingers in ascending order. On overflow (more keys than fingers), the function
+/// drops the highest-pitched keys that have no finger, as [`sorted_finger_slots`] does. It
+/// returns the new class of each finger.
 fn next_sticky_fingers(
     active: &std::collections::BTreeSet<usize>,
     prev: &[usize],
@@ -563,14 +558,14 @@ fn next_sticky_fingers(
 ) -> Vec<usize> {
     let mut slots = vec![0usize; fingers];
     let mut taken: HashSet<usize> = HashSet::new();
-    // 1. held keys keep their finger slot.
+    // 1. a held key keeps its finger.
     for f in 0..fingers {
         let k = prev[f];
         if k != 0 && active.contains(&k) && taken.insert(k) {
             slots[f] = k;
         }
     }
-    // 2. new keys (ascending) fill the free fingers (ascending); overflow dropped.
+    // 2. the new keys (ascending) fill the free fingers (ascending). The overflow drops.
     let free: Vec<usize> = (0..fingers).filter(|f| slots[*f] == 0).collect();
     let mut free = free.into_iter();
     for &k in active.iter() {
@@ -588,13 +583,14 @@ fn next_sticky_fingers(
     slots
 }
 
-/// Assigns **sticky** note-on finger slots across the musical steps of a channel, in place
-/// (see [`SingleTickNotes::assign_sticky_fingers_streaming`]). Must run after the
-/// channel's notes are fully populated; the resulting per-musical-step slots then drive
-/// [`SingleTickNotes::to_tensor`] instead of the per-tick pitch sort. Run per channel
-/// over the whole contiguous channel, so a note held across a patch boundary keeps its
-/// finger. A key re-struck every musical step (max-frequency spam) stays continuous in the
-/// note-on head and keeps its finger. The re-strike shows up as the restrike bit.
+/// Assigns the **sticky** note-on fingers over the musical steps of a channel, in place (see
+/// [`SingleTickNotes::assign_sticky_fingers_streaming`]). Run it after the notes of the
+/// channel are complete. [`SingleTickNotes::to_tensor`] then writes the slots of each musical
+/// step, and not the pitch sort of each tick.
+///
+/// It runs over the whole contiguous channel, so a note held across a window boundary keeps
+/// its finger. A key that strikes again at each musical step stays continuous in the note-on
+/// segment and keeps its finger. The restrike bit shows each new strike.
 pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     let mut prev_on = vec![0usize; config.note_on_fingers];
     for musical_step in notes.iter_mut() {
@@ -602,28 +598,30 @@ pub fn assign_sticky_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     }
 }
 
-/// One note interval on a single key: the key holds a finger for `[start, end)` (end
-/// exclusive). Restrikes don't split it (the finger holds the key; the restrike bit
-/// fires inside the run). A momentary overflow-drop can split a key's sounding run into
+/// One note interval on one key: the key holds a finger for `[start, end)` (`end`
+/// exclusive). A restrike does not split it: the finger holds the key, and the restrike bit
+/// fires inside the run. A short overflow drop can split the sounding run of a key into
 /// several intervals.
 #[derive(Clone, Copy, Debug)]
 struct NoteInterval {
-    key: usize,   // class index 1..=128 (0 = rest sentinel is never an interval)
+    key: usize,   // class index 1..=128 (the rest sentinel 0 is never an interval)
     start: usize, // first musical step, inclusive
     end: usize,   // one past the last musical step, exclusive
 }
 
-/// **Phase 1** of the moving-hand layout: per musical step, the ascending set of note-on
-/// key-classes to keep (≤ `fingers`). When a musical step has more simultaneous keys than
-/// fingers, drop the excess — keep incoming onsets, drop the active key with the **least remaining
-/// duration** (it frees a finger soonest and loses the least sounding time), highest pitch
-/// as the tiebreak. Overflow is rare (`note_on_fingers` is sized to cover ~p99.9 of musical
-/// steps), so the remaining-duration scan is done lazily only at overflow musical steps.
+/// **Phase 1** of the moving-hand layout: for each musical step, the ascending set of note-on
+/// key classes to keep (at most `fingers`). When a musical step has more keys at once than
+/// fingers, the function drops the excess. It drops a sustained key before an onset. Then it
+/// drops the key with the **least remaining duration**: that key frees a finger first and
+/// loses the least sounding time. The highest pitch breaks a tie.
+///
+/// Overflow is rare (`note_on_fingers` covers about p99.9 of the musical steps). So the
+/// function scans the remaining duration only at an overflow musical step.
 fn moving_hand_kept_keys(notes: &[SingleTickNotes], fingers: usize) -> Vec<Vec<usize>> {
     let active: Vec<std::collections::BTreeSet<usize>> =
         notes.iter().map(|t| active_keys(&t.note_on)).collect();
-    // remaining duration of key `k` from musical step `t`: the run of consecutive active
-    // musical steps.
+    // the remaining duration of key `k` from musical step `t`: the run of consecutive musical
+    // steps in which it sounds.
     let remaining = |t: usize, k: usize| -> usize {
         let mut n = 0;
         let mut u = t;
@@ -639,13 +637,14 @@ fn moving_hand_kept_keys(notes: &[SingleTickNotes], fingers: usize) -> Vec<Vec<u
             kept.push(active[t].iter().copied().collect());
             continue;
         }
-        // a key is an onset at `t` iff it was not physically sounding at `t-1` (raw active,
-        // ignoring any earlier drop). Onsets are protected from being dropped.
+        // a key is an onset at `t` if and only if it did not sound at `t-1` (the raw sounding
+        // set, with no earlier drop). The sort below puts the onsets last in the drop order.
         let prev = if t > 0 { Some(&active[t - 1]) } else { None };
         let onset = |k: usize| prev.is_none_or(|p| !p.contains(&k));
         let mut cand: Vec<usize> = active[t].iter().copied().collect();
-        // ascending by keep-priority so the worst-to-keep come first: sustains before
-        // onsets (false < true), then least remaining duration, then highest pitch.
+        // ascending keep priority, so the worst keys to keep come first. The order: sustained
+        // keys before onsets (false < true), then the least remaining duration, then the
+        // highest pitch.
         cand.sort_by(|&a, &b| {
             (onset(a), remaining(t, a), std::cmp::Reverse(a)).cmp(&(
                 onset(b),
@@ -661,8 +660,8 @@ fn moving_hand_kept_keys(notes: &[SingleTickNotes], fingers: usize) -> Vec<Vec<u
     kept
 }
 
-/// Extracts note intervals from the per-musical-step kept-key sets (maximal runs of a kept
-/// key).
+/// Extracts the note intervals from the kept-key sets of the musical steps: the maximal runs
+/// of each kept key.
 fn moving_hand_intervals(kept: &[Vec<usize>]) -> Vec<NoteInterval> {
     let mut intervals = Vec::new();
     let mut open: HashMap<usize, usize> = HashMap::new(); // key -> start musical step
@@ -691,15 +690,16 @@ fn moving_hand_intervals(kept: &[Vec<usize>]) -> Vec<NoteInterval> {
     intervals
 }
 
-/// **Phase 2** greedy min-movement assignment: walk the intervals in onset order over a
-/// fixed pool of `fingers` "fingers" (each carries its last-played pitch across rests for
-/// free). Each interval takes the free finger of least cost — `0` for a fresh (never-used)
-/// finger or an exact return to the same key, else `|Δpitch|`. Fresh/return ties are
-/// preferred over a non-zero nudge, so an alternation across distinct keys parks one finger
-/// per key (zero movement) instead of oscillating a single finger. Returns the finger index
-/// per interval (`usize::MAX` if none free — defensive; Phase 1 guarantees ≤ `fingers`
-/// simultaneous). A greedy approximation of the exact min-cost path cover — good enough to
-/// test the band-narrowing hypothesis; upgrade to min-cost flow if it pays off.
+/// **Phase 2**, the greedy assignment with minimum movement. It walks the intervals in onset
+/// order over a fixed pool of `fingers` fingers. Each finger keeps its last played pitch
+/// across rests, at no cost. Each interval takes the free finger of least cost: `0` for a
+/// fresh finger (never used) or for an exact return to the same key, else `|Δpitch|`. A cost
+/// of 0 always wins over a non-zero move. So an alternation across distinct keys parks one
+/// finger on each key (zero movement), and one finger does not oscillate between them.
+///
+/// It returns the finger index of each interval, or `usize::MAX` if no finger is free. That
+/// case is defensive only: Phase 1 keeps at most `fingers` keys at once. The greedy pass is
+/// an approximation of the exact min-cost path cover (see ADR-0012).
 fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usize> {
     intervals.sort_by_key(|iv| (iv.start, iv.key));
     let mut busy_until = vec![0usize; fingers]; // first free musical step (valid once `used`)
@@ -707,7 +707,8 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
     let mut last_pitch = vec![0usize; fingers];
     let mut assign = vec![usize::MAX; intervals.len()];
     for (i, iv) in intervals.iter().enumerate() {
-        // (cost, return_penalty, fresh_penalty, index); prefer exact-return, then fresh.
+        // (cost, return_penalty, fresh_penalty, index). An exact return wins, then a fresh
+        // finger.
         let mut best: Option<(i64, u8, u8, usize)> = None;
         for f in 0..fingers {
             let free = !used[f] || busy_until[f] <= iv.start;
@@ -735,18 +736,24 @@ fn moving_hand_assign(intervals: &mut [NoteInterval], fingers: usize) -> Vec<usi
     assign
 }
 
-/// Assigns the **moving-hand** note-on finger slots across the musical steps of a channel,
-/// in place (the movement-minimising, full-lookahead counterpart of
-/// [`assign_sticky_fingers`]; selected per [`crate::song::io::FingerLayout`]). The stages:
-/// Phase-1 overflow drop (`moving_hand_kept_keys`) → interval extraction (`moving_hand_intervals`) → greedy
-/// min-movement assignment over an 8-finger pool (`moving_hand_assign`) → a one-shot
-/// **register relabel** (finger index ordered by the median played pitch) so each finger's
-/// key distribution is a narrow band and the labeling is forced toward sorted order at
-/// saturation musical steps. Offline / non-causal (needs the whole channel), which is fine:
-/// this only computes training-target encodings — generation never re-runs a layout, it KEEPS the
-/// finger identity its own decode produced
-/// (`crate::auto_regressive::generation::reconcile_finger_slots`), which is causal by
-/// construction and reproduces whichever layout the model actually learned.
+/// Assigns the **moving-hand** note-on fingers over the musical steps of a channel, in place.
+/// It is the counterpart of [`assign_sticky_fingers`] that minimizes movement with full
+/// look-ahead. [`crate::song::io::FingerLayout`] selects it. The stages:
+///
+/// 1. the Phase-1 overflow drop (`moving_hand_kept_keys`),
+/// 2. the interval extraction (`moving_hand_intervals`),
+/// 3. the greedy assignment with minimum movement over a pool of `note_on_fingers` fingers
+///    (`moving_hand_assign`),
+/// 4. one **register relabel**, which orders the finger index by the median played pitch.
+///
+/// The relabel makes the key distribution of each finger a narrow band. It also pushes the
+/// labels toward sorted order at the saturated musical steps.
+///
+/// The layout is offline and not causal: it needs the whole channel. This is acceptable,
+/// because it only encodes the training data. Generation never runs a layout again. It KEEPS
+/// the finger identity of its own decode
+/// (`crate::auto_regressive::generation::reconcile_finger_slots`). That is causal by
+/// construction, and it reproduces the layout that the model learned.
 pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConfig) {
     let fingers = config.note_on_fingers;
     if notes.is_empty() {
@@ -756,8 +763,8 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
     let mut intervals = moving_hand_intervals(&kept);
     let assign = moving_hand_assign(&mut intervals, fingers);
 
-    // raw (pre-relabel) per-musical-step slots + per-finger played pitches for the register
-    // sort.
+    // the raw slots of each musical step (before the relabel), and the played pitches of each
+    // finger for the register sort.
     let mut slots: Vec<Vec<usize>> = vec![vec![0usize; fingers]; notes.len()];
     let mut pitches: Vec<Vec<usize>> = vec![Vec::new(); fingers];
     for (i, iv) in intervals.iter().enumerate() {
@@ -771,8 +778,9 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
         }
     }
 
-    // register relabel: order fingers by median played pitch (never-played → last, all-rest
-    // so their index is immaterial). `order[new] = old`.
+    // the register relabel: order the fingers by the median played pitch. A finger that never
+    // plays goes last. It rests at each position, so its index does not matter.
+    // `order[new] = old`.
     let med: Vec<f64> = pitches
         .iter_mut()
         .map(|v| {
@@ -800,69 +808,70 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
     }
 }
 
-/// **Stack-expansion pass** — the always-on event serialization (V2 representation).
+/// The **stack expansion**: the event serialization, which always runs.
 ///
-/// Given the **musical steps** of one lane (finger slots already assigned by
-/// [`assign_moving_hand_fingers`]), rewrites them into the **expanded** tick stream the
-/// AE consumes. For each musical step, let `c` count its changes. A change is a finger that
-/// changes state against the previous settled musical step (strike / relocation / release /
-/// restrike), or the instrument when it changes:
-/// - `c ≤ 1`: a single **normal tick** (the change, if any, applied in place).
-/// - `c ≥ 2`: a **stack of `c` ticks**, applying one change per tick in apply order (the
-///   instrument change first — notes depend on it — then changed fingers in ascending
-///   finger-index order); at stack tick `j` the first `j` changes are applied and the
-///   rest stay at their state of the previous musical step. The last tick (`j = c`) is the
-///   full musical step.
+/// It takes the **musical steps** of one lane, with the finger slots of the finger layout
+/// (see [`assign_moving_hand_fingers`]). It writes them again as the **expanded** tick stream
+/// that the grid reads. For each musical step, let `c` count its changes. A change is one of
+/// these:
+/// - a finger that changes state against the previous settled musical step (a strike, a
+///   relocation, a release or a restrike),
+/// - the instrument, when it changes.
 ///
-/// Every emitted tick **names** the change it applies in [`SingleTickNotes::change`] — the
-/// `Instrument` slot or one `Finger` — so the model reads the command rather than having to
-/// recover it by diffing consecutive lane ticks. A `c = 0` musical step emits its one hold
-/// tick with `None`, and so does the lead-in's pre-turn lane tick. That count `c` — the
-/// number of ticks a lane actually *names* a change on — is also what the aligned grid sums
-/// over the 16 lanes to size a global musical step, so a lane holding still costs the grid
-/// nothing.
+/// The ticks of each musical step:
+/// - `c ≤ 1`: one **normal tick**, with the change (if any) applied in place.
+/// - `c ≥ 2`: a **stack of `c` ticks**, with one change for each tick, in the apply order.
+///   The instrument change comes first, because the notes depend on it. The changed fingers
+///   follow in ascending finger index. At stack tick `j`, the first `j` changes apply, and
+///   the other changes stay at their state of the previous musical step. The last tick
+///   (`j = c`) is the full musical step.
 ///
-/// The per-tick [`SingleTickNotes::stack_bit`] is `true` on the frozen continuation ticks
-/// (`j ≥ 2`) and `false` on first-of-stack / normal ticks, so the clock advances once per
-/// musical step then holds across the stack (see
-/// [`crate::song::clock::ClockCursor::positions_ticks`]). Each tick also carries
-/// its Phase-B held keys ([`SingleTickNotes::note_on_finger_held`], the per-finger
-/// last-struck key carried across rests/sustains).
+/// Each emitted tick **names** the change that it applies in [`SingleTickNotes::change`]: the
+/// `Instrument` slot or one `Finger`. So the model reads the command, and does not have to
+/// find it from a diff of consecutive lane ticks. A `c = 0` musical step emits its one hold
+/// tick with `None`, and so does the pre-turn lane tick of the lead-in. The count `c` is the
+/// number of ticks on which a lane *names* a change. The grid sums it over the 16 lanes to
+/// size a global musical step. So a lane with no change costs the grid no tick.
 ///
-/// Per-lane / **ragged**: the output is generally longer than the input and is NOT
-/// cross-lane aligned — the AR synthesizes the global grid (and its cross-lane freeze
-/// ticks) later; the AE never sees those. A synthetic all-rest / no-instrument state
-/// seeds `prev`, so the song-start instrument establishment is itself the first change
-/// (a leading instrument-set / no-note tick = the generation seed).
+/// The [`SingleTickNotes::stack_bit`] of a tick is `true` on each tick of a stack before its
+/// last tick (`j < c`). It is `false` on the last tick of a stack and on a normal tick. So the
+/// clock advances once for each musical step, then holds across the stack (see
+/// [`crate::song::clock::ClockCursor::positions_ticks`]). Each tick also carries its held keys
+/// ([`SingleTickNotes::note_on_finger_held`]): the last struck key of each finger, carried
+/// across rests and sustains.
+///
+/// The output is for one lane, and **ragged**: it is usually longer than the input, and it is
+/// NOT aligned across the lanes. The grid aligns the lanes later, with its waiting and frozen
+/// lane ticks. A synthetic state (all fingers at rest, no instrument) starts `prev`, so the
+/// instrument set at the start of the song is itself the first change.
 ///
 /// # Opening lead-in
 ///
-/// `lead_in` prepends this lane's slice of the **opening lead-in** (see
-/// [`IoConfig::opening_lead_in`]) as one extra synthetic musical step ahead of the song: a
-/// **pre-turn lane tick**, then this lane's instrument-only tick (the instrument of the first
-/// musical step, notes cleared) as the single named change and settled tick of the lead-in.
-/// Two ticks per lane, whatever the lane index — the *grid* is what spreads them out: it
-/// serializes the lanes, so the 16 establishments take one global tick each and lane `c`
-/// establishes at **global tick `c`**, the whole musical step `LANES` ticks wide, exactly
-/// as before.
+/// `lead_in` puts the slice of this lane of the **opening lead-in** (see
+/// [`IoConfig::opening_lead_in`]) before the song, as one extra synthetic musical step. The
+/// slice has two ticks: a **pre-turn lane tick**, then the instrument-only tick of this lane.
+/// That tick holds the instrument of the first musical step, with no notes. It is the one named
+/// change and the settled tick of the lead-in.
 ///
-/// The lead-in is no longer a special construction, just the general rule applied to
-/// musical step 0: a lane waiting its turn shows *the tick before its first change*, and at
-/// musical step 0 there is no earlier musical step to supply one. That is what the pre-turn
-/// lane tick is for, and it is the only thing it is for.
+/// Each lane has two ticks, whatever its index. The *grid* spreads them out: it serializes the
+/// lanes, so the 16 instrument names take one global tick each. Lane `c` names its instrument
+/// at **global tick `c`**, and the whole musical step is `LANES` ticks wide.
 ///
-/// There is deliberately **no leading all-null global tick**: the model's own start latents
+/// The lead-in is the general rule, applied to musical step 0. A waiting lane shows *the tick
+/// before its first change*, and at musical step 0 no earlier musical step supplies one. The
+/// pre-turn lane tick fills that place, and it has no other use.
+///
+/// There is deliberately **no leading all-null global tick**. The start latents of the model
 /// open the sequence (see
-/// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents))
-/// and their prediction is global tick `0`, so every grid tick is a supervised target and
-/// nothing has to be handed to a seedless rollout.
+/// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents)),
+/// and their prediction is global tick `0`. So each grid tick is a supervised target, and the
+/// rollout needs no tick from outside.
 ///
-/// `prev` then starts already carrying that instrument. So the first musical step of the song
-/// does not re-emit the establishment as a change: the lead-in **consumes** it rather than
-/// duplicating it. A lane whose first instrument is `none` (never sounds) still takes its
-/// turn, emitting a change tick whose content is identical to the pre-turn lane tick —
-/// deliberately, since "this lane is unused" is itself part of the opening arrangement the
-/// model chooses.
+/// `prev` then starts with that instrument. So the first musical step of the song does not emit
+/// the instrument again as a change. The lead-in **consumes** it, and does not duplicate it. A
+/// lane whose first instrument is `none` (it never sounds) still takes its turn. It emits a
+/// change tick whose content is identical to the pre-turn lane tick. This is deliberate: "this
+/// lane is unused" is itself part of the opening arrangement that the model chooses.
 pub fn expand_lane(
     lane: &[SingleTickNotes],
     config: &IoConfig,
@@ -875,34 +884,34 @@ pub fn expand_lane(
     let mut prev = SingleTickNotes::new(config);
     let mut prev_slots = vec![0usize; fingers];
     let mut lead_in_ticks: Vec<SingleTickNotes> = Vec::new();
-    // The lead-in musical step, built before the main loop so `prev` can absorb its
-    // instrument. Skipped on an empty lane (nothing to establish, and the grid has no musical
-    // steps to align).
+    // The lead-in musical step. The code builds it before the main loop, so that `prev` can
+    // take its instrument. An empty lane skips it: it has no instrument to name, and the grid
+    // has no musical steps to align.
     if lead_in && !lane.is_empty() {
         let mut null = SingleTickNotes::new(config);
         null.note_on_finger_slots = Some(vec![0usize; fingers]);
         null.note_on_finger_held = Some(vec![0usize; fingers]);
-        // The **pre-turn lane tick**: this lane before it has done anything. Every lane emits
-        // exactly one of these, and the grid shows it for as long as the lane is waiting
-        // its turn in the opening musical step — the general alignment rule is "a waiting
-        // lane holds the tick before its first change", and at musical step 0 there is no
-        // earlier musical step to supply one. Its stack bit is per-lane bookkeeping only; the
-        // grid overlays the global one.
+        // The **pre-turn lane tick**: this lane before it does anything. Each lane emits
+        // exactly one of them. The grid shows it while the lane waits for its turn in the
+        // opening musical step. The general alignment rule is "a waiting lane holds the tick
+        // before its first change". At musical step 0, no earlier musical step supplies one.
+        //
+        // Its stack bit is bookkeeping of this lane only. The grid writes the global one over
+        // it.
         null.stack_bit = true;
         lead_in_ticks.push(null.clone());
-        // the settled tick: the instrument established, no notes yet. It is a change even
-        // when the instrument is `none` — "this lane is unused" is itself part of the
-        // opening arrangement, so every lane takes its turn and the musical step is `LANES`
-        // wide.
+        // the settled tick: the instrument is set, with no notes yet. It is a change even when
+        // the instrument is `none`. "This lane is unused" is itself part of the opening
+        // arrangement, so each lane takes its turn and the musical step is `LANES` wide.
         let mut instrument_tick = null.clone();
         instrument_tick.stack_bit = false;
         instrument_tick.change = Some(ChangeSlot::Instrument);
         instrument_tick.set_instrument(lane[0].get_instrument());
         lead_in_ticks.push(instrument_tick.clone());
-        // the song's first musical step now sees the instrument as already set.
+        // so the first musical step of the song sees the instrument as already set.
         prev = instrument_tick;
     }
-    // Phase-B held key per finger (last-struck key class, 0 = never struck), carried
+    // the held key of each finger (the last struck key class, 0 = never struck), carried
     // across the whole expanded lane.
     let mut held = vec![0usize; fingers];
     let mut out: Vec<SingleTickNotes> = Vec::with_capacity(lead_in_ticks.len() + lane.len());
@@ -916,8 +925,8 @@ pub fn expand_lane(
             }
             None => sorted_finger_slots(&cur.note_on, fingers),
         };
-        // per-finger restrike at this musical step: finger holds key `k` and `k` is
-        // re-articulated (a note_off_after coincident with the held note_on).
+        // the restrike of each finger at this musical step. The finger holds key `k`, and `k`
+        // strikes again (a note_off_after at the same time as the held note_on).
         let restrike_f: Vec<bool> = (0..fingers)
             .map(|f| {
                 let k = cur_slots[f];
@@ -933,14 +942,14 @@ pub fn expand_lane(
         let instr_offset = if instr_changed { 1 } else { 0 };
         let c = ordered_fingers.len() + instr_offset;
 
-        // emit ticks: `c <= 1` → one tick (all changes applied); `c >= 2` → ticks j=1..=c.
+        // emit the ticks. `c <= 1` → one tick (all changes applied). `c >= 2` → ticks j=1..=c.
         let js: Vec<usize> = if c <= 1 { vec![c] } else { (1..=c).collect() };
         for &j in &js {
-            // Stack bit = "MORE stack ticks follow this one" (this is NOT the settled/last
-            // tick): `1` for j < c, `0` on the last tick (j == c) and normal single ticks.
-            // A look-ahead of "is the next tick a continuation", so generation learns of a
-            // stack at its FIRST tick (clock advances there, then holds to the stack end)
-            // and a lane's `0` marks it settled → freezable.
+            // The stack bit is "MORE ticks of the stack follow this one" (this is NOT the
+            // settled tick). It is `1` for j < c. It is `0` on the last tick (j == c) and on a
+            // normal tick. It looks ahead to "is the next tick a continuation". So generation
+            // learns of a stack at its FIRST tick: the clock advances there, then holds to the
+            // end of the stack. The `0` of a lane marks it as settled, so the lane can freeze.
             let stack_bit = j < c;
             let applied_instr = instr_changed && j >= 1;
             let applied_finger_count = j.saturating_sub(instr_offset);
@@ -950,8 +959,8 @@ pub fn expand_lane(
                 .copied()
                 .collect();
 
-            // applied slots: changed-and-applied (or unchanged) fingers take their cur key,
-            // the rest revert to their key of the previous musical step.
+            // the applied slots: a changed and applied finger (or an unchanged finger) takes its
+            // cur key. The other fingers keep their key of the previous musical step.
             let mut slots = vec![0usize; fingers];
             for f in 0..fingers {
                 slots[f] = if !changed_f[f] || applied_set.contains(&f) {
@@ -960,18 +969,18 @@ pub fn expand_lane(
                     prev_slots[f]
                 };
             }
-            // Phase-B held key update: a finger holding a real key sets its last-struck key.
+            // the held key update: a finger that holds a real key sets its last struck key.
             for f in 0..fingers {
                 if slots[f] != 0 {
                     held[f] = slots[f];
                 }
             }
 
-            // rebuild the tick from the applied slots + restrike (rebuild is order-
-            // independent across fingers; a settled tick holds distinct keys per finger under
-            // MovingHand, but an intermediate stack tick may transiently place two fingers on
-            // one key during a register re-rank — see the note_on rebuild below, which folds
-            // duplicates into a single note-on, and the collision test in tests.rs).
+            // rebuild the tick from the applied slots and the restrikes. The rebuild does not
+            // depend on the finger order. Under MovingHand, a settled tick holds a distinct key
+            // on each finger. But an intermediate stack tick may put two fingers on one key for
+            // a moment, during a register re-rank. The note_on rebuild below folds the
+            // duplicates into one note-on (see the collision test in tests.rs).
             let mut t = cur.clone();
             t.instrument = if applied_instr || !instr_changed {
                 cur.instrument.clone()
@@ -992,8 +1001,8 @@ pub fn expand_lane(
                     debug_assert!(k < bins);
                     t.note_on[k] = 1.;
                     any_on = true;
-                    // restrike shows only where finger `f` is at its CUR state (applied or
-                    // unchanged) and re-articulates its (held) key this musical step.
+                    // a restrike shows only where finger `f` is at its CUR state (applied or
+                    // unchanged) and strikes its held key again at this musical step.
                     let at_cur = !changed_f[f] || applied_set.contains(&f);
                     if at_cur && restrike_f[f] && cur_slots[f] == k {
                         t.note_off_after[k] = 1.;
@@ -1026,10 +1035,10 @@ pub fn expand_lane(
 }
 
 impl SingleTickNotes {
-    /// Creates a new empty note information.
+    /// Creates an empty [`SingleTickNotes`]:
     ///
-    /// - No notes are on nor off.
-    /// - Instrument is set to none.
+    /// - no key is on or off,
+    /// - the instrument is none.
     pub fn new(config: &IoConfig) -> Self {
         let mut _self = Self {
             note_on: vec![0.; config.note_on_bins],
@@ -1097,7 +1106,7 @@ impl SingleTickNotes {
         if let Some(instrument) = instrument {
             assert!(
                 self.instrument.len() > instrument.0 + 1,
-                "{} not grater than {}",
+                "The instrument width {} is not greater than {}.",
                 self.instrument.len(),
                 instrument.0 + 1
             );
@@ -1108,6 +1117,8 @@ impl SingleTickNotes {
         }
     }
 
+    /// The instrument of the one-hot [`Self::instrument`], or `None` for the no-instrument
+    /// class. It panics when the one-hot has no class set.
     pub fn get_instrument(&self) -> Option<InstrumentIndex> {
         let idx = self
             .instrument
@@ -1123,21 +1134,22 @@ impl SingleTickNotes {
         }
     }
 
-    /// Fill [`Self::note_on`] and [`Self::note_off_after`] with zeros.
+    /// Clears each key of [`Self::note_on`] and [`Self::note_off_after`], and sets their rest
+    /// sentinels. It also clears the finger slots, the held keys and the stack bit.
     pub fn clear_notes(mut self) -> Self {
         self.note_on.fill(0.);
         self.note_off_after.fill(0.);
         self.note_on[0] = 1.;
         self.note_off_after[0] = 1.;
-        // any precomputed sticky slots refer to the now-cleared notes; drop them so
-        // `to_tensor` re-encodes this (all-rest) tick from scratch.
+        // the precomputed finger slots refer to the cleared notes. Drop them, so that
+        // `to_tensor` encodes this all-rest tick again from the start.
         self.note_on_finger_slots = None;
         self.note_on_finger_held = None;
         self.stack_bit = false;
         self
     }
 
-    /// Whether no key is set (neither "on" nor "off") and the "no-instrument" is set.
+    /// Whether the tick has no key (on or off) and has the "no-instrument" class.
     pub fn is_empty(&self) -> bool {
         let note_on_empty = self.note_on.iter().skip(1).all(|key| (*key).is_zero());
         let note_off_empty = self
@@ -1162,11 +1174,10 @@ impl SingleTickNotes {
         note_on_empty && note_off_empty && instrument_empty
     }
 
-    /// Whether this tick carries any note — a note-on or a note-off-after key
-    /// (ignoring the instrument, which is held on every tick). The negation is
-    /// "note-silent": a tick that contributes only `rest` to the note output heads. Used
-    /// to find channels whose readable window is pure silence and skip them in the main
-    /// phase (the silence phases already train sustained rest).
+    /// Whether this tick carries any note: a note-on or a note-off-after key. It ignores the
+    /// instrument, which each tick holds. The negation is "note-silent": a tick that gives
+    /// only `rest` to the note output heads. The grid reads it to find the lane ticks that
+    /// bear a note, and to skip a song with no note.
     pub fn has_any_note(&self) -> bool {
         let note_on = self.note_on.iter().skip(1).any(|key| !(*key).is_zero());
         let note_off = self
@@ -1178,11 +1189,10 @@ impl SingleTickNotes {
     }
 
     /// Whether two ticks carry the same musical content (note-on, note-off-after,
-    /// instrument), ignoring the precomputed finger-slot bookkeeping. A held note /
-    /// sustained rest keeps identical content across ticks, so this is the signal for
-    /// a "hold"; its negation marks a **changed** tick (onset / release /
-    /// instrument change), where the next-code prediction actually carries new
-    /// information.
+    /// instrument). It ignores the precomputed finger slots. A held note or a sustained rest
+    /// keeps identical content across ticks, so this is the signal for a hold. Its negation
+    /// marks a **changed tick** (an onset, a release or an instrument change), where the
+    /// prediction carries new information.
     pub fn same_content(&self, other: &Self) -> bool {
         self.note_on == other.note_on
             && self.note_off_after == other.note_off_after
@@ -1198,38 +1208,39 @@ impl SingleTickNotes {
 
     /// Returns a [ [`IoConfig::io_dim`] ] representation of this single tick note.
     ///
-    /// The note-on multi-hot is re-encoded into per-finger one-hot blocks (see
-    /// [`IoConfig::note_on_fingers`]); the **restrike** segment is one sigmoid bit
-    /// per note-on finger, set iff that finger's key has a note-off-after this tick (a
-    /// re-strike: an off coincident with the on); the instrument stays a single
-    /// one-hot. Genuine note-ends carry no IO bit — they are recovered at render from
-    /// the note-on falling edge.
+    /// The note-on multi-hot becomes one block for each finger (see
+    /// [`IoConfig::note_on_fingers`]). The **restrike** segment is one sigmoid bit for each
+    /// note-on finger. The bit is set if and only if the key of that finger has a
+    /// note-off-after at this tick. That is a restrike: an off at the same time as the on.
+    /// The instrument becomes the group and member one-hots. A real note end carries no io
+    /// bit: the render finds it from the falling edge of the note-on.
     pub fn to_tensor(&self, device: &Device, config: &IoConfig, drum_lane: bool) -> Tensor<1> {
         let mut tensor = vec![0.; config.io_dim()];
         self.write_io(&mut tensor, config, drum_lane);
         Tensor::from_floats(tensor.as_slice(), device)
     }
 
-    /// [`Self::to_tensor`]'s body, writing the io of one lane tick straight into a **host**
-    /// buffer of exactly [`IoConfig::io_dim`] floats (assumed all-zero on entry).
+    /// The body of [`Self::to_tensor`]. It writes the io of one lane tick directly into a
+    /// **host** buffer of exactly [`IoConfig::io_dim`] floats, which must be all zero on entry.
     ///
-    /// The AR builds a whole training window — `ticks × 16 lanes × io_dim` — as one host
-    /// buffer and uploads it once, instead of allocating a device tensor per lane-tick
-    /// (`192 × 16` tiny transfers per window). Same layout, same values; `to_tensor` is
-    /// this plus the upload.
-    /// `drum_lane` selects which key coordinates a finger's block carries: `false` writes
-    /// the melodic `pitch class × octave` pair, `true` writes one flat
-    /// [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. It is the lane's identity
-    /// (channel 9), which is also the only thing the parse path uses to decide drum-ness.
+    /// The grid builds a whole training window (`ticks × 16 lanes × io_dim`) as one host
+    /// buffer, and uploads it once. It does not allocate a device tensor for each lane tick,
+    /// which costs `ticks × 16` tiny transfers for each window. The layout and the values are
+    /// the same. `to_tensor` is this function plus the upload.
+    ///
+    /// `drum_lane` selects the key coordinates of the block of a finger. `false` writes the
+    /// melodic `pitch class × octave` pair. `true` writes one flat
+    /// [`DRUM_KEYS`](crate::song::instruments::DRUM_KEYS) slot. It is the identity of the lane
+    /// (channel 9), which is also the only input that the parse path uses to decide drum-ness.
     pub fn write_io(&self, tensor: &mut [f32], config: &IoConfig, drum_lane: bool) {
         self.write_io_with(tensor, config, drum_lane, LaneTickOverlay::of(self));
     }
 
-    /// [`Self::write_io`] with the two **grid-level** columns supplied from outside (see
-    /// [`LaneTickOverlay`]). The aligned grid gathers a lane tick from the lane's own expanded
-    /// stream, but "is this lane the one acting right now" and "does this musical step
-    /// continue" are properties of the *global* tick, not of the gathered lane tick — a lane
-    /// waiting its turn or already settled shows a tick that named a change when it was current.
+    /// [`Self::write_io`], with the **grid-level** values from outside (see
+    /// [`LaneTickOverlay`]). The grid gathers a lane tick from the expanded stream of its lane.
+    /// But two questions belong to the *global* tick, not to the gathered lane tick. They are
+    /// "is this lane the acting lane now" and "does this musical step continue". A waiting
+    /// lane or a frozen lane shows a tick that named a change when it was current.
     pub fn write_io_with(
         &self,
         tensor: &mut [f32],
@@ -1240,10 +1251,9 @@ impl SingleTickNotes {
         self.check_config(config);
         assert_eq!(config.io_dim(), tensor.len());
         let mut skip = 0;
-        // per-finger note-on key assignment: sticky slots (precomputed per channel) if
-        // present, else the per-tick pitch sort (ad-hoc null/seed ticks built off the
-        // parse path). Both the note-on blocks and the restrike bits read from it, so
-        // they stay finger-aligned.
+        // the note-on key of each finger. It is the precomputed finger slots if present, else
+        // the pitch sort of this tick (a tick built outside the parse path). The note-on
+        // blocks and the restrike bits both read from it, so they stay aligned by finger.
         let slots: Vec<usize> = match &self.note_on_finger_slots {
             Some(slots) => {
                 assert_eq!(slots.len(), config.note_on_fingers);
@@ -1251,10 +1261,11 @@ impl SingleTickNotes {
             }
             None => sorted_finger_slots(&self.note_on, config.note_on_fingers),
         };
-        // note-on head: one block per finger, `[rest/note gate | pitch class | octave |
-        // drum key]`. A finger either sounds (its coordinates are set, note-gate column left
-        // at 0) or rests (note-gate column set) — `sounding` records which, since a drum key
-        // outside the vocabulary degrades to rest and must not keep a restrike bit either.
+        // the note-on segment: one block for each finger, `[rest/note gate | pitch class |
+        // octave | drum key]`. A finger either sounds (its coordinates are set, and the
+        // note-gate column stays at 0) or rests (the note-gate column is set). `sounding`
+        // records which. A drum key outside the vocabulary becomes a rest, so it must not keep
+        // a restrike bit either.
         let width = config.note_on_finger_width();
         let held = self.note_on_finger_held.as_ref();
         if let Some(held) = held {
@@ -1268,14 +1279,16 @@ impl SingleTickNotes {
                 continue;
             }
             block[0] = 1.; // rest sentinel
-            // Phase-B held keys (input-only): a REST finger with a known last-struck key
-            // overlays that key's coordinates while the rest sentinel stays set. The note-gate
-            // column then reads `rest` while the key columns read the held position — a flat,
-            // low-churn positional signal across rests and sustains. Before the finger's
-            // first strike (`k == 0`) the coordinates stay ALL-ZEROES ("position unknown"
-            // as no signal, not uniform max entropy — uniform key bins perturb the model
-            // during silence and drag instrument accuracy down). Only present on expanded
-            // lane ticks; the key losses stay rest-masked, so this is supervision-free.
+            // The held keys (input only). A RESTING finger with a known last struck key writes
+            // the coordinates of that key, and the rest sentinel stays set. The note-gate
+            // column then reads `rest`, and the key columns read the held position. This is a
+            // flat positional signal with little churn across rests and sustains.
+            //
+            // Before the first strike of the finger (`k == 0`), the coordinates stay
+            // ALL-ZEROES: "position unknown" is no signal, not a uniform maximum entropy.
+            // Uniform key bins perturb the model during silence and drag the instrument
+            // accuracy down. Only the stack expansion and the generation re-encode set held
+            // keys. The key losses stay masked at a rest, so this signal has no supervision.
             if let Some(&k) = held.map(|h| &h[f])
                 && k != 0
             {
@@ -1283,13 +1296,14 @@ impl SingleTickNotes {
             }
         }
         skip += config.note_on_width();
-        // restrike head: one sigmoid bit per note-on finger, set iff the finger's key
-        // `k` (a real key, not the rest sentinel) has a note-off-after this tick — i.e.
-        // the note in this finger is being re-articulated *now*. Rest fingers stay 0.
+        // the restrike segment: one sigmoid bit for each note-on finger. The bit is set if and
+        // only if the key `k` of the finger has a note-off-after at this tick. `k` is a real
+        // key, not the rest sentinel. Then the note of this finger strikes again *now*. A
+        // resting finger stays 0.
         {
             let restrike = &mut tensor[skip..skip + config.restrike_width()];
-            // …unless the lane tick is stale: a WAITING lane is showing a tick from an earlier
-            // musical step, and a restrike is a pulse that belongs to the tick naming it (see
+            // …unless the lane tick is stale. A WAITING lane shows a tick of an earlier musical
+            // step. A restrike is a pulse that belongs to the tick that names it (see
             // `LaneTickOverlay::waiting`).
             for (f, &k) in slots.iter().enumerate() {
                 if !overlay.waiting && sounding[f] && self.note_off_after[k] != 0. {
@@ -1298,8 +1312,8 @@ impl SingleTickNotes {
             }
         }
         skip += config.restrike_width();
-        // instrument: the class-space one-hot mapped onto the io's group × member axes.
-        // `none` writes group 0 and leaves the member segment ALL-ZERO — there is no
+        // instrument: the one-hot of the class space, mapped onto the group × member axes of
+        // the io. `none` writes group 0 and leaves the member segment ALL-ZERO. There is no
         // member to name, and the member loss is masked there (see `IoConfig`).
         let instrument = self
             .instrument
@@ -1316,18 +1330,18 @@ impl SingleTickNotes {
             tensor[skip + member] = 1.;
         }
         skip += config.instrument_member_bins;
-        // stack bit: 1.0 iff more ticks of this musical step follow. A single sigmoid
-        // feature/output head (see `IoConfig::stack_width`).
+        // stack bit: 1.0 if and only if more ticks of this musical step follow. One sigmoid
+        // input feature and output head (see `IoConfig::stack_width`).
         tensor[skip] = if overlay.stack_bit { 1. } else { 0. };
         skip += config.stack_width();
-        // acting: 1.0 iff THIS lane is the one changing at this global tick. Read across the
-        // 16 lanes it is a one-hot, and the loss reads it as exactly that — one 17-way
-        // categorical (16 lanes + "no lane acts"), so at most one lane can move per tick.
+        // acting: 1.0 if and only if THIS lane is the acting lane at this global tick. Across
+        // the 16 lanes it is a one-hot. The loss reads it as one 17-way categorical (16 lanes
+        // and "no lane acts"), so at most one lane can move at each tick.
         tensor[skip] = if overlay.acting { 1. } else { 0. };
         skip += config.acting_width();
-        // change: WHICH slot this lane is changing — `[instrument | finger 0 .. finger F-1]`.
-        // All-zero on a lane that is not acting, the same way a `none` instrument group
-        // leaves its member segment empty; the change loss is masked there.
+        // change: the change slot that this lane changes, `[instrument | finger 0 .. finger
+        // F-1]`. It is all-zero on a lane that does not act, as a `none` instrument group
+        // leaves its member segment empty. The change loss is masked there.
         if overlay.acting && let Some(change) = self.change {
             let index = change.index();
             debug_assert!(index < config.change_bins());
@@ -1337,14 +1351,12 @@ impl SingleTickNotes {
         assert_eq!(skip, config.io_dim());
     }
 
-    /// Streaming (one position at a time) **sticky** note-on finger assignment: computes
-    /// this position's note-on finger slots from the previous position's per-finger
-    /// assignment (`prev_on`, `0` = rest), stores them on `self`, and advances `prev_on` in
-    /// place for the next position. The per-channel [`assign_sticky_fingers`] batch pass is
-    /// just this applied down the musical steps of a channel; the generation/reconstruction
-    /// re-encode (`SmfState::clean_decoded_ticks`) uses it directly, since there ticks arrive
-    /// one at a time and the channel's finger state must carry across calls. The
-    /// restrike bits are derived from these slots + `note_off_after` in [`Self::to_tensor`].
+    /// The **sticky** note-on finger assignment of one position, one position at a time. It
+    /// computes the note-on finger slots of this position from the class of each finger at the
+    /// previous position (`prev_on`, `0` = rest). It stores them on `self`, and advances
+    /// `prev_on` in place for the next position. The batch pass [`assign_sticky_fingers`]
+    /// applies it down the musical steps of a channel. [`Self::to_tensor`] takes the restrike
+    /// bits from these slots and `note_off_after`.
     pub fn assign_sticky_fingers_streaming(&mut self, prev_on: &mut Vec<usize>, config: &IoConfig) {
         let active_on = active_keys(&self.note_on);
         let slots_on = next_sticky_fingers(&active_on, prev_on, config.note_on_fingers);
@@ -1354,7 +1366,8 @@ impl SingleTickNotes {
 }
 
 impl NoteSequenceConfig {
-    /// See also [`Self::duration_per_musical_step`].
+    /// The number of musical steps in one minute. See also
+    /// [`Self::duration_per_musical_step`].
     pub fn musical_steps_per_minute(&self) -> f64 {
         // MIDI ticks per quarter note
         self.metrical_timing as f64
@@ -1364,21 +1377,27 @@ impl NoteSequenceConfig {
             / self.quantization as f64
     }
 
-    /// See also [`Self::musical_steps_per_minute`].
+    /// The duration of one musical step, rounded to whole microseconds. See also
+    /// [`Self::musical_steps_per_minute`].
     pub fn duration_per_musical_step(&self) -> core::time::Duration {
         let musical_steps_per_minute = self.musical_steps_per_minute();
         core::time::Duration::from_micros((60_000_000. / musical_steps_per_minute).round() as u64)
     }
 }
 
-/// Returns an outer list for each channel. Each outer list has an inner list of [`NoteSequence`], where each has a list of [`SingleTickNotes`].
+/// Parses `smf` into one [`NoteSequence`] for each of the 16 channels, with one
+/// [`SingleTickNotes`] for each musical step.
 ///
-/// E.g.:
-/// - A full 2/2 measure (4 quarter notes) in 960 TPQN at no quantization requires 960*4 = 3840 musical steps (sequence).
-/// - A half 2/2 measure (2 quarter notes) in 960 TPQN at quantization=4 requires 960*2/4 = 480 musical steps (sequence).
-/// - A quarter 2/2 measure (1 quarter note) in 960 TPQN at quantization=8 requires 960*1/8 = 120 musical steps (sequence).
+/// Examples:
+/// - A full 2/2 measure (4 quarter notes) in 960 TPQN at no quantization needs 960*4 = 3840
+///   musical steps.
+/// - A half 2/2 measure (2 quarter notes) in 960 TPQN at quantization=4 needs 960*2/4 = 480
+///   musical steps.
+/// - A quarter of a 2/2 measure (1 quarter note) in 960 TPQN at quantization=8 needs
+///   960*1/8 = 120 musical steps.
 ///
-/// The tracks are merged and then each channel is considered separately.
+/// The function merges the tracks, then reads each channel separately. It also assigns the
+/// fingers of each channel with the layout that `io_config.finger_layout` selects.
 pub fn notes_sequence<'a>(
     smf: Smf<'a>,
     sequence_config: &NoteSequenceConfig,
@@ -1389,26 +1408,15 @@ pub fn notes_sequence<'a>(
         normalized_tempo / sequence_config.metrical_timing as f64;
     let us_per_musical_step: f64 =
         normalized_us_per_midi_tick * sequence_config.quantization as f64;
-    // log::info!("norm tempo: {normalized_tempo}us/qn (config)");
-    // log::info!("us_per_musical_step: {us_per_musical_step} (config)");
 
     let mut merged_events = merge_events(smf);
     let last_abs_midi_tick = merged_events.last().unwrap().abs_midi_tick_after_delta;
-    // let last_abs_us = merged_events.last().unwrap().abs_us_after_delta;
 
-    // let expected_duration = core::time::Duration::from_micros(last_abs_us as u64);
-    // log::info!(
-    //     "expected duration after merge: {:.3}s",
-    //     expected_duration.as_secs_f64()
-    // );
-
-    // quantize events
+    // quantize the events
     //
-    // TODO: maybe this is wrong because some note-off can get collapsed into
-    // a note-on, and this may mess up the system if it was a "impulse" note-off
-    // (continuous note-ons with a impulse note-off in-between).
-    // TODO: to deal with this, maybe notes need to be able to be re-arranged while being
-    // quantized
+    // TODO: this can be wrong. Quantization can merge a note-off into a note-on. This may
+    // break an "impulse" note-off (a short note-off between continuous note-ons). A fix may
+    // need to reorder the notes during quantization.
     //
     // `abs_musical_steps[i]` is the musical step of `merged_events[i]`. The event keeps its
     // absolute MIDI tick. This loop also writes `abs_us_after_delta` (quantized) and
@@ -1431,15 +1439,16 @@ pub fn notes_sequence<'a>(
     );
 
     log::info!(
-        "last MIDI tick/musical step: {last_abs_midi_tick}/{last_abs_musical_step}; expected quantized duration: {:.3}s",
+        "Last MIDI tick: {last_abs_midi_tick}. Last musical step: {last_abs_musical_step}. \
+         Expected quantized duration: {:.3}s.",
         expected_duration.as_secs_f64()
     );
 
     // filter for notes only, and get their duration
     let mut active_notes: HashMap<(u4, u7), usize> = HashMap::new();
     let mut note_messages: Vec<NoteEvent> = vec![];
-    let mut active_instruments: [Option<InstrumentIndex>; 16] = [None; 16]; // starts each as "no instrument"
-    // let mut last_abs_musical_step = u28::new(0);
+    // each channel starts with "no instrument"
+    let mut active_instruments: [Option<InstrumentIndex>; 16] = [None; 16];
     for (event, &abs_musical_step) in merged_events.iter().zip(&abs_musical_steps) {
         if let midly::TrackEventKind::Midi { channel, message } = event.inner.kind {
             match message {
@@ -1470,8 +1479,7 @@ pub fn notes_sequence<'a>(
                         if let Some(previous_note_event_index) = previous_note_event_index {
                             // only drums can have open-ended note-on
                             if channel != 9 {
-                                // the previous non-drum note should be closed before the start of the
-                                // new note
+                                // close the previous non-drum note before the new note starts
                                 let prev_note =
                                     note_messages.get_mut(previous_note_event_index).unwrap();
                                 let prev_note_duration = prev_note.duration;
@@ -1483,8 +1491,8 @@ pub fn notes_sequence<'a>(
                         }
                         let channel_idx = channel.as_int() as usize;
                         if active_instruments[channel_idx].is_none() {
-                            // note on a previously unset instrument
-                            // sets to the first drum/non-drum instrument
+                            // a note on a channel with no instrument yet: set the first drum
+                            // or non-drum program
                             if channel_idx == 9 {
                                 active_instruments[channel_idx] =
                                     Some(InstrumentIndex::from_drum_program(u7::new(0)));
@@ -1507,19 +1515,11 @@ pub fn notes_sequence<'a>(
                     let channel_idx = channel.as_int() as usize;
                     let instrument = if channel != 9 {
                         // non-drum channel
-                        // TODO: restore the instrument setting
                         InstrumentIndex::from_non_drum_program(program)
-                        // temporarily enforcing all non-drum instruments to be piano
-                        // InstrumentIndex::from_non_drum_program(u7::new(0))
                     } else {
                         // drum channel
-                        // TODO: restore the instrument setting
                         InstrumentIndex::from_drum_program(program)
-                        // InstrumentIndex::from_drum_program(u7::new(0))
-                        // temporarily disabling drum selection (but is later selected anyway)
-                        // continue;
                     };
-                    // skip 1 because index zero is reserved to "no-instrument".
                     active_instruments[channel_idx] = Some(instrument);
                 }
                 _ => {}
@@ -1527,7 +1527,7 @@ pub fn notes_sequence<'a>(
         }
     }
     for ((ch, _k), _e) in active_notes {
-        // only drums can have non-ending note-on
+        // only a drum note can stay open at the end of the song
         assert_eq!(ch, u4::new(9));
     }
 
@@ -1537,13 +1537,11 @@ pub fn notes_sequence<'a>(
     let mut first_instrument_musical_steps: [Option<(InstrumentIndex, usize)>; 16] = [None; 16];
     for note in note_messages {
         let duration = if note.channel == 9 {
-            // always consider drum notes to have a duration of at least 1
+            // a drum note always has a duration of at least 1
             note.duration.as_int().max(1) as usize
         } else {
             if note.duration == 0 {
-                // ignore melodic notes with zero duration
-                // continue;
-                panic!("melodic note with zero duration");
+                panic!("A melodic note has a zero duration.");
             } else {
                 note.duration.as_int() as usize
             }
@@ -1558,21 +1556,17 @@ pub fn notes_sequence<'a>(
         notes[musical_step + quantized_duration].set_off(note.key);
 
         // instrument
-        assert_ne!(
-            note.instrument, None,
-            "A note event should have a no-instrument in here"
-        );
+        assert_ne!(note.instrument, None, "The note event has no instrument.");
         let channel_idx = note.channel.as_int() as usize;
         let instrument = note.instrument.unwrap();
-        // let instrument = InstrumentIndex(0); // force piano
         if first_instrument_musical_steps[channel_idx].is_none() {
-            // sets the first instrument information, if not yet set
+            // set the first instrument of the channel, if it is not set yet
             first_instrument_musical_steps[channel_idx] = Some((instrument, musical_step));
-            // all musical steps of this channel preemptively get an instrument set
+            // all musical steps of this channel get the instrument in advance
             for previous_note in notes[0..musical_step].iter_mut() {
-                // TODO: consider sometimes randomly delaying the early initialization of the instruments
-                // so the model better learns to change instruments on-the-fly;
-                // uniform delay between 0 and musical_step should work.
+                // TODO: consider a random delay of this early instrument set, uniform between 0
+                // and `musical_step`. The model can then learn more about instrument changes
+                // during the song.
                 previous_note.set_instrument(Some(instrument));
             }
             for later_note in notes[musical_step..].iter_mut() {
@@ -1581,25 +1575,25 @@ pub fn notes_sequence<'a>(
         }
         let set_instrument = notes[musical_step].get_instrument();
         if set_instrument != Some(instrument) {
-            // marks all notes in this channel, to the end of the song, to this instrument
-            // note: in case the instrument changes later, the remaining then is also replaced
+            // set this instrument on each musical step of this channel, to the end of the
+            // song. A later instrument change replaces it again for the rest of the song.
             for later_note in notes[musical_step..].iter_mut() {
                 later_note.set_instrument(Some(instrument));
             }
         }
     }
 
-    // The instrument now stays a sustained per-musical-step attribute (set on every musical
-    // step above); its CHANGE is serialized as a stack event by the per-lane stack expansion
-    // ([`expand_lane`], applied at AE-lane consumption), so no cross-lane null+instrument
-    // block is inserted here. `ChannelsNotes` stays at musical-step granularity (16 channels
-    // aligned), which `to_smf` (settled-tick rendering) and the AR's global alignment read.
+    // The instrument is an attribute of each musical step (set above). The stack expansion
+    // of each lane ([`expand_lane`]) serializes its change as a stack event. So this function
+    // inserts no null-and-instrument block across the channels. `ChannelsNotes` stays at the
+    // resolution of the musical step, with the 16 channels aligned. `to_smf` (the render of
+    // the settled ticks) and the grid read it.
 
-    // Per-channel, sequential finger assignment — do it here, where the musical steps of
-    // each channel are whole and contiguous, so a held note keeps its finger across the whole
-    // channel (and thus across later patch boundaries). The layout is selected by
-    // `IoConfig::finger_layout`; both produce the per-musical-step `note_on_finger_slots` the
-    // restrike bit derives from.
+    // The finger assignment, one channel at a time. It runs here, where the musical steps of
+    // each channel are whole and contiguous. So a held note keeps its finger across the whole
+    // channel, and thus across the later window boundaries. `IoConfig::finger_layout` selects
+    // the layout. Both layouts give the `note_on_finger_slots` of each musical step, and the
+    // restrike bit comes from them.
     for channel in channels_notes.iter_mut() {
         match io_config.finger_layout {
             FingerLayout::Sticky => assign_sticky_fingers(channel, io_config),
@@ -1618,8 +1612,11 @@ pub fn notes_sequence<'a>(
     }
 }
 
+/// One event of the merged tracks, with its absolute time in MIDI ticks and in microseconds.
 #[derive(Debug)]
 pub struct MidiTickedEvent<'a> {
+    /// The `midly` event. [`merge_events`] gives it a `delta` in MIDI ticks from the previous
+    /// merged event. [`notes_sequence`] then writes the `delta` again, in musical steps.
     pub inner: midly::TrackEvent<'a>,
     /// Absolute MIDI tick.
     pub abs_midi_tick_after_delta: u28,
@@ -1635,7 +1632,7 @@ fn next_event<'a>(
     track_indexes: &mut [usize],
     smf: &mut Smf<'a>,
 ) -> Option<(usize, TrackEvent<'a>)> {
-    // get all tracks' next event
+    // get the next event of each track
     let mut next_events: Vec<(usize, &TrackEvent)> = track_indexes
         .iter()
         .enumerate()
@@ -1649,8 +1646,8 @@ fn next_event<'a>(
     let next = next_events.first().map(|(a, b)| (*a, **b));
     drop(next_events);
 
-    // subtract the earliest delta from every other track,
-    // this makes the global MIDI tick advance in sync to all tracks
+    // subtract the earliest delta from each other track. Then the global MIDI tick advances
+    // in sync for all tracks.
     if let Some((itrack, next_event)) = next {
         // advance the current track for the next iteration of this function
         track_indexes[itrack] += 1;
@@ -1674,23 +1671,25 @@ fn next_event<'a>(
                 .get_mut(jindex)
                 .map(|e| &mut e.delta);
             if let Some(jdelta) = jdelta {
-                // for the delta of the first event of all other tracks,
-                // subtract the MIDI ticks amount that the global MIDI tick will later advance
+                // subtract the advance of the global MIDI tick from the delta of the next
+                // event of each other track
                 assert!(next_delta <= *jdelta);
                 *jdelta -= next_delta;
             }
         }
     }
-    // returns the next track with the earliest delta,
-    // which will also be used to advance the global MIDI tick
+    // return the event with the earliest delta. The caller advances the global MIDI tick by
+    // this delta.
     next
 }
 
-/// Returns (`track0event`, merged events).
+/// Merges the tracks of `smf` into one list of events, in time order. It keeps only the
+/// note-on, note-off, program-change and tempo events. It panics on a file with timecode
+/// timing.
 pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<MidiTickedEvent<'a>> {
-    let mut current_tempo = u24::new(500_000); // assume starting with 120bpm, us/qn
-    // note: the first events from track0 correctly re-sets the tempo, before any other events,
-    // and this happens at a delta of zero
+    let mut current_tempo = u24::new(500_000); // assume a start at 120bpm, in us/qn
+    // note: the first events of track 0 set the correct tempo, before any other event and at
+    // a delta of zero
     let mut track_indexes = vec![0usize; smf.tracks.len()];
 
     let metrical_timing: f64 = match smf.header.timing {
@@ -1698,33 +1697,23 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<MidiTickedEvent<'a>> {
         midly::Timing::Metrical(metrical) => metrical.as_int() as f64, // 960
         midly::Timing::Timecode(_fps, _) => unimplemented!(),
     };
-    // log::info!("metrical timing: {metrical_timing}");
     let mut current_us_per_midi_tick: f64 = current_tempo.as_int() as f64 / metrical_timing;
-    // log::info!("current_us_per_midi_tick: {current_us_per_midi_tick}"); // 520.8333333333334
 
     let mut global_midi_tick = u28::new(0); // global MIDI tick
-    let mut global_us = 0f64; // global MIDI tick (micro-seconds)
+    let mut global_us = 0f64; // global time, in microseconds
     let mut res = vec![]; // mapped values
     let mut ended_tracks = HashSet::new();
     while let Some((itrack, event)) = next_event(&mut track_indexes, &mut smf) {
-        let delta = event.delta; // delta away from global MIDI tick
+        let delta = event.delta; // delta from the global MIDI tick
         let delta_us = delta.as_int() as f64 * current_us_per_midi_tick;
         global_midi_tick += delta; // global MIDI tick advances
         global_us += delta_us; // global microsecond accumulation advances
-
-        // if ended_tracks.contains(&itrack) {
-        //     panic!(
-        //         "event after track ended; i: {i}; global_midi_tick: {global_midi_tick}; global_us: {global_us}"
-        //     );
-        // }
 
         if let midly::TrackEventKind::Meta(meta_message) = event.kind
             && let midly::MetaMessage::Tempo(tempo) = meta_message
         {
             current_tempo = tempo;
             current_us_per_midi_tick = current_tempo.as_int() as f64 / metrical_timing;
-            // log::warn!("changed tempo to {current_tempo}");
-            // log::info!("current_us_per_midi_tick: {current_us_per_midi_tick}");
         };
 
         match event.kind {
@@ -1736,15 +1725,11 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<MidiTickedEvent<'a>> {
                     MidiMessage::NoteOff {
                         key: _key,
                         vel: _vel,
-                    } => {
-                        // log::info!("MIDI tick {global_midi_tick}; note-off key: {key}");
-                    }
+                    } => {}
                     MidiMessage::NoteOn {
                         key: _key,
                         vel: _vel,
-                    } => {
-                        // log::info!("MIDI tick {global_midi_tick}; note-on key: {key}");
-                    }
+                    } => {}
                     MidiMessage::ProgramChange { .. } => {}
                     _ => continue,
                 }
@@ -1767,10 +1752,6 @@ pub fn merge_events<'a>(mut smf: Smf<'a>) -> Vec<MidiTickedEvent<'a>> {
             abs_us_after_delta: global_us,
         });
     }
-    // let last_valid_event_global_midi_tick = res.last().unwrap().abs_midi_tick_after_delta;
-    // log::info!("last_valid_event_global_midi_tick: {last_valid_event_global_midi_tick}");
-    // let last_valid_event_abs_us = res.last().unwrap().abs_us_after_delta;
-    // log::info!("last_valid_event_abs_us: {last_valid_event_abs_us}");
 
     res
 }
