@@ -7,6 +7,38 @@
 //! whole suite stays sub-second. The MIDI-file *read* effect is avoided entirely:
 //! [`crate::song::note_sequence::notes_sequence`] takes an in-memory `Smf`, so these
 //! hand-build songs rather than touching the filesystem.
+//!
+//! **The builders** of this file: `tiny_io_ar_config` (1 Mamba layer, `d_model = 2`, both lane
+//! rims factored, a chunk length of 2), `ar_caches`, `ar_cursors`, `balanced_device`, the
+//! in-memory songs (`two_note_song`, …), `parse_song`, `aligned` and `aligned_window`.
+//!
+//! **Test hints**, for each test of the crate:
+//!
+//! - A module with tests has a sibling `tests.rs` for its pure logic and its small tensor
+//!   checks. There, `use super::*` gives the imports of the parent and its private items. A
+//!   second `use burn::prelude::*` gives a warning.
+//! - `Device::default()` gives a plain flex device, and `.autodiff()` gives one for a backward
+//!   test. An integration test that trains uses `balanced_device()` (autodiff with `Balanced`,
+//!   as the binary trains), and it builds its windows plain.
+//! - Read a value back with `.into_data().iter::<f32>()` or `.into_scalar::<f32>()`.
+//!   `Tensor::<D>::from_floats` needs a rank-`D` literal. From a flat `&[f32]`, build rank 1,
+//!   then `.reshape([...])`.
+//! - Derive each expected value by hand (`docs/agents/testing.md`, "Expected values").
+//! - A toy io layout with real MIDI keys keeps `note_on_bins = 129`. Shrink `note_on_fingers`
+//!   and the io axes instead (`key_pc_bins`, `key_octave_bins`, `drum_key_bins`,
+//!   `instrument_group_bins`, `instrument_member_bins`). Keep
+//!   `key_pc_bins · key_octave_bins ≥ note_on_bins − 1`, so that the axes still hold each key.
+//!   A toy `key_pc_bins` is also the modulus that splits a key.
+//! - An octave axis with one class has a softmax of 1. The chain then reduces to the pitch
+//!   class, and each expected value stays easy to derive.
+//! - Build a toy lane tick for the lane that it feeds. Lane 9 names a drum slot, and each
+//!   other lane names a pitch class and an octave. The io writer cannot write a melodic io on
+//!   lane 9. With one, the drum-key output head scores against an all-zero target, and the
+//!   test fails at 15 lanes of 16.
+//! - Prefer deterministic asserts: a greedy decode, one-hot weights, or a seeded `ChaCha8Rng`.
+//!   An internal item can be `pub(crate)` for a test.
+//! - Keep each effect at the parse boundary. A new file or CUDA effect stays out of the core,
+//!   so that a test can build its input in memory.
 
 use burn::prelude::*;
 use burn_mamba::burn_stack::utils::ClassCursors;

@@ -11,8 +11,21 @@
 //! ```
 //!
 //! Only the trainer touches the device — one CUDA stream (`max_streams = 1`), so nothing may
-//! overlap the training step. Unlike the two-stage era there is no encode to cache: the model
-//! consumes the io directly, so the whole preparation is cheap host work.
+//! overlap the training step. The model consumes the io directly, with no encode step, so the
+//! whole preparation is cheap host work, and nothing is cached on disk.
+//!
+//! The trainer is hand-written, not Burn's `Learner`. It runs manual `AdamW` updates on the
+//! autodiff backend and writes its metrics to TensorBoard. The `cli` helpers keep the model
+//! and the optimizer as burnpack `.bpk` records. [`crate::train_harness`] holds the run
+//! lifecycle: resume, the checkpoint cadence, the `COMPLETE` sentinel and the runtime cap.
+//!
+//! **The curriculum.** One epoch is one song. The window cap starts at 1 in each epoch. It
+//! grows toward [`TrainingConfig::max_consecutive_windows`] when the frontier reaches
+//! [`TrainingConfig::frontier_threshold`] (ADR-0011).
+//!
+//! **The training data is the corpus as it is** (ADR-0007). There is no synthetic phase and
+//! no augmentation. A rare class learns from its parameterization: a rare program gets the
+//! statistics of its instrument group.
 
 pub(crate) mod aligned;
 mod trainer;

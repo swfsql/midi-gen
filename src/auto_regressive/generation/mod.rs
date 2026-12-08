@@ -1,3 +1,60 @@
+//! **Generation**: the rollout that decodes the model tick by tick, and the MIDI writer.
+//!
+//! Tick 0 comes from the primed start latents ([`IoAr::prime`]). Each later tick feeds the
+//! previous cleaned io tick. The rollout decodes the logits of the next tick into a hard 0/1
+//! tick, emits its MIDI and feeds it back. The model input and its output are the same hard
+//! io, so the rollout has no round trip.
+//!
+//! **The legality projection** (ADR-0009) keeps each decoded tick inside the grammar:
+//!
+//! 1. The acting draw names one lane and its named slot.
+//! 2. Each other lane feeds back its stored io and emits nothing.
+//! 3. The next lane tick of the acting lane is its previous one, with only the named slot
+//!    decoded again. The restrike pulses clear either way.
+//! 4. The named slot comes from the distribution of the model, with its one no-op value
+//!    removed ([`crate::sampling::fingers::collapse_named_finger_host`],
+//!    [`crate::sampling::instrument::collapse_named_instrument_host`]).
+//!
+//! So a resting named finger strikes on its own best key, and a sounding one releases, moves
+//! or restrikes. A real io is exempt: it names its own values, and the grid makes the move.
+//! The instrument decode removes its no-op only where the lane already holds an instrument.
+//! That lane tick is also the only one that lifts the instrument lock of the MIDI writer.
+//! "Instrument → other instrument" is the only instrument change of the corpus.
+//!
+//! **A named slot can have no legal move**: an instrument with no other choice, or a finger
+//! whose key distribution names no MIDI key. The tick is then a hold with no acting lane, and
+//! the musical step does not settle on it (ADR-0009). The stack-runaway guard limits a run of
+//! such ticks.
+//!
+//! **The freeze is an io operation.** A frozen lane feeds back its stored io. The state of the
+//! layer stack is joint over the 16 lanes, and a frozen lane must look static to it.
+//!
+//! **Timing.** A rollout whose inputs are all real (the teacher-forced render and the
+//! ground-truth dump) takes its timing from the real grid (`Rollout::timing_from_real_grid`).
+//! The musical-step position is a counter, so one wrong decoded stack bit would move it for the
+//! rest of the render. With real timing, the model input does not depend on the decode. So the
+//! whole span runs in one chunked forward (`chunked_span`), the same call as a training window.
+//! A free run takes its timing from its own decode.
+//!
+//! The test `a_chunked_span_answers_every_tick_exactly_as_stepping_would` holds the chunked
+//! span against the recurrent steps, with the clock on.
+//!
+//! **Batched decodes.** A free run is autoregressive, so its decodes ride the batch of the
+//! model (`Rollout::outputs`). Each tick is one batched `step`. Each value of a rollout
+//! (`settled`, `musical_step_pos`, `pos_in_musical_step`, `last_clean_info`, the `SmfState`)
+//! exists once for each decode. The rows are decode-major, `ibatch · 16 + lane`, as in
+//! [`SmfState::clean_decoded_ticks`]. Two tests hold the independence of the rows:
+//!
+//! - `a_batched_step_keeps_its_rows_independent`: no leak through the state.
+//! - `a_batched_clean_keeps_its_rows_independent_and_lets_them_decode_differently`: no leak
+//!   through the `SmfState`, and a sampled decode does not change the greedy decode beside it.
+//!
+//! A greedy decode draws nothing from the rng, and the rows run in index order. So the sampled
+//! free run keeps its random stream.
+//!
+//! Forward-only work runs on `model.valid()`. The decode asserts refuse an autodiff model,
+//! because a forward-only decode on autodiff never frees its graph steps.
+
 use crate::auto_regressive::model::{ChainInputs, IoAr, IoArConfig, LANES};
 use crate::auto_regressive::train::aligned::AlignedSong;
 use crate::cli::AppArgs;

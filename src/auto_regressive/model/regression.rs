@@ -10,8 +10,76 @@
 //! the 16 lanes are scored by **folding the lane axis into the batch axis**
 //! ([`super::fold_lanes`]) — one call, no per-lane loop, and no output head needs a change.
 //!
-//! **The plain/autodiff split is local to each unit** (see CLAUDE.md §Autodiff device
-//! discipline): a unit's parameters say which side they are on — `logits` are autodiff in
+//! **The loss.** `bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)`. Each term is a weighted mean,
+//! `wmean[w](v) = Σ w·v / Σ w`, so a weight moves the shares of the elements, not the scale.
+//! The inputs `io[0..T-1]` predict the targets `io[1..T]`. On the first window of a song, the
+//! start latents also predict `io[0]` (`IoAr::primed_predictions`), so the targets are
+//! `io[0..T]`. The clock of input `i` is the position of target `i + 1`. The primed
+//! prediction has no clock input, because its position is 0.
+//!
+//! ```text
+//! tick_w     = (changed ? changed_tick_loss_weight : 1) · valid · extra_weight
+//! mel / drum = active·tick_w on a melodic lane / on lane 9      # disjoint
+//! note gate  = wmean[(active OR falling ? note_gate_pos_w : 1)·tick_w]( bce(ℓ, active) )
+//!              # falling = active at the previous tick, rest now (note_gate_weight_covers_releases)
+//! pc NLL     = wmean[mel]( −log softmax₁₂(true pitch class) )   # rest fingers excluded
+//! octave NLL = wmean[mel]( −log softmax₁₁(true octave | true pitch class) )
+//! drum NLL   = wmean[drum]( −log softmax₆₅(true drum key) )
+//! restrike   = wmean[(bit ? restrike_pos_w : 1)·active·tick_w]( bce(ℓ, bit) )
+//! stack      = wmean[(bit ? stack_pos_w : 1)·tick_w]( bce(ℓ, bit) )     # each tick
+//! group NLL  = wmean[tick_w]( −log softmax₁₈(true group) )
+//! member NLL = wmean[(group ≠ none)·tick_w]( −log softmax₈(true member | true group) )
+//! acting NLL = wmean[lane mean of tick_w]( −log softmax₁₇(true acting lane, or none) )
+//! change NLL = wmean[acting·tick_w]( −log softmax₉(true change slot | acting lane) )
+//! note       = note gate + pc_w·pc + oct_w·octave + drum_w·drum
+//! loss       = note_loss_scale·note + restrike_w·restrike + (group + member_w·member)
+//!            + stack_w·stack + (acting_w·acting + change_w·change)
+//! ```
+//!
+//! - `changed` compares only the content of the io (`content_width`). The scheduler
+//!   columns move at each tick. The first tick of a window counts as changed.
+//! - `valid` is 0 on the tail-fill ticks of a window. `extra_weight` is the
+//!   `active_channel_loss_weight` `A` of the trainer, for each lane tick.
+//! - `pc NLL + octave NLL` is the joint NLL of the key, by the chain rule. The same holds for
+//!   the group and the member. The member term ignores a `none` group, which names no member.
+//! - The 17th acting logit is a constant 0: "no lane moves".
+//!
+//! **A release is half of a note**, at two levels. A finger that lets go is rare work, and the
+//! rim copy argues against it. [`IoConfig::note_gate_weight_covers_releases`] counts a falling
+//! edge as a positive of the note gate. `TrainingConfig::active_weight_covers_releases` counts
+//! the tick where a lane goes fully silent as active. With `T` the changed-tick weight, the
+//! weights of a lane tick are then `{sounding hold: A, onset: T·A, silent hold: 1,
+//! release: T·A}`.
+//!
+//! **These weights multiply.** An onset can carry `note_gate_pos_weight · A · T` times the
+//! weight of a held rest. So the minimum of the note-gate loss is far above the true
+//! probability. It is further above it on a muted lane than on a voiced lane. The decode
+//! reads that tilt as it is. `BACKLOG.md` holds the open question of their values.
+//!
+//! **The frontier metrics** ([`JointMetrics`], metric only). A tick is joint-correct when each
+//! finger is correct (note gate and key, by argmax) and the instrument is correct (group and
+//! member). A `none` group needs only the group. The populations:
+//!
+//! - note-bearing and silent ticks, and their **settled** variants. A settled tick has a
+//!   next target stack bit of 0. It is a whole musical step, and only such a tick renders.
+//! - the **changed** ticks (their content differs from the previous tick), split into
+//!   **stacked** (their own or their previous stack bit is 1) and **isolated**.
+//!
+//! An empty population reads 1.0 with a count of 0, and a caller skips it. The curriculum
+//! increases the window cap when `changed_stacked × changed_isolated ≥ frontier_threshold`
+//! (ADR-0011). The stack bit is global, so a tick is isolated only when its whole musical
+//! step, over the 16 lanes, is one tick wide. Isolated ticks are rare, and the stacked rate
+//! usually decides. Read the counts on `joint/changed`, not only the rates.
+//!
+//! **The in-mask mass** (`note_on/in_mask`) is the mass of the pitch-class softmax on the
+//! classes of the settled running collection of the lane
+//! (`utils::frame_analysis::settled_musical_step_masks`). It shows whether the model finds the
+//! scale by itself. The mask and the output head share the 12 pitch classes, so the metric is
+//! an exact dot product. It reads the melodic lanes only. The masks feed only this metric
+//! (ADR-0008).
+//!
+//! **The plain/autodiff split is local to each unit** (see the Code rules of `CLAUDE.md`):
+//! a unit's parameters say which side they are on — `logits` are autodiff in
 //! training and feed only the loss term (the `targets` beside them are plain constants), the
 //! `*_m` twins are plain copies, taken down once, and feed only metrics — and the unit's
 //! single `inner()` is the logged copy of its own loss term. `joint_metrics` takes only

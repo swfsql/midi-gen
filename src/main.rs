@@ -1,3 +1,16 @@
+//! The binary. `--stage` selects the task:
+//!
+//! - `ar` (the default): `--training` trains the io autoregressor, `--inference` generates
+//!   `.mid` files, and `--lane-diag` dumps the logits of one span of a checkpoint. The dump
+//!   returns before training, so it cannot change a run.
+//! - `sanity`: a corpus diagnostic, with no training. It runs the hand-frame analysis of
+//!   `utils::frame_analysis`. The other diagnostics are comments in `sanity`. To run one, remove
+//!   its comment marks. Each one parses the whole corpus.
+//!
+//! The configs come from the run directory (`--artifacts-path`) when it holds them. Else they
+//! come from the experiment config (`_main::config::auto_regressive::a`). `ar_launch` copies the
+//! io layout of the training config into the model config.
+
 use burn::prelude::*;
 use log::info;
 use midi_gen::auto_regressive;

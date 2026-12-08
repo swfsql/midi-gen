@@ -601,7 +601,7 @@ fn moving_hand_chord_fingers_are_pitch_ordered() {
 #[test]
 fn note_sequence_config_timing_matches_the_documented_grid() {
     // defaults: 960 TPQN, 120 bpm, quantization 192 ⇒ 600 musical steps/min, 100 ms for each
-    // musical step (the worked example in note_sequence.rs / CLAUDE.md).
+    // musical step (the worked example in the doc of `NoteSequenceConfig`).
     let c = NoteSequenceConfig::new();
     assert!((c.musical_steps_per_minute() - 600.0).abs() < 1e-9);
     assert_eq!(

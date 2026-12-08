@@ -1,10 +1,11 @@
 # BACKLOG
 
-Working notes that deliberately do **not** live in `CLAUDE.md`: open work, the measured
-evidence behind decisions already taken, and a decoder ring for old commits and memory
-files.
+Working notes that deliberately do **not** live in `CLAUDE.md` or the code: open work, the
+measured evidence behind decisions already taken, and a decoder ring for old commits and
+memory files.
 
-The split: `CLAUDE.md` describes the system **as it is now** and stays run-agnostic.
+The split: `CLAUDE.md`, the module headers and the ADRs describe the system **as it is now**,
+and they stay run-agnostic.
 Anything of the form *"run X measured Y"* or *"Z used to be W"* belongs here. Per-change
 narrative belongs in the commit message.
 
@@ -258,8 +259,8 @@ back. That is the whole reason prior runs are a valid control.
 
 **What shipped**: `v[f] = softplus(W·q_t[ch] + b)` subtracted from the logits, `W` zero-init,
 `b = −2`, no output scale, no rim gate, `2·fingers + 1` slots. Rationale in
-`IoArConfig::silence_veto` and CLAUDE.md §Formulas; the reasoning that moved between the
-proposal and the ship:
+`IoArConfig::silence_veto` and ADR-0003; the reasoning that moved between the proposal and the
+ship:
 
 - **Which slots — every sigmoid, nothing else.** Earlier draft said fingers-only. Corrected:
   restrike and the stack bit are sigmoids too, and withholding the term from them withholds
@@ -454,8 +455,8 @@ tick until its turn then freezes on its settled tick. The io names the command o
 `P(which lane moves) · P(which slot | that lane)`, the first factor being the 16 `acting`
 columns read as ONE 17-way categorical. Generation draws from that joint and **projects** onto
 it: unnamed lanes are copied verbatim, and the named lane tick is its previous one with only
-the named slot re-decoded. Full design rationale is in the commit message; `CLAUDE.md` carries
-the resulting system.
+the named slot re-decoded. Full design rationale is in the commit message. ADR-0001 and the
+module headers describe the resulting system.
 
 **The width census that decided it** (415 songs, `LaneOrder::Random`, production `IoConfig`;
 `c` counted per lane per musical step, the lead-in as one change per lane):
@@ -620,11 +621,27 @@ octaves match the reference almost exactly.
 Expected spurious note-ons per grid tick under a sampled decode, split `voiced` / `muted`,
 plus `spec_{voiced,muted}` on `note_on/gate`. Exists because every frontier metric decodes by
 **argmax** while generation **samples**, and because a percentage cannot show the audible
-range. See `CLAUDE.md` §TensorBoard planes.
+range. The sampled false-positive rates measured so far ran more than an order of magnitude
+above the argmax rates. See the header of `train/trainer.rs`.
 
 ---
 
 ## Measured evidence
+
+### HAR-036 (single song, the scheduler against the content heads)
+
+Motivated `named_cond` and the decode of the named slot without its no-op value (ADR-0004,
+ADR-0009). The scheduler and the content heads were independent draws from the logits of one
+tick. The content heads answered the marginal, which is "it holds" for 15 lanes of 16.
+
+- Teacher-forced: **88 of 248** change ticks decoded a named slot that moves nothing. **79** of
+  them were missed onsets. On each of those 79, the pitch-class head named the right class,
+  and only the note gate refused, at a median logit of **−1.22**.
+- Free run: the decode discarded **134 of 176** named changes, and it played **~20 onsets**
+  against the **~98** of the grid.
+- The free run settled the musical step at each miss. It spent **220 musical steps on 256
+  ticks**, against **131** for the grid. So the song played ~1.6× too fast and dropped most of
+  its events. A miss is now a hold that does not settle.
 
 ### HAR-035 (single song, the rectified-veto A/B)
 
@@ -861,6 +878,7 @@ exactly, which is its regression test.
 | songs | 415 |
 | songs with ≥1 mid-song instrument change | 38 (9.2%) |
 | sounding channels | 4902 |
+| lanes with no sounding channel, of 415 · 16 = 6640 | 1738 (26.2%) |
 | sounding channels that change instrument | 42 (0.9%) |
 | mid-song change events | 87 |
 |   crossing a group boundary | 61 |
@@ -890,6 +908,11 @@ before an `ALL-NNN` run. And `runescape-attack 1.mid` is RIFF-wrapped RMID: `mid
 refuses, so any Python sweep must strip the wrapper or it silently drops a song (12 channels —
 the difference between 4890 and 4902).
 
+### Host costs
+
+The parse of one `.mid` takes about 200 ms. The data path has no encode step, so the trainer
+caches nothing on disk.
+
 ---
 
 ## History — decoder ring for old commits and memory files
@@ -917,6 +940,13 @@ onto the AR.
   The grid, not the expansion, is what spreads the 16 establishments over 16 ticks.
 - A **restrike bit that persists across a freeze** is pre-HAR-036 behavior. Restrike is now a
   one-tick pulse.
+- Two later fixes set the life of the restrike pulse to the musical step. The grid kept the
+  pulse of a lane while it waited for its turn in a later musical step. Generation cleared it
+  as soon as another lane took a turn. Both now end it at the boundary of the musical step.
+- A **window stride of `window_ticks`** is the old behavior. The carried state skipped one
+  grid tick at each window boundary, and no loss scored the prediction across the boundary:
+  about 60 skips in each epoch at `window_ticks = 512` and a window cap of 60. The stride is
+  `window_ticks − 1`.
 - **`sample_max_steps`** in the `ar-training_config.json` of an old run directory is the field
   `TrainingConfig::sample_max_ticks` (version 0.5.0). The value always counted ticks.
 - Old commits and memories use these code names, which ticket 03 of the docs overhaul

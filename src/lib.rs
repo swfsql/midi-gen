@@ -1,5 +1,13 @@
 // #![allow(warnings)]
 
+//! midi-gen: a Mamba-3 autoregressor that generates MIDI songs, one tick at a time, for the
+//! 16 lanes at once.
+//!
+//! The crate root holds [`Error`] and its [`Result`] alias, the working float type
+//! ([`Precision`], [`PRECISION_D_TYPE`]: f32, or f16 under `dev-f16`), and the flags of the
+//! finite guards ([`DENY_NAN`], [`DENY_INF`]). The guards themselves are in
+//! [`utils::sanity`]. The header of [`auto_regressive`] gives the pipeline.
+
 use burn::tensor::DType;
 pub mod auto_regressive;
 pub mod cli;
@@ -42,7 +50,7 @@ pub enum Error {
     JoinError(#[from] tokio::task::JoinError),
 }
 
-/// When `true`, [`modules::sanity`] panics if it observes a `NaN`.
+/// When `true`, [`utils::sanity`] panics if it observes a `NaN`.
 ///
 /// Compiled-in guard (off by default) for debugging numerical issues; leaving
 /// it `false` removes the check entirely.
@@ -51,7 +59,7 @@ pub const DENY_NAN: bool = true;
 #[cfg(not(feature = "check-nan"))]
 pub const DENY_NAN: bool = false;
 
-/// When `true`, [`modules::sanity`] panics if it observes an `Inf`.
+/// When `true`, [`utils::sanity`] panics if it observes an `Inf`.
 ///
 /// Compiled-in guard (off by default), companion to [`DENY_NAN`].
 #[cfg(feature = "check-inf")]

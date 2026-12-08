@@ -26,12 +26,14 @@
 //! expanded tick each lane shows — and every per-tick view (the io, the active flags, the
 //! collection masks, the clock) is then a pure gather off that one array, so they cannot
 //! drift out of lockstep. The two columns that are a property of the *global* tick rather
-//! than of the gathered lane tick — `acting`, and the now-global stack bit — are the sole
+//! than of the gathered lane tick — `acting`, and the global stack bit — are the
 //! exception: a waiting or frozen lane shows a lane tick that named a change when it was
-//! current, so the grid recomputes both and overlays them (see [`LaneTickOverlay`]).
+//! current, so the grid recomputes both and overlays them (see [`LaneTickOverlay`]). The
+//! overlay also drops the stale restrike bits of a waiting lane
+//! ([`LaneTickOverlay::waiting`]).
 //!
-//! **The opening lead-in** ([`IoConfig::opening_lead_in`]) is no longer a special
-//! construction — it is this same rule applied to musical step 0. Every lane's expanded
+//! **The opening lead-in** ([`IoConfig::opening_lead_in`]) is this same rule applied to
+//! musical step 0. Every lane's expanded
 //! stream opens with a pre-turn lane tick and one instrument-establishing change, so
 //! `Σᵢ cᵢ(0) = LANES` and lane `c` establishes at global tick `c`:
 //!
@@ -48,10 +50,13 @@
 //! [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents)),
 //! so no synthetic opening tick is spent and how a song opens is supervised.
 //!
-//! **Windows, not whole songs.** The io is `16 × io_dim` wide (~18.6k floats per tick at the
-//! production layout), so a whole ~11.5k-tick curriculum prefix would be ~850 MB host-side.
-//! [`AlignedSong::window_io`] materializes one training window (~14 MB at 192 ticks) as a
+//! **Windows, not whole songs.** The io is `16 × io_dim` wide (~12.1k floats per tick at the
+//! production layout), so a whole ~11.5k-tick curriculum prefix would be ~560 MB host-side.
+//! [`AlignedSong::window_io`] materializes one training window (~9 MB at 192 ticks) as a
 //! single host buffer for one upload.
+//!
+//! One song has one grid, and its length differs from the length of each other song. So a
+//! batch holds one song (`batch_size = 1`).
 
 use crate::auto_regressive::model::LANES;
 use crate::song::io::IoConfig;

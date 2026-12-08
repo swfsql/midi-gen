@@ -125,7 +125,7 @@ pub fn lane_diag(
     .with_batch_size(1);
 
     // Timing from the real grid: every input tick is real, so the decoded stack bits are never
-    // consulted and the clock is exactly the grid's own (see CLAUDE.md §Diagnostics).
+    // consulted and the clock is exactly the grid's own (see `Rollout::timing_from_real_grid`).
     let change_idx = io_dim - io.change_bins();
     let acting_idx = change_idx - io.acting_width();
     let timing = real_grid_timing(&real, total, acting_idx - io.stack_width(), acting_idx);

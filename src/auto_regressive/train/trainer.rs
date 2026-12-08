@@ -10,6 +10,40 @@
 //! stream stays contiguous across the boundaries (see [`Env::train_window`]); the final
 //! partial window is completed to the exact shape by a tail fill whose targets have zero
 //! weight, so song endings train instead of being dropped.
+//!
+//! **The stride is `window_ticks − 1`.** A window of `t` ticks feeds its first `t − 1` ticks
+//! and targets its last `t − 1`. So the next window opens on the closing tick of the previous
+//! window, and the fed stream skips no tick. The three sites that need the stride read
+//! `TrainingConfig::{window_start, song_windows, window_budget}`. The tests
+//! `windows_overlap_by_one_tick_so_the_fed_stream_is_contiguous` and
+//! `consecutive_windows_prime_only_the_first` hold it.
+//!
+//! **One `ClassCursors` for each epoch.** The start latents open the first window only. Each
+//! window asserts the cursor against a closed form. That assert counts the fed ticks
+//! (`t − 1` for each window), so it does not see the stride.
+//!
+//! **The TensorBoard planes** ([`StepMetrics::scalar_planes`]). One `add_scalars` call is one
+//! chart. The tag prefix before the first `/` is the section of the dashboard. Rates in
+//! `[0, 1]` are logged as percentages. Read them this way:
+//!
+//! - A chained head reports its factors next to its joint value. `note_on/key` has
+//!   `{true_key, pitch_class, octave, drum_key}`, and `instrument/acc` has
+//!   `{argmax, group, member}`. A high pitch class with a low octave is the right note in the
+//!   wrong register.
+//! - `joint/changed` also carries `lead_in`, which the frontier does not read (ADR-0011).
+//!   `curriculum/frontier` plots the frontier product against `frontier_threshold`.
+//!   `curriculum/window_cap` plots the live cap against both of its ceilings.
+//! - `schedule/acc` has `moving`, the acting rate over the ticks where a lane changes, and
+//!   `change`, the rate of the change slot over the acting lane ticks.
+//! - `note_on/false_ons` is the expected count of false note-ons for each grid tick under a
+//!   sampled decode, split into `voiced` and `muted` lanes. `note_on/gate` carries the matching
+//!   `spec_{voiced,muted}`. Each other metric decodes by argmax (`note gate ≥ 0`), and
+//!   generation samples `σ(note gate)`. With 8 fingers and 16 lanes, a specificity of 98%
+//!   gives ~2.5 false note-ons for each tick, and 99.9% gives ~0.13. On a percentage chart,
+//!   the two are one pixel apart.
+//! - The voiced and the muted lanes are at the two ends of the weight tilt of
+//!   [`regression`](crate::auto_regressive::model::regression). So their aggregate is not a
+//!   rate of anything. The muted lanes get the least supervision of the output.
 
 use super::aligned::AlignedSong;
 use super::{PreparedSong, TrainingConfig};
@@ -72,7 +106,7 @@ pub(super) struct TrainerState {
 
 /// The per-window numbers pulled off the device in ONE sync. Every field is already plain,
 /// because each output head took its own copy down. So the transaction is homogeneous. An
-/// autodiff tensor in it would panic (see CLAUDE.md §Autodiff device discipline).
+/// autodiff tensor in it would panic (see the Code rules of CLAUDE.md).
 struct StepMetrics {
     loss: f32,
     loss_note_on: f32,

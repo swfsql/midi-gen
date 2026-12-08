@@ -1,3 +1,33 @@
+//! The **note sequence**: from a parsed MIDI file to the stacked ticks of each lane and their
+//! io.
+//!
+//! [`notes_sequence`] reads a parsed `.mid` (a `midly` `Smf`) into quantized **musical steps**. For each
+//! musical step and each of the 16 channels, it keeps one [`SingleTickNotes`]: a 129-wide
+//! note-on multi-hot, a 129-wide note-off-after multi-hot and a one-hot instrument. The note-off
+//! stays inside this module, where it gives the restrikes. [`NoteSequenceConfig`] sets the
+//! quantization, the TPQN and the tempo.
+//!
+//! **Fingers.** In each lane, [`assign_moving_hand_fingers`] gives each sounding key to one of
+//! `note_on_fingers` fingers (ADR-0012). [`assign_sticky_fingers`] is the causal layout that
+//! `FingerLayout::Sticky` selects. Generation keeps the finger slots of its own decode.
+//!
+//! **The stack expansion** ([`expand_lane`]). The model does not read musical steps. A musical
+//! step in which `c` change slots of a lane move becomes a stack of `c` ticks, one change in
+//! each tick (ADR-0001). The settled tick holds the whole musical step, and only it renders.
+//! Each tick names its change ([`SingleTickNotes::change`]). The io carries that name as the
+//! `acting` column and the `change` one-hot.
+//!
+//! The stack bit ([`SingleTickNotes::stack_bit`]) is
+//! 1 when more ticks of the musical step follow. It is per lane on the stream of one lane, and
+//! global on the grid. [`expand_lane`] also writes the part of each lane in the lead-in.
+//!
+//! **The io writer** ([`SingleTickNotes::write_io`]) writes the layout of [`IoConfig`]. A
+//! resting finger carries its last struck key as an input, and all zeros before its first
+//! strike. The key losses ignore a resting finger. On lane 9, a key outside `DRUM_KEYS` has no
+//! slot, so its finger rests: the hit drops, and it does not become another sound. The
+//! instrument `none` writes group 0 and an all-zero member segment. [`LaneTickOverlay`] holds
+//! the columns that the grid owns.
+
 use crate::auto_regressive::generation::SmfState;
 use crate::song::instruments::InstrumentIndex;
 use crate::song::io::{FingerLayout, IoConfig};

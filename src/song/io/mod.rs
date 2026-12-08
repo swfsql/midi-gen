@@ -1,3 +1,20 @@
+//! The **io** of one lane tick: its layout ([`IoConfig`]), and the loss weights of the output
+//! heads.
+//!
+//! The model input and the model output share this layout exactly. That is why the rim copy is
+//! a fixed map, and why the two rims can be tied. The width of one lane tick:
+//!
+//! ```text
+//! io = fingers·(1 + pc + octave + drum) + fingers + groups + members + 1 + 1 + (1 + fingers)
+//!    = 8·(1 + 12 + 11 + 65) + 8 + 18 + 8 + 1 + 1 + 9 = 757   # the production layout
+//!      #                                       stack ─┘   │   └─ change (the named slot)
+//!      #                                        acting ───┘
+//! ```
+//!
+//! The block of each finger is `[rest | pitch class | octave | drum key]`. A melodic lane
+//! writes the pitch class and the octave, and leaves the drum key zero. Lane 9 does the
+//! reverse. Drum-ness is the lane index alone (ADR-0006).
+
 use super::instruments::{
     DRUM_KEYS, DRUM_PROGRAMS, INSTRUMENT_GROUP_BINS, INSTRUMENT_MEMBER_BINS, NON_DRUM_PROGRAMS,
 };
@@ -50,8 +67,7 @@ pub enum FingerLayout {
 /// the codebase speaks.
 ///
 /// **Why factored.** A key's two coordinates are each learned from every note that shares
-/// them, instead of 128 unrelated output columns — and the io shrinks from 1163 to 747
-/// floats per lane-tick. The output heads are **chained**, not independent
+/// them, instead of 128 unrelated output columns. The output heads are **chained**, not independent
 /// (`P(pc) · P(oct | pc)`, `P(group) · P(member | group)`, see
 /// `auto_regressive::model`): a product of two independent softmaxes is a rank-1 table, so
 /// a model torn between C2 and D4 would put equal mass on the phantoms C4 and D2. The

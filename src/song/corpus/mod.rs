@@ -2,8 +2,13 @@
 //! [`ChannelsNotes`] every stage consumes.
 //!
 //! The file-read effect is confined here: [`smf_to_channels_notes`] takes an already-parsed
-//! in-memory `Smf`, so tests build songs directly and never touch the filesystem (see
-//! CLAUDE.md §Tests).
+//! in-memory `Smf`, so tests build songs directly and never touch the filesystem (see the
+//! header of `src/integration/mod.rs`).
+//!
+//! [`LaneOrder`] puts each channel of a song in one lane (ADR-0006). Production uses
+//! [`LaneOrder::Random`], which draws a new order on each parse. The sample song of the renders
+//! uses [`LaneOrder::Sorted`], so that its renders compare across checkpoints and runs. The
+//! quantization dump of `--stage sanity` uses [`LaneOrder::Source`].
 
 use crate::Error;
 use crate::song::instruments::DRUM_LANE;

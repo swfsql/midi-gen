@@ -1,5 +1,5 @@
 //! Pins of the burn 0.22.1 autodiff behaviour that midi-gen's take-downs rely on (see
-//! `CLAUDE.md` §Autodiff device discipline, and `docs/burn/autodiff-semantics.md` of
+//! the Code rules of `CLAUDE.md`, and `docs/burn/autodiff-semantics.md` of
 //! burn-stack, §5.1).
 //!
 //! Every take-down of gradient-free work (a metric, a logged copy, a sanity check) is an

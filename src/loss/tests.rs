@@ -712,7 +712,7 @@ mod numeric {
 }
 
 /// Pins of **intended** burn 0.22.1 behaviour around an Int/Bool → Float cast (see
-/// `CLAUDE.md` §Autodiff device discipline, and §2 of burn-stack's
+/// the Code rules of `CLAUDE.md`, and §2 of burn-stack's
 /// `docs/burn/autodiff-semantics.md`).
 ///
 /// - **Int and bool tensors carry the autodiff context, by design.** An `argmax` or a

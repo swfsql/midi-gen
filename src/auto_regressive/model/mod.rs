@@ -8,20 +8,60 @@
 //! independently without a joint chord distribution.
 //!
 //! ```text
-//! [start latents]                                           # k learned d_model vectors under in_proj
-//! P_t[ch] = E_finger(io_t[ch])                               # shared finger alphabet → f_io
-//! u_t[ch] = lane_in(P_t[ch])                                 # shared lane alphabet   → d_l
-//! x       = RmsNorm( mamba( in_proj([u_t[0] … u_t[15] | clock_t]) ) )
-//! q_t[ch] = early_out_proj(x)[ch]                            # the chain's context    → d_q
-//! y_t[ch] = expand_fingers(lane_out(q_t[ch]))                                         → io
-//! g_tmp, g_rim_copy = σ(rim_gate_proj(x))                   # 2 × 16 × (fingers+2), init-open
-//! v_t[ch]       = softplus(veto_proj(q_t[ch]))               # rectified veto, 2·f+1 slots
-//!                                                            #   (no rim gate scales it)
-//! rim_copy_t[ch] = β ⊙ logit_view(io_t[ch])  [+ expand_nobias(combiner(P_t[ch]))]
+//! P_t[ch] = E_finger(io_t[ch])                  # per finger [note gate | coords·E]      → f_io
+//! u_t[ch] = lane_in(P_t[ch])                    # shared Linear(f_io → d_l)              → d_l
+//! x       = RmsNorm( mamba([S_0 … S_{k-1} | in_proj([u_t[0] … u_t[15] | clock_t])]) )
+//!                                               # S_i = start latents, d_model wide, no in_proj.
+//!                                               # Spliced once (cursor at 0). The output at
+//!                                               # S_{k-1} predicts tick 0 against the pre-song io
+//! q_t[ch] = early_out_proj(x)[ch]               # d_model → 16·d_q, the context of the chains
+//! y_t[ch] = expand_fingers(lane_out(q_t[ch]))   # Linear(d_q → f_io), then E' per finger → io
+//! g_tmp, g_rim_copy = σ(rim_gate_proj(x))       # 2 × 16 × (fingers+2) column groups, init-open
+//! v_t[ch] = softplus(veto_proj(q_t[ch]))        # rectified veto, 2·fingers+1 columns, no rim gate
+//! rim_copy_t[ch] = β ⊙ logit_view(io_t[ch])     # the rim copy
+//!                  [+ expand_nobias(combiner(P_t[ch]))]       # optional zero-init delta
 //! y_t[ch] = g_tmp ⊙ y_t[ch] + g_rim_copy ⊙ rim_copy_t[ch] − scatter(v_t[ch])
-//!           [+ prev_to_out(P_t[ch])]
-//! y_t[ch][octave | member] += g_tmp ⊙ ChainCond(q_t[ch], first factor)   # see `ChainCond`
+//!           [+ prev_to_out(P_t[ch])]                          # optional always-on skip
+//!
+//! f_io    = fingers·(1 + d_f) + tail = 8·(1 + 48) + 45 = 437 # the factored view, d_f = 48
+//! coords  = 1 + pc + octave + drum − 1 = 88                  # what d_f compresses
 //! ```
+//!
+//! `scatter` writes the veto into the sigmoid columns only (each note gate, each restrike bit,
+//! the stack bit). It writes zeros over the softmax columns, where a constant shift changes
+//! nothing. `veto_proj` starts at `W = 0` and `b = −2` (ADR-0003, [`IoArConfig::silence_veto`]).
+//! The io width and its layout are in [`crate::song::io`].
+//!
+//! [`logit_view`] reads the io of a lane tick as the logits that give the same io again. Its
+//! doc gives the reason of each line:
+//!
+//! ```text
+//! note gate (column 0 of a finger)              : x ↦ 1 − 2x     # io rest sentinel → logit
+//! pc | octave | drum | group | member | change  : x ↦ x          # softmax, shift-invariant
+//! stack, acting                                 : x ↦ 2x − 1     # single centered columns
+//! restrike                                      : x ↦ 2·stack·x − 1
+//!                                                 = stack·(2x − 1) + (1 − stack)·(−1)
+//! ```
+//!
+//! **The chained heads** ([`ChainCond`], [`IoArConfig::named_cond`]) then correct the second
+//! factor of each chain, given the outcome of the first factor:
+//!
+//! ```text
+//! Δoct[f] = (code(q)·U_oct)[pc_f] + A_oct[pc_f]  # code(q) = V·q (rank r), or q (full rank)
+//! Δmem    = (code(q)·U_mem)[group] + A_mem[group]
+//! Δnamed  = expand_fingers(named_out(q))         # zero-init Linear(d_q → f_io), io-wide
+//! y[octave columns of finger f] += g_tmp[f] · Δoct[f]
+//! y[member columns]             += g_tmp[instr] · Δmem
+//! y                             += g_tmp ⊙ named_mask(acting, change) ⊙ Δnamed
+//! ```
+//!
+//! `U`, `A` and `named_out` start at zero, so training starts at the independent product. The
+//! selector is the target tick in training and the drawn outcome in generation. The
+//! corrections are temporal content, so `g_tmp` scales them and the rim copy stays an exact
+//! hold. `named_mask` is the `acting` column of the lane times its `change` one-hot. It
+//! selects only the columns of the named slot: the key block and the restrike bit of one
+//! finger, or both instrument axes. The scheduler columns (stack, acting, change) get
+//! nothing, because a correction of the scheduler on its own draw is circular.
 //!
 //! **Two alphabets are shared, so nothing is learned 16× or 8× over.** `lane_in`/`lane_out`
 //! speak a lane-invariant io language (lane identity carried by
@@ -41,6 +81,19 @@
 //! policies. Under [`IoArConfig::lane_address_rank`] the per-lane rim blocks themselves
 //! factor into a per-lane address into ONE shared `r`-dimensional bottleneck — the answer to
 //! the 15 non-drum lanes being exchangeable under `LaneOrder::Random`.
+//!
+//! ```text
+//! tie_finger_alphabet : E'       = Eᵀ                      owner finger_embed  (needs d_f)
+//! tie_lane_alphabet   : lane_out = lane_inᵀ                owner lane_in       (needs d_l = d_q)
+//! tie_rims            : early_out_proj = in_proj[lanes]ᵀ   owner in_proj       (clock rows free)
+//! rim_gate_from_query : σ(Linear(d_q → 2·rim_gate_slots)) on q_t[ch], shared over the 16 lanes
+//! lane_address_rank r : a_t = Σ_c N_c u_t[c] ;  x = in_proj([a_t | clock]) ;  q_t[c] = M_c·read(x)
+//!                       N_c : d_l → r,  M_c : r → d_q  (per lane; M_c = N_cᵀ under tie_rims)
+//! ```
+//!
+//! The mirrored side of a tie owns no weight. It reads the weight of the owner, transposed,
+//! at the use site. So one [`Param`] exists for each pair. Each knob is its own A/B knob,
+//! and each one changes the param set.
 //!
 //! **The output heads are chained, not independent** ([`ChainCond`]). A key is
 //! `P(pitch class) · P(octave | pitch class)` and an instrument `P(group) · P(member |
@@ -62,8 +115,40 @@
 //! hard 0/1 vector in exactly the logits' layout, so "the next tick repeats this one" is a
 //! *fixed* affine map ([`logit_view`]) scaled by a learnable per-slot `β` — not something
 //! the temporal path has to learn. From training step 0 the model holds correctly and the
-//! temporal path owes only the changed ticks. Watch `acc_changed_*`, never the hold-inflated
+//! temporal path owes only the changed ticks. Watch `joint/changed`, never the hold-inflated
 //! all-tick rate (see `regression::JointMetrics`).
+//!
+//! **The layer stack** is burn-stack's `Layers<Mamba3>`, built through
+//! `LayersBuilder::<Mamba3Config>`, with `RotationKind::Complex2D` at a rotation range of 2.0.
+//! The model sets each `LayersBuilder` knob that it does not use to off, and it gives the
+//! stack no padding mask. So no default of burn-stack decides the layer stack of a run.
+//!
+//! Two knobs of the layer stack are A/B knobs: a feed-forward part in each layer
+//! ([`IoArConfig::mlp_dim`]) and Multi-Gate Residuals ([`IoArConfig::residuals`]). Both are point-wise in the sequence, so
+//! they keep the parity below. Two tests hold it:
+//! `the_mlp_knob_allocates_one_sub_block_per_layer_and_keeps_step_parity` and
+//! `the_multi_gate_knob_replaces_the_additive_skip_and_keeps_every_path_in_parity`.
+//!
+//! **Three calls must agree tick for tick.** [`IoAr::forward_with_caches`] is the chunked
+//! call of training, with the scan options of [`IoArConfig::scan_options`]. [`IoAr::step`] is the
+//! recurrent decode of generation. [`IoAr::prime`] emits the start latents alone, with no
+//! io. `prime` then `step` runs what a bare `step` runs.
+//!
+//! The tests `step_matches_the_chunked_forward_tick_by_tick` and
+//! `prime_then_step_matches_the_chunked_forward_under_start_latents` hold this, with a chunk
+//! length of 2, so that they cross chunk boundaries. The cache of the stack is one
+//! `Mamba3Cache` for each layer, from `Layers::zero_caches`. The trainer carries it from one
+//! window to the next with burn-stack's `cache_detach`.
+//!
+//! **The caller carries the class-latent cursors.** burn-stack's layer stack owns the
+//! parameter of the start latents and their place in the sequence. This crate owns one
+//! `ClassCursors` for each sequence, and gives it to each forward, `step` and `prime` of
+//! that sequence. So the latents fire once, at the start of the song.
+//!
+//! The trainer creates one set for each epoch, with the grid length of the song as the
+//! length hint. A rollout creates one `ClassCursors::stream()` for each song.
+//! [`IoAr::primed_predictions`] is the one source of truth for the extra leading prediction
+//! of a call.
 
 use crate::song::clock::{ClockConfig, cat_clock3};
 use crate::song::instruments::{DRUM_KEYS, INSTRUMENT_GROUP_BINS, INSTRUMENT_MEMBER_BINS};
@@ -115,7 +200,7 @@ pub struct IoArConfig {
     /// chunk length with positions that change nothing, and each set of scan options computes
     /// the same values and gradients up to float rounding. Only the shape of the work moves
     /// (speed, VRAM), and the param set does not change. It is still a config field, so a
-    /// model config written before it existed does not load (`CLAUDE.md` §Conventions).
+    /// model config written before it existed does not load (the Code rules of `CLAUDE.md`).
     ///
     /// A chunk length of `None` hands the choice to burn-mamba's optimum (about
     /// `√(state_rank · per_head_dim) / mimo_rank`), which is a rule that can change upstream,
@@ -1955,12 +2040,22 @@ impl IoAr {
 /// - every categorical segment — the finger's pitch class, octave and drum key, the
 ///   instrument's group and member, and the `change` one-hot — feeds a *softmax*, which is
 ///   shift-invariant, so a one-hot passes through unchanged (`x ↦ x`);
-/// - stack and `acting` are single centered columns, so they map `x ↦ 2x − 1`;
+/// - stack and `acting` are single centered columns, so they map `x ↦ 2x − 1`. The
+///   `acting` columns of the 16 lanes are one categorical, not 16 softmaxes. So a shift of
+///   one lane changes the distribution;
 /// - **restrike is conditional**: the bits are per-musical-step, cleared whenever a new
 ///   musical step opens. So the rim copy predicts them only while the musical step
 ///   continues — `x ↦ 2·stack·x − 1`. The factor is the lane tick's own stack bit, which
 ///   says exactly whether the tick being predicted still belongs to this musical step, so
 ///   the map stays a fixed, parameter-free function of the input io.
+///
+/// Three places write a restrike bit, and they must agree on its life: this map, the grid
+/// ([`LaneTickOverlay::waiting`](crate::song::note_sequence::LaneTickOverlay::waiting)) and
+/// generation (`pin_schedule_columns`). Each one ends the pulse exactly at the boundary of the
+/// musical step. A round-trip test holds this:
+/// `the_rollout_feedback_reproduces_the_aligned_grid_tick_for_tick` (`integration`). It
+/// feeds the real grid through the cleaner, the freeze and the overlay. Then it compares the
+/// result with the grid, lane tick by lane tick.
 ///
 /// Scaled by `β` this is the rim copy, which predicts each hold exactly, so the temporal path
 /// never has to learn identity. Pure elementwise arithmetic on the input — no parameters.
@@ -2279,7 +2374,7 @@ impl IoAr {
         let io_dim = self.io_dim();
         // Which folded batch rows are the drum lane. `fold_lanes` lays rows out as
         // `batch · LANES + lane`, so it is every 16th row. A loss-side constant, built plain
-        // on the device under the logits' (see CLAUDE.md §Autodiff device discipline), so it
+        // on the device under the logits' (the Code rules of CLAUDE.md), so it
         // costs the tracked loss no graph step.
         let drum_mask = {
             let rows = b * LANES;

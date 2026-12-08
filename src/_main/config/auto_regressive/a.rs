@@ -4,6 +4,10 @@
 //!
 //! The **io layout lives in the training config** ([`io`]) and the model config's layout
 //! fields are sourced from it at launch (`ar_launch`), so the two can never drift.
+//!
+//! The binary uses these configs on the first launch of a run, and writes them into the run
+//! directory. Each relaunch reads them back from there. Each `Mamba3Config` field is set here
+//! explicitly, so no default of burn-mamba decides the block of a run.
 
 use burn::{grad_clipping::GradientClippingConfig, optim::AdamWConfig};
 use burn_mamba::burn_stack::utils::{CosineAnnealingLr, Lr};

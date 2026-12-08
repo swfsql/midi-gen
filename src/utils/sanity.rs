@@ -6,7 +6,7 @@
 //! builds — so calls can be sprinkled liberally through the forward passes.
 //!
 //! A check is gradient-free work, so it runs on a plain copy taken down with `inner()`
-//! (`CLAUDE.md` §Autodiff device discipline): an op on an autodiff tensor would register a
+//! (the Code rules of `CLAUDE.md`): an op on an autodiff tensor would register a
 //! graph step even though no gradient ever flows through it.
 
 use crate::{DENY_INF, DENY_NAN};
