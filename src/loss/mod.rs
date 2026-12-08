@@ -1,13 +1,23 @@
+//! The loss and metric functions of the output heads.
+//!
+//! - [`binary_cross_entropy`]: the loss and the accuracy of a sigmoid output.
+//! - [`categorical`]: the loss and the accuracy of a softmax output.
+//! - [`fingers`]: the reshape of the note-on segment into one position for each finger tick.
+//! - [`note_gate_key`]: the note gate and the chained key output heads of each finger.
+//! - [`restrike`]: the masked, positive-weighted BCE of the restrike bit. The stack bit also
+//!   uses it.
+
 use burn::prelude::*;
 use burn_mamba::burn_stack::utils::div_eps;
 
+/// Binary cross-entropy: the loss and the accuracy of a sigmoid output.
 pub mod binary_cross_entropy {
     use super::*;
 
     /// Binary cross-entropy loss for classification (negative log-likelihood for binomial).
     ///
-    /// The `logits` get sigmoid-mapped by this function. The `targets` must be already either 0 or 1.
-    /// All dimensions are assumed to be batches.
+    /// This function maps the `logits` through a sigmoid. Each `targets` value must be 0 or 1.
+    /// The function reads all dimensions as batch dimensions.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, instances]`
@@ -26,8 +36,8 @@ pub mod binary_cross_entropy {
 
     /// Binary cross-entropy loss for classification (negative log-likelihood for binomial).
     ///
-    /// The `logits` get sigmoid-mapped by this function. The `targets` must be already either 0 or 1.
-    /// All dimensions are assumed to be batches.
+    /// This function maps the `logits` through a sigmoid. Each `targets` value must be 0 or 1.
+    /// The function reads all dimensions as batch dimensions.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, instances]`
@@ -59,7 +69,8 @@ pub mod binary_cross_entropy {
 
     /// The minimum entropy (or expected nll) from a perfect or best prediction of the target.
     ///
-    /// In the bce loss, this is when the prediction logit is -∞ for a target of 0, or +∞ for a target of 1.
+    /// In the bce loss, this is when the prediction logit is -∞ for a target of 0, or +∞ for a
+    /// target of 1.
     pub const fn best_bce() -> f32 {
         0.
     }
@@ -69,7 +80,7 @@ pub mod binary_cross_entropy {
     /// This can be negative, but not >+100%.
     ///
     /// * +100% means it is the best possible prediction.
-    /// * 0% means it is equivalent to a good random guess over an IID data.
+    /// * 0% means it is equivalent to a good random guess over IID data.
     pub fn acc(bce: f32, neg_entropy: f32) -> f32 {
         let best = best_bce();
         let guess = random_guess_bce(neg_entropy);
@@ -78,10 +89,10 @@ pub mod binary_cross_entropy {
 
     /// Binary cross-entropy accuracy for classification.
     ///
-    /// The `logits` get sigmoid-mapped by this function. The `targets` must be already either 0 or 1.
-    /// All dimensions are assumed to be batches.
+    /// This function maps the `logits` through a sigmoid. Each `targets` value must be 0 or 1.
+    /// The function reads all dimensions as batch dimensions.
     ///
-    /// The result can be in between 0 and 100%.
+    /// The result can be any value from 0 to 100%.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, instances]`
@@ -101,12 +112,13 @@ pub mod binary_cross_entropy {
     }
 }
 
+/// Categorical cross-entropy: the loss and the accuracy of a softmax output.
 pub mod categorical {
     use super::*;
 
     /// Cross-entropy loss for classification (negative log-likelihood for multinomial).
     ///
-    /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
+    /// This function normalizes the `logits`. The `targets` must be one-hot already.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, classes]`
@@ -115,17 +127,6 @@ pub mod categorical {
     pub fn nll_loss(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<1> {
         let [batch_size, sequence, classes] = logits.dims();
         assert_eq!([batch_size, sequence, classes], targets.dims());
-
-        // let logits_sum_avg = logits.clone().sum() / (batch_size * sequence) as f32;
-        // let target_sum = targets.clone().sum() / (batch_size * sequence) as f32;
-        // log::info!(
-        //     "target_sum_avg: {}",
-        //     target_sum.into_scalar::<f32>().to_f32()
-        // );
-        // log::info!(
-        //     "logits_sum_avg sum avg: {}",
-        //     logits_sum_avg.into_scalar::<f32>().to_f32()
-        // );
 
         let logs_probabilities = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * logs_probabilities).sum_dim(2);
@@ -137,7 +138,7 @@ pub mod categorical {
     }
     /// Cross-entropy loss for classification (negative log-likelihood for multinomial).
     ///
-    /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
+    /// This function normalizes the `logits`. The `targets` must be one-hot already.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, classes]`
@@ -170,8 +171,8 @@ pub mod categorical {
 
     /// The minimum entropy (or expected nll) from a perfect or best prediction of the target.
     ///
-    /// In the nll loss, this is when the prediction is -∞ for the classes other than the correct one,
-    /// making the log_softmax result in 0.
+    /// In the nll loss, this is when the prediction is -∞ for each class other than the correct
+    /// one. Then the log_softmax of the correct class is 0.
     pub const fn best_nll() -> f32 {
         0.
     }
@@ -181,7 +182,7 @@ pub mod categorical {
     /// This can be negative, but not >+100%.
     ///
     /// * +100% means it is the best possible prediction.
-    /// * 0% means it is equivalent to a good random guess over an IID data.
+    /// * 0% means it is equivalent to a good random guess over IID data.
     pub fn acc(nll: f32, neg_entropy: f32) -> f32 {
         let best = best_nll();
         let guess = random_guess_nll(neg_entropy);
@@ -190,9 +191,9 @@ pub mod categorical {
 
     /// Cross-entropy accuracy for classification.
     ///
-    /// The `logits` gets normalized by this function. The `targets` must be already one-hot encoded.
+    /// This function normalizes the `logits`. The `targets` must be one-hot already.
     ///
-    /// The result can be in between 0 and 100%.
+    /// The result can be any value from 0 to 100%.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, classes]`
@@ -211,11 +212,11 @@ pub mod categorical {
         acc
     }
 
-    /// Per-position **hard** (argmax) correctness mask: `1.0` where the prediction's
-    /// argmax class equals the target's argmax class, else `0.0`. Unlike the soft
-    /// [`acc_target`] (which reads `E[p(true class)]`), this is the exact match the
-    /// greedy decode actually emits — used to compose per-tick joint correctness
-    /// across output heads (see [`note_gate_key::all_correct_per_tick`]).
+    /// The **hard** (argmax) correctness mask of each position: `1.0` where the argmax class
+    /// of the prediction equals the argmax class of the target, else `0.0`. The soft
+    /// [`acc_target`] reads `E[p(true class)]`. This mask is the exact match of what the
+    /// greedy decode gives. The callers combine it into the joint correctness of a tick across
+    /// the output heads (see [`note_gate_key::all_correct_per_tick`]).
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, classes]`
@@ -229,18 +230,17 @@ pub mod categorical {
     }
 }
 
-/// Per-finger categorical loss/accuracy for the polyphonic note-on head.
+/// The per-finger helpers of the note-on segment of the polyphonic note-on output head.
 ///
-/// The note-on segment is laid out as `fingers` consecutive one-hot blocks of
-/// `classes` each (see `song::note_sequence::sorted_finger_slots`). Each
-/// finger is an independent categorical, so these just reshape the segment to
-/// `[batch, sequence * fingers, classes]` and reuse [`categorical`].
+/// The note-on segment is `fingers` consecutive blocks of the same width, one block for each
+/// finger (see `song::note_sequence::sorted_finger_slots`). These helpers reshape the segment
+/// to `[batch, sequence * fingers, width]`: one position for each finger tick (one finger at
+/// one tick). The fingers of one tick are adjacent.
 pub mod fingers {
     use super::*;
-    /// Reshape a `[batch, sequence, fingers * classes]` finger segment into
-    /// `[batch, sequence * fingers, classes]` (finger-major, contiguity preserved).
-    /// Shared with the [`super::note_gate_key`] submodule (the note-gate×key reinterpretation
-    /// of this same per-finger segment).
+    /// Reshape a finger segment `[batch, sequence, fingers * width]` into
+    /// `[batch, sequence * fingers, width]` (finger-major, and the data stays contiguous).
+    /// The [`super::note_gate_key`] module also uses it, on the same per-finger segment.
     pub fn split_fingers(x: Tensor<3>, fingers: usize) -> Tensor<3> {
         let [batch, sequence, width] = x.dims();
         assert_eq!(
@@ -252,17 +252,19 @@ pub mod fingers {
         x.reshape([batch, sequence * fingers, classes])
     }
 
-    /// Per-tick **active** mask: `1.0` at a (batch, tick) where at least one finger's
-    /// *target* is a real key (non-rest, class ≠ 0), else `0.0` (an all-rest / silent
-    /// tick). Used to split the per-tick joint correctness
-    /// ([`all_correct_per_tick`](super::note_gate_key::all_correct_per_tick))
-    /// into its **note-bearing** and **silent** populations and read the worse of
-    /// the two. Over *all* ticks the joint rate is dominated by whichever population is
-    /// larger: a model that nails abundant silence reads high while missing every
-    /// (rare) note (false PASS on missed notes), and inversely a noisy-silence model
-    /// can be dragged down only because silence is plentiful — neither population alone
-    /// is a faithful metric. Conditioning on each separately catches both **bad silence**
-    /// (noisy rest ticks, the F-way accumulation) *and* **missed notes** (low `on*`).
+    /// The **active** mask of each tick. It is `1.0` at a (batch, tick) where the *target* of
+    /// at least one finger is a real key (its rest column is 0). Else it is `0.0` (an all-rest
+    /// tick).
+    ///
+    /// The joint correctness of a tick
+    /// ([`all_correct_per_tick`](super::note_gate_key::all_correct_per_tick)) splits by this
+    /// mask into its **note-bearing** and **all-rest** populations. Over *all* ticks, the
+    /// larger population dominates the joint rate. A model that is correct on the abundant
+    /// silence reads high while it misses each rare note. A model with a noisy silence reads
+    /// low only because silence is plentiful.
+    ///
+    /// Thus one rate for each population shows both failures. One is a **bad silence**: the
+    /// false ons of all F fingers accumulate on a rest tick. The other is **missed notes**.
     ///
     /// # Shapes
     ///   - targets `[batch_size, sequence, fingers * classes]`
@@ -271,13 +273,13 @@ pub mod fingers {
         let targets = split_fingers(targets, fingers); // [b, seq*fingers, classes]
         let [batch_size, rows, _classes] = targets.dims();
         let sequence = rows / fingers;
-        // targets are one-hot with rest at class 0, so the class-0 mass is exactly the
-        // rest indicator; `1 − rest` flags a finger sounding a real key.
+        // Column 0 of the target block of a finger is the rest indicator. So `1 − rest` flags
+        // a finger that sounds a real key.
         let rest = targets.narrow(2, 0, 1); // [b, rows, 1], 1.0 when target == rest
         let active = (rest.neg() + 1.).reshape([batch_size, sequence, fingers]);
-        // ≥1 active finger ⇒ the tick bears a note. (Like all the joint helpers this is a
-        // gradient-free metric; callers pass plain tensors — taken down once with `inner()`
-        // in `regression_loss` — so every op here runs off autodiff.)
+        // ≥1 active finger ⇒ the tick bears a note. Like all the joint helpers, this is a
+        // gradient-free metric. The callers pass plain tensors (the `inner()` copies of
+        // `regression_loss`), so no op here runs on autodiff.
         active
             .sum_dim(2)
             .reshape([batch_size, sequence])
@@ -286,44 +288,54 @@ pub mod fingers {
     }
 }
 
-/// **Note-gate×key** reinterpretation of the per-finger note-on head (Ladder-A · Step A).
+/// The **note gate** and the **key** output heads of the per-finger note-on segment.
 ///
-/// The note-on segment stays `fingers × classes` wide (`classes = 129`), but each
-/// finger's `classes` logits are read as `[note_gate_logit(1) , key_logits(128)]` instead of
-/// one softmax over `{rest, key0..key127}`. The note gate is a **sigmoid** ("this finger is
-/// on"); the keys are a **128-way softmax** over `key0..key127` ("which key"), supervised
-/// only where the finger is active. The represented per-finger distribution is
-/// `P(rest)=1−σ(g)`, `P(key j)=σ(g)·softmax₁₂₈(key)[j]` — the same family as the old
-/// 129-softmax, just split so "is it on?" and "which key?" decouple into two loss terms /
-/// two weights and the key head trains undiluted by the ~95% rest slots.
+/// The block of each finger is `[rest/note gate | pitch class | octave | drum key]`. In the
+/// logits, column 0 is the note gate: a **sigmoid** ("this finger sounds"). In the targets,
+/// column 0 is the rest indicator, so the **note-gate target** is `1 − rest`.
 ///
-/// Targets are the existing 129-wide one-hot per finger (rest = class 0): the **note-gate
-/// target** is the active indicator `1 − class0` and the **key target** is the class
-/// `1..128` mass (all-zero, hence masked out, on rest fingers). Reuses
-/// [`fingers::split_fingers`] (finger-major reshape) and [`fingers::active_tick_mask`]
-/// (targets-only, unchanged). All metrics here are gradient-free: callers pass plain tensors
-/// (taken down once with `inner()` in `regression_loss`), so nothing here touches autodiff.
+/// The key columns are the which-note factors. On a melodic lane, they are the chain
+/// `P(pitch class) · P(octave | pitch class)`. On the drum lane, they are one flat softmax over
+/// the drum keys. They train only where the finger is active, and their targets are all-zero on
+/// the rest fingers.
+///
+/// The distribution of one finger is `P(rest) = 1 − σ(g)` and `P(key) = σ(g) · P(key | on)`.
+/// The split gives "does it sound?" and "which key?" their own loss terms and their own
+/// weights. Thus the which-note output heads train with no dilution by the rest fingers (about
+/// 95% of the fingers).
+///
+/// This module uses [`fingers::split_fingers`] (the finger-major reshape) and
+/// [`fingers::active_tick_mask`] (it reads only the targets). All metrics here are
+/// gradient-free. The callers pass plain tensors (the `inner()` copies of `regression_loss`),
+/// so no metric here touches autodiff.
 pub mod note_gate_key {
     use super::*;
 
-    /// One note-on finger's block layout, `[rest/note gate | pitch class | octave | drum key]`
-    /// — everything the note output heads need to slice a finger-major row. Built from the io
-    /// config by the caller, so this module stays independent of `song::io`.
+    /// The layout of the block of one note-on finger:
+    /// `[rest/note gate | pitch class | octave | drum key]`. It holds all that the note output
+    /// heads need to slice the block of a finger tick. The caller builds it from the io config,
+    /// so this module does not depend on `song::io`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct KeyLayout {
+        /// The number of note-on fingers of a lane tick.
         pub fingers: usize,
+        /// The width of the pitch-class sub-segment.
         pub pc_bins: usize,
+        /// The width of the octave sub-segment.
         pub octave_bins: usize,
+        /// The width of the drum-key sub-segment.
         pub drum_bins: usize,
     }
 
     impl KeyLayout {
+        /// The width of the block of one finger: the rest/note-gate column and the three
+        /// sub-segments.
         pub const fn finger_width(&self) -> usize {
             1 + self.pc_bins + self.octave_bins + self.drum_bins
         }
     }
 
-    /// One finger-major block split into its four sub-segments: `(note gate [b,rows,1],
+    /// The block of a finger tick, split into its four sub-segments: `(note gate [b,rows,1],
     /// pitch class, octave, drum key)`.
     fn key_parts(x: Tensor<3>, layout: KeyLayout) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<3>) {
         let [_b, _rows, width] = x.dims();
@@ -336,8 +348,8 @@ pub mod note_gate_key {
         )
     }
 
-    /// A per-batch-row drum flag `[b, 1]` broadcast over the finger-major rows, `[b, rows,
-    /// 1]`. `None` ⇒ every lane is melodic (what a caller with no drum lane passes).
+    /// The drum flag of each batch row, `[b, 1]`, broadcast over the finger ticks, `[b, rows,
+    /// 1]`. `None` ⇒ each lane is melodic (a caller with no drum lane passes it).
     fn drum_rows(drum_mask: Option<&Tensor<2>>, b: usize, rows: usize) -> Option<Tensor<3>> {
         drum_mask.map(|m| {
             assert_eq!([b, 1], m.dims());
@@ -345,9 +357,10 @@ pub mod note_gate_key {
         })
     }
 
-    /// Masked categorical NLL over one sub-segment — a **weighted mean**, so re-weighting
-    /// shifts which rows dominate rather than the loss scale. Rows outside the mask
-    /// contribute nothing (their targets are all-zero anyway on the axis they do not use).
+    /// The masked categorical NLL over one sub-segment. It is a **weighted mean**, so a new
+    /// weighting changes which finger ticks dominate, not the loss scale. The finger ticks
+    /// outside the mask add nothing. Their targets are all-zero on the axis that they do not
+    /// use, in any case.
     fn masked_nll(logits: Tensor<3>, targets: Tensor<3>, weight: Tensor<3>) -> Tensor<1> {
         let log_probs = burn::tensor::activation::log_softmax(logits, 2);
         let nll = -(targets * log_probs).sum_dim(2); // [b, rows, 1]
@@ -356,45 +369,47 @@ pub mod note_gate_key {
         (nll * weight).sum() / (total + div_eps(dtype))
     }
 
-    /// `P(true class)` per row, `[b, rows, 1]` — the soft confidence the accuracy metrics
-    /// average. Zero on rows whose target is all-zero (an unused axis).
+    /// `P(true class)` of each finger tick, `[b, rows, 1]`: the soft confidence that the
+    /// accuracy metrics average. Zero where the target is all-zero (an unused axis).
     fn class_confidence(logits: Tensor<3>, targets: Tensor<3>) -> Tensor<3> {
         let probs = burn::tensor::activation::log_softmax(logits, 2).exp();
         (targets * probs).sum_dim(2)
     }
 
-    /// Combined per-finger note loss: a positive-weighted **note-gate BCE** over *all* fingers
-    /// plus the **chained which-note NLLs** over the active ones.
+    /// The combined note loss of the fingers: a positive-weighted **note-gate BCE** over *all*
+    /// fingers, plus the **chained which-note NLLs** over the active ones.
     ///
-    /// - note-gate BCE: target = active indicator (1 on sounding fingers, 0 on rest);
-    ///   per-finger weight `note_gate_pos_weight` on the rare active positives, `1.0` on rest
-    ///   — fights the rest-dominated all-off collapse, exactly like the restrike head's
-    ///   `pos_weight`. `note_gate_pos_weight == 1.0` is a plain note-gate BCE. With
-    ///   `covers_releases`, a **falling edge** (active on the previous tick, rest now) is
-    ///   weighted like a positive too: the
-    ///   pos-weight then separates *change* from *hold* rather than ON from OFF. See
+    /// - The note-gate BCE. Its target is the active indicator (1 on a sounding finger, 0 on
+    ///   rest). Each finger has the weight `note_gate_pos_weight` on the rare active positives,
+    ///   and `1.0` on rest. The weight fights the all-off collapse of a rest-dominated target,
+    ///   as the `pos_weight` of the restrike output head does. `note_gate_pos_weight == 1.0`
+    ///   gives a plain note-gate BCE.
+    /// - With `covers_releases`, a **falling edge** (active at the previous tick, rest now)
+    ///   also gets the weight of a positive. The positive weight then separates *change* from
+    ///   *hold*, not ON from OFF. See
     ///   [`IoConfig::note_gate_weight_covers_releases`](crate::song::io::IoConfig).
-    /// - pitch class + octave NLL (melodic lanes): the chain `P(pc) · P(octave | pc)`, whose
-    ///   two `−log` terms simply add. Normalized over the active fingers only.
-    /// - drum-key NLL (the drum lane): one flat categorical over the corpus's percussion
-    ///   vocabulary, since a GM drum number names a sound rather than a pitch.
+    /// - The pitch-class and octave NLL (melodic lanes): the chain `P(pc) · P(octave | pc)`.
+    ///   Its two `−log` terms add. The mean runs over the active fingers only.
+    /// - The drum-key NLL (the drum lane): one flat categorical over the percussion vocabulary
+    ///   of the corpus. A GM drum number names a sound, not a pitch.
     ///
-    /// `tick_weight` (optional) is a per-**tick** loss weight `[batch, sequence]`
-    /// (e.g. the changed-tick weight, see `IoConfig::changed_tick_loss_weight`),
-    /// broadcast over each tick's fingers and folded into every weighted mean, so the
-    /// normalization keeps the loss scale and only the per-tick shares shift. `None` is the
-    /// plain unweighted path.
+    /// `tick_weight` (optional) is a loss weight for each **tick**, `[batch, sequence]`, for
+    /// example the changed-tick weight (see `IoConfig::changed_tick_loss_weight`). It is
+    /// broadcast over the fingers of each tick and folded into each weighted mean. Thus the
+    /// normalization keeps the loss scale, and only the shares of the ticks move. `None` is
+    /// the plain path, with no weight.
     ///
-    /// `drum_mask` `[batch, 1]` flags the batch rows that are the **drum lane** (the lane
-    /// axis is folded into the batch, so a row is one lane of one song). Its fingers train
-    /// the flat drum-key head; every other row trains pitch class and octave. The two
-    /// populations are disjoint by construction and each sub-segment's target is all-zero on
-    /// the lanes that do not use it.
+    /// `drum_mask` `[batch, 1]` flags the batch rows that are the **drum lane**. The lane axis
+    /// is folded into the batch, so a row is one lane of one song. The fingers of the drum
+    /// lane train the flat drum-key output head. Each other row trains the pitch class and the
+    /// octave. The two populations are disjoint by construction. The target of each
+    /// sub-segment is all-zero on the lanes that do not use it.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, fingers * finger_width]`
     ///   - targets `[batch_size, sequence, fingers * finger_width]`
-    ///   - tick_weight `[batch_size, sequence]`; drum_mask `[batch_size, 1]`
+    ///   - tick_weight `[batch_size, sequence]`
+    ///   - drum_mask `[batch_size, 1]`
     ///   - output `[1]`
     #[allow(clippy::too_many_arguments)]
     pub fn loss(
@@ -417,8 +432,8 @@ pub mod note_gate_key {
         let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
         let active = rest.neg() + 1.; // 1.0 on active fingers
 
-        // per-tick weight broadcast over the tick's fingers → [b, rows, 1] (finger-major
-        // rows are `sequence * fingers`, so expand per tick then flatten).
+        // The weight of each tick, broadcast over the fingers of the tick → [b, rows, 1]. The
+        // finger ticks are `sequence * fingers`, so expand each tick, then flatten.
         let tick_weight_rows = tick_weight.map(|w| {
             let [wb, seq] = w.dims();
             assert_eq!(b, wb);
@@ -434,15 +449,16 @@ pub mod note_gate_key {
         // active → pw, rest → 1
         let mut note_gate_weight = active.clone() * (note_gate_pos_weight - 1.) + 1.;
         if covers_releases {
-            // A falling edge is a rest whose predecessor sounded. Rows are tick-major with a
-            // tick's fingers contiguous, so the previous tick is one `fingers`-wide row block
-            // back; the window's first tick has no predecessor here and counts as not-falling.
-            // Disjoint from `active` by construction (the finger rests now), so the two
-            // weights add exactly: rest+falling → 1 + (pw − 1) = pw.
+            // A falling edge is a rest that follows a sounding finger. The finger ticks are
+            // tick-major, and the fingers of a tick are adjacent. So the previous tick is one
+            // block of `fingers` finger ticks back. The first tick of the window has no
+            // previous tick here, so it does not count as falling. The falling edges and
+            // `active` are disjoint by construction (the finger rests now). So the two weights
+            // add exactly: rest+falling → 1 + (pw − 1) = pw.
             let seq = rows / fingers;
             let a = active.clone().reshape([b, seq, fingers]);
             let zeros = Tensor::<3>::zeros([b, 1, fingers], &a.device()).cast(a.dtype());
-            // a single-tick window has no predecessor at all ⇒ nothing falls
+            // a single-tick window has no previous tick at all ⇒ nothing falls
             let prev = match seq {
                 1 => zeros,
                 _ => Tensor::cat(vec![zeros, a.clone().narrow(1, 0, seq - 1)], 1),
@@ -458,7 +474,8 @@ pub mod note_gate_key {
         let note_gate_loss =
             (bce * note_gate_weight.clone()).sum() / (note_gate_weight.sum() + div_eps(dtype));
 
-        // Which-note terms, each a weighted mean over its own population of ACTIVE fingers.
+        // The which-note terms. Each is a weighted mean over its own population of ACTIVE
+        // fingers.
         let active_w = match &tick_weight_rows {
             Some(w) => active * w.clone(),
             None => active,
@@ -467,10 +484,10 @@ pub mod note_gate_key {
             Some(d) => (active_w.clone() * (d.clone().neg() + 1.), active_w * d),
             None => (active_w, Tensor::<3>::zeros([b, rows, 1], &device)),
         };
-        // The octave logits arrive already corrected by the TARGET pitch class (the chain's
-        // conditioning, applied in `IoAr::condition_logits`), so this really is
-        // `−log P(octave | true pitch class)` and the two terms compose into the exact joint
-        // NLL — not a product of independent marginals.
+        // The octave logits arrive already corrected by the TARGET pitch class (the
+        // conditioning of the chain, in `IoAr::condition_logits`). So this term is
+        // `−log P(octave | true pitch class)`. The sum of the two terms is the exact joint
+        // NLL, not the NLL of a product of independent marginals.
         let pc_loss = masked_nll(pc_logits, pc_target, melodic_w.clone());
         let oct_loss = masked_nll(oct_logits, oct_target, melodic_w);
         let drum_loss = masked_nll(drum_logits, drum_target, drum_w);
@@ -483,13 +500,14 @@ pub mod note_gate_key {
         total
     }
 
-    /// `on*`: the which-note heads' confidence on the true key, averaged over the **active**
-    /// fingers. Undiluted by the note-gate / rest slots (the whole point of the split).
+    /// The confidence of the which-note output heads on the true key, as a mean over the
+    /// **active** fingers. The note gate and the rest fingers do not dilute it (the purpose of
+    /// the split).
     ///
-    /// The chained joint, `P(pc) · P(octave | true pc)`, on melodic lanes and the flat
-    /// `P(drum key)` on the drum lane — the probability the model puts on emitting exactly
-    /// the right sound, comparable across the two lane kinds. Returns
-    /// `(acc, active_count)`; `count == 0` ⇒ skip logging.
+    /// On a melodic lane, it is the chained joint `P(pc) · P(octave | true pc)`. On the drum
+    /// lane, it is the flat `P(drum key)`. It is the probability that the model gives exactly
+    /// the right sound, so the two lane kinds compare. Returns `(acc, active_count)`.
+    /// `count == 0` ⇒ skip the log.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
@@ -506,7 +524,7 @@ pub mod note_gate_key {
         let (_, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
         let (rest, pc_target, oct_target, drum_target) = key_parts(targets, layout);
         let active = rest.neg() + 1.; // [b, rows, 1]
-        // melodic: the chain multiplies; drum: one flat categorical.
+        // melodic: the chain multiplies. drum: one flat categorical.
         let melodic =
             class_confidence(pc_logits, pc_target) * class_confidence(oct_logits, oct_target);
         let drum = class_confidence(drum_logits, drum_target);
@@ -520,14 +538,14 @@ pub mod note_gate_key {
         (acc, count)
     }
 
-    /// The per-factor breakdown behind [`key_acc_active`]: each axis's confidence on its own
-    /// true class, over the active fingers of the lanes that use it. Returns
-    /// `[(pitch class, count), (octave, count), (drum key, count)]`; a `count` of 0 means
-    /// the population was empty (e.g. no drum lane in the batch) ⇒ skip logging.
+    /// The factors behind [`key_acc_active`]: the confidence of each axis on its own true
+    /// class, over the active fingers of the lanes that use it. Returns
+    /// `[(pitch class, count), (octave, count), (drum key, count)]`. A `count` of 0 means an
+    /// empty population (for example, no drum lane in the batch) ⇒ skip the log.
     ///
-    /// Reading them apart is how you tell *which* half of the chain is lagging: a high pitch
-    /// class with a low octave is the model naming the right note in the wrong register,
-    /// which is exactly the failure the chaining exists to let it fix.
+    /// The separate factors show *which* half of the chain is behind. A high pitch class with
+    /// a low octave means that the model names the right note in the wrong register. The chain
+    /// is there to let the model remove exactly that failure.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
@@ -564,10 +582,10 @@ pub mod note_gate_key {
         ]
     }
 
-    /// Note-gate **recall**: `E[σ(note gate)]` over the **active** fingers (did the note gate
-    /// fire for the fingers that should sound). The omission-detection signal — low recall is
-    /// missed notes (it directly drags the joint `act` half). Returns `(recall, active_count)`;
-    /// `count == 0` ⇒ skip logging.
+    /// The note-gate **recall**: `E[σ(note gate)]` over the **active** fingers. It tells
+    /// whether the note gate fires for the fingers that must sound. It is the signal of the
+    /// omissions: a low recall means missed notes, and it lowers the joint rate of the
+    /// note-bearing ticks. Returns `(recall, active_count)`. `count == 0` ⇒ skip the log.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * classes]`
@@ -588,22 +606,25 @@ pub mod note_gate_key {
         (recall, count)
     }
 
-    /// Which folded batch rows **sound at all** in this window: `[b, 1]`, `1.0` where the row
-    /// (one lane of one song) has at least one active finger on at least one valid tick.
+    /// The folded batch rows that **sound at all** in this window, `[b, 1]`. It is `1.0`
+    /// where the row (one lane of one song) has at least one active finger on at least one
+    /// valid tick.
     ///
-    /// Its complement is a lane that is silent for the whole window — the population the
-    /// sampled false-ON rate is worst on, and the one the aggregate metrics hide. Muted
-    /// lanes are ~26% of the corpus's lane slots (4902 note-bearing lanes over 415 songs ⇒
-    /// ~4.2 silent lanes per song) and carry `1/10`–`1/40` of a sounding lane's loss weight,
-    /// so their note gate is the least supervised and the most audible.
+    /// Its complement is the muted lanes. On this population, the sampled false-ON rate is
+    /// the worst, and the aggregate metrics hide it. Muted lanes are about 26% of the lanes of
+    /// the corpus. Only 4902 of the 16 × 415 channels sound, so about 4.2 lanes of each song
+    /// are muted. A lane tick of a muted lane carries `1/A` to `1/(T · A)` of the loss weight of a
+    /// sounding lane tick (`A` is `active_channel_loss_weight`, `T` is
+    /// `changed_tick_loss_weight`). So their note gate is the least supervised and the most
+    /// audible.
     ///
-    /// Window-local by construction: a lane that plays only later in the song reads as muted
-    /// here, which is exactly what the metric asks — *did the model stay quiet where this
-    /// window's data is quiet*.
+    /// The mask is local to the window by construction. A lane that plays only later in the
+    /// song reads as muted here. That is exactly the question of the metric: *did the model
+    /// stay quiet where the data of this window is quiet*.
     ///
     /// # Shapes
     ///   - targets `[batch_size, sequence, fingers * finger_width]`
-    ///   - valid `[batch_size, sequence]` (optional; `0.0` on tail-fill ticks)
+    ///   - valid `[batch_size, sequence]` (optional, `0.0` on the ticks of the tail fill)
     ///   - output `[batch_size, 1]`
     pub fn voiced_row_mask(
         targets: Tensor<3>,
@@ -619,23 +640,26 @@ pub mod note_gate_key {
         active.sum_dim(1).reshape([b, 1]).greater_elem(0.5).float()
     }
 
-    /// The note gate's **silence metric** over one population of folded rows. It holds the
-    /// total predicted ON mass on rest fingers, and the two populations that can normalize it.
+    /// The **silence metric** of the note gate over one population of folded rows. It holds
+    /// the total predicted ON mass on the rest fingers, and the two populations that can
+    /// normalize it.
     ///
-    /// [`note_gate_specificity`] reports `1 − mass / rest_count`, which compresses the whole
-    /// audible range into the last fraction of a percent: at 8 fingers × 16 lanes, 98%
-    /// specificity is ~2.5 spurious note-ons per grid tick and 99.9% is ~0.13 — visually
-    /// identical on a `[0, 100]` chart, 20× apart in what you hear. Keeping the raw mass lets
-    /// the caller report the **count** instead, which is the quantity generation samples:
-    /// the rollout draws `rng.random_bool(σ(note gate))` per finger, so `false_on_mass` per grid
-    /// tick *is* the expected spurious note-ons per tick.
+    /// [`note_gate_specificity`] reports `1 − mass / rest_count`. That puts the whole audible
+    /// range into the last fraction of a percent. At 8 fingers × 16 lanes, 98% specificity is
+    /// about 2.5 spurious note-ons for each grid tick, and 99.9% is about 0.13. On a `[0, 100]`
+    /// chart they look the same, but they are 20× apart in what you hear.
+    ///
+    /// With the raw mass, the caller can report the **count**, which is the quantity that
+    /// generation samples. The rollout draws `rng.random_bool(σ(note gate))` for each finger.
+    /// So `false_on_mass` for each grid tick *is* the expected count of spurious note-ons for
+    /// each tick.
     pub struct NoteGateSilence {
-        /// `Σ σ(note gate)` over the population's rest fingers.
+        /// `Σ σ(note gate)` over the rest fingers of the population.
         pub false_on_mass: Tensor<1>,
-        /// `Σ 1` over those same rest fingers — [`note_gate_specificity`]'s denominator.
+        /// `Σ 1` over those same rest fingers: the denominator of [`note_gate_specificity`].
         pub rest_count: Tensor<1>,
-        /// `Σ 1` over the population's `(row, tick)` cells. Lane-ticks, not grid ticks: a
-        /// caller that knows the lane count divides by it to get grid ticks.
+        /// `Σ 1` over the `(row, tick)` pairs of the population. These are lane ticks, not grid
+        /// ticks. A caller that knows the lane count divides by it to get grid ticks.
         pub lane_ticks: Tensor<1>,
     }
 
@@ -643,7 +667,8 @@ pub mod note_gate_key {
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
-    ///   - row_mask `[batch_size, 1]`; valid `[batch_size, sequence]` (optional)
+    ///   - row_mask `[batch_size, 1]`
+    ///   - valid `[batch_size, sequence]` (optional)
     pub fn note_gate_silence(
         logits: Tensor<3>,
         targets: Tensor<3>,
@@ -653,14 +678,14 @@ pub mod note_gate_key {
     ) -> NoteGateSilence {
         let [b, seq, _w] = logits.dims();
         assert_eq!([b, 1], row_mask.dims());
-        // per-(row, tick) membership in this population, minus the tail fill.
+        // the membership of each (row, tick) in this population, without the tail fill.
         let mut cell = row_mask.expand([b, seq]);
         if let Some(v) = valid {
             cell = cell * v;
         }
         let lane_ticks = cell.clone().sum();
-        // finger-major rows are tick-major with a tick's fingers contiguous, so the per-tick
-        // membership broadcasts the same way the per-tick loss weight does in `loss`.
+        // The finger ticks are tick-major, and the fingers of a tick are adjacent. So the
+        // membership of each tick broadcasts as the loss weight of each tick does in `loss`.
         let cell_rows = cell
             .reshape([b, seq, 1])
             .expand([b, seq, fingers])
@@ -678,13 +703,12 @@ pub mod note_gate_key {
         }
     }
 
-    /// `sil*`: note-gate **specificity** — `E[1 − σ(note gate)]` over the **rest** fingers
-    /// (note gate correctly off on silence). Replaces the old rest-finger softmax accuracy
-    /// (the same quantity, now read straight off the note gate). Returns `(spec, rest_count)`;
-    /// `count == 0` ⇒ skip logging.
+    /// The note-gate **specificity**: `E[1 − σ(note gate)]` over the **rest** fingers (the note
+    /// gate is correctly off on silence). It reads the note gate directly. Returns
+    /// `(spec, rest_count)`. `count == 0` ⇒ skip the log.
     ///
-    /// **Read this against [`NoteGateSilence`], not on its own** — see there for why a
-    /// percentage hides the audible range.
+    /// **Read this against [`NoteGateSilence`], not alone.** Its doc tells why a percentage
+    /// hides the audible range.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * classes]`
@@ -704,20 +728,23 @@ pub mod note_gate_key {
         (spec, count)
     }
 
-    /// Per-tick **joint** (all-fingers) hard correctness under the chained argmax decode.
+    /// The **joint** (all-fingers) hard correctness of each tick under the chained argmax
+    /// decode.
     ///
-    /// Per finger the greedy decode emits `rest` when `σ(note gate) < 0.5` (i.e. `note gate ≤ 0`),
-    /// else the key its coordinates name: on a melodic lane
-    /// `argmax(pitch class)` together with `argmax(octave)`, on the drum lane
-    /// `argmax(drum key)`. A finger is correct iff that symbol matches the target (both
-    /// rest, or both on with the same key). `1.0` at a (batch, tick) only when *every*
-    /// finger is correct. Compose with [`categorical::correct_per_tick`] on the instrument
-    /// for the frontier metric.
+    /// For each finger, this metric reads `rest` when `σ(note gate) < 0.5` (that is,
+    /// `note gate < 0`). The greedy decode of `crate::sampling` also gives `rest` at exactly
+    /// `0`, so the two differ only there. Else the metric reads the key that the coordinates
+    /// name. On a melodic lane, that is `argmax(pitch class)` together with `argmax(octave)`.
+    /// On the drum lane, it is `argmax(drum key)`.
     ///
-    /// **Conditioning is exact here.** The octave logits arrive corrected by the *target*
-    /// pitch class rather than the predicted one, which changes nothing: where the pitch
-    /// class argmax is right the two corrections are the same table row, and where it is
-    /// wrong the finger already fails on the pitch class.
+    /// A finger is correct iff that symbol matches the target (both rest, or both on with the
+    /// same key). `1.0` at a (batch, tick) only when *each* finger is correct. Combine it with
+    /// [`categorical::correct_per_tick`] on the instrument for the frontier metric.
+    ///
+    /// **The conditioning is exact here.** The octave logits arrive corrected by the *target*
+    /// pitch class, not by the predicted one. That changes nothing. Where the argmax of the
+    /// pitch class is right, the two corrections are the same table row. Where it is wrong,
+    /// the finger already fails on the pitch class.
     ///
     /// # Shapes
     ///   - logits / targets `[batch_size, sequence, fingers * finger_width]`
@@ -736,12 +763,12 @@ pub mod note_gate_key {
         let sequence = rows / fingers;
         let (note_gate_logit, pc_logits, oct_logits, drum_logits) = key_parts(logits, layout);
         let (tgt_rest, tgt_pc, tgt_oct, tgt_drum) = key_parts(targets, layout);
-        // Encode each finger's decoded SYMBOL as one number: `0` = rest, else `key + 1`.
-        // Melodic keys number `octave · pc_bins + pc`, drum keys their vocabulary slot; a
-        // lane is entirely one kind or the other, so the two encodings never meet within a
-        // row. Computing each side's symbol keeps every op within one source's backend (no
-        // cross-backend mix), and a single per-finger `.equal()` then folds note gate + key +
-        // rest into one comparison.
+        // Encode the decoded SYMBOL of each finger as one number: `0` = rest, else `key + 1`.
+        // A melodic key is `octave · pc_bins + pc`, and a drum key is its index in the drum
+        // vocabulary. A lane is entirely one kind or the other, so the two encodings never
+        // meet in one row. Each side computes its own symbol, so each op stays on the backend
+        // of one source (no mix of backends). Then one `.equal()` for each finger folds the
+        // note gate, the key and the rest into one comparison.
         let pc_bins = layout.pc_bins as f32;
         let key_symbol = |pc: Tensor<3>, oct: Tensor<3>, drum: Tensor<3>| -> Tensor<3> {
             let melodic = oct.argmax(2).float() * pc_bins + pc.argmax(2).float();
@@ -755,9 +782,11 @@ pub mod note_gate_key {
         let tgt_active = tgt_rest.neg() + 1.; // 1.0 on active
         // junk on rest rows, masked out by `tgt_active`
         let tgt_symbol = tgt_active * (key_symbol(tgt_pc, tgt_oct, tgt_drum) + 1.);
-        // Callers pass inner-backend tensors (this is a gradient-free metric), so both symbols
-        // share the (non-autodiff) backend and the strict float `.equal()` is safe — no device
-        // normalization. Symbols are exact small integers in f32 (0..=128), so it is exact.
+        // The callers pass plain tensors (this is a gradient-free metric). So both symbols are
+        // on the same plain backend, and the strict float `.equal()` is safe, with no device
+        // normalization. Each symbol is a small integer, exact in f32: at most
+        // `octave_bins · pc_bins` on a melodic lane, and at most `drum_bins` on the drum lane.
+        // So the comparison is exact.
         let correct = pred_symbol
             .equal(tgt_symbol)
             .float()
@@ -767,28 +796,32 @@ pub mod note_gate_key {
     }
 }
 
-/// Per-finger **restrike** bit: a masked, positive-weighted binary output head.
+/// The per-finger **restrike** bit: a masked, positive-weighted binary output head.
 ///
-/// The restrike segment is `note_on_fingers` sigmoid logits (one per note-on finger).
-/// A finger's restrike bit means "the note held in this finger is being re-articulated
-/// *now*" (a legato re-strike while note-on stays high). It is only meaningful where a
-/// note actually sounds, so loss and metrics run over an **active mask** (1.0 on
-/// fingers whose note-on target is a real key, 0.0 on rest fingers) — built from the
-/// one-hot note-on target's `1 − class0` mass, exactly like the note-gate target of
+/// The restrike segment is `note_on_fingers` sigmoid logits, one for each note-on finger. The
+/// restrike bit of a finger means "the held note gets a new attack *now*" (a legato restrike
+/// while the note stays on). It has a meaning only where a note sounds.
+///
+/// So the loss and the metrics run over an **active mask**. It is 1.0 on the fingers whose
+/// note-on target is a real key, and 0.0 on the rest fingers. The caller builds it from the
+/// rest column of the note-on target (`1 − rest`), as the note-gate target of
 /// [`note_gate_key`].
 ///
-/// Restrike=1 is rare even among active fingers (sustains and clean onsets are
-/// restrike=0), so a plain masked BCE collapses to all-zero and merges repeated notes /
-/// drum rolls into one held note. `pos_weight` up-weights the restrike=1 targets to
-/// fight that; the masked positive **recall** is the honest collapse guard.
+/// Restrike=1 is rare even on the active fingers. A key that keeps sounding and a clean onset
+/// are restrike=0. So a plain masked BCE collapses to all zeros and merges repeated notes and
+/// drum rolls into one long note. `pos_weight` up-weights the restrike=1 targets against
+/// that. The masked positive **recall** is the true guard against the collapse.
+///
+/// The stack bit also uses these functions. Its mask is the tick weight, or ones when there is
+/// no tick weight.
 pub mod restrike {
     use super::*;
 
-    /// Masked, positive-weighted BCE over the per-finger restrike bit.
+    /// The masked, positive-weighted BCE over the per-finger restrike bit.
     ///
-    /// Per element the weight is `pos_weight` on restrike=1 targets and `1.0` on
-    /// restrike=0, then multiplied by `active_mask`; the loss is the weighted mean.
-    /// `pos_weight == 1.0` reduces to a plain masked BCE.
+    /// The weight of each element is `pos_weight` on the restrike=1 targets and `1.0` on
+    /// restrike=0, times `active_mask`. The loss is the weighted mean. `pos_weight == 1.0`
+    /// gives a plain masked BCE.
     ///
     /// # Shapes
     ///   - logits `[batch_size, sequence, fingers]`
@@ -807,7 +840,7 @@ pub mod restrike {
 
         let bce = (targets.clone().neg() + 1.) * logits.clone()
             - burn::tensor::activation::log_sigmoid(logits);
-        // per-element weight: restrike=1 → pos_weight, restrike=0 → 1.0, then masked.
+        // the weight of each element: restrike=1 → pos_weight, restrike=0 → 1.0, then masked.
         let weight = (targets * (pos_weight - 1.) + 1.) * active_mask;
         let dtype = weight.dtype();
         let loss = (bce * weight.clone()).sum() / (weight.sum() + div_eps(dtype));
@@ -815,14 +848,15 @@ pub mod restrike {
         loss
     }
 
-    /// Restrike recall / specificity over the masked (active) fingers.
+    /// The restrike recall and specificity over the masked (active) fingers.
     ///
     /// Returns `(recall, pos_count, specificity, neg_count)`:
-    /// - `recall` = mean `sigmoid(logit)` over active fingers whose target is restrike=1
-    ///   (of the true restrikes, the fraction the model predicts — the honest #4 collapse
-    ///   signal; `pos_count == 0` ⇒ undefined, skip logging),
-    /// - `specificity` = mean `1 − sigmoid(logit)` over active fingers whose target is
-    ///   restrike=0 (sustains/onsets correctly left un-restruck; `neg_count == 0` ⇒ skip).
+    /// - `recall` = the mean `sigmoid(logit)` over the active fingers whose target is
+    ///   restrike=1. It is the fraction of the true restrikes that the model predicts: the
+    ///   true signal of the collapse. `pos_count == 0` ⇒ undefined, skip the log.
+    /// - `specificity` = the mean `1 − sigmoid(logit)` over the active fingers whose target is
+    ///   restrike=0 (keys that keep sounding, and onsets, correctly with no restrike).
+    ///   `neg_count == 0` ⇒ skip.
     ///
     /// # Shapes
     ///   - logits / targets / active_mask `[batch_size, sequence, fingers]`

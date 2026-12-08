@@ -137,8 +137,8 @@ pub struct IoConfig {
     /// *across* the lanes, at the one place where the cross-lane independence hurts most. Later
     /// in the song, the SSM state conditions the lanes. At the opening, there is no state yet.
     ///
-    /// It costs `LANES` ticks for each song. The model supervises the opening *tick*: the start
-    /// latents predict it (see
+    /// It costs `LANES` ticks for each song. The loss supervises the opening *tick*, which the
+    /// output at the last start latent predicts (see
     /// [`IoArConfig::start_latents`](crate::auto_regressive::model::IoArConfig::start_latents)).
     /// Thus this flag only serializes the instrument names. `false` is the A/B control.
     #[config(default = true)]
@@ -208,10 +208,10 @@ pub struct IoConfig {
     /// the tick.
     ///
     /// In one measured window, 86 of 181 changed lane ticks carry a falling edge, against 90
-    /// onsets. 31 of them are in the 37 `isolated` changed ticks of the frontier. The two
-    /// directions are almost equal in frequency. `TrainingConfig::active_weight_covers_releases`
-    /// covers only the 8 of those 86 where the whole lane stops sounding. This knob covers the
-    /// event itself.
+    /// onsets. 31 of the 86 falling edges are in the 37 `isolated` changed ticks of the
+    /// frontier. The two directions are almost equal in frequency.
+    /// `TrainingConfig::active_weight_covers_releases` covers only the 8 of those 86 where the
+    /// whole lane stops sounding. This knob covers the event itself.
     ///
     /// Only the note-gate term changes. A released finger is at rest, and the which-note losses
     /// mask the resting fingers by construction. The first tick of a window has no previous
@@ -246,10 +246,10 @@ pub struct IoConfig {
     /// The loss weight of the rare **restrike** positives in the masked restrike BCE of each
     /// finger. A restrike strikes a key again while it keeps sounding: the note-on stays high.
     ///
-    /// Restrike=1 is rare even on *active* fingers, because most active ticks are sustains or
-    /// clean onsets. Thus a plain BCE collapses to all zero. It then merges repeated notes and
-    /// drum rolls into one held note. This weight raises the restrike=1 targets against the
-    /// abundant restrike=0. `1.0` is a plain masked BCE.
+    /// Restrike=1 is rare even on *active* fingers, because most active finger ticks keep
+    /// their key sounding or are clean onsets. Thus a plain BCE collapses to all zero. It then
+    /// merges repeated notes and drum rolls into one long note. This weight raises the
+    /// restrike=1 targets against the abundant restrike=0. `1.0` is a plain masked BCE.
     ///
     /// The logged **recall** of the masked positives is the honest guard against that
     /// collapse. See `loss::restrike`.
@@ -282,7 +282,7 @@ pub struct IoConfig {
     /// [`Self::acting_width`]).
     ///
     /// This is the scheduler of the whole serialized grammar. Generation reads it to decide
-    /// which lane can move, and it copies each other lane verbatim. An output head that
+    /// which lane can move. Generation copies each other lane verbatim. An output head that
     /// under-trains here does not only mispredict a column. It gives the tick to the wrong
     /// lane. Thus it carries the same `1.0` as the instrument group, not a fraction.
     #[config(default = 1.0)]
@@ -303,14 +303,15 @@ pub struct IoConfig {
 
     /// **The changed-tick-weighted loss**: the loss weight of each **changed tick**. Its io
     /// content differs from the previous tick in the window. It is an onset, a release, a
-    /// relocation, a restrike or an instrument change. A hold (a sustain or a rest)
-    /// stays at `1.0`. Most ticks are holds, and the rim copy predicts them for free. Thus a
-    /// uniform mean over the ticks gives only a few percent of the gradient to the rare events
-    /// that move the model.
+    /// relocation, a restrike or an instrument change. A hold (its notes keep sounding, or it
+    /// rests) stays at `1.0`. Most ticks are holds, and the rim copy predicts them for free.
+    /// Thus a uniform mean over the ticks gives only a few percent of the gradient to the rare
+    /// events that move the model.
     ///
     /// The weight folds into the *weighted mean* of each output head (note gate, key, restrike,
-    /// instrument, stack). Thus the total loss scale changes little, and only the shares of the
-    /// ticks shift. This is the mechanism of the `*_pos_weight`s, on the time axis.
+    /// instrument, stack, acting lane and change slot). Thus the total loss scale changes
+    /// little, and only the shares of the ticks shift. This is the mechanism of the
+    /// `*_pos_weight`s, on the time axis.
     ///
     /// "Content" excludes the scheduler tail (`stack | acting | change`, see
     /// `regression::content_width`). Those three columns move on each lane at each tick by
@@ -405,7 +406,7 @@ impl IoConfig {
     ///
     /// It is chained on [`Self::acting_width`] exactly as the member is chained on the group:
     /// `P(which lane) · P(which slot | that lane)`. On a lane that is not acting, it is all
-    /// zero and the loss masks it, because there is no slot to name.
+    /// zero and the loss masks it, because there is no change slot to name.
     pub const fn change_bins(&self) -> usize {
         1 + self.note_on_fingers
     }

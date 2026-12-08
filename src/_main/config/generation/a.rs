@@ -1,9 +1,8 @@
-//! Defaults for standalone auto-regressive generation
-//! (`--stage ar --inference`). The model/data configs are loaded from the
-//! artifacts directories; only the rollout knobs live here.
+//! The defaults of a standalone generation (`--stage ar --inference`). The model and data
+//! configs come from the artifacts directory. Only the rollout knobs are here.
 
-/// Rollout length (ticks) per generated song.
+/// The rollout length of each generated song, in ticks.
 pub const MAX_TICKS: usize = 1024;
 
-/// Number of songs to generate.
+/// The number of songs to generate.
 pub const ITEMS: usize = 10;

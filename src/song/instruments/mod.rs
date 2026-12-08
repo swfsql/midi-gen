@@ -303,8 +303,8 @@ impl InstrumentIndex {
 
     /// The **member** of this class: its dense position in the list of the used programs of
     /// its group (`0..group_members(group)`). It is *not* the GM position `program % 8`. The
-    /// corpus skips 14 programs, and the packing of the others puts each hole at the tail of a
-    /// group.
+    /// corpus skips 14 programs. The other programs pack densely, so each hole is at the tail
+    /// of a group.
     pub fn member(&self) -> usize {
         if self.is_drum() {
             self.0 - NON_DRUM_PROGRAMS.len()

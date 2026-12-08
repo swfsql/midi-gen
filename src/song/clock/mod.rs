@@ -1,10 +1,10 @@
 //! The synthetic positional **clock**.
 //!
 //! The clock is a positional signal with no content. Its values come from the position only,
-//! so each run gives the same values. The model concatenates the clock onto its input, so that
-//! it knows the metrical position. Each enabled period `p` gives a `[sin, cos]` pair of the
-//! integer phase `(t mod p)/p`. Here `t` is the **musical step index**, so the ticks of a stack
-//! do not advance `t` ([`ClockCursor::positions_ticks`]).
+//! so each run gives the same values. The model concatenates the clock onto the input of
+//! `in_proj`, so that it knows the metrical position. Each enabled period `p` gives a
+//! `[sin, cos]` pair of the integer phase `(t mod p)/p`. Here `t` is the **musical step
+//! index**, so the ticks of a stack do not advance `t` ([`ClockCursor::positions_ticks`]).
 //!
 //! The bank of periods lets the SSM state of each song align with the frequencies that match
 //! the tempo of that song. A musical step has a fixed wall-clock length, so the length of a
@@ -33,7 +33,7 @@ fn default_periods() -> Vec<usize> {
 /// widths and the behavior are the same as in a model with no clock.
 #[derive(Config, Debug, PartialEq)]
 pub struct ClockConfig {
-    /// Whether the model concatenates the clock onto its input.
+    /// Whether the model concatenates the clock onto the input of `in_proj`.
     #[config(default = false)]
     pub enabled: bool,
     /// The periods of the sin/cos bank, in musical steps. The default is the integers 2 to 12,
@@ -105,9 +105,9 @@ pub fn cat_clock2(x: Tensor<2>, clock: &Option<Tensor<2>>) -> Tensor<2> {
 }
 
 /// The carried clock cursor: the next musical step index, and the state of the previous tick.
-/// It follows the `inc_delta` skip and the `prev_all_null` of generation. Thus the clock
-/// position counts the elapsed musical steps, the same in training and in generation. The
-/// cursor carries across the windows of one lane or song, like the SSM caches.
+/// Its rule matches the `inc_delta` skip and the `prev_all_null` flag of generation. Thus the
+/// clock position counts the elapsed musical steps, the same in training and in generation.
+/// The cursor carries across the windows of one lane or song, like the SSM caches.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClockCursor {
     /// The next musical step index. The next tick that advances the clock gets this position.
@@ -126,8 +126,8 @@ impl ClockCursor {
     /// Gives the clock position of the current tick. `is_null` tells whether the tick is empty
     /// (see [`Self::prev_null`]). The cursor advances past the tick **unless** the tick is
     /// transparent: an empty tick, or the instrument tick right after an empty tick. A
-    /// transparent tick shares the position of the next real tick. In generation, the
-    /// [`Self::pos`] after the call is the position of the *next* tick.
+    /// transparent tick shares the position of the next real tick. After the call,
+    /// [`Self::pos`] is the position of the *next* tick.
     pub fn advance(&mut self, is_null: bool) -> usize {
         let p = self.pos;
         let transparent = is_null || self.prev_null;

@@ -72,8 +72,8 @@ fn a_stage_that_reads_songs_stops_without_the_corpus_flag() {
 
 #[test]
 fn a_stage_that_reads_no_song_needs_no_corpus() {
-    // Inference starts from the start latents, so it reads no song. With no flag, the binary
-    // only prints the help.
+    // Inference starts from the start latents, so it reads no song. With no task flag, the
+    // binary reads the configs and prints the help.
     for stage in [&["--inference"][..], &[]] {
         let args = [stage, &["-a", "art"]].concat();
         let args = parse(&args).unwrap_or_else(|e| panic!("{stage:?}: {e}"));

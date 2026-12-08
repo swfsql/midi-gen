@@ -1,5 +1,5 @@
-//! The read of the **corpus** (the `.mid` files on disk) into the in-memory [`ChannelsNotes`]
-//! that each stage uses.
+//! This module reads the **corpus** (the `.mid` files on disk) into the in-memory
+//! [`ChannelsNotes`] that each stage uses.
 //!
 //! The file reads of the corpus stay in this module. [`smf_to_channels_notes`] takes an `Smf`
 //! that is already parsed in memory. Thus the tests build songs directly and never touch the
@@ -111,7 +111,7 @@ pub async fn midi_reader_worker(
             songs.shuffle(&mut rng);
         }
         for song in songs.iter() {
-            log::info!("sending song {}", song.0);
+            log::info!("The reader parses and sends the song {}.", song.0);
             let mut channels_notes = smf_to_channels_notes(
                 song.1.clone(),
                 &note_sequence_config,
@@ -155,7 +155,7 @@ pub fn smf_to_channels_notes(
             // `DRUM_LANE`. The pin is structural on purpose. A fix after the reorder can read
             // the stored ORIGINAL channel of the tuple (always 9), not its position in the
             // permuted vec. Then the fix does nothing, and the drums stay where the reorder
-            // put them. A removal of the lane cannot express that bug.
+            // put them. Code that removes the lane cannot express that bug.
             let drum = lanes.remove(DRUM_LANE);
             match lane_order {
                 LaneOrder::Sorted => {

@@ -2,7 +2,7 @@
 //! lifecycle, and the thin orchestration over the checkpoint primitives of [`crate::cli`].
 //!
 //! This module holds the logic of the resume, the checkpoint cadence, the save sequence, the
-//! `COMPLETE` sentinel and the `max_runtime_secs` finalize. The restart protocol is the
+//! `COMPLETE` sentinel and the exit at `max_runtime_secs`. The restart protocol is the
 //! load-bearing mitigation of the host-RAM leak.
 //!
 //! The low-level primitives ([`AppArgs::save_model_as`], [`AppArgs::latest_checkpoint`], the
@@ -189,11 +189,11 @@ pub fn checkpoint_due(
 
 /// The checkpoint save sequence of 5 calls, with `ckpt = "e{epoch}-it{step}"`:
 ///
-/// 1. a new history pair for the training step (`model-{ckpt}` and `optim-{ckpt}`),
-/// 2. the record of the training step,
-/// 3. a copy into the canonical `model` and `optim`,
-/// 4. the prune of the older history past `history_limit`. The prune never deletes the newest
-///    pair.
+/// 1. Save a new history pair for the training step (`model-{ckpt}` and `optim-{ckpt}`), in
+///    two calls.
+/// 2. Save the record of the training step.
+/// 3. Copy the pair onto the canonical `model` and `optim`.
+/// 4. Delete the older history past `history_limit`. This never deletes the newest pair.
 pub fn save_checkpoint<M: Module>(
     app_args: &AppArgs,
     epoch: usize,

@@ -1,8 +1,9 @@
 //! Tests for `crate::loss`.
 
-/// Hand-computable numeric checks of the loss/accuracy output heads (flex/CPU tensors). Every
-/// expected value is derived by hand from the output head's documented formula (e.g. a BCE at a
-/// zero logit is `ln 2`), so a regression in the math — not just a shape change — trips.
+/// Numeric checks of the loss and accuracy functions of the output heads, on flex (CPU)
+/// tensors. Each expected value comes by hand from the documented formula of the output head
+/// (for example, a BCE at a zero logit is `ln 2`). Thus a regression in the math fails a test,
+/// not only a change of shape.
 mod numeric {
     use crate::loss::*;
 
@@ -32,7 +33,7 @@ mod numeric {
 
     #[test]
     fn bce_acc_maps_random_guess_to_zero_and_perfect_to_one() {
-        // acc = 1 − (bce − 0)/(neg_entropy − 0); a random-guess bce == neg_entropy → 0.
+        // acc = 1 − (bce − 0)/(neg_entropy − 0). A random-guess bce == neg_entropy → 0.
         assert!((binary_cross_entropy::acc(LN2, LN2) - 0.0).abs() < TOL);
         assert!((binary_cross_entropy::acc(0.0, LN2) - 1.0).abs() < TOL);
         assert_eq!(LN2, binary_cross_entropy::random_guess_bce(LN2));
@@ -61,8 +62,8 @@ mod numeric {
 
     #[test]
     fn nll_loss_handles_a_soft_blended_target() {
-        // the AR trains on soft targets (a codebook prob distribution, not a one-hot).
-        // logits [ln1, ln3] ⇒ softmax [0.25, 0.75]; soft target [0.5, 0.5].
+        // The formula also takes a soft target (a distribution, not a one-hot).
+        // logits [ln1, ln3] ⇒ softmax [0.25, 0.75]. soft target [0.5, 0.5].
         // NLL = −(0.5·ln0.25 + 0.5·ln0.75) = −0.5·(ln0.25 + ln0.75).
         let logits = Tensor::<3>::from_floats([[[1.0_f32.ln(), 3.0_f32.ln()]]], &Device::default());
         let targets = Tensor::<3>::from_floats([[[0.5, 0.5]]], &Device::default());
@@ -78,7 +79,7 @@ mod numeric {
 
     #[test]
     fn correct_per_tick_is_the_argmax_match() {
-        // tick0 pred argmax=1 == tgt argmax=1 → 1; tick1 pred argmax=0 != tgt=1 → 0.
+        // tick0: pred argmax=1 == tgt argmax=1 → 1. tick1: pred argmax=0 != tgt=1 → 0.
         let logits = Tensor::<3>::from_floats([[[0.1, 0.9], [0.8, 0.2]]], &Device::default());
         let targets = Tensor::<3>::from_floats([[[0., 1.], [0., 1.]]], &Device::default());
         let got = categorical::correct_per_tick(logits, targets);
@@ -102,8 +103,8 @@ mod numeric {
 
     #[test]
     fn active_tick_mask_flags_only_ticks_with_a_sounding_finger() {
-        // 2 fingers, 3 classes (rest at 0). tick0: both rest → inactive; tick1: finger0
-        // sounds key → active.
+        // 2 fingers, 3 columns (rest at 0). tick0: both rest → inactive. tick1: finger0
+        // sounds a key → active.
         let targets = Tensor::<3>::from_floats(
             [[
                 [1., 0., 0., 1., 0., 0.], // both rest
@@ -117,13 +118,14 @@ mod numeric {
         assert_eq!(vec![0.0, 1.0], v);
     }
 
-    // ---- note-gate×key output heads ----
+    // ---- the note gate and the key output heads ----
 
-    /// A toy per-finger block: `[note gate | 2 pitch classes | 1 octave | 1 drum key]`, width 5.
+    /// A toy block of one finger: `[note gate | 2 pitch classes | 1 octave | 1 drum key]`,
+    /// width 5.
     ///
-    /// One octave keeps that factor a **single-class softmax** — always probability 1, NLL 0
-    /// — so every expectation below reduces to the note-gate + pitch-class arithmetic and stays
-    /// hand-derivable, while still exercising the real chained code path.
+    /// One octave keeps that factor a **single-class softmax**: its probability is always 1,
+    /// and its NLL is 0. So each expectation below comes only from the note gate and the pitch
+    /// class, and a hand can derive it. The tests still run the real chained code path.
     const TOY: note_gate_key::KeyLayout = note_gate_key::KeyLayout {
         fingers: 1,
         pc_bins: 2,
@@ -131,8 +133,8 @@ mod numeric {
         drum_bins: 1,
     };
 
-    /// One finger. tick0 target active (pitch class 1), tick1 target rest — the layout every
-    /// note_gate_key metric consumes.
+    /// One finger. The target of tick0 is active (pitch class 1), and the target of tick1 is
+    /// rest. Each note_gate_key metric reads this layout.
     fn note_gate_key_sample() -> (Tensor<3>, Tensor<3>) {
         let logits = Tensor::<3>::from_floats(
             [[
@@ -154,7 +156,7 @@ mod numeric {
     #[test]
     fn note_gate_recall_is_mean_sigmoid_over_active_fingers() {
         let (logits, targets) = note_gate_key_sample();
-        // only tick0 is active; its note-gate logit is 0 → σ(0) = 0.5.
+        // only tick0 is active. Its note-gate logit is 0 → σ(0) = 0.5.
         let (recall, count) = note_gate_key::note_gate_recall(logits, targets, 1);
         assert!((scalar(recall) - 0.5).abs() < TOL);
         assert_eq!(1.0, scalar(count));
@@ -163,7 +165,7 @@ mod numeric {
     #[test]
     fn note_gate_specificity_is_mean_one_minus_sigmoid_over_rest_fingers() {
         let (logits, targets) = note_gate_key_sample();
-        // only tick1 rests; note-gate logit 0 → 1 − σ(0) = 0.5.
+        // only tick1 rests. Note-gate logit 0 → 1 − σ(0) = 0.5.
         let (spec, count) = note_gate_key::note_gate_specificity(logits, targets, 1);
         assert!((scalar(spec) - 0.5).abs() < TOL);
         assert_eq!(1.0, scalar(count));
@@ -171,9 +173,9 @@ mod numeric {
 
     #[test]
     fn all_correct_per_tick_matches_the_greedy_note_gate_key_decode() {
-        // With one octave the key symbol is just the pitch class.
-        // tick0: note gate 0 ⇒ on, pc argmax=1 ⇒ symbol 2; target active pc1 ⇒ symbol 2 → correct.
-        // tick1: note gate 0 ⇒ on, pc argmax=0 ⇒ symbol 1; target rest ⇒ symbol 0 → wrong.
+        // With one octave, the key symbol is only the pitch class.
+        // tick0: note gate 0 ⇒ on, pc argmax=1 ⇒ symbol 2. Target active pc1 ⇒ symbol 2 → correct.
+        // tick1: note gate 0 ⇒ on, pc argmax=0 ⇒ symbol 1. Target rest ⇒ symbol 0 → wrong.
         let (logits, targets) = note_gate_key_sample();
         let got = note_gate_key::all_correct_per_tick(logits, targets, TOY, None);
         assert_eq!([1, 2], got.dims());
@@ -195,9 +197,9 @@ mod numeric {
         // One active finger, all logits 0. The chain rule says
         //   −log P(key) = −log P(pitch class) − log P(octave | pitch class),
         // so the two terms must ADD to the joint. Here each factor is a uniform 2-way
-        // softmax ⇒ 0.5 each, joint P(key) = 0.25, and −log 0.25 = 2·ln2. With the note-gate BCE
-        // (−log σ(0) = ln2) on top the total is 3·ln2 — and it is the SUM that carries the
-        // meaning, which is exactly why two narrow softmaxes lose nothing to one wide one.
+        // softmax ⇒ 0.5 each, joint P(key) = 0.25, and −log 0.25 = 2·ln2. With the note-gate
+        // BCE (−log σ(0) = ln2), the total is 3·ln2. The SUM carries the meaning. That is why
+        // two narrow softmaxes lose nothing against one wide one.
         let logits = Tensor::<3>::zeros([1, 1, 7], &Device::default());
         // active, pitch class 0, octave 1, no drum coordinates
         let targets =
@@ -223,9 +225,9 @@ mod numeric {
 
     #[test]
     fn the_drum_lane_trains_its_flat_head_instead_of_the_pitch_class_chain() {
-        // The two which-note populations are disjoint: a lane-tick trains the pitch class +
-        // octave chain OR the flat drum vocabulary, never both. Same logits and note gate either
-        // way, so the difference is exactly which factors are supervised.
+        // The two which-note populations are disjoint. A lane tick trains the chain of the pitch
+        // class and the octave OR the flat drum vocabulary, never both. The logits and the note
+        // gate are the same in both cases, so the difference is exactly the supervised factors.
         let device = Device::default();
         let logits = Tensor::<3>::zeros([1, 1, 7], &device);
         // melodic: active, pitch class 0, octave 1 ⇒ note gate ln2 + pc ln2 + octave ln2.
@@ -244,9 +246,9 @@ mod numeric {
         );
         assert!((scalar(melodic) - 3.0 * LN2).abs() < TOL);
 
-        // drum: active, drum slot 1 ⇒ note gate ln2 + drum ln2, and NOTHING from pitch class or
-        // octave — their population is empty, so those terms contribute 0 rather than
-        // scoring the all-zero coordinates of the drum lane tick.
+        // drum: active, drum key 1 ⇒ note gate ln2 + drum ln2, and NOTHING from the pitch class
+        // or the octave. Their population is empty, so those terms add 0. They do not score the
+        // all-zero coordinates of the drum lane tick.
         let drum_t = Tensor::<3>::from_floats([[[0., 0., 0., 0., 0., 0., 1.]]], &device);
         let drum_mask = Tensor::<2>::from_floats([[1.0]], &device);
         let drum = note_gate_key::loss(
@@ -263,8 +265,8 @@ mod numeric {
         );
         assert!((scalar(drum) - 2.0 * LN2).abs() < TOL);
 
-        // the per-factor metric reports the split: the drum population has the count, the
-        // melodic factors are empty (count 0 ⇒ callers skip logging them).
+        // the per-factor metric reports the split. The drum population has the count, and the
+        // melodic factors are empty (count 0 ⇒ the callers do not log them).
         let [(_, pc_count), (_, oct_count), (drum_acc, drum_count)] =
             note_gate_key::key_factor_acc(logits, drum_t, TOY_CHAIN, Some(drum_mask));
         assert_eq!(0.0, scalar(pc_count));
@@ -311,8 +313,8 @@ mod numeric {
 
     #[test]
     fn key_acc_active_reads_the_true_key_softmax_over_active_fingers() {
-        // one active finger with EQUAL pitch-class logits ⇒ softmax 0.5 on the true class;
-        // the single-class octave contributes a factor of exactly 1.
+        // one active finger with EQUAL pitch-class logits ⇒ softmax 0.5 on the true class.
+        // The single-class octave gives a factor of exactly 1.
         let logits = Tensor::<3>::from_floats([[[0.0, 2.0, 2.0, 0.0, 0.0]]], &Device::default());
         // active, pitch class 0, octave 0
         let targets = Tensor::<3>::from_floats([[[0., 1., 0., 1., 0.]]], &Device::default());
@@ -323,10 +325,13 @@ mod numeric {
 
     #[test]
     fn note_gate_key_loss_is_note_gate_bce_plus_masked_key_nll() {
-        // one active finger, all logits 0: note-gate BCE = −log σ(0) = ln2; pitch-class NLL
-        // over the 2 equal logits = −log 0.5 = ln2; the single-class octave NLL is −log 1 = 0;
-        // no drum lane ⇒ that term is 0 too. Total = 2·ln2. (The loss of these output heads is
-        // the note-gate sigmoid BCE + the CHAINED which-note NLLs, not one wide softmax NLL.)
+        // one active finger, all logits 0:
+        // - note-gate BCE = −log σ(0) = ln2
+        // - pitch-class NLL over the 2 equal logits = −log 0.5 = ln2
+        // - the NLL of the single-class octave = −log 1 = 0
+        // - no drum lane ⇒ that term is 0 too
+        // Total = 2·ln2. (The loss of these output heads is the note-gate sigmoid BCE + the
+        // CHAINED which-note NLLs, not one wide softmax NLL.)
         let logits = Tensor::<3>::zeros([1, 1, 5], &Device::default());
         // active, pitch class 0, octave 0
         let targets = Tensor::<3>::from_floats([[[0., 1., 0., 1., 0.]]], &Device::default());
@@ -336,12 +341,13 @@ mod numeric {
 
     #[test]
     fn note_gate_key_loss_tick_weight_is_a_weighted_mean_over_ticks() {
-        // 2 ticks, 1 finger, all logits 0. Tick0 active (note-gate BCE ln2, key NLL ln2),
-        // tick1 rest (note-gate BCE −log(1−σ(0)) = ln2, no key contribution). Tick weights
-        // [3, 1]: note gate = (3·ln2 + 1·ln2)/(3+1) = ln2 (per-element BCEs are equal, so
-        // the weighting is invisible on the note gate); key = weighted mean over the active mask
-        // = (3·ln2)/3 = ln2 ⇒ total = 2·ln2. A CONSTANT weight must also be a no-op:
-        // both are hand-derivable checks that the normalization keeps the scale.
+        // 2 ticks, 1 finger, all logits 0. Tick0 is active (note-gate BCE ln2, key NLL ln2).
+        // Tick1 is rest (note-gate BCE −log(1−σ(0)) = ln2, no key term). Tick weights [3, 1]:
+        // - note gate = (3·ln2 + 1·ln2)/(3+1) = ln2. The BCEs of the elements are equal, so the
+        //   weights do not show on the note gate.
+        // - key = the weighted mean over the active mask = (3·ln2)/3 = ln2 ⇒ total = 2·ln2.
+        // A CONSTANT weight must also have no effect. Both are checks by hand that the
+        // normalization keeps the scale.
         let logits = Tensor::<3>::zeros([1, 2, 5], &Device::default());
         let targets = Tensor::<3>::from_floats(
             [[[0., 1., 0., 1., 0.], [1., 0., 0., 0., 0.]]],
@@ -361,7 +367,7 @@ mod numeric {
             None,
         );
         assert!((scalar(loss) - 2.0 * LN2).abs() < TOL);
-        // constant weight ⇒ identical to the unweighted path.
+        // constant weight ⇒ the same as the path with no weight.
         let w2 = Tensor::<2>::from_floats([[2., 2.]], &Device::default());
         let weighted = scalar(note_gate_key::loss(
             logits.clone(),
@@ -383,9 +389,9 @@ mod numeric {
 
     #[test]
     fn note_gate_key_loss_tick_weight_shifts_the_note_gate_share() {
-        // 2 ticks, 1 finger, both REST. Tick0's note-gate logit is 2 (wrongly "on": BCE =
-        // 2 − log σ(2) = 2 + softplus(−2)), tick1's is 0 (BCE = ln2). Weighting tick0 3×
-        // must pull the weighted mean toward tick0's larger BCE:
+        // 2 ticks, 1 finger, both REST. The note-gate logit of tick0 is 2 (wrongly "on": BCE =
+        // 2 − log σ(2) = 2 + softplus(−2)). The logit of tick1 is 0 (BCE = ln2). A 3× weight on
+        // tick0 must pull the weighted mean toward the larger BCE of tick0:
         //   (3·b0 + 1·b1)/4  with  b0 = 2 + ln(1+e⁻²), b1 = ln2.
         let logits = Tensor::<3>::from_floats(
             [[[2., 0., 0., 0., 0.], [0., 0., 0., 0., 0.]]],
@@ -414,8 +420,8 @@ mod numeric {
         assert!((scalar(loss) - expected).abs() < TOL);
     }
 
-    /// A window whose finger sounds on tick 0 and rests on tick 1 — one falling edge, and a
-    /// held rest on tick 0's second finger to contrast against.
+    /// A window whose finger sounds on tick 0 and rests on tick 1: one falling edge. The
+    /// second finger of tick 0 is a held rest, for contrast.
     fn released_finger_window() -> (Tensor<3>, Tensor<3>) {
         let device = Device::default();
         // 2 fingers × [rest | pc(2) | octave(1) | drum(1)] = 2 × 5 columns.
@@ -427,8 +433,9 @@ mod numeric {
             ]],
             &device,
         );
-        // every note-gate logit 0 (BCE = ln2) except the released finger's, at 2 — the model
-        // still saying "on" after the note ended, so the term the weight scales is distinct.
+        // Each note-gate logit is 0 (BCE = ln2), except the logit of the released finger, at 2.
+        // The model still says "on" after the note ended, so the term that the weight scales
+        // is distinct.
         let logits = Tensor::<3>::from_floats(
             [[
                 [0., 0., 0., 0., 0., /**/ 0., 0., 0., 0., 0.],
@@ -448,13 +455,13 @@ mod numeric {
 
     #[test]
     fn covering_releases_weights_a_falling_edge_like_a_positive() {
-        // The note-gate BCE is a weighted mean over the 4 finger-ticks. With `pos_weight = P`:
-        //   tick0 finger0 ACTIVE   → P, bce = ln2
-        //   tick0 finger1 rest     → 1, bce = ln2
-        //   tick1 finger0 FALLING  → 1 (control) or P (covered), bce = softplus(2)
-        //   tick1 finger1 rest     → 1, bce = ln2
+        // The note-gate BCE is a weighted mean over the 4 finger ticks, with `pos_weight = P`.
+        // - tick0 finger0 ACTIVE   → P, bce = ln2
+        // - tick0 finger1 rest     → 1, bce = ln2
+        // - tick1 finger0 FALLING  → 1 (control) or P (covered), bce = softplus(2)
+        // - tick1 finger1 rest     → 1, bce = ln2
         // The key NLL adds a constant here (one active finger, uniform 2-way pitch class ⇒
-        // ln2 on both paths), so the difference is exactly the note-gate term's re-weighting.
+        // ln2 on both paths). So the difference is exactly the new weight of the note-gate term.
         let (logits, targets) = released_finger_window();
         let p = 4.0f32;
         let fall = 2.0f32 + (1.0f32 + (-2.0f32).exp()).ln(); // softplus(2)
@@ -477,15 +484,15 @@ mod numeric {
         };
         assert!((run(false) - control).abs() < TOL, "control: {}", run(false));
         assert!((run(true) - covered).abs() < TOL, "covered: {}", run(true));
-        // …and the covered path weighs the un-learned release more heavily, which is the
-        // entire point: the same wrong logit costs more.
+        // …and the covered path gives more weight to the release that the model did not learn.
+        // That is the purpose: the same wrong logit costs more.
         assert!(run(true) > run(false));
     }
 
     #[test]
     fn a_held_rest_is_not_a_falling_edge() {
-        // Both ticks rest throughout: nothing fell, so the knob cannot change a thing. This
-        // is what keeps it from becoming "up-weight silence".
+        // Both ticks rest from start to end. Nothing fell, so the knob cannot change a thing.
+        // This keeps it from an "up-weight of the silence".
         let device = Device::default();
         let targets = Tensor::<3>::from_floats(
             [[
@@ -521,7 +528,7 @@ mod numeric {
     #[test]
     fn a_rising_edge_keeps_its_own_weight() {
         // tick0 rest → tick1 ACTIVE. The onset is a note-gate positive and already carries the
-        // pos-weight; the knob must not double it (a finger cannot rise and fall at once).
+        // positive weight. The knob must not double it (a finger cannot rise and fall at once).
         let device = Device::default();
         let targets = Tensor::<3>::from_floats(
             [[
@@ -550,8 +557,8 @@ mod numeric {
 
     #[test]
     fn the_windows_first_tick_has_no_predecessor_to_fall_from() {
-        // A single-tick window: the finger rests, and there is no earlier tick in this call
-        // to have sounded, so it must read as a held rest rather than a release.
+        // A single-tick window: the finger rests. This call has no earlier tick that could
+        // sound, so the rest must read as a held rest, not as a release.
         let device = Device::default();
         let targets =
             Tensor::<3>::from_floats([[[1., 0., 0., 0., 0., 1., 0., 0., 0., 0.]]], &device);
@@ -571,26 +578,27 @@ mod numeric {
             ))
         };
         assert!((run(true) - run(false)).abs() < TOL);
-        // both fingers rest, weight 1 each ⇒ the plain mean of the two BCEs
+        // both fingers rest, with weight 1 each ⇒ the plain mean of the two BCEs
         let expected = (2.0 + (1.0f32 + (-2.0f32).exp()).ln() + LN2) / 2.0;
         assert!((run(true) - expected).abs() < TOL);
     }
 
-    // ---- the lane-kind silence split ----
+    // ---- the silence split into sounding and muted lanes ----
 
-    /// Two folded rows (= two lanes) × two ticks × two fingers, `TOY_TWO`'s block layout.
-    /// Row 0 **sounds** (finger 0 active on tick 0); row 1 is **silent throughout**. Every
-    /// note-gate logit is 0, so `σ = 0.5` everywhere and every expectation below is a count.
+    /// Two folded rows (= two lanes) × two ticks × two fingers, in the block layout of
+    /// `TOY_TWO`. Row 0 **sounds** (finger 0 active on tick 0). Row 1 is **muted** in the whole
+    /// window. Each note-gate logit is 0, so `σ = 0.5` everywhere, and each expectation below
+    /// is a count.
     fn two_lane_window() -> (Tensor<3>, Tensor<3>) {
         let device = Device::default();
         let targets = Tensor::<3>::from_floats(
             [
-                // row 0: tick0 finger0 active (pitch class 0), everything else rest
+                // row 0: tick0 finger0 active (pitch class 0), all else rest
                 [
                     [0., 1., 0., 1., 0., /**/ 1., 0., 0., 0., 0.],
                     [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
                 ],
-                // row 1: all four finger-ticks rest
+                // row 1: all four finger ticks rest
                 [
                     [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
                     [1., 0., 0., 0., 0., /**/ 1., 0., 0., 0., 0.],
@@ -613,9 +621,9 @@ mod numeric {
 
     #[test]
     fn a_rows_only_onset_landing_on_the_tail_fill_reads_as_muted() {
-        // Row 0's single active finger is on tick 0; zeroing tick 0's validity leaves the row
-        // with nothing sounding, so it joins the muted population — the same freeze/tail-fill
-        // rule every other windowed metric follows.
+        // The single active finger of row 0 is on tick 0. With tick 0 not valid, nothing of
+        // the row sounds, so it joins the muted population. Each other metric of a window
+        // follows the same rule for the tail fill.
         let (_, targets) = two_lane_window();
         let valid = Tensor::<2>::from_floats([[0., 1.], [1., 1.]], &Device::default());
         let got = note_gate_key::voiced_row_mask(targets, TOY_TWO.fingers, Some(valid));
@@ -638,7 +646,7 @@ mod numeric {
             )
         };
         let (v, m) = (g(voiced), g(muted));
-        // row 0 has 4 finger-ticks of which 1 is active ⇒ 3 rest; row 1 has all 4.
+        // row 0 has 4 finger ticks, and 1 of them is active ⇒ 3 rest. Row 1 has all 4.
         assert_eq!(3.0, scalar(v.rest_count));
         assert_eq!(4.0, scalar(m.rest_count));
         // every note-gate logit is 0 ⇒ σ = 0.5 on each rest finger.
@@ -651,8 +659,8 @@ mod numeric {
 
     #[test]
     fn the_two_silence_populations_partition_the_aggregate_specificity() {
-        // The split must be a decomposition, not a second opinion: the pooled
-        // `1 − mass / rest_count` has to reproduce `note_gate_specificity` exactly.
+        // The split must be a decomposition, not a second opinion. The pooled
+        // `1 − mass / rest_count` must give `note_gate_specificity` exactly.
         let (logits, targets) = two_lane_window();
         let voiced = note_gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, None);
         let muted = voiced.clone().neg() + 1.;
@@ -676,7 +684,7 @@ mod numeric {
     #[test]
     fn note_gate_silence_drops_tail_fill_ticks_from_both_populations() {
         let (logits, targets) = two_lane_window();
-        // tick 1 is tail fill in both rows: 2 valid lane-ticks left, one per row.
+        // In both rows, tick 1 is tail fill: 2 valid lane ticks stay, one in each row.
         let valid = Tensor::<2>::from_floats([[1., 0.], [1., 0.]], &Device::default());
         let voiced =
             note_gate_key::voiced_row_mask(targets.clone(), TOY_TWO.fingers, Some(valid.clone()));
@@ -690,7 +698,7 @@ mod numeric {
             )
         };
         let (v, m) = (g(voiced.clone()), g(voiced.neg() + 1.));
-        // row 0's tick 0: finger0 active, finger1 rest ⇒ 1 rest. row 1's tick 0: 2 rest.
+        // tick 0 of row 0: finger0 active, finger1 rest ⇒ 1 rest. tick 0 of row 1: 2 rest.
         assert_eq!(1.0, scalar(v.rest_count));
         assert_eq!(2.0, scalar(m.rest_count));
         assert_eq!(1.0, scalar(v.lane_ticks));
@@ -699,7 +707,7 @@ mod numeric {
 
     #[test]
     fn restrike_recall_specificity_split_active_positives_and_negatives() {
-        // 2 active fingers: finger0 restrike=1, finger1 restrike=0; both note-gate logits 0.
+        // 2 active fingers: finger0 restrike=1, finger1 restrike=0. Both restrike logits are 0.
         let logits = Tensor::<3>::zeros([1, 1, 2], &Device::default());
         let targets = Tensor::<3>::from_floats([[[1., 0.]]], &Device::default());
         let mask = Tensor::<3>::ones([1, 1, 2], &Device::default());
@@ -716,12 +724,12 @@ mod numeric {
 /// `docs/burn/autodiff-semantics.md`).
 ///
 /// - **Int and bool tensors carry the autodiff context, by design.** An `argmax` or a
-///   comparison of an autodiff tensor gives an int/bool tensor that autodiff never tracks
-///   but that still holds the enabled context, so the cast back to float lands on autodiff.
-///   See `*_carries_the_autodiff_context`.
-/// - **The rule this pins:** take a tensor down with `inner()` BEFORE an argmax or a
-///   comparison that a cast to float follows, and the whole chain stays plain. See
-///   `taking_down_before_*`. Every metric chain in the codebase follows it.
+///   comparison of an autodiff tensor gives an int/bool tensor. Autodiff never tracks it, but
+///   it still holds the enabled context, so the cast back to float lands on autodiff. See
+///   `*_carries_the_autodiff_context`.
+/// - **The rule that this pins:** apply `inner()` BEFORE an argmax or a comparison that a
+///   cast to float follows, and the whole chain stays plain. See `taking_down_before_*`. Each
+///   metric chain in the codebase follows it.
 /// - **Control:** a plain-origin tensor stays plain through the cast.
 mod int_and_bool_carry_the_autodiff_context {
     use burn::prelude::*;
@@ -751,7 +759,7 @@ mod int_and_bool_carry_the_autodiff_context {
     fn taking_down_before_an_argmax_keeps_the_float_cast_plain() {
         let x = sample(&ad_device()); // (autodiff)
         assert!(x.is_autodiff());
-        let x = x.inner(); // taken down: plain
+        let x = x.inner(); // after `inner()`: plain
         assert!(!x.is_autodiff());
         let x_idx = x.argmax(1); // float->int
         assert!(!x_idx.device().is_autodiff());
@@ -776,7 +784,7 @@ mod int_and_bool_carry_the_autodiff_context {
     fn taking_down_before_a_comparison_keeps_the_float_cast_plain() {
         let x = sample(&ad_device()); // (autodiff)
         assert!(x.is_autodiff());
-        let x = x.inner(); // taken down: plain
+        let x = x.inner(); // after `inner()`: plain
         assert!(!x.is_autodiff());
         let x_mask = x.greater_equal_elem(1.0); // float->bool
         assert!(!x_mask.device().is_autodiff());

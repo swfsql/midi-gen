@@ -1,7 +1,8 @@
 //! Tests for the host-side draw and collapse functions.
 //!
-//! The tests run the **deterministic** branches: the greedy argmax, and the weighted draws
-//! with a one-hot weight vector. Thus each assert is exact, whatever the RNG gives.
+//! Most tests run the **deterministic** branches: the greedy argmax, and the weighted draws
+//! with a one-hot weight vector. Thus their asserts are exact, whatever the RNG gives. The
+//! test of the acting draw samples over 64 fixed seeds.
 //! `collapse_on_and_restrike_host` is the finger-to-multi-hot decode that the MIDI writer
 //! reads. Thus the tests pin its note-gate, key and restrike logic, and its same-key collapse.
 
@@ -371,8 +372,8 @@ fn a_key_outside_the_grid_is_dropped_rather_than_folded_onto_a_real_one() {
 fn a_named_resting_finger_strikes_even_when_its_note_gate_says_rest() {
     // The failure that the constrained draw prevents. The scheduler named this finger, so the
     // grammar says that it moves. But its note gate prefers rest (σ(−1.5) ≈ 0.18). The rim
-    // copy pins each holding finger to rest. Unconstrained, the finger gives nothing.
-    // Constrained, the only no-op atom (stay resting) is gone, and the own argmax of the key
+    // copy pins this resting finger to rest. Unconstrained, the finger gives nothing.
+    // Constrained, the only no-op atom (stay resting) is gone, and the argmax of the key
     // output head is what is left.
     let io = toy_io(1);
     let on_logits = [-1.5f32, 0.0, 5.0, 0.0, 0.0]; // note gate off, pitch class 1 → class 2
@@ -393,8 +394,8 @@ fn a_named_resting_finger_strikes_even_when_its_note_gate_says_rest() {
 fn a_named_sounding_finger_never_re_decodes_the_key_it_already_holds() {
     // The mirror case. The finger holds class 1, the note gate is wide open (σ(5) ≈ 0.993), and
     // the key output head still prefers class 1. That combination IS the no-op, so the decode
-    // removes it. The release, the relocations and the restrike then compete on the own
-    // weights of the model.
+    // removes it. The release, the relocations and the restrike then compete on the weights
+    // of the model.
     let io = toy_io(1);
     // note gate +5, pitch classes [5, 0] ⇒ class 1 at ≈0.993, class 2 at ≈0.0067.
     let peaked = [5.0f32, 5.0, 0.0, 0.0, 0.0];
@@ -507,7 +508,7 @@ fn a_lane_holding_nothing_yet_excludes_no_instrument_at_all() {
     // The first turn. `None` means "this lane holds nothing", where each outcome moves it,
     // `none` included. "This lane is unused" is a real choice of the arrangement. The
     // correction still applies (the caller adds it to these logits). Only the exclusion is
-    // off, so the own preference of the model stays.
+    // off, so the preference of the model stays.
     let io = crate::song::io::IoConfig::new();
     let mut group_logits = vec![0.0f32; io.instrument_group_bins];
     group_logits[crate::song::instruments::GROUP_NONE] = 9.0;

@@ -115,9 +115,9 @@ pub struct LaneTickOverlay {
     /// musical step continues. It clears the restrike at the boundary.
     ///
     /// Without this flag, the rim copy is *wrong* on a real recurring pattern. A lane
-    /// restrikes, then waits through the next musical step, and its restrike bit stays set for
-    /// each tick of the wait. Generation drops the pulse from its carried lane tick, so it then
-    /// disagrees with the grid that it must reproduce.
+    /// restrikes, then waits through the next musical step. Its restrike bit would then stay
+    /// set for each tick of the wait. Generation drops the pulse from its carried lane tick, so
+    /// it would disagree with the grid that it must reproduce.
     ///
     /// A frozen lane (it acted **in this musical step**) is not waiting. Its settled tick
     /// belongs to the current musical step, and its pulse is still live. This is why a stack of
@@ -315,7 +315,7 @@ impl ChannelsNotes {
             }
             let instrument_only = core::mem::take(&mut prev_all_null);
             for ichannel in 0..16 {
-                // TODO: optimize the layout to [imusical_step][ichannel].
+                // TODO: consider a layout of [imusical_step][ichannel], for speed.
                 let channel = &self.channels[ichannel];
                 let musical_step_notes = &channel.notes[imusical_step];
 
@@ -361,7 +361,8 @@ impl ChannelsNotes {
                         )));
                     }
                     (Some(true), false) => {
-                        // not ok (drum on a channel other than 9): disable the channel
+                        // not ok (drum on a channel other than 9): a placeholder rule disables
+                        // the channel
                         instr = None;
                     }
                     (Some(false), false) => {} // ok (non-drum on non-ch 9)
@@ -611,9 +612,10 @@ struct NoteInterval {
 
 /// **Phase 1** of the moving-hand layout: for each musical step, the ascending set of note-on
 /// key classes to keep (at most `fingers`). When a musical step has more keys at once than
-/// fingers, the function drops the excess. It drops a sustained key before an onset. Then it
-/// drops the key with the **least remaining duration**: that key frees a finger first and
-/// loses the least sounding time. The highest pitch breaks a tie.
+/// fingers, the function drops the excess, in one order. A key that keeps sounding drops
+/// before an onset. Among them, the key with the **least remaining duration** drops first:
+/// that key frees a finger first and loses the least sounding time. The highest pitch breaks
+/// a tie.
 ///
 /// Overflow is rare (`note_on_fingers` covers about p99.9 of the musical steps). So the
 /// function scans the remaining duration only at an overflow musical step.
@@ -838,7 +840,7 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 /// clock advances once for each musical step, then holds across the stack (see
 /// [`crate::song::clock::ClockCursor::positions_ticks`]). Each tick also carries its held keys
 /// ([`SingleTickNotes::note_on_finger_held`]): the last struck key of each finger, carried
-/// across rests and sustains.
+/// across the rests and while the key sounds.
 ///
 /// The output is for one lane, and **ragged**: it is usually longer than the input, and it is
 /// NOT aligned across the lanes. The grid aligns the lanes later, with its waiting and frozen
@@ -853,9 +855,9 @@ pub fn assign_moving_hand_fingers(notes: &mut [SingleTickNotes], config: &IoConf
 /// That tick holds the instrument of the first musical step, with no notes. It is the one named
 /// change and the settled tick of the lead-in.
 ///
-/// Each lane has two ticks, whatever its index. The *grid* spreads them out: it serializes the
-/// lanes, so the 16 instrument names take one global tick each. Lane `c` names its instrument
-/// at **global tick `c`**, and the whole musical step is `LANES` ticks wide.
+/// Each lane has two ticks, whatever its index. The *grid* places them: it serializes the
+/// lanes, so each of the 16 lanes names its instrument in one global tick. Lane `c` names its
+/// instrument at **global tick `c`**, and the whole musical step is `LANES` ticks wide.
 ///
 /// The lead-in is the general rule, applied to musical step 0. A waiting lane shows *the tick
 /// before its first change*, and at musical step 0 no earlier musical step supplies one. The
@@ -1177,7 +1179,7 @@ impl SingleTickNotes {
     /// Whether this tick carries any note: a note-on or a note-off-after key. It ignores the
     /// instrument, which each tick holds. The negation is "note-silent": a tick that gives
     /// only `rest` to the note output heads. The grid reads it to find the lane ticks that
-    /// bear a note, and to skip a song with no note.
+    /// bear a note. The trainer skips a song when no lane tick of its grid bears a note.
     pub fn has_any_note(&self) -> bool {
         let note_on = self.note_on.iter().skip(1).any(|key| !(*key).is_zero());
         let note_off = self
@@ -1282,12 +1284,12 @@ impl SingleTickNotes {
             // The held keys (input only). A RESTING finger with a known last struck key writes
             // the coordinates of that key, and the rest sentinel stays set. The note-gate
             // column then reads `rest`, and the key columns read the held position. This is a
-            // flat positional signal with little churn across rests and sustains.
+            // flat positional signal with little churn across rests and sounding keys.
             //
             // Before the first strike of the finger (`k == 0`), the coordinates stay
             // ALL-ZEROES: "position unknown" is no signal, not a uniform maximum entropy.
-            // Uniform key bins perturb the model during silence and drag the instrument
-            // accuracy down. Only the stack expansion and the generation re-encode set held
+            // Uniform key bins perturb the model during silence and lower the instrument
+            // accuracy. Only the stack expansion and the generation re-encode set held
             // keys. The key losses stay masked at a rest, so this signal has no supervision.
             if let Some(&k) = held.map(|h| &h[f])
                 && k != 0
@@ -1616,7 +1618,8 @@ pub fn notes_sequence<'a>(
 #[derive(Debug)]
 pub struct MidiTickedEvent<'a> {
     /// The `midly` event. [`merge_events`] gives it a `delta` in MIDI ticks from the previous
-    /// merged event. [`notes_sequence`] then writes the `delta` again, in musical steps.
+    /// event that it read, kept or dropped. [`notes_sequence`] then writes the `delta` again,
+    /// in musical steps.
     pub inner: midly::TrackEvent<'a>,
     /// Absolute MIDI tick.
     pub abs_midi_tick_after_delta: u28,

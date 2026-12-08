@@ -5,7 +5,7 @@
 //!   returns before training, so it cannot change a run.
 //! - `sanity`: a corpus diagnostic, with no training. It runs the hand-frame analysis of
 //!   `utils::frame_analysis`. The other diagnostics are comments in `sanity`. To run one, remove
-//!   its comment marks. Each one parses the whole corpus.
+//!   its comment marks. Most of them parse the whole corpus.
 //!
 //! The configs come from the run directory (`--artifacts-path`) when it holds them. Else they
 //! come from the experiment config (`_main::config::auto_regressive::a`). `ar_launch` copies the
@@ -15,16 +15,17 @@ use burn::prelude::*;
 use log::info;
 use midi_gen::auto_regressive;
 use midi_gen::cli::{AppArgs, Stage};
+/// The experiment configs. Only the binary uses them.
 pub mod _main;
 use _main::config;
 
-// note: worker threads must be higher than 1.
+// The number of worker threads must be more than 1.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let () = pretty_env_logger::formatted_timed_builder()
         .filter(Some("midi_gen"), log::LevelFilter::Info)
         .init();
-    info!("init");
+    info!("The program starts.");
 
     let app_args = AppArgs::parse()?;
     app_args.create_artifact_dir();
@@ -34,23 +35,25 @@ async fn main() -> anyhow::Result<()> {
         Stage::Sanity => sanity(&app_args).await?,
     }
 
-    info!("finished (success)");
+    info!("The program finished with success.");
     Ok(())
 }
 
-/// If `randomize` is set, replace `seed` with a fresh thread-random value and clear the flag.
-/// Called by the launcher BEFORE the seed touches the model-init device, so the resolved
-/// value drives the whole run and is what `train` persists to the config (a resume then reads
-/// back a concrete seed with `randomize_seed = false` and reproduces).
+/// If `randomize` is set, replace `seed` with a new thread-random value. The flag stays set.
+///
+/// The launcher calls it BEFORE the seed reaches the model-init device. Thus the drawn value
+/// drives the whole run, and `train` persists it to the config. The persisted config also
+/// keeps `randomize_seed = true`, so each relaunch draws a new seed.
 fn resolve_random_seed(seed: &mut u64, randomize: &bool) {
     if *randomize {
         let s = rand::random::<u64>();
-        info!("randomize_seed: drew thread-random seed {s}");
+        info!("randomize_seed is set. The new thread-random seed is {s}.");
         *seed = s;
     }
 }
 
-/// The model stage: `--training` trains the io autoregressor; `--inference` generates `.mid`.
+/// The model stage. `--training` trains the io autoregressor, and `--inference` generates
+/// `.mid` files.
 async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     let mut training_config = app_args
         .load_training_config()
@@ -59,13 +62,13 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         .load_model_config()
         .unwrap_or_else(config::auto_regressive::a::model_config);
 
-    // The io layout's source of truth is the TRAINING config (it drives the data pipeline);
-    // the model adopts it here, so the two configs can never drift apart.
+    // The TRAINING config is the source of truth of the io layout, because it drives the data
+    // pipeline. The model takes the layout here, so the two configs cannot drift apart.
     model_config = model_config.with_io_layout(&training_config.io);
 
-    // Resolve a randomized seed ONCE here, before it seeds the model-init device, and pin it
-    // back into the config (clearing `randomize_seed`) so `train` persists the actual value
-    // used and a resume reproduces this exact run.
+    // Resolve a randomized seed ONCE here, before it seeds the model-init device. The drawn
+    // value goes into the config, so `train` persists the value that the run uses.
+    // `randomize_seed` stays set, so a relaunch draws a new seed.
     resolve_random_seed(
         &mut training_config.run.seed,
         &training_config.run.randomize_seed,
@@ -74,12 +77,13 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
     let mut device = Device::default();
     midi_gen::utils::device::configure_dtype(&mut device);
     device.seed(training_config.run.seed);
-    // gradient checkpointing: recompute memory-bound activations during backward instead of
-    // caching them, trading compute for lower peak VRAM (the 4.6GB cap).
+    // Gradient checkpointing: the backward recomputes the memory-bound activations, and does
+    // not keep them. It spends compute to lower the peak VRAM (the 4.6GB cap).
     let train_device = device.clone().autodiff().gradient_checkpointing();
 
-    // Diagnostic dump (BACKLOG.md open item 1): reads the checkpoint, writes one
-    // teacher-forced span's per-lane logits, exits. Before training, so it can never touch a run.
+    // The diagnostic dump (BACKLOG.md open item 1). It reads the checkpoint, writes the
+    // per-lane logits of one teacher-forced span and of one free run, then returns. It runs
+    // before training, so it cannot change a run.
     if app_args.lane_diag {
         let () = tokio::task::block_in_place(|| {
             auto_regressive::generation::lane_diag::lane_diag(
@@ -115,29 +119,30 @@ async fn ar_launch(app_args: &AppArgs) -> anyhow::Result<()> {
         .await?;
     }
     if !app_args.training && !app_args.inference && !app_args.lane_diag {
-        println!("neither --training nor --inference were enabled");
+        println!("No task flag is set: --training, --inference or --lane-diag.");
         println!("{}", midi_gen::cli::HELP);
     }
     Ok(())
 }
 
-/// Sanity dumps (no training): currently the V3 hand-frame feasibility analyzer; the earlier
-/// diagnostics are commented below — uncomment to re-run (each is its own full corpus parse,
-/// so run only what the question at hand needs).
+/// The sanity dumps, with no training. It runs the hand-frame analysis. The other diagnostics
+/// are comments below. To run one, remove its comment marks. Most of them parse the whole
+/// corpus, so run only what the question needs.
 async fn sanity(app_args: &AppArgs) -> anyhow::Result<()> {
     let tc = config::auto_regressive::a::training_config();
     let corpus = app_args.corpus();
-    // V3 hand-frame feasibility: bounded-lookahead set/frame segmentation over the corpus.
+    // The hand-frame analysis: it segments the corpus into sets and hand frames, with a
+    // bounded look-ahead.
     let () =
         midi_gen::utils::frame_analysis::frame_analysis(corpus, &tc.note_sequence_config, &tc.io)
             .await?;
-    // // stack-grammar dump (one song, fast): eyeball the stacked event serialization (clock
-    // // freeze + stack bit + Phase-B held keys) before a run.
+    // // The dump of the stacked grammar (one song, fast). Read the stacked serialization
+    // // (clock freeze, stack bit and held keys) before a run.
     // let () = midi_gen::utils::stack_dump::stack_dump(corpus, &tc.note_sequence_config, &tc.io).await?;
-    // // finger-layout band diagnostic: does MovingHand narrow per-finger pitch bands vs
-    // // Sticky? Plus the transition-rarity grids.
+    // // The band diagnostic of the finger layout. It compares the pitch band of each finger
+    // // under MovingHand and under Sticky. It also gives the rarity grids of `finger_bands`.
     // let () = midi_gen::utils::finger_bands::finger_bands(corpus, &tc.note_sequence_config, &tc.io).await?;
-    // // corpus-wide polyphony scan: how many note-on fingers do we need?
+    // // The polyphony scan of the whole corpus: the number of note-on fingers that it needs.
     // let () = midi_gen::utils::finger_count::finger_count(corpus, &tc.note_sequence_config, &tc.io).await?;
     Ok(())
 }

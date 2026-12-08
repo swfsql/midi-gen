@@ -61,8 +61,9 @@ configurations.
 USAGE:
     midi-gen [OPTIONS] [-- <EXTRA_ARGS>...]
 
-When you give neither --training nor --inference, the program reads the
-configurations, then stops.
+With --stage ar, when you give none of --training, --inference and
+--lane-diag, the program reads the configurations, prints this help, then
+stops.
 
 FLAGS:
     -h, --help                  Show this help message and exit
@@ -201,7 +202,7 @@ impl AppArgs {
                 .expect("Failed to create the temporary directory")
                 .dont_delete_on_drop();
             let path = tmp.path();
-            println!("new artifacts directory: {path:?}");
+            println!("The new artifacts directory is {path:?}.");
             path.into()
         });
         Ok(AppArgs {
@@ -323,7 +324,7 @@ impl AppArgs {
         device: &Device,
     ) -> C::Model {
         self.load_model(model_config, device).unwrap_or_else(|| {
-            println!("Initializing new model");
+            println!("There is no saved model. The program initializes a new model.");
             let model_init = model_config.init(device);
             self.save_model(&model_init);
             model_init
@@ -343,7 +344,8 @@ impl AppArgs {
     /// example `model-e{epoch}-it{step}` for one checkpoint). The name has the stage prefix,
     /// as the canonical [`MODEL_NAME`] file has, but it is a separate file. The function marks
     /// the file **read-only**, because a history checkpoint is an immutable snapshot. Only
-    /// `prune_checkpoints` deletes it. The file permissions do not stop a delete.
+    /// `prune_checkpoints` and the `-r` delete of `create_artifact_dir` delete it. The file
+    /// permissions do not stop a delete.
     pub fn save_model_as(&self, name: &str, model: &impl Module) {
         let base = format!("{}{name}", self.prefix());
         save_model(&self.artifacts_path, &base, model);
@@ -364,7 +366,7 @@ impl AppArgs {
     /// the oldest pairs (by file mtime). The history files are the `{prefix}model-*` and
     /// `{prefix}optim-*` files of each checkpoint, which [`Self::save_model_as`] and
     /// [`Self::save_optim_as`] write. This function **never** touches the canonical
-    /// `{prefix}model` and `{prefix}optim` files. `limit == 0` turns the prune off and keeps
+    /// `{prefix}model` and `{prefix}optim` files. `limit == 0` disables the prune and keeps
     /// all the history. Each call reads the directory again, so it also deletes the history
     /// of an earlier run in the same directory.
     pub fn prune_checkpoints(&self, limit: usize) {
@@ -382,7 +384,7 @@ impl AppArgs {
             Ok(r) => r,
             Err(e) => {
                 log::warn!(
-                    "prune_checkpoints: cannot read {:?}: {e}",
+                    "prune_checkpoints could not read the directory {:?}: {e}",
                     self.artifacts_path
                 );
                 return;
@@ -419,7 +421,7 @@ impl AppArgs {
             let optim = self
                 .artifacts_path
                 .join(format!("{}{OPTIM_NAME}-{ckpt}{suffix}", self.prefix()));
-            log::info!("pruning old checkpoint {ckpt:?}: {model:?}, {optim:?}");
+            log::info!("The prune deletes the old checkpoint {ckpt:?}: {model:?} and {optim:?}.");
             std::fs::remove_file(&model).ok();
             std::fs::remove_file(&optim).ok();
         }
@@ -447,7 +449,7 @@ impl AppArgs {
             // read-only bit.
             std::fs::remove_file(&dst).ok();
             if let Err(e) = std::fs::copy(&src, &dst) {
-                log::warn!("update_canonical: copy {src:?} -> {dst:?} failed: {e}");
+                log::warn!("update_canonical could not copy {src:?} to {dst:?}: {e}");
                 continue;
             }
             // Keep the canonical file writable. Only the history snapshots are read-only.
@@ -512,7 +514,7 @@ impl AppArgs {
     /// Load the saved optimizer. If there is none, initialise a new optimizer and save it.
     pub fn load_or_save_optim(&self, optim_config: &AdamWConfig) -> ModuleOptimizer {
         self.load_optim(optim_config).unwrap_or_else(|| {
-            println!("Initializing new optim");
+            println!("There is no saved optimizer. The program initializes a new optimizer.");
             let optim_init = optim_config.init();
             self.save_optim(&optim_init);
             optim_init
@@ -544,7 +546,7 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
         // them. The delete does nothing when a file is absent.
         let lane_scores = artifact_dir.join(format!("{prefix}{LANE_SCORES_FILE}"));
         let lane_catalog = artifact_dir.join(format!("{prefix}{LANE_CATALOG_FILE}"));
-        println!("removing {model:?}, {optim:?} and {state:?}");
+        println!("The program deletes {model:?}, {optim:?} and {state:?}.");
         std::fs::remove_file(&model).ok();
         std::fs::remove_file(&optim).ok();
         std::fs::remove_file(&state).ok();
@@ -559,7 +561,7 @@ pub fn create_artifact_dir(artifact_dir: &Path, prefix: &str, delete: bool) {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with(&model_hist) || name.starts_with(&optim_hist) {
-                    println!("removing history {:?}", entry.path());
+                    println!("The program deletes the history file {:?}.", entry.path());
                     std::fs::remove_file(entry.path()).ok();
                 }
             }
@@ -573,7 +575,9 @@ pub const TRAINING_CONFIG_FILE: &str = "training_config.json";
 /// Filename for the persisted model config.
 pub const MODEL_CONFIG_FILE: &str = "model_config.json";
 /// Filename for the persisted mutable training state: the global training step that drives
-/// the LR schedule. A resumed run reads it to resume the schedule.
+/// the LR schedule. [`AppArgs::save_step`] writes it at each checkpoint. No code of this crate
+/// reads it: a resume takes the training step from the name of the newest checkpoint (see
+/// `train_harness::resume`).
 pub const TRAINING_STATE_FILE: &str = "training_state.json";
 /// Filename of the lane scores. [`create_artifact_dir`] deletes it on `-r`, with the model,
 /// optimizer and state files. No code of this crate writes it.
@@ -584,8 +588,9 @@ pub const LANE_CATALOG_FILE: &str = "lane_catalog.csv";
 /// The mutable training state that persists next to the model checkpoints.
 ///
 /// It holds only the global training step, the input of the LR schedule. It is a separate
-/// JSON file, so a later run can resume the schedule. The run does not derive the training
-/// step again from other counters.
+/// JSON file, so that a later run can resume the schedule. That run does not need to derive
+/// the training step from other counters. [`AppArgs::load_step`] reads it, but no caller uses
+/// that method (see [`TRAINING_STATE_FILE`]).
 #[derive(Config, Debug)]
 pub struct TrainingState {
     /// The global training step (from 0) at the last checkpoint.
@@ -631,16 +636,16 @@ fn set_perms_readonly(path: &Path, readonly: bool) {
             let mut perms = meta.permissions();
             perms.set_readonly(readonly);
             if let Err(e) = std::fs::set_permissions(path, perms) {
-                log::warn!("set_permissions({readonly}) {path:?} failed: {e}");
+                log::warn!("set_permissions({readonly}) failed on {path:?}: {e}");
             }
         }
-        Err(e) => log::warn!("set_permissions: cannot stat {path:?}: {e}"),
+        Err(e) => log::warn!("set_permissions could not read the metadata of {path:?}: {e}"),
     }
 }
 
 /// Save a config as JSON to `path`.
 fn save_config(path: &Path, config: &impl Config, what: &str) {
-    println!("Saving {what} into {path:?}");
+    println!("The program saves the {what} into {path:?}.");
     config.save(path).expect("Failed to save the config");
 }
 
@@ -648,7 +653,7 @@ fn save_config(path: &Path, config: &impl Config, what: &str) {
 fn load_config<C: Config>(path: &Path, what: &str) -> Option<C> {
     let exists = std::fs::exists(path).expect("failed to check config path");
     if exists {
-        println!("Loading {what} from {path:?}");
+        println!("The program loads the {what} from {path:?}.");
         Some(C::load(path).expect("Failed to load the config"))
     } else {
         None
@@ -659,7 +664,7 @@ fn load_config<C: Config>(path: &Path, what: &str) -> Option<C> {
 pub fn save_model(artifact_dir: &Path, name: &str, model: &impl Module) {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
-    println!("Saving model to {path_ext:?}");
+    println!("The program saves the model into {path_ext:?}.");
     model
         .clone()
         .into_record()
@@ -681,7 +686,7 @@ pub fn load_model<C: ModelConfigExt>(
     let path_ext = record_path(&path);
     let exists = std::fs::exists(&path_ext).expect("failed to check model path");
     if exists {
-        println!("Loading model from {path_ext:?}");
+        println!("The program loads the model from {path_ext:?}.");
         // the load appends the extension
         let record = ModuleRecord::load(path).expect("Failed to load the model record");
         let model = model_config.init(device).load_record(record);
@@ -695,7 +700,7 @@ pub fn load_model<C: ModelConfigExt>(
 pub fn save_optim(artifact_dir: &Path, name: &str, optim: &ModuleOptimizer) {
     let path = artifact_dir.join(name);
     let path_ext = record_path(&path);
-    println!("Saving optim to {path_ext:?}");
+    println!("The program saves the optimizer into {path_ext:?}.");
     optim.save(path).expect("Failed to save the optim"); // the save appends the extension
 }
 
@@ -714,7 +719,7 @@ pub fn load_optim(
     if !exists {
         return None;
     }
-    println!("Loading optim from {path_ext:?}");
+    println!("The program loads the optimizer from {path_ext:?}.");
     let optim = optim_config
         .init()
         .load(&path_ext)

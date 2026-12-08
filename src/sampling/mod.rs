@@ -1,3 +1,17 @@
+//! The decode of the output heads: from the logits of one tick, or from the real io, to
+//! discrete events. [`DecodeSource`] selects the rule: a random draw, an argmax, or a read of
+//! the real 0/1 io.
+//!
+//! - [`binary_classification`] and [`categorical`] draw from a tensor or from a host slice.
+//! - [`instrument`], [`fingers`] and [`schedule`] collapse the output heads of one tick on the
+//!   host, after one device sync.
+//! - The named-slot decodes ([`instrument::collapse_named_instrument_host`] and
+//!   [`fingers::collapse_named_finger_host`]) remove each outcome that keeps the named slot as
+//!   it is. Thus the named slot moves, as the legality projection requires.
+//!
+//! A forward-only decode reads the logits of `model.valid()`, never of an autodiff model. The
+//! decode asserts give the message `DECODE_ON_AUTODIFF`.
+
 use burn::prelude::*;
 use rand::Rng;
 
@@ -120,8 +134,8 @@ pub mod categorical {
     ///
     /// `greedy = true` takes the **argmax** of each row. It is deterministic, and a tie gives
     /// the first index. It gives the class that the model predicts. `greedy = false` draws
-    /// each row from its distribution, for a varied generation. The softmax does not change
-    /// the argmax, so `apply_softmax` matters only for the draw.
+    /// each row from its distribution, so that the generated songs vary. The softmax does not
+    /// change the argmax, so `apply_softmax` matters only for the draw.
     ///
     /// # Shapes
     ///   - Input tensor `[batch_size, num_classes]`.
@@ -281,16 +295,18 @@ pub mod instrument {
     /// [`super::fingers::collapse_named_finger_host`], for the same reason: the scheduler
     /// named this change slot, so the grammar guarantees that the named slot moves.
     ///
-    /// `held_class` is the class that the lane holds now. `None` means that the lane holds
-    /// nothing YET. This is its first turn, where each outcome moves it, `none` included:
-    /// "this lane is unused" is part of the arrangement that the model chooses.
+    /// `held_class` is the class that the lane holds now. `None` means that the lane holds no
+    /// instrument. The caller passes `None` on the first turn of the lane, and also for a lane
+    /// that holds `none` after its turn. On the first turn, each outcome moves the lane, `none`
+    /// included: "this lane is unused" is part of the arrangement that the model chooses.
     ///
-    /// The decode then removes no outcome, but it still applies the correction. The correction
-    /// is necessary there. The base logits are the marginal over "what does this lane hold".
-    /// On a corpus where most lanes hold nothing, that marginal says `none` for each lane.
+    /// With `None`, the decode removes no outcome, but it still applies the correction. The
+    /// correction is necessary there. The base logits are the marginal over "what does this
+    /// lane hold". On a corpus where most lanes hold nothing, that marginal says `none` for
+    /// each lane.
     ///
     /// `settle` maps a decoded class to the class that the lane then holds. The caller owns
-    /// that policy. On channel 9, a melodic class becomes a kit. A melodic lane ignores a drum
+    /// that policy. On lane 9, a melodic class becomes a kit. A melodic lane ignores a drum
     /// program. A `none` decode keeps the previous instrument.
     ///
     /// The exclusion is exact only with `settle`. Without it, the frequent `none` outcome
@@ -565,7 +581,7 @@ pub mod fingers {
                 key
             };
             let class = key + 1; // 1..=128
-            // `slots` keeps the own pick of each finger, collisions included. The note-on
+            // `slots` keeps the pick of each finger, collisions included. The note-on
             // multi-hot merges a collision into the one sounding note.
             slots[row] = class;
             on[channel * classes + class] = true;
@@ -662,13 +678,13 @@ pub mod fingers {
     ///
     /// # The outcome set
     ///
-    /// The next state of a finger is `rest` or `(key, restrike)`, with the own weights of the
+    /// The next state of a finger is `rest` or `(key, restrike)`, with the weights of the
     /// model: `P(rest) = 1 − σ(g)` and
     /// `P(key, r) = σ(g) · P(key) · (r ? σ(ρ) : 1 − σ(ρ))`. Here `g` is the note-gate logit.
     ///
     /// Exactly one atom is a no-op: `(prev_class, false)`, or `rest` when the finger already
     /// rests. The decode drops it before the draw. Each other atom keeps its relative weight.
-    /// Thus greedy stays "the most likely *change* of the model", and sampled stays the own
+    /// Thus greedy stays "the most likely *change* of the model", and sampled stays the
     /// conditional of the model. A dropped invalid key loses its mass, and does not give it to
     /// `rest`. The unconstrained decode does the same.
     ///
