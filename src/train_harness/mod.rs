@@ -1,15 +1,14 @@
-//! Shared **run harness** for both trainers (AE `auto_encoder/train/` and AR
-//! `auto_regressive/train/`): the run-lifecycle config fields plus the thin orchestration
-//! over the checkpoint primitives in [`crate::cli`]. The AE and AR trainers each used to
-//! hand-roll the identical resume / checkpoint-cadence / save-sequence / `COMPLETE`-sentinel
-//! / `max_runtime_secs`-finalize logic; the bugs that live there (the restart protocol is the
-//! load-bearing mitigation for the host-RAM leak) had to be fixed twice. This module hosts
-//! that logic once.
+//! The **run harness** of the trainer (`auto_regressive/train/`): the config fields of the run
+//! lifecycle, and the thin orchestration over the checkpoint primitives of [`crate::cli`].
+//!
+//! This module holds the logic of the resume, the checkpoint cadence, the save sequence, the
+//! `COMPLETE` sentinel and the `max_runtime_secs` finalize. The restart protocol is the
+//! load-bearing mitigation of the host-RAM leak.
 //!
 //! The low-level primitives ([`AppArgs::save_model_as`], [`AppArgs::latest_checkpoint`], the
-//! model/optim record load+save, the checkpoint prune, …) already live in [`crate::cli`]; this
-//! is only the orchestration layer above them, plus the shared [`RunConfig`] both
-//! `TrainingConfig`s embed as a nested field.
+//! load and save of the model and optim records, the checkpoint prune, …) live in
+//! [`crate::cli`]. This module is only the orchestration layer above them, and the
+//! [`RunConfig`] that `TrainingConfig` holds as a nested field.
 
 #[cfg(test)]
 mod tests;
@@ -22,63 +21,71 @@ use burn_mamba::burn_stack::utils::{ConstantLr, Lr};
 use std::path::PathBuf;
 use tokio::time::Instant;
 
-/// Run-lifecycle knobs shared by the AE and AR `TrainingConfig`s (embedded as a nested
-/// `run: RunConfig` field — idiomatic here, since `io`/`optimizer` already nest, so the
-/// persisted JSON simply gains a `"run": { … }` object). All fields are defaulted, so a parent
-/// can default the whole `run` field and its `new()` positional args are unchanged.
+/// The knobs of the run lifecycle. `TrainingConfig` holds them as a nested `run: RunConfig`
+/// field, as it nests `io` and `optimizer`. The persisted JSON then has a `"run": { … }`
+/// object. Each field has a default, so a parent can default the whole `run` field, and its
+/// `new()` keeps its positional arguments.
 ///
-/// `checkpoint_secs`'s default (`600`) is the AE value; the AR builder sets `300` explicitly
-/// (its historical value) — every other field's default is identical across the two stages.
+/// The default of `checkpoint_secs` is `600`. The experiment config sets its own value.
 #[derive(Config, Debug)]
 pub struct RunConfig {
+    /// The number of songs in a training batch. The trainer asserts that it is `1`, because
+    /// the grid alignment needs it.
     #[config(default = 1)]
     pub batch_size: usize,
 
+    /// The number of epochs of the run. After the last one, the trainer writes the `COMPLETE`
+    /// sentinel.
     #[config(default = 2)]
     pub num_epochs: usize,
 
+    /// The seed of the run. It seeds the device (the model init) and the RNG of the data
+    /// pipeline.
     #[config(default = 0)]
     pub seed: u64,
 
-    /// When `true`, ignore [`Self::seed`] and draw a fresh **thread-random** seed at
-    /// startup instead (logged so a run can still be reproduced by pinning it back into
-    /// `seed`). Lets repeated runs explore different shuffles / inits without editing
-    /// the config. `false` (default) keeps the deterministic `seed`.
+    /// When `true`, the run ignores [`Self::seed`] and draws a new **thread-random** seed at
+    /// startup. The log shows the drawn seed, so a run can be reproduced: pin that value into
+    /// `seed`. Thus repeated runs explore different shuffles and inits, with no edit of the
+    /// config. `false` (the default) keeps the deterministic `seed`.
     #[config(default = false)]
     pub randomize_seed: bool,
 
-    /// Nominal/legacy learning rate. Superseded by [`Self::lr`] (the schedule)
-    /// for the actual per-training-step rate; kept for back-compat of persisted configs.
+    /// A nominal learning rate. The trainer does not read it: [`Self::lr`] (the schedule) gives
+    /// the rate of each training step. The field stays so that the persisted configs load.
     #[config(default = 1.0e-4)]
     pub learning_rate: f64,
 
-    /// Learning-rate schedule driving the per-training-step rate passed to the optimizer
-    /// (e.g. cosine annealing with linear warmup). Defaults to a constant rate so
-    /// existing configs behave unchanged; override in the `_main/config` builder for
-    /// warmup + cosine decay.
+    /// The learning-rate schedule. It gives the rate of each training step to the optimizer
+    /// (for example, cosine annealing with a linear warmup). The default is a constant rate.
+    /// Set the warmup and the cosine decay in the `_main/config` builder.
     #[config(default = "Lr::Constant(ConstantLr::new())")]
     pub lr: Lr,
 
-    /// How often (seconds) to checkpoint model+optim (and emit a sample) during training.
+    /// The interval, in seconds, between two checkpoints of the model and the optim during
+    /// training. Each checkpoint also writes a sample.
     #[config(default = 600)]
     pub checkpoint_secs: u64,
 
-    /// How many historical per-training-step checkpoint pairs (`model-*`/`optim-*`) to
-    /// keep on disk; older ones are pruned after each save. The canonical
-    /// `model`/`optim` files are never pruned. `0` = keep all (no pruning).
+    /// The number of history checkpoint pairs (`model-*` and `optim-*`) to keep on disk. The
+    /// trainer prunes the older pairs after each save. It never prunes the canonical `model`
+    /// and `optim` files. `0` keeps all pairs (no prune).
     #[config(default = 5)]
     pub checkpoint_history_limit: usize,
 
-    /// Optional **wall-clock runtime cap** for a single process, in seconds. When set,
-    /// the training loop finalizes gracefully (right after a checkpoint save) once this
-    /// many seconds have elapsed since the process started, returning `Ok` so an outer
-    /// `while` loop can relaunch it. This is the mitigation for the long-run RAM leak
-    /// (ours or burn's, unknown): periodically restarting the process sheds the leaked
-    /// memory, and all run state — model/optim, the global training step / LR / tau schedule, and
-    /// any per-lane ceiling — resumes from the latest checkpoint, so the restart is
-    /// seamless. The cap is checked at the end of each checkpoint, so it fires within one
-    /// `checkpoint_secs` of the limit (keep `checkpoint_secs` ≤ this). `None` (default) =
-    /// no cap (run to `num_epochs`).
+    /// An optional **wall-clock runtime cap** for one process, in seconds. When it is set, the
+    /// training loop finalizes right after a checkpoint save, once this many seconds elapsed
+    /// since the process start. It returns `Ok`, so that an outer `while` loop can start it
+    /// again.
+    ///
+    /// This is the mitigation of the long-run RAM leak, whose source (this crate or burn) is
+    /// unknown. A periodic restart of the process frees the leaked memory. All run state
+    /// resumes from the latest checkpoint: the model, the optim, and the global training step
+    /// that drives the LR schedule. Thus the restart loses no state.
+    ///
+    /// The trainer checks the cap at the end of each checkpoint. Thus the cap fires within one
+    /// `checkpoint_secs` of the limit (keep `checkpoint_secs` ≤ this). `None` (the default)
+    /// means no cap: the run continues to `num_epochs`.
     pub max_runtime_secs: Option<u64>,
 
     /// Optional file name of the sample song, a `.mid` file in the corpus directory
@@ -88,42 +95,41 @@ pub struct RunConfig {
     pub sample_song_file: Option<String>,
 }
 
-/// The result of one epoch, driving the outer run loop. Shared so both trainers name the
-/// same three terminal states (the AE consumes it directly; the AR uses `break`).
+/// The result of one epoch. It drives the outer run loop.
 pub enum EpochOutcome {
     /// Keep looping.
     Continue,
-    /// All `num_epochs` finished — the `COMPLETE` sentinel was written so the outer restart
-    /// loop stops instead of relaunching a finished run.
+    /// All `num_epochs` finished. The trainer wrote the `COMPLETE` sentinel, so the outer
+    /// restart loop stops and does not start a finished run again.
     Completed,
-    /// `max_runtime_secs` reached right after a checkpoint — finalize (exit `Ok`) so the
-    /// outer restart loop relaunches and resumes from the just-saved state (the RAM-leak
-    /// mitigation).
+    /// The process reached `max_runtime_secs` right after a checkpoint. It finalizes (exit
+    /// `Ok`), so the outer restart loop starts it again, and it resumes from the saved state
+    /// (the RAM-leak mitigation).
     RuntimeCapped,
 }
 
-/// Current value of a burn `Numeric` metric, `NaN` when the metric has nothing yet (it only
-/// accumulates per batch and computes its value at epoch end). Mirrors the same helper in the
-/// burn-mamba examples (`examples/common/training.rs`); both trainers log through it.
+/// The `current` value of a burn `Numeric` metric, or `NaN` when the metric has no value yet.
+/// The metric accumulates for each batch and computes its value at the end of the epoch. The
+/// trainer logs through this helper.
 pub fn metric_current(entry: Option<NumericEntry>) -> f64 {
     entry.map_or(f64::NAN, |entry| entry.current())
 }
 
-/// Counters resumed from the newest on-disk checkpoint at process start.
+/// The counters that a process resumes at its start, from the newest checkpoint on disk.
 pub struct Resume {
-    /// Newest checkpoint's epoch (0 if none). The trainer increments to `epoch + 1` for its
-    /// first epoch of this process.
+    /// The epoch of the newest checkpoint (0 if there is none). The first epoch of this
+    /// process is `epoch + 1`.
     pub epoch: usize,
-    /// `= epoch`; `epoch == initial_epoch + 1` marks THIS process's first epoch (forces an
-    /// initial checkpoint).
+    /// Equal to `epoch`. `epoch == initial_epoch + 1` marks the first epoch of THIS process,
+    /// which forces an initial checkpoint.
     pub initial_epoch: usize,
-    /// Global, 0-indexed training step (drives the LR/tau schedules + checkpoint names).
+    /// The global training step, from 0. It drives the LR schedule and the checkpoint names.
     pub total_batch_iterations: usize,
 }
 
-/// Resume the epoch/training-step counters from the newest `{prefix}model-e{E}-it{S}`
-/// checkpoint (the model/optim *weights* themselves are loaded separately from the canonical copy). `None`
-/// (fresh run) starts at `(0, 0)`.
+/// Resumes the counters of the epoch and the training step from the newest
+/// `{prefix}model-e{E}-it{S}` checkpoint. The trainer loads the model and optim *weights*
+/// separately, from the canonical copy. With no checkpoint (a new run), it starts at `(0, 0)`.
 pub fn resume(app_args: &AppArgs) -> Resume {
     let (epoch, total_batch_iterations) = match app_args.latest_checkpoint() {
         Some((e, s)) => (e, s),
@@ -136,35 +142,39 @@ pub fn resume(app_args: &AppArgs) -> Resume {
     }
 }
 
-/// The completion-sentinel path (`{prefix}COMPLETE`). Written ONLY when a run finishes all
-/// `num_epochs` (see [`write_sentinel`]); a `max_runtime_secs` finalize exits without it, so
-/// an outer `while` loop distinguishes "relaunch me" from "done".
+/// The path of the completion sentinel (`{prefix}COMPLETE`). The trainer writes it ONLY when a
+/// run finishes all `num_epochs` (see [`write_sentinel`]). A `max_runtime_secs` finalize exits
+/// without it. Thus an outer `while` loop can tell "start me again" from "done".
 pub fn complete_path(app_args: &AppArgs) -> PathBuf {
     app_args
         .artifacts_path
         .join(format!("{}COMPLETE", app_args.prefix()))
 }
 
-/// Clear any stale sentinel at process start (a resumed/relaunched run is not complete).
+/// Deletes a stale sentinel at the process start, because a resumed run is not complete.
 pub fn clear_sentinel(app_args: &AppArgs) {
     let _ = std::fs::remove_file(complete_path(app_args));
 }
 
-/// Write the completion sentinel (called once, on finishing all `num_epochs`).
+/// Writes the completion sentinel. The trainer calls it once, when it finishes all
+/// `num_epochs`.
 pub fn write_sentinel(app_args: &AppArgs) {
     let _ = std::fs::write(complete_path(app_args), b"done\n");
 }
 
-/// Whether a checkpoint is due: the periodic interval elapsed, OR one of the two
-/// **epoch-level** forcings — it is THIS process's first epoch (`initial_epoch + 1`, so the
-/// resumed/fresh state is always captured) or the final epoch.
+/// Whether a checkpoint is due. It is due when the periodic interval elapsed, OR on one of the
+/// two **epoch-level** forcings:
 ///
-/// The caller checks this **per window**, not per epoch, so the two epoch clauses also need
-/// `first_window_of_epoch`: they hold for the whole epoch, and without that condition every
-/// window of that epoch would save a checkpoint pair and re-render the samples. Under the window
-/// curriculum an epoch runs up to `max_consecutive_windows` windows, so the unconditional form
-/// turned each process restart into a burst of that many checkpoints (which also flushed the whole
-/// `checkpoint_history_limit` history to one minute of the run).
+/// - the first epoch of THIS process (`initial_epoch + 1`), so that the resumed or new state
+///   is always on disk,
+/// - the final epoch.
+///
+/// The caller checks this **for each window**, not for each epoch. Thus the two epoch clauses
+/// also need `first_window_of_epoch`, because they hold for the whole epoch. Without that
+/// condition, each window of that epoch would save a checkpoint pair and render the samples
+/// again. Under the window curriculum, an epoch runs up to `max_consecutive_windows` windows.
+/// Then each process restart would give a burst of that many checkpoints. That burst would
+/// also fill the whole `checkpoint_history_limit` history with one minute of the run.
 pub fn checkpoint_due(
     epoch: usize,
     initial_epoch: usize,
@@ -177,10 +187,13 @@ pub fn checkpoint_due(
         || (first_window_of_epoch && (epoch == initial_epoch + 1 || epoch == num_epochs))
 }
 
-/// The shared 5-call checkpoint save sequence: a fresh per-training-step history pair
-/// (`model-{ckpt}`/`optim-{ckpt}`), the training-step record, mirror into the canonical
-/// `model`/`optim`, then prune older history beyond `history_limit` (the just-saved newest is
-/// never pruned). `ckpt = "e{epoch}-it{step}"`.
+/// The checkpoint save sequence of 5 calls, with `ckpt = "e{epoch}-it{step}"`:
+///
+/// 1. a new history pair for the training step (`model-{ckpt}` and `optim-{ckpt}`),
+/// 2. the record of the training step,
+/// 3. a copy into the canonical `model` and `optim`,
+/// 4. the prune of the older history past `history_limit`. The prune never deletes the newest
+///    pair.
 pub fn save_checkpoint<M: Module>(
     app_args: &AppArgs,
     epoch: usize,
@@ -197,8 +210,8 @@ pub fn save_checkpoint<M: Module>(
     app_args.prune_checkpoints(history_limit);
 }
 
-/// Whether this process has hit its `max_runtime_secs` cap and should finalize for the
-/// restart loop. `None` = no cap (never true).
+/// Whether this process reached its `max_runtime_secs` cap and should finalize for the
+/// restart loop. With `None` (no cap), it is never true.
 pub fn runtime_capped(train_start: &Instant, max_runtime_secs: Option<u64>) -> bool {
     max_runtime_secs.is_some_and(|limit| train_start.elapsed().as_secs() >= limit)
 }

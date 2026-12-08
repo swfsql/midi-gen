@@ -29,26 +29,27 @@ fn note(ch: usize, key: u8, on: bool) -> TrackEventKind<'static> {
     }
 }
 
-/// Position of a non-drum channel among the 15 that get reordered.
+/// The position of a non-drum channel among the 15 channels that the order moves.
 fn non_drum_rank(ch: usize) -> usize {
     if ch < DRUM_LANE { ch } else { ch - 1 }
 }
 
-/// The MIDI key channel `ch` plays — unique per channel, so a lane's key names the source
-/// channel that landed in it. Lane 9 plays 36 (kick), a real `DRUM_KEYS` entry, so it
-/// survives the drum vocabulary lookup.
+/// The MIDI key that channel `ch` plays. Each channel has its own key, so the key of a lane
+/// names the source channel in that lane. Lane 9 plays 36 (kick), a real `DRUM_KEYS` entry,
+/// so it survives the drum vocabulary lookup.
 fn channel_key(ch: usize) -> u8 {
     if ch == DRUM_LANE { 36 } else { 40 + ch as u8 }
 }
 
-/// Program for a non-drum channel, chosen so instrument indices **descend** in channel
-/// order: [`LaneOrder::Sorted`] then has to fully reverse the source order, where an
-/// already-sorted corpus would let an identity permutation pass the test.
+/// The program of a non-drum channel. The instrument indices **descend** in channel order.
+/// Thus [`LaneOrder::Sorted`] must fully reverse the source order. With a corpus that is
+/// already sorted, an identity permutation would pass the test.
 fn channel_program(ch: usize) -> u8 {
     NON_DRUM_PROGRAMS[14 - non_drum_rank(ch)]
 }
 
-/// All 16 channels sounding one uniquely-keyed note each, with descending programs.
+/// A song in which each of the 16 channels sounds one note with its own key. The programs
+/// descend.
 fn sixteen_lane_song() -> Smf<'static> {
     let mut track = vec![ev(
         0,
@@ -69,7 +70,7 @@ fn sixteen_lane_song() -> Smf<'static> {
         track.push(ev(0, note(ch, channel_key(ch), true)));
     }
     for ch in 0..16 {
-        // the whole chord sounds for one musical step, then releases together
+        // The whole chord sounds for one musical step, then all its notes release together.
         track.push(ev(
             if ch == 0 { 192 } else { 0 },
             note(ch, channel_key(ch), false),
@@ -82,7 +83,7 @@ fn sixteen_lane_song() -> Smf<'static> {
     }
 }
 
-/// The first MIDI key a parsed lane plays, or `None` if it is silent.
+/// The first MIDI key that a parsed lane plays, or `None` if the lane never sounds.
 fn lane_key(lane: &NoteSequence) -> Option<u8> {
     lane.notes.iter().find_map(|t| {
         t.note_on
@@ -94,8 +95,8 @@ fn lane_key(lane: &NoteSequence) -> Option<u8> {
     })
 }
 
-/// Which source channel ended up in each of the 16 lanes, read back off the unique
-/// per-channel keys of [`sixteen_lane_song`].
+/// The source channel in each of the 16 lanes. The key of each channel in
+/// [`sixteen_lane_song`] names it.
 fn placement(channels_notes: &ChannelsNotes) -> Vec<usize> {
     channels_notes
         .channels
@@ -133,25 +134,26 @@ fn source_lane_order_keeps_the_midi_channel_numbering() {
 #[test]
 fn sorted_lane_order_ranks_by_program_around_the_pinned_drum_lane() {
     let mut rng = ChaCha8Rng::seed_from_u64(0);
-    // programs descend in channel order, so the 15 non-drum lanes come back reversed:
-    // slots 0..=8 take the 9 highest channels, slots 10..=15 the rest, drums stay at 9.
+    // The programs descend in channel order, so the 15 non-drum lanes return in reverse
+    // order. Lanes 0..=8 take the 9 highest channels, and lanes 10..=15 take the rest. The
+    // drums stay at 9.
     assert_eq!(
         vec![15, 14, 13, 12, 11, 10, 8, 7, 6, DRUM_LANE, 5, 4, 3, 2, 1, 0],
         placement(&parsed(LaneOrder::Sorted, &mut rng))
     );
 }
 
-/// The invariant the whole layout rests on: whatever the permutation, the drum lane is
-/// still the lane the io writer, the loss's drum mask, the sampler and both MIDI emitters
-/// address by index. The pre-AR shuffle pinned it with `find(..).0` — the tuple's stored
-/// original channel, always 9 — so its `swap(9, 9)` was a no-op and drums moved freely.
+/// The invariant of the whole layout: the drum lane stays at its index for each permutation.
+/// The io writer, the drum mask of the loss, the sampler and both MIDI writers address it by
+/// index. A pin with `find(..).0` reads the stored original channel of the tuple (always 9).
+/// Then its `swap(9, 9)` does nothing, and the drums move freely.
 #[test]
 fn random_lane_order_always_pins_the_drum_lane() {
     let mut rng = ChaCha8Rng::seed_from_u64(7);
     for _ in 0..64 {
         let got = placement(&parsed(LaneOrder::Random, &mut rng));
         assert_eq!(DRUM_LANE, got[DRUM_LANE], "drums left lane 9: {got:?}");
-        // and the permutation is a bijection — no channel duplicated or dropped
+        // The permutation is also a bijection: no channel is duplicated or dropped.
         let mut sorted = got.clone();
         sorted.sort_unstable();
         assert_eq!(
@@ -171,15 +173,15 @@ fn random_lane_order_redraws_the_melodic_lanes_each_parse() {
     let identity: Vec<usize> = (0..16).collect();
     assert!(
         draws.iter().any(|d| *d != identity),
-        "every draw came back in source order"
+        "every draw gave the source order"
     );
-    // every non-drum slot must be reachable by more than one channel, or the "permutation"
-    // is only shuffling a subset of the lanes
+    // More than one channel must reach each non-drum lane. Else the "permutation" shuffles
+    // only a subset of the lanes.
     for slot in (0..16).filter(|&s| s != DRUM_LANE) {
         let distinct: std::collections::BTreeSet<usize> = draws.iter().map(|d| d[slot]).collect();
         assert!(
             distinct.len() > 1,
-            "lane slot {slot} only ever held channel {distinct:?}"
+            "lane {slot} held only channel {distinct:?}"
         );
     }
 }

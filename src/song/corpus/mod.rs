@@ -1,11 +1,11 @@
-//! Reading the **corpus** — the `.mid` files on disk — into the in-memory
-//! [`ChannelsNotes`] every stage consumes.
+//! The read of the **corpus** (the `.mid` files on disk) into the in-memory [`ChannelsNotes`]
+//! that each stage uses.
 //!
-//! The file-read effect is confined here: [`smf_to_channels_notes`] takes an already-parsed
-//! in-memory `Smf`, so tests build songs directly and never touch the filesystem (see the
-//! header of `src/integration/mod.rs`).
+//! The file reads of the corpus stay in this module. [`smf_to_channels_notes`] takes an `Smf`
+//! that is already parsed in memory. Thus the tests build songs directly and never touch the
+//! filesystem (see the header of `src/integration/mod.rs`).
 //!
-//! [`LaneOrder`] puts each channel of a song in one lane (ADR-0006). Production uses
+//! [`LaneOrder`] puts each channel of a song in one lane (ADR-0006). Training uses
 //! [`LaneOrder::Random`], which draws a new order on each parse. The sample song of the renders
 //! uses [`LaneOrder::Sorted`], so that its renders compare across checkpoints and runs. The
 //! quantization dump of `--stage sanity` uses [`LaneOrder::Source`].
@@ -19,50 +19,55 @@ use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::path::{Path, PathBuf};
 
-/// Which of the 16 lanes each parsed MIDI channel lands in.
+/// The lane of each parsed MIDI channel, among the 16 lanes.
 ///
-/// **Lane 9 never moves.** [`DRUM_LANE`] is not a convention in this codebase, it is the
-/// *definition* of drum-ness: the io writer picks the flat `DRUM_KEYS` segment over
-/// `pitch class × octave` from the lane index alone
-/// ([`write_io`](crate::song::note_sequence::SingleTickNotes::write_io)), the loss
-/// routes the drum-key output head by it, the sampler decodes by it, and both MIDI emitters
-/// reject a drum program off it. A reordering that moved drums would silently write kick/snare note
-/// numbers as `key % 12` / `key / 12` and drop melodic keys through the `DRUM_KEYS` lookup,
-/// at 2 of 16 lanes, with no error anywhere. So every variant below lifts lane 9 out,
-/// reorders the other 15, and puts it back — a *structural* pin rather than a fix-up
-/// afterwards (see [`smf_to_channels_notes`]).
+/// **Lane 9 never moves.** [`DRUM_LANE`] is not a convention in this codebase. It is the
+/// *definition* of drum-ness. The io writer selects the flat `DRUM_KEYS` segment, not
+/// `pitch class × octave`, from the lane index alone
+/// ([`write_io`](crate::song::note_sequence::SingleTickNotes::write_io)). The loss routes the
+/// drum-key output head by the lane index, and the sampler decodes by it. Both MIDI writers
+/// refuse a drum program on any other lane.
+///
+/// A reordering that moves the drums gives no error anywhere. It writes the kick and snare
+/// note numbers as `key % 12` and `key / 12`, and it drops melodic keys through the
+/// `DRUM_KEYS` lookup. This affects 2 of the 16 lanes. Thus each variant that reorders removes
+/// lane 9, reorders the other 15 lanes, and inserts lane 9 again. This pin is *structural*,
+/// not a fix after the reorder (see [`smf_to_channels_notes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum LaneOrder {
-    /// The `.mid`'s own channel numbering, untouched.
+    /// The channel numbers of the `.mid` file, unchanged.
     Source,
 
-    /// A fixed, song-independent order: the 15 non-drum lanes ascending by their
-    /// instrument's program value, ties broken by original channel index. No RNG.
+    /// A fixed rule with no RNG: the 15 non-drum lanes in ascending order of the program of
+    /// their instrument. The original channel index breaks a tie.
     ///
-    /// Deterministic and reproducible across runs, which is what the periodic diagnostic
-    /// renders want. As *training* data it is a shortcut: a channel's first instrument is
-    /// back-filled to musical step 0 by the parse
-    /// ([`notes_sequence`](crate::song::note_sequence::notes_sequence)), so this key is
-    /// exactly what the opening lead-in establishes for that lane — sorting by it makes the
-    /// lane index a monotone code for the very quantity the instrument output head is
-    /// supervised to predict in the lead-in. Silent lanes additionally sort last under a
-    /// sentinel key, so the position also says whether a lane sounds at all.
+    /// Each run gives the same order, which the periodic diagnostic renders need.
+    ///
+    /// As *training* data, it is a shortcut. The parse
+    /// ([`notes_sequence`](crate::song::note_sequence::notes_sequence)) back-fills the first
+    /// instrument of a channel to musical step 0. Thus this key is exactly the instrument that
+    /// the lead-in names for that lane. A sort by this key makes the lane index a monotone code
+    /// of the target of the instrument output head in the lead-in. A lane with no instrument
+    /// also sorts last under a sentinel key. Thus the position also tells whether a lane
+    /// sounds at all.
     #[default]
     Sorted,
 
-    /// A fresh uniform permutation of the 15 non-drum lanes per parse.
+    /// A new uniform permutation of the 15 non-drum lanes on each parse.
     ///
-    /// The corpus is re-parsed every pass, so each visit to a song draws a new arrangement
-    /// at no extra cost. It removes both of [`Sorted`](Self::Sorted)'s shortcuts: the model
-    /// can no longer read an instrument group (nor a register, which correlates with it) off
-    /// a lane index, and must take both from the io. Expect the lead-in's
-    /// `instrument/{group,member}` metrics to look *worse* — that entropy is real and was
-    /// previously being leaked through the lane numbering.
+    /// The reader parses the corpus again on each pass. Thus each visit to a song draws a new
+    /// arrangement at no extra cost.
+    ///
+    /// It removes both shortcuts of [`Sorted`](Self::Sorted). The model cannot read an
+    /// instrument group from a lane index, nor a register, which correlates with it. It must
+    /// take both from the io. Expect the `instrument/{group,member}` metrics of the lead-in to
+    /// look *worse*. That entropy is real, and [`Sorted`](Self::Sorted) leaks it through the
+    /// lane numbers.
     Random,
 }
 
-/// Canonical per-song id: a stable hash of the `.mid` filename, so the same song is
-/// recognised across corpus passes (loss scores, caches) regardless of read order.
+/// The id of a song: a stable hash of its `.mid` file name. The same song gets the same id on
+/// each corpus pass, in any read order.
 pub fn song_hash(filename: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -79,9 +84,9 @@ pub fn corpus_files(dir: &Path) -> Result<glob::Paths, Error> {
 
 /// Sends each song of the corpus directory `corpus` as a [`ChannelsNotes`].
 ///
-/// `lane_order` picks where each channel lands (see [`LaneOrder`]); under
-/// [`LaneOrder::Random`] the permutation is redrawn from `rng` on every visit to a song, so
-/// the same `.mid` is seen in a different arrangement each corpus pass.
+/// `lane_order` sets the lane of each channel (see [`LaneOrder`]). Under [`LaneOrder::Random`],
+/// the worker draws a new permutation from `rng` on each visit to a song. Thus the receiver
+/// gets the same `.mid` in a different arrangement on each corpus pass.
 pub async fn midi_reader_worker(
     corpus: PathBuf,
     note_sequence_config: NoteSequenceConfig,
@@ -101,7 +106,7 @@ pub async fn midi_reader_worker(
     }
 
     'outer: loop {
-        // shuffle songs' order
+        // Shuffle the order of the songs.
         if shuffle_songs {
             songs.shuffle(&mut rng);
         }
@@ -114,8 +119,7 @@ pub async fn midi_reader_worker(
                 lane_order,
                 &mut rng,
             );
-            // Stamp the canonical per-song id so the AE trainer can key per-channel
-            // loss scores by `(song, original_channel)`.
+            // Stamp the id of the song, a hash of its file name.
             channels_notes.song_id = song_hash(&song.0);
             if let Err(_err) = songs_tx.send(channels_notes).await {
                 break 'outer;
@@ -125,12 +129,12 @@ pub async fn midi_reader_worker(
     Ok(())
 }
 
-/// Parse one (already-loaded) SMF into the 16-lane [`ChannelsNotes`] the trainer
-/// consumes, placing the channels into lane slots per `lane_order` (see [`LaneOrder`]).
-/// Shared by [`midi_reader_worker`] and the fixed sample-song loader
-/// (`RunConfig::sample_song_file`), so both go through the same placement rules.
+/// Parses one SMF, already loaded, into the 16-lane [`ChannelsNotes`] of the trainer. It puts
+/// each channel in a lane by `lane_order` (see [`LaneOrder`]). [`midi_reader_worker`] and the
+/// loader of the fixed sample song (`RunConfig::sample_song_file`) both call it. Thus both use
+/// the same placement rules.
 ///
-/// `rng` is drawn from only under [`LaneOrder::Random`].
+/// It draws from `rng` only under [`LaneOrder::Random`].
 pub fn smf_to_channels_notes(
     smf: Smf<'static>,
     note_sequence_config: &NoteSequenceConfig,
@@ -147,20 +151,19 @@ pub fn smf_to_channels_notes(
     match lane_order {
         LaneOrder::Source => {}
         LaneOrder::Sorted | LaneOrder::Random => {
-            // Lift the drum lane out, reorder the remaining 15, re-insert it at
-            // `DRUM_LANE`. The pin is structural on purpose: the pre-AR shuffle pinned it
-            // afterwards with `find(|(i, _)| *i == 9).unwrap().0`, which reads the tuple's
-            // stored ORIGINAL channel (always 9) rather than its position in the permuted
-            // vec, so the follow-up `swap(9, 9)` was a no-op and the drums landed wherever
-            // the shuffle put them. Lifting the lane out cannot express that bug.
+            // Remove the drum lane, reorder the other 15, and insert it again at
+            // `DRUM_LANE`. The pin is structural on purpose. A fix after the reorder can read
+            // the stored ORIGINAL channel of the tuple (always 9), not its position in the
+            // permuted vec. Then the fix does nothing, and the drums stay where the reorder
+            // put them. A removal of the lane cannot express that bug.
             let drum = lanes.remove(DRUM_LANE);
             match lane_order {
                 LaneOrder::Sorted => {
-                    // A channel's instrument is its first musical step that selects one
-                    // (`InstrumentIndex.0` is monotonic in program value, with drums at the
-                    // high end — see `instruments.rs`). Silent (no-instrument) lanes sort
-                    // last via a sentinel key; ties break by original channel index for
-                    // determinism.
+                    // The instrument of a channel comes from its first musical step that
+                    // selects one. `InstrumentIndex.0` is monotonic in program value, with the
+                    // drums at the high end (see `song::instruments`). A lane with no
+                    // instrument sorts last under a sentinel key. The original channel index
+                    // breaks a tie, so the order is deterministic.
                     let lane_key = |ch: &NoteSequence| -> usize {
                         ch.notes
                             .iter()
@@ -182,8 +185,7 @@ pub fn smf_to_channels_notes(
         let notes = core::mem::take(&mut lanes[i].1);
         channels[i] = notes;
     }
-    // `song_id` defaults to 0 here; the training reader stamps the real per-song
-    // hash after this call (the only path that scores channels).
+    // `song_id` is 0 here. The training reader stamps the hash of the song after this call.
     ChannelsNotes {
         channels,
         song_id: 0,

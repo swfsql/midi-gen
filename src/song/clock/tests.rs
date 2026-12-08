@@ -1,25 +1,24 @@
-//! Tests for the synthetic positional clock.
+//! The tests of the synthetic positional clock.
 //!
-//! The subtle piece is [`ClockCursor::positions_ticks`]: with the **look-ahead** stack
-//! bit, a tick holds the previous clock value iff the *previous* tick said "more
-//! coming". So every stack (a serialized multi-finger change) collapses to a single
-//! clock value shared by all its ticks, and each musical step advances the clock by
-//! exactly one — and this must stay consistent when a stack is split across patch
-//! boundaries (the cursor carries `pos`/`prev_more`). [`clock_signals`] is pinned for
-//! its mod-before-divide (no float drift over long songs).
+//! The difficult part is [`ClockCursor::positions_ticks`]. A tick holds the previous clock
+//! value if and only if the *previous* tick had its stack bit set. Thus all the ticks of a
+//! stack share one clock value, and each musical step advances the clock by exactly one. This
+//! must stay the same when a window boundary splits a stack (the cursor carries `pos` and
+//! `prev_more`). A test pins the modulo before the divide in [`clock_signals`], which gives no
+//! float drift over long songs.
 
 use super::*;
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::SingleTickNotes;
 
-/// A single tick carrying just the look-ahead stack bit (the only field the clock reads).
+/// One tick that carries only the stack bit (the only field that the clock reads).
 fn tick(config: &IoConfig, stack_bit: bool) -> SingleTickNotes {
     let mut t = SingleTickNotes::new(config);
     t.stack_bit = stack_bit;
     t
 }
 
-/// `bits[i] == true` means "more stack ticks follow tick i". Builds that tick stream.
+/// Builds a tick stream. `bits[i] == true` means that more stack ticks follow tick `i`.
 fn ticks(config: &IoConfig, bits: &[bool]) -> Vec<SingleTickNotes> {
     bits.iter().map(|&b| tick(config, b)).collect()
 }
@@ -40,7 +39,7 @@ fn config_dim_is_zero_when_disabled_else_two_per_period() {
 fn normal_ticks_advance_every_musical_step() {
     let c = IoConfig::new();
     let mut cur = ClockCursor::default();
-    // No stacks anywhere ⇒ plain piano-roll: one clock value per tick.
+    // With no stack, the stream is a plain piano roll: one clock value for each tick.
     let pos = cur.positions_ticks(&ticks(&c, &[false, false, false, false]));
     assert_eq!(vec![0, 1, 2, 3], pos);
 }
@@ -49,11 +48,12 @@ fn normal_ticks_advance_every_musical_step() {
 fn a_stack_shares_one_clock_value_with_its_settled_tick() {
     let c = IoConfig::new();
     let mut cur = ClockCursor::default();
-    // musical step A (normal) | musical step B (stack of 3: two "more coming" then settled)
-    // | musical step C. Look-ahead bits: [false, true, true, false, false].
+    // Musical step A has one tick. Musical step B is a stack of 3: two ticks with the stack
+    // bit set, then the settled tick. Musical step C has one tick. The stack bits are
+    // [false, true, true, false, false].
     let pos = cur.positions_ticks(&ticks(&c, &[false, true, true, false, false]));
     assert_eq!(vec![0, 1, 1, 1, 2], pos);
-    // 3 musical steps ⇒ 3 distinct clock values; each stack tick shares the value of its
+    // 3 musical steps give 3 distinct clock values. Each stack tick shares the value of its
     // musical step.
     let mut distinct = pos.clone();
     distinct.dedup();
@@ -65,11 +65,11 @@ fn stack_split_across_patches_stays_consistent() {
     let c = IoConfig::new();
     let bits = [false, true, true, false, false];
 
-    // Single call (reference).
+    // One call (the reference).
     let single = ClockCursor::default().positions_ticks(&ticks(&c, &bits));
 
-    // Split mid-stack (after the first "more coming" tick): the carried cursor must
-    // reproduce the same positions, exactly like the SSM caches carry across patches.
+    // A split in the stack, after the first tick with the stack bit set. The carried cursor
+    // must give the same positions, as the SSM caches carry across windows.
     let mut cur = ClockCursor::default();
     let mut split = cur.positions_ticks(&ticks(&c, &bits[..2]));
     split.extend(cur.positions_ticks(&ticks(&c, &bits[2..])));
@@ -94,12 +94,12 @@ fn clock_signals_use_integer_phase_and_wrap_without_drift() {
         assert!((sin - ang.sin()).abs() < 1e-6, "sin mismatch at t={t}");
         assert!((cos - ang.cos()).abs() < 1e-6, "cos mismatch at t={t}");
     }
-    // t=4 wraps to the t=0 phase exactly (mod before the float divide).
+    // t=4 wraps to the t=0 phase exactly (the modulo comes before the float divide).
     assert!((vals[0] - vals[8]).abs() < 1e-6);
     assert!((vals[1] - vals[9]).abs() < 1e-6);
 }
 
-/// Build a `[16, 1, io]` generation input from 16 per-channel ticks.
+/// Builds a `[16, 1, io]` generation input from 16 lane ticks, one for each lane.
 fn channels_input(c: &IoConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
     let device = Device::default();
     let rows: Vec<Tensor<1>> = ticks
@@ -112,13 +112,13 @@ fn channels_input(c: &IoConfig, ticks: Vec<SingleTickNotes>) -> Tensor<3> {
 #[test]
 fn cat_clock3_appends_the_clock_features_broadcasting_over_batch() {
     let device = Device::default();
-    // x = [b=2, seq=1, feat=2]; clock = [1, seq=1, k=2] broadcast over the batch.
+    // x = [b=2, seq=1, feat=2]. The clock [1, seq=1, k=2] broadcasts over the batch.
     let x = Tensor::<3>::from_floats([[[1., 2.]], [[3., 4.]]], &device);
     let clock = Some(Tensor::<3>::from_floats([[[7., 8.]]], &device));
     let out = cat_clock3(x, &clock);
     assert_eq!([2, 1, 4], out.dims());
     let v: Vec<f32> = out.into_data().iter::<f32>().collect();
-    // each batch row keeps its own [x…] then the SHARED clock [7,8].
+    // Each sequence of the batch keeps its own [x…], then the SHARED clock [7,8].
     assert_eq!(vec![1., 2., 7., 8., 3., 4., 7., 8.], v);
 }
 
@@ -137,7 +137,7 @@ fn cat_clock3_none_is_identity() {
 #[test]
 fn cat_clock2_appends_the_clock_features_broadcasting_over_batch() {
     let device = Device::default();
-    // rank-2 single-tick variant: x = [b=2, feat=2], clock = [1, k=1] broadcast.
+    // The rank-2 form for one tick: x = [b=2, feat=2]. The clock [1, k=1] broadcasts.
     let x = Tensor::<2>::from_floats([[1., 2.], [3., 4.]], &device);
     let clock = Some(Tensor::<2>::from_floats([[9.]], &device));
     let out = cat_clock2(x, &clock);
@@ -160,13 +160,14 @@ fn cat_clock2_none_is_identity() {
 
 #[test]
 fn advance_skips_null_and_the_transparent_instrument_tick() {
-    // legacy V1 cursor: a null tick and the instrument tick right after it are
-    // transparent (share the upcoming real position); real ticks each advance by one.
+    // The `advance` rule: an empty tick and the instrument tick right after it are
+    // transparent. They share the position of the next real tick. Each real tick advances
+    // the clock by one.
     let mut cur = ClockCursor::default();
-    // real, null (transparent), instrument-after-null (transparent), real, real.
+    // real, empty (transparent), instrument after empty (transparent), real, real.
     assert_eq!(0, cur.advance(false)); // real → pos 0, then bumps to 1
-    assert_eq!(1, cur.advance(true)); // null → transparent, holds at 1
-    assert_eq!(1, cur.advance(false)); // instrument-after-null → transparent, holds at 1
+    assert_eq!(1, cur.advance(true)); // empty → transparent, holds at 1
+    assert_eq!(1, cur.advance(false)); // instrument after empty → transparent, holds at 1
     assert_eq!(1, cur.advance(false)); // real → pos 1, then bumps to 2
     assert_eq!(2, cur.advance(false)); // real → pos 2
 }
@@ -177,14 +178,14 @@ fn all_channels_null_detects_the_empty_marker_tick() {
     use midly::num::u7;
     let c = IoConfig::new();
 
-    // all 16 channels rest + no-instrument ⇒ the null marker.
+    // All 16 lanes rest and have no instrument: the empty marker tick.
     let nulls: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
     assert_eq!(
         vec![true],
         all_channels_null(channels_input(&c, nulls), 1, &c)
     );
 
-    // one channel sounding a note breaks the marker.
+    // One lane that sounds a note breaks the marker.
     let mut with_note: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
     with_note[3].set_on(u7::new(60));
     assert_eq!(
@@ -192,7 +193,7 @@ fn all_channels_null_detects_the_empty_marker_tick() {
         all_channels_null(channels_input(&c, with_note), 1, &c)
     );
 
-    // an established instrument (no-instrument sentinel off) also breaks it.
+    // An instrument (the no-instrument sentinel is off) also breaks it.
     let mut with_instr: Vec<SingleTickNotes> = (0..16).map(|_| SingleTickNotes::new(&c)).collect();
     with_instr[0].set_instrument(Some(InstrumentIndex(0)));
     assert_eq!(

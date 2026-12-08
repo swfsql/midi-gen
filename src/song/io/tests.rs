@@ -1,41 +1,41 @@
-//! Tests for [`IoConfig`]'s io layout.
+//! The tests of the io layout of [`IoConfig`].
 //!
 //! The io vector is a fixed concatenation
-//! `[note_on | restrike | instrument_group | instrument_member | stack]`; every output head (and
-//! `to_tensor` / `split`) indexes into it by these widths, so a wrong width or ordering
-//! silently corrupts every tick. These pin the widths against the default config and check
-//! that `split` cuts the tensor at exactly those boundaries.
+//! `[note_on | restrike | instrument_group | instrument_member | stack | acting | change]`.
+//! Each output head, `to_tensor` and `split` index into it by these widths. Thus a wrong
+//! width or order corrupts each tick, with no error. These tests pin the widths against the
+//! default config. They also check that `split` cuts the tensor at exactly those boundaries.
 //!
-//! The per-finger block has its own internal layout
-//! `[rest/note gate | pitch class | octave | drum key]`, whose offsets are what
-//! `write_io` and every note output head slice by — so those are pinned too.
+//! The block of each finger has its own layout `[rest/note gate | pitch class | octave | drum
+//! key]`. `write_io` and each note output head slice by its offsets, so the tests pin them
+//! too.
 
 use super::*;
 
 #[test]
 fn default_widths_and_io_dim_are_consistent() {
     let c = IoConfig::new();
-    // One finger's block: note gate + 12 pitch classes + 11 octaves + the 65-key drum
-    // vocabulary. Melodic lanes leave the drum sub-segment zero, lane 9 the other two.
+    // The block of one finger: note gate + 12 pitch classes + 11 octaves + the 65-key drum
+    // vocabulary. Melodic lanes leave the drum sub-segment zero, and lane 9 the other two.
     assert_eq!(1 + 12 + 11 + 65, c.note_on_finger_width());
     assert_eq!(89, c.note_on_finger_width());
     assert_eq!(8 * 89, c.note_on_width());
-    // one sigmoid bit per finger.
+    // One sigmoid bit for each finger.
     assert_eq!(8, c.restrike_width());
     // The io instrument axes: 18 groups (none + 16 GM families + drums) × 8 members.
     assert_eq!(18, c.instrument_group_bins);
     assert_eq!(8, c.instrument_member_bins);
-    // ... which are NOT the class space the rest of the codebase speaks.
+    // These are NOT the class space that the rest of the codebase uses.
     assert_eq!(1 + 114 + 7, c.instrument_bins);
     assert_eq!(c.instrument_bins, c.bins_dim());
     assert_eq!(129, c.note_on_bins);
-    // single look-ahead stack bit, and the scheduler pair beside it: one `acting` column per
-    // lane (a one-hot ACROSS the 16) and the slot it names.
+    // One stack bit, and the scheduler pair beside it: one `acting` column for each lane (a
+    // one-hot ACROSS the 16) and the named slot.
     assert_eq!(1, c.stack_width());
     assert_eq!(1, c.acting_width());
     assert_eq!(1 + c.note_on_fingers, c.change_bins());
 
-    // io_lengths is the ordered segmentation; io_dim is its sum.
+    // io_lengths gives the segments in order. io_dim is their sum.
     assert_eq!(
         vec![
             c.note_on_width(),
@@ -56,7 +56,7 @@ fn default_widths_and_io_dim_are_consistent() {
 #[test]
 fn finger_block_offsets_tile_the_block_in_order() {
     let c = IoConfig::new();
-    // note gate at 0, then the three key sub-segments back to back, exactly filling the block.
+    // The note gate is at 0. The three key sub-segments follow, and they fill the block.
     assert_eq!(1, c.key_pc_offset());
     assert_eq!(c.key_pc_offset() + c.key_pc_bins, c.key_octave_offset());
     assert_eq!(
@@ -79,8 +79,8 @@ fn split_cuts_at_the_io_lengths_boundaries() {
     let io = c.io_dim();
     let (b, s) = (2usize, 3usize);
 
-    // Feature f (0..io) carries the constant value f, tiled over batch & sequence, so
-    // after the split each segment's values reveal exactly which feature range it spans.
+    // Feature f (0..io) carries the constant value f, tiled over the batch and the sequence.
+    // After the split, the values of each segment show exactly its feature range.
     let device = Device::default();
     let mut data = Vec::with_capacity(b * s * io);
     for _ in 0..(b * s) {
@@ -97,7 +97,7 @@ fn split_cuts_at_the_io_lengths_boundaries() {
     assert_eq!([b, s, c.instrument_member_bins], members.dims());
     assert_eq!([b, s, c.stack_width()], stack.dims());
 
-    // The first feature of each segment equals the running offset (contiguous, in order).
+    // The first feature of each segment is the running offset (contiguous, in order).
     let first = |t: Tensor<3>| -> f32 {
         t.slice([0..1, 0..1, 0..1])
             .into_data()
