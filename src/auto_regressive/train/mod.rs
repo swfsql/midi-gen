@@ -1,6 +1,8 @@
-//! Training the io autoregressor: the config, the async data pipeline, and the entry point.
+//! The training of the io autoregressor: the config, the async data pipeline and the entry
+//! point.
 //!
-//! The pipeline is a small tokio graph, all `bounded(2)` so nothing runs far ahead:
+//! The pipeline is a small tokio graph. Each channel is `bounded(2)`, so no worker runs far
+//! ahead:
 //!
 //! ```text
 //! midi_reader_worker   glob → parse → note-sequence (shuffled)    CPU
@@ -10,9 +12,9 @@
 //! trainer              window slice → forward → backward → update GPU
 //! ```
 //!
-//! Only the trainer touches the device — one CUDA stream (`max_streams = 1`), so nothing may
-//! overlap the training step. The model consumes the io directly, with no encode step, so the
-//! whole preparation is cheap host work, and nothing is cached on disk.
+//! Only the trainer uses the device. The device has one CUDA stream (`max_streams = 1`), so no
+//! work can overlap the training step. The model reads the io directly, with no encode step.
+//! Thus the full preparation is cheap host work, and the pipeline keeps no cache on disk.
 //!
 //! The trainer is hand-written, not Burn's `Learner`. It runs manual `AdamW` updates on the
 //! autodiff backend and writes its metrics to TensorBoard. The `cli` helpers keep the model
@@ -43,148 +45,171 @@ use midly::Smf;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
-/// One song, expanded and aligned, ready for the trainer to slice windows out of.
+/// One song, expanded and aligned. The trainer cuts its windows from it.
 pub(crate) struct PreparedSong {
-    /// The raw musical-step song — kept for the periodic sample's seed.
+    /// The song in musical steps. The periodic render uses it as its seed song.
     pub(crate) song: ChannelsNotes,
+    /// The grid of the song and its window views.
     pub(crate) aligned: AlignedSong,
 }
 
+/// The persisted config of a training run (`ar-training_config.json`).
 #[derive(Config, Debug)]
 pub struct TrainingConfig {
-    /// Mostly about how ticks are normalized in time and quantized.
+    /// The parse of a song: mostly how the musical time of a song becomes musical steps.
     pub note_sequence_config: NoteSequenceConfig,
 
-    /// The io layout + the loss weights of the output heads — the single source of truth. The model
-    /// config's layout fields are sourced from this at launch (`ar_launch`), so the two can
-    /// never drift.
+    /// The io layout and the loss weights of the output heads. It is the source of truth.
+    /// `ar_launch` copies its layout fields into the model config, so the two always agree.
     pub io: IoConfig,
 
+    /// The `AdamW` optimizer of the trainer.
     pub optimizer: AdamWConfig,
 
-    /// Shared run-lifecycle knobs (seed, epochs, LR, checkpoint cadence, runtime cap, sample
-    /// song) — see [`RunConfig`]. Persisted as a nested `"run"` JSON object.
+    /// The shared knobs of the run lifecycle (seed, epochs, LR, checkpoint cadence, runtime
+    /// cap, sample song). See [`RunConfig`]. The JSON keeps it as a nested `"run"` object.
     #[config(default = "RunConfig::new()")]
     pub run: RunConfig,
 
-    /// How many aligned ticks are trained per forward (one parallel SSM scan) — the
-    /// truncated-BPTT window. Caches carry across windows. A tail fill completes the final
-    /// partial window of a song, and the loss masks it out, so song endings still train.
+    /// The number of grid ticks of one window. One forward (one parallel scan) trains one
+    /// window, and the gradient stops at the window edge. The caches carry from one window to
+    /// the next. A tail fill completes the last partial window of a song, and the loss masks
+    /// the tail fill. Thus the end of each song also trains.
     #[config(default = 192)]
     pub window_ticks: usize,
 
-    /// Hard cap on how many consecutive windows one song contributes per epoch. The
-    /// curriculum grows the live cap from 1 toward this (see [`Self::frontier_threshold`]).
+    /// The maximum window cap: the most consecutive windows that one song gives in one
+    /// epoch. The curriculum increases the window cap from 1 toward this value (see
+    /// [`Self::frontier_threshold`]).
     #[config(default = 1)]
     pub max_consecutive_windows: usize,
 
-    /// **Frontier threshold**: the window index advances once the frontier, the product of
-    /// the two changed-tick joint rates (stacked × isolated), clears this. Deliberately NOT
-    /// the all-tick or active rate — under the rim copy holds are free, so those are
-    /// inflated and would run the frontier ahead of what the model can actually do. An empty
-    /// population reads as 1.0, so a hold-only window never stalls the curriculum.
+    /// The **frontier threshold**. When the frontier reaches this value, the curriculum
+    /// increases the window cap. The frontier is the joint-correct rate of the stacked changed
+    /// ticks times that of the isolated changed ticks.
+    ///
+    /// The curriculum does not read the rate over all lane ticks or over the voiced lane
+    /// ticks. The rim copy predicts each hold for free, so those rates are high from the
+    /// start. They would move the frontier ahead of what the model can do (ADR-0002,
+    /// ADR-0011). An empty population reads as 1.0, so a window of only holds does not stop
+    /// the curriculum.
     #[config(default = 0.95)]
     pub frontier_threshold: f32,
 
-    /// Rollout length (ticks) for the periodic generated `.mid` samples.
+    /// The length (in ticks) of the free run of each periodic render.
     #[config(default = 256)]
     pub sample_max_ticks: usize,
 
-    /// How many of the seed song's real aligned ticks to **teacher-force** before the sample
-    /// free-runs — counted in ticks of actual song: the opening lead-in's per-lane
-    /// instrument establishment (`LANES` ticks under
-    /// [`IoConfig::opening_lead_in`](crate::song::io::IoConfig::opening_lead_in)) is
-    /// teacher-forced *on top of* this, not out of it, so the model is always handed the
-    /// whole arrangement plus this much music and the value keeps its meaning if the opening
-    /// is ever laid out differently. That escapes the cold-start silence fixed point. `0` =
-    /// free-run from the primed start latents, which is in-distribution by construction (it
-    /// is exactly how training's first window opens) and lets the model choose its own
-    /// arrangement.
+    /// The number of real grid ticks of the seed song that the periodic render
+    /// **teacher-forces** before its free run. The count is in ticks of the song itself.
+    ///
+    /// The lead-in (`LANES` ticks under
+    /// [`IoConfig::opening_lead_in`](crate::song::io::IoConfig::opening_lead_in)) comes in
+    /// addition to this count. Thus the model always gets the full arrangement plus this much
+    /// music, and the value keeps its meaning if the layout of the lead-in changes. The seed
+    /// ticks prevent the silence fixed point of a cold start.
+    ///
+    /// At `0`, the free run starts from the primed start latents. This start is in the
+    /// training distribution, because the first window of each song starts the same way. The
+    /// model then chooses its own arrangement.
     #[config(default = 32)]
     pub sample_seed_ticks: usize,
 
-    /// Also render the **teacher-forced** diagnostic at each checkpoint (real io in, the
-    /// model's own next-tick predictions out) — the drift-free counterpart to the free-run
-    /// sample. See `generation::render`.
+    /// When `true`, each checkpoint also writes the **teacher-forced render**. Its inputs are
+    /// the real io, and its outputs are the predictions of the model for the next tick. It has
+    /// no drift, in contrast to the free-run render. See `generation::render`.
     #[config(default = true)]
     pub sample_teacher_forced: bool,
 
-    /// Loss weight on **active** (note-carrying) channel-ticks relative to silent ones
-    /// (weight `1.0`). Silent channel-ticks are deliberately **not** masked — the model must
-    /// learn to predict silence too — only down-weighted so the abundant silence doesn't
-    /// drown the sounding parts. `1.0` = uniform (no-op). Orthogonal to the io config's
-    /// per-finger `note_gate_pos_weight` (this one is per lane-tick) and multiplicative with
-    /// its per-tick `changed_tick_loss_weight`.
+    /// The loss weight of a lane tick whose target sounds (a note in one or more fingers). It
+    /// is relative to a lane tick whose target rests (weight `1.0`).
+    ///
+    /// The loss does **not** mask the lane ticks that rest, because the model must also
+    /// predict rest. The weight only makes them smaller, so that the many rest lane ticks do
+    /// not hide the parts that sound. At `1.0`, all lane ticks have the same weight. This
+    /// weight is independent of the `note_gate_pos_weight` of the io config (that weight is
+    /// for each finger). It multiplies the `changed_tick_loss_weight` of the io config.
     #[config(default = 1.0)]
     pub active_channel_loss_weight: f32,
 
-    /// Whether a lane's **release to full silence** counts as active for the weight above.
+    /// When `true`, a **release to full rest** of a lane also gets the weight
+    /// [`Self::active_channel_loss_weight`].
     ///
-    /// It is the same weight, not a new one: a release is the end of a note, and keying the
-    /// boost off the TARGET bearing a note put the two halves of a note's life on opposite
-    /// sides of a 10× gap. Crossed with `changed_tick_loss_weight` the per-lane-tick weights
-    /// are `{sustain: A, onset: T·A, rest: 1, release: T}` — the release cell is the only one
-    /// that does not scale with `A`, and it is the cell the rim copy argues
-    /// *against* (the rim copy predicts "hold the note", so the temporal path must actively veto
-    /// it) while `note_gate_pos_weight` biases the note gate toward ON. `true` makes it `T·A`, on
-    /// par with the onset it mirrors.
+    /// A release is the end of a note, so it uses the same weight, not a new one. Let `A` be
+    /// `active_channel_loss_weight` and `T` be `changed_tick_loss_weight`. If the weight
+    /// follows only the target, the weights of a lane tick are as follows:
     ///
-    /// Measured motivation (HAR-030 @ e7528): the run's frontier population `changed_isolated`
-    /// sat pinned one lane-tick short for thousands of training steps on exactly such a tick
-    /// — a phrase break of one musical step — where the model emitted the rim copy verbatim
-    /// (note-gate logit +5.8, rim gate `g_rim_copy` wide open) while releasing the *same* lane and
-    /// finger correctly elsewhere.
-    /// Release-to-silence is also what free-running generation fails at most visibly: a note
-    /// that never ends is a stuck note.
+    /// - hold of a note: `A`
+    /// - onset: `T·A`
+    /// - hold of a rest: `1`
+    /// - release: `T`
     ///
-    /// A partial release — one finger of several — is unaffected: its target still bears a
-    /// note, so it already carries `A`. Set `false` for the A/B control (the behavior every
-    /// result before this was measured on); the DEFAULT is whatever new configs should have,
-    /// since burn's `Config` derive gives deserialization no defaults at all — a persisted
-    /// JSON missing this field fails to load rather than falling back here.
+    /// Only the release weight does not change with `A`. But the rim copy opposes the release.
+    /// The rim copy predicts "hold the note", so the temporal path must veto it. Also,
+    /// `note_gate_pos_weight` pushes the note gate toward ON. With `true`, the release weight
+    /// is `T·A`, the same as the onset weight.
+    ///
+    /// Evidence: in one run, the frontier population `changed_isolated` stayed one lane tick
+    /// short for thousands of training steps. That lane tick was a release at a phrase break
+    /// of one musical step. The model gave the rim copy unchanged (note-gate logit +5.8, rim
+    /// gate `g_rim_copy` fully open). It released the *same* lane and finger correctly at
+    /// other ticks. A free run also fails most clearly at a release to rest: a note that
+    /// never ends is a stuck note.
+    ///
+    /// A partial release (one finger of a number of fingers) does not change. Its target
+    /// still sounds, so it already gets `A`. Set `false` for the A/B control. The default is
+    /// the value for new configs. Burn's `Config` derive gives the JSON no defaults, so a
+    /// persisted JSON without this field does not load.
     #[config(default = true)]
     pub active_weight_covers_releases: bool,
 
-    /// Where each parsed MIDI channel lands in the 16 lane slots (see [`LaneOrder`]).
-    /// [`LaneOrder::Random`] redraws the placement of the 15 non-drum lanes on every visit
-    /// to a song, so lane index carries no instrument prior; the fixed sample seed song
-    /// stays [`LaneOrder::Sorted`] regardless, so the periodic renders stay comparable.
+    /// The rule that puts each parsed channel in one of the 16 lanes (see [`LaneOrder`]).
+    /// [`LaneOrder::Random`] draws a new placement of the 15 lanes that are not the drum lane
+    /// at each visit to a song. Thus the lane index carries no instrument prior. The fixed
+    /// seed song of the renders always uses [`LaneOrder::Sorted`], so that the periodic
+    /// renders stay comparable.
     #[config(default = "LaneOrder::Random")]
     pub lane_order: LaneOrder,
 }
 
-/// **The window stride, in one place.** A `window_ticks`-long window is `window_ticks - 1`
-/// INPUT ticks and `window_ticks - 1` targets: its closing tick is a target only (nothing in
-/// that window predicts *from* it) and its opening tick is an input only (nothing in that
-/// window predicts it — bar window 0, where the start latents do). So consecutive windows
-/// have to **overlap by one tick**: the closing tick of window `i` is the opening input of
-/// window `i + 1`. Striding by the full `window_ticks` instead skipped it — the carried SSM
-/// state jumped two grid ticks where every trained prediction spans one, and the prediction
-/// across the boundary was never scored.
+/// **The window stride.** These methods are the only place of the stride arithmetic.
 ///
-/// Three call sites read this arithmetic (the epoch loop's stop condition, the window's own
-/// slice, and the curriculum's window count), which is how they drifted apart in the first
-/// place; they all go through here now.
+/// A window of `window_ticks` ticks has `window_ticks - 1` INPUT ticks and
+/// `window_ticks - 1` targets:
+///
+/// - Its last tick is only a target. No prediction of the window starts *from* it.
+/// - Its first tick is only an input. No prediction of the window ends at it. Window 0 is the
+///   exception: the start latents predict its first tick.
+///
+/// Thus consecutive windows **overlap by one tick**: the last tick of window `i` is the first
+/// input of window `i + 1`. A stride of the full `window_ticks` skips that tick. The carried
+/// state then moves two grid ticks, but each trained prediction spans one, and the loss never
+/// scores the prediction across the window edge.
+///
+/// Three call sites use this arithmetic: the stop condition of the epoch loop, the slice of
+/// the window, and the window count of the curriculum.
 impl TrainingConfig {
-    /// Grid tick that window `i` opens on.
+    /// The grid tick at which window `i` starts.
     pub const fn window_start(&self, i: usize) -> usize {
         i * (self.window_ticks - 1)
     }
 
-    /// How many windows a `t_global`-tick grid holds. A window is consumed while it still
-    /// covers ≥ 2 real ticks (⇒ ≥ 1 real target). A tail fill completes the last one to
-    /// shape.
+    /// The number of windows of a grid of `t_global` ticks. The trainer uses a window while
+    /// it covers ≥ 2 real ticks (⇒ ≥ 1 real target). A tail fill completes the last window to
+    /// its full shape.
     pub const fn song_windows(&self, t_global: usize) -> usize {
         t_global.saturating_sub(2) / (self.window_ticks - 1) + 1
     }
 
-    /// Grid ticks the curriculum can ever reach — `max_consecutive_windows` windows at this
-    /// stride. Preparing a song past it is wasted host work.
+    /// The number of grid ticks that the curriculum can reach: `max_consecutive_windows`
+    /// windows at this stride. The preparation of the ticks after it is wasted host work.
     pub const fn window_budget(&self) -> usize {
         self.window_start(self.max_consecutive_windows) + 1
     }
 }
 
+/// Trains the model on the corpus of `app_args`: it saves the two configs, starts the
+/// pipeline workers and runs the trainer until it stops.
 pub async fn train(
     training_config: TrainingConfig,
     model_config: IoArConfig,
@@ -192,7 +217,7 @@ pub async fn train(
     app_args: &AppArgs,
 ) -> crate::Result<()> {
     let config = training_config;
-    // persist the configs into the artifacts directory.
+    // Save the configs into the run directory.
     app_args.save_training_config(&config);
     app_args.save_model_config(&model_config);
 
@@ -203,20 +228,20 @@ pub async fn train(
 
     let rng = ChaCha8Rng::seed_from_u64(config.run.seed);
 
-    // Optional fixed seed song for the periodic samples: load the exact file once so every
-    // sample is seeded from the same song. `None` falls back to the first streamed song.
+    // The optional fixed seed song of the periodic renders. Load the file once, so that each
+    // render uses the same seed song. With `None`, the renders use the first streamed song.
     //
-    // Its lane placement is `Sorted` whatever the training `lane_order` is: any fixed
-    // permutation is equally in-distribution under `Random`, and this one is reproducible
-    // without the run seed, so the diagnostic renders stay comparable across checkpoints
-    // AND across runs. The throwaway rng clone is never drawn from at this order.
+    // Its lane placement is `Sorted`, for each training `lane_order`. Under `Random`, each
+    // fixed permutation is equally in the training distribution. This one does not need the
+    // run seed, so the renders stay comparable across checkpoints AND across runs. At this
+    // order, the parse draws no value from the cloned rng.
     let sample_song: Option<ChannelsNotes> = config.run.sample_song_file.as_ref().map(|file| {
         let p = app_args.corpus().join(file);
         let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("sample_song_file {p:?}: {e}"));
         let smf = Smf::parse(&bytes)
-            .unwrap_or_else(|e| panic!("sample_song_file {p:?}: parse failed: {e}"))
+            .unwrap_or_else(|e| panic!("sample_song_file {p:?}: the parse failed: {e}"))
             .make_static();
-        log::info!("using fixed sample seed song: {}", p.display());
+        log::info!("use the fixed seed song of the renders: {}", p.display());
         smf_to_channels_notes(
             smf,
             &config.note_sequence_config,
@@ -237,7 +262,7 @@ pub async fn train(
         songs_tx,
     ));
 
-    // The curriculum can never read past this, so preparing more would be wasted work.
+    // The curriculum never reads after this tick, so more preparation is wasted work.
     let budget = config.window_budget();
     let (prep_tx, prep_rx) = async_channel::bounded::<PreparedSong>(2);
     let prep_handle = tokio::spawn(prep_worker(config.io.clone(), budget, songs_rx, prep_tx));
@@ -260,7 +285,8 @@ pub async fn train(
     Ok(())
 }
 
-/// Stack-expand, segment and align each streamed song — all host work, off the GPU thread.
+/// Builds the grid of each streamed song, up to `budget` ticks. This is host work, on a thread
+/// that is not the GPU thread.
 async fn prep_worker(
     io: IoConfig,
     budget: usize,
@@ -279,15 +305,17 @@ async fn prep_worker(
     }
 }
 
-/// The per-lane-tick **extra weight** the trainer hands `regression_loss` as `loss_weight`
-/// (the `extra_weight` factor of `tick_w`), `[targets · LANES]` in the sidecars' tick-major
-/// order.
+/// The **extra weight** of each lane tick, `[targets · LANES]`, in the tick-major order of
+/// the sidecars. The trainer gives it to `regression_loss` as `loss_weight` (the
+/// `extra_weight` factor of `tick_w`).
 ///
-/// `active` is the target ticks' note-bearing flags ([`AlignedSong::window_active_filled`]);
-/// `prev_active` the same flags for the ONE grid tick before the first target, which is what
-/// makes target 0 answerable — a release is a silent target whose predecessor sounded, and
-/// that predecessor lies outside the target range. On a song's first window the predecessor
-/// is the pre-song io (every lane resting), so tick 0 is never a release.
+/// - `active` holds the sound flags of the target ticks
+///   ([`AlignedSong::window_active_filled`]).
+/// - `prev_active` holds the same flags for the ONE grid tick before the first target.
+///
+/// Target 0 needs `prev_active`. A release is a target that rests after a tick that sounds,
+/// and for target 0 that tick is not in the target range. In the first window of a song, that
+/// tick is the pre-song io (each lane rests), so tick 0 is never a release.
 ///
 /// See [`TrainingConfig::active_channel_loss_weight`] and
 /// [`TrainingConfig::active_weight_covers_releases`].
@@ -309,8 +337,8 @@ pub(crate) fn lane_tick_weights(
             if !covers_releases {
                 return 1.0;
             }
-            // the same lane one target tick earlier: `at - LANES`, or the handed-in
-            // predecessor tick for the first target tick.
+            // The same lane one target tick before: `at - LANES`, or `prev_active` for the
+            // first target tick.
             let was = if at < lanes {
                 sounding(prev_active, at)
             } else {

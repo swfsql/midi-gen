@@ -1,15 +1,18 @@
-//! The training loop: an immutable [`Env`] (configs, devices, config-constant derivations)
-//! and a mutable [`TrainerState`] (optimizer, counters, writers), with the
-//! model threaded **by value** (`optim.step` consumes and returns it) through
-//! `run_training` → [`Env::run_epoch`] → [`Env::train_window`] → [`Env::run_checkpoint`].
-//! The per-epoch SSM `caches` and the curriculum's live window cap are loop-carried values
-//! threaded alongside the model, not struct fields.
+//! The training loop. It has two parts:
 //!
-//! One **epoch = one song**. Its aligned grid is sliced into `window_ticks`-long windows that
-//! carry the SSM caches forward (truncated BPTT) and **overlap by one tick**, so the input
-//! stream stays contiguous across the boundaries (see [`Env::train_window`]); the final
-//! partial window is completed to the exact shape by a tail fill whose targets have zero
-//! weight, so song endings train instead of being dropped.
+//! - [`Env`] does not change: the configs, the devices and the values that the configs set.
+//! - [`TrainerState`] changes: the optimizer, the counters and the writers.
+//!
+//! The loop passes the model **by value** (`optim.step` takes it and returns it) through
+//! `run_training` → [`Env::run_epoch`] → [`Env::train_window`] → [`Env::run_checkpoint`].
+//! The `caches` of each epoch and the live window cap of the curriculum are loop values next
+//! to the model, not struct fields.
+//!
+//! One **epoch = one song**. The trainer cuts its grid into windows of `window_ticks` ticks.
+//! The windows carry the caches forward, and the gradient stops at each window edge. The
+//! windows **overlap by one tick**, so the input stream has no gap at the window edges (see
+//! [`Env::train_window`]). A tail fill completes the last partial window to the exact shape,
+//! and its targets have zero weight. Thus the end of each song also trains.
 //!
 //! **The stride is `window_ticks − 1`.** A window of `t` ticks feeds its first `t − 1` ticks
 //! and targets its last `t − 1`. So the next window opens on the closing tick of the previous
@@ -68,19 +71,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use tensorboard_rs::summary_writer::SummaryWriter;
 
-/// Everything the loop reads but never mutates.
+/// All that the loop reads and never changes.
 pub(super) struct Env<'a> {
     config: &'a TrainingConfig,
     model_config: &'a IoArConfig,
     app_args: &'a AppArgs,
-    /// Autodiff device (the training steps).
+    /// The autodiff device (the training steps).
     train_device: Device,
-    /// The plain device under `train_device` (a window's constants, metrics, samples).
+    /// The plain device under `train_device` (the constants of a window, the metrics, the
+    /// renders).
     plain_device: Device,
     clock_enabled: bool,
 }
 
-/// Everything the loop mutates (besides the by-value model/caches).
+/// All that the loop changes, except the model and the caches (the loop passes them by
+/// value).
 pub(super) struct TrainerState {
     optim: ModuleOptimizer,
     rng: ChaCha8Rng,
@@ -89,52 +94,55 @@ pub(super) struct TrainerState {
     total_batch_iterations: usize,
     checkpoint_timing: tokio::time::Instant,
     cleanup_timing: tokio::time::Instant,
-    /// Wall-clock start of THIS process, for the `max_runtime_secs` graceful-restart cap (the
-    /// RAM-leak mitigation). Resets per process; resume state lives on disk.
+    /// The wall-clock start of THIS process, for the restart cap `max_runtime_secs` (the
+    /// mitigation of the host-RAM leak). Each process starts it again. The resume state is
+    /// on disk.
     train_start: tokio::time::Instant,
     log_writer: SummaryWriter,
     loss_metric: LossMetric,
     iter_speed_metric: IterationSpeedMetric,
     metric_meta: MetricMetadata,
-    /// The fixed sample seed song. `Some` from `sample_song_file`, else captured from the
-    /// first streamed song (stable across checkpoints either way).
+    /// The fixed seed song of the renders. It comes from `sample_song_file`, or else from the
+    /// first streamed song. In both cases, it stays the same across checkpoints.
     sample_song: Option<ChannelsNotes>,
     songs_rx: async_channel::Receiver<PreparedSong>,
-    /// Whether the ground-truth reference `.mid` has been emitted (once per run).
+    /// `true` after the run wrote the ground-truth render `.mid` (once in each process).
     emitted_reference: bool,
 }
 
-/// The per-window numbers pulled off the device in ONE sync. Every field is already plain,
-/// because each output head took its own copy down. So the transaction is homogeneous. An
-/// autodiff tensor in it would panic (see the Code rules of CLAUDE.md).
+/// The numbers of one window, read from the device in ONE sync. Each field is already plain,
+/// because each output head made its own plain copy. Thus the transaction has one tensor
+/// kind. An autodiff tensor in it causes a panic (see the Code rules of `CLAUDE.md`).
 struct StepMetrics {
     loss: f32,
     loss_note_on: f32,
     loss_restrike: f32,
     loss_stack: f32,
     loss_instrument: f32,
-    /// The scheduler's combined `acting + change` term.
+    /// The combined `acting + change` term of the scheduler.
     loss_schedule: f32,
-    /// `(value, count)` pairs — a `count` of 0 means the population was empty this window and
-    /// the value is a vacuous 1.0, so it is not logged.
+    /// `(value, count)` pairs. A `count` of 0 means that the population of this window is
+    /// empty. The value is then an empty 1.0, and the trainer does not log it.
     note_on_active: (f32, f32),
     note_gate_specificity: (f32, f32),
-    /// The same specificity split by lane kind: rows that sound somewhere in this window vs
-    /// rows silent throughout. They are trained on opposite ends of a ~320× weight tilt
-    /// (`note_gate_pos_weight` × `active_channel_loss_weight` × `changed_tick_loss_weight` on
-    /// an onset, against `1` on a muted lane's held rest), so the aggregate above averages
-    /// two different populations.
+    /// The same specificity for each lane kind: the voiced lanes and the muted lanes of this
+    /// window. The two kinds are at the two ends of the weight tilt. On an onset of a voiced
+    /// lane, the weight is `note_gate_pos_weight` × `active_channel_loss_weight` ×
+    /// `changed_tick_loss_weight`. On a held rest of a muted lane, it is `1`. Thus the
+    /// aggregate above is a mean of two different populations.
     note_gate_specificity_voiced: (f32, f32),
     note_gate_specificity_muted: (f32, f32),
-    /// Expected **spurious note-ons per grid tick** under a sampled decode, split the same
-    /// way — the two sum to the total. This is what generation actually draws
-    /// (`rng.random_bool(σ(note gate))` per finger), and the quantity a percentage hides: at
-    /// 8 fingers × 16 lanes, 98% specificity is ~2.5/tick and 99.9% is ~0.13/tick.
+    /// The expected **false note-ons for each grid tick** under a sampled decode, for the
+    /// same two lane kinds. Their sum is the total. A sampled decode draws
+    /// `rng.random_bool(σ(note gate))` for each finger, and a percentage hides this count.
+    /// With 8 fingers × 16 lanes, a specificity of 98% gives ~2.5 for each tick, and 99.9%
+    /// gives ~0.13.
     false_ons_voiced: f32,
     false_ons_muted: f32,
     note_gate_recall: (f32, f32),
     in_mask: (f32, f32),
-    /// The chained key head's per-factor confidence: pitch class, octave, drum key.
+    /// The confidence of each factor of the chained key output heads: pitch class, octave,
+    /// drum key.
     key_pc: (f32, f32),
     key_octave: (f32, f32),
     key_drum: (f32, f32),
@@ -145,30 +153,31 @@ struct StepMetrics {
     joint_changed: (f32, f32),
     joint_changed_stacked: (f32, f32),
     joint_changed_isolated: (f32, f32),
-    /// The lead-in ticks withheld from the frontier (see `regression_loss`'s
-    /// `frontier_mask_m`). Reported, never read by the curriculum.
+    /// The lead-in ticks that the frontier excludes (see `frontier_mask_m` of
+    /// `regression_loss`). The trainer logs it, and the curriculum never reads it.
     joint_lead_in: (f32, f32),
     restrike_recall: (f32, f32),
     restrike_specificity: (f32, f32),
     stack_recall: (f32, f32),
     stack_specificity: (f32, f32),
     instrument_acc: f32,
-    /// The chained instrument head's two links, read apart from their joint.
+    /// The two links of the chained instrument output heads, apart from their joint.
     instrument_group_acc: f32,
     instrument_member: (f32, f32),
-    /// The serialized grammar's scheduler: which lane moves (over every tick, and over the
-    /// ticks that actually move — the honest one, since `none` is the majority class), and
-    /// which slot it moves, over the acting lane-ticks.
+    /// The scheduler of the serialized grammar. `acting_acc` scores the acting lane over all
+    /// ticks. `acting_acc_moving` scores it over the ticks where a lane changes. Read the
+    /// second, because `none` is the majority outcome. `change_acc` scores the named slot over
+    /// the acting lane ticks.
     acting_acc: f32,
     acting_acc_moving: (f32, f32),
     change_acc: (f32, f32),
-    /// `[mean g_tmp, mean g_rim_copy]` — the rim-gate engagement diagnostic.
+    /// `[mean g_tmp, mean g_rim_copy]`: the mean values of the two rim gates.
     rim_gate_means: Option<(f32, f32)>,
 }
 
 impl StepMetrics {
     fn read(output: &RegressionOutputIo) -> Self {
-        // A `Transaction` must be homogeneous, and every output-head copy below is already plain.
+        // A `Transaction` must have one tensor kind. Each output-head copy below is plain.
         let mut tx = burn::tensor::Transaction::default()
             .register(output.loss.clone().inner())
             .register(output.note_on.loss.clone())
@@ -236,7 +245,7 @@ impl StepMetrics {
         let mut it = data.iter();
         let mut next = || -> f32 {
             it.next()
-                .expect("transaction returned too few tensors")
+                .expect("the transaction must return one tensor for each registered tensor")
                 .iter::<f32>()
                 .next()
                 .unwrap()
@@ -249,9 +258,9 @@ impl StepMetrics {
         let mut pair = || (next(), next());
         let note_on_active = pair();
         let note_gate_specificity = pair();
-        // the two `NoteGateSilence` structs, in registration order:
-        // `(mass, rest_count, lane_ticks)` for voiced rows then for muted ones. Read as
-        // pairs purely so every `next()` stays inside `pair`'s borrow of the iterator.
+        // The two `NoteGateSilence` structs, in the order of registration:
+        // `(mass, rest_count, lane_ticks)` for the voiced lanes, then for the muted lanes. The
+        // code reads them as pairs only to keep each `next()` in the borrow of `pair`.
         let (voiced_mass, voiced_rest) = pair();
         let (voiced_ticks, muted_mass) = pair();
         let (muted_rest, muted_ticks) = pair();
@@ -272,33 +281,33 @@ impl StepMetrics {
         let restrike_specificity = pair();
         let stack_recall = pair();
         let stack_specificity = pair();
-        // read as a pair purely so every `next()` stays inside `pair`'s borrow of the
-        // iterator; the transaction order is acc, group_acc, then the member pair.
+        // The code reads these as a pair only to keep each `next()` in the borrow of `pair`.
+        // The order of the transaction is acc, group_acc, then the member pair.
         let (instrument_acc, instrument_group_acc) = pair();
         let instrument_member = pair();
         let (loss_schedule, acting_acc) = pair();
         let acting_acc_moving = pair();
         let change_acc = pair();
-        // `pair` is dead from here on, so their borrow of `it` ends and the tail
-        // below can read the iterator directly.
+        // The code does not use `pair` after this line. Thus the borrow of `it` ends, and the
+        // code below reads the iterator directly.
         let rim_gate_means = output.rim_gate_means.as_ref().map(|_| {
             let g: Vec<f32> = it
                 .next()
-                .expect("transaction returned too few tensors")
+                .expect("the transaction must return one tensor for each registered tensor")
                 .iter::<f32>()
                 .collect();
             (g[0], g[1])
         });
-        // Grid ticks, not lane-ticks: the two populations partition the window's valid
-        // `(lane, tick)` cells, so their sum over `LANES` is how many grid ticks were scored.
-        // Dividing the ON mass by that turns it into "spurious note-ons per tick", which is
-        // literally what the rollout draws — one Bernoulli per finger per tick.
+        // Grid ticks, not lane ticks. The two populations divide the valid lane ticks of the
+        // window, so their sum divided by `LANES` is the number of scored grid ticks. The ON
+        // mass divided by that number is "false note-ons for each tick". A sampled decode
+        // draws exactly that: one Bernoulli for each finger at each tick.
         let grid_ticks = (voiced_ticks + muted_ticks) / LANES as f32;
         let per_tick = |mass: f32| if grid_ticks >= 0.5 { mass / grid_ticks } else { 0. };
         let false_ons_voiced = per_tick(voiced_mass);
         let false_ons_muted = per_tick(muted_mass);
-        // `1 − mass / rest_count`, skipped on an empty population like every other metric (a
-        // window whose lanes all sound has no muted population at all).
+        // `1 − mass / rest_count`. As with each other metric, an empty population gives no
+        // value (a window in which all lanes sound has no muted population).
         let spec = |mass: f32, rest: f32| (if rest >= 0.5 { 1. - mass / rest } else { 1. }, rest);
         let note_gate_specificity_voiced = spec(voiced_mass, voiced_rest);
         let note_gate_specificity_muted = spec(muted_mass, muted_rest);
@@ -342,36 +351,38 @@ impl StepMetrics {
         }
     }
 
-    /// The **frontier**: the product of the two changed-tick joint rates. Holds
-    /// are free under the rim copy, so only the changed populations measure genuine
-    /// work; an empty population (`count == 0`) reads as 1.0 so a hold-only window never
-    /// stalls the frontier.
+    /// The **frontier**: the joint-correct rate of the stacked changed ticks times that of the
+    /// isolated changed ticks. The rim copy predicts each hold for free, so only the changed
+    /// populations measure the work of the model. An empty population (`count == 0`) reads as
+    /// 1.0, so a window of only holds does not stop the frontier.
     fn frontier(&self) -> f32 {
         let rate = |(acc, count): (f32, f32)| if count >= 0.5 { acc } else { 1.0 };
         rate(self.joint_changed_stacked) * rate(self.joint_changed_isolated)
     }
 
-    /// The TensorBoard **planes**: one `(chart tag, series)` group per `add_scalars` call.
+    /// The TensorBoard **planes**: one `(chart tag, series)` group for each `add_scalars`
+    /// call.
     ///
-    /// `add_scalars(chart, series)` writes each series into its own `<logdir>/<chart>/<name>`
-    /// directory under the summary tag `chart`, so **one group = one chart** (its series
-    /// overlaid) and separate groups = separate charts; TensorBoard then sections the
-    /// dashboard by the tag prefix before the first `/`.
+    /// `add_scalars(chart, series)` writes each series into its own directory
+    /// `<logdir>/<chart>/<name>`, under the summary tag `chart`. Thus **one group = one
+    /// chart** (with its series on top of each other), and two groups are two charts.
+    /// TensorBoard makes a section of the dashboard for each tag prefix before the first `/`.
     ///
-    /// Grouping rule: series share a chart only when they share a **unit and a range** —
-    /// nats vs percent, chance floor, hold-inflated vs changed-tick — and only when
-    /// reading them against each other means something (an output head's recall/specificity pair,
-    /// the frontier's three changed-tick splits). Everything in `[0, 1]` is logged as a
-    /// percentage, so no two planes disagree on scale.
+    /// The group rule: series share a chart only when they have the same **unit and range**.
+    /// Examples of a difference: nats against percent, the chance floor, a rate that the holds
+    /// make high against a rate over the changed ticks. A comparison of the series must also
+    /// tell something. Examples: the recall and specificity of one output head, or the three
+    /// changed-tick splits of the frontier. The trainer logs each value in `[0, 1]` as a
+    /// percentage, so all planes use the same scale.
     fn scalar_planes(
         &self,
         lr: f64,
         curriculum: CurriculumStep,
     ) -> Vec<(&'static str, HashMap<String, f32>)> {
         let mut planes = vec![
-            // the optimized objective: a weighted sum, so its scale is its own.
+            // The optimized objective. It is a weighted sum, so it has its own scale.
             ("loss/total", plane(&[("total", self.loss)])),
-            // large-alphabet log-likelihood (chance ≈ ln 128 / ln 122 ≈ 4.8 nats).
+            // The log-likelihood of the classification output heads (several nats at chance).
             (
                 "loss/nll",
                 plane(&[
@@ -380,25 +391,25 @@ impl StepMetrics {
                     ("schedule", self.loss_schedule),
                 ]),
             ),
-            // per-bit BCE (chance ≈ ln 2 ≈ 0.69 nats) — an order below the NLLs.
+            // The BCE of each bit (chance ≈ ln 2 ≈ 0.69 nats), an order below the NLLs.
             (
                 "loss/bit",
                 plane(&[("restrike", self.loss_restrike), ("stack", self.loss_stack)]),
             ),
-            // THE honest joint rates: holds are free under the rim copy, so only
-            // the changed-tick populations measure work. The curriculum reads this chart.
+            // THE joint rates to read. The rim copy predicts each hold for free, so only the
+            // changed-tick populations measure work (ADR-0002). The curriculum reads this chart.
             (
                 "joint/changed",
                 counted(&[
                     ("all", self.joint_changed),
                     ("stacked", self.joint_changed_stacked),
                     ("isolated", self.joint_changed_isolated),
-                    // withheld from `frontier()` — irreducible entropy under `Random`.
+                    // `frontier()` excludes it: under `Random`, its entropy stays.
                     ("lead_in", self.joint_lead_in),
                 ]),
             ),
-            // the hold-inflated populations — near-ceiling by construction, kept off the
-            // chart above so they cannot flatten it.
+            // The populations that the holds make high. They are near the ceiling by
+            // construction, so they have their own chart and do not flatten the chart above.
             (
                 "joint/unmasked",
                 counted(&[
@@ -408,11 +419,11 @@ impl StepMetrics {
                     ("silent_settled", self.joint_silent_settled),
                 ]),
             ),
-            // the note gate's two sides (recall on active fingers vs specificity on rest
-            // fingers) — one trades against the other, so they belong together. The
-            // specificity is additionally split by lane kind, because a lane that is silent
-            // all window and one that sounds are trained on opposite ends of a ~320× weight
-            // tilt and their aggregate is not a rate of anything.
+            // The two sides of the note gate: the recall on the active fingers and the
+            // specificity on the rest fingers. When one increases, the other decreases, so they
+            // share a chart. The chart also splits the specificity by lane kind. A muted lane
+            // and a voiced lane are at the two ends of the weight tilt, so their aggregate is
+            // not a rate of anything.
             (
                 "note_on/gate",
                 counted(&[
@@ -422,15 +433,15 @@ impl StepMetrics {
                     ("spec_muted", self.note_gate_specificity_muted),
                 ]),
             ),
-            // THE silence metric: expected spurious note-ons per GRID tick under a sampled
-            // decode — a count, so it gets its own chart rather than joining the percentages
-            // above. `voiced + muted = all` by construction.
+            // THE silence metric: the expected false note-ons for each GRID tick under a
+            // sampled decode. It is a count, so it has its own chart, apart from the
+            // percentages above. By construction, `voiced + muted = all`.
             //
-            // Watch this, not the specificity: 98% and 99.9% are one pixel apart on a
-            // `[0, 100]` chart and 20× apart in what generation emits. Every frontier metric
-            // decodes by ARGMAX (`note gate ≥ 0`) while the rollout SAMPLES `σ(note gate)`, so a
-            // note gate parked anywhere in `(0, 0.5)` is free to the joint rates and audible here.
-            // Observed rates and the open re-tuning questions live in `BACKLOG.md`.
+            // Read this, not the specificity. 98% and 99.9% are one pixel apart on a
+            // `[0, 100]` chart, but 20× apart in the notes of a free run. Each frontier metric
+            // decodes by ARGMAX (`note gate ≥ 0`), but the free run SAMPLES `σ(note gate)`. Thus
+            // a note gate in `(0, 0.5)` costs nothing on the joint rates, and this chart shows
+            // it. `BACKLOG.md` holds the measured rates and the open tuning questions.
             (
                 "note_on/false_ons",
                 plane(&[
@@ -439,10 +450,10 @@ impl StepMetrics {
                     ("muted", self.false_ons_muted),
                 ]),
             ),
-            // key-softmax mass on the true key: floor 1/128 ≈ 0.8%.
-            // the chained key head: the joint confidence and the factors it multiplies.
-            // A high pitch class against a low octave is "right note, wrong register" — the
-            // failure the chaining exists to let the model fix.
+            // The chained key output heads: the joint confidence on the true key and its
+            // factors. At chance, `true_key` is 1/132 ≈ 0.8% on a melodic lane and 1/65 ≈ 1.5%
+            // on the drum lane. A high pitch class with a low octave is "right note, wrong
+            // register". The chain exists so that the model can fix that failure.
             (
                 "note_on/key",
                 counted(&[
@@ -452,11 +463,11 @@ impl StepMetrics {
                     ("drum_key", self.key_drum),
                 ]),
             ),
-            // key-softmax mass inside the settled collection: floor is the mask's coverage
-            // (~55–75%), a completely different baseline from the true-key mass above.
+            // The pitch-class softmax mass inside the settled collection. Its floor is the
+            // coverage of the mask (~55–75%), a baseline very different from `true_key`.
             ("note_on/in_mask", counted(&[("mass", self.in_mask)])),
-            // the sigmoid bit output heads, one chart each: recall is the all-zero-collapse guard,
-            // specificity its complement.
+            // The sigmoid bit output heads, one chart for each. The recall finds a collapse to
+            // all zeros, and the specificity is its complement.
             (
                 "bit/restrike",
                 counted(&[
@@ -471,19 +482,19 @@ impl StepMetrics {
                     ("specificity", self.stack_specificity),
                 ]),
             ),
-            // the chained instrument head: the joint and its two links. `member` is counted
-            // (a window of silent lanes names no member at all).
+            // The chained instrument output heads: the joint and its two links. `member` has a
+            // count (a window of muted lanes names no member).
             ("instrument/acc", {
                 let mut series = counted(&[("member", self.instrument_member)]);
                 series.insert("argmax".into(), self.instrument_acc * 100.);
                 series.insert("group".into(), self.instrument_group_acc * 100.);
                 series
             }),
-            // The scheduler of the serialized grammar. `moving` is the one to read: `none`
-            // is the majority outcome (most musical steps change nothing anywhere), so `all`
-            // sits near the ceiling for free. A miss on `moving` is not a wrong column — it
-            // hands the tick to the wrong lane, and every other lane is copied verbatim.
-            // `change` is the slot within that lane, scored over the acting lane-ticks.
+            // The scheduler of the serialized grammar. Read `moving`. `none` is the majority
+            // outcome (most musical steps have no change), so `all` is near the ceiling for
+            // free. A miss on `moving` is more than one wrong column. It gives the tick to the
+            // wrong lane, and each other lane repeats its tick. `change` is the named slot in
+            // that lane, scored over the acting lane ticks.
             ("schedule/acc", {
                 let mut series = counted(&[
                     ("moving", self.acting_acc_moving),
@@ -492,9 +503,9 @@ impl StepMetrics {
                 series.insert("all".into(), self.acting_acc * 100.);
                 series
             }),
-            // the curriculum's decision variable: the PRODUCT of the two changed-tick
-            // rates (an empty population counts as 1.0, so this is not read off the
-            // `joint/changed` chart), against the threshold it has to clear.
+            // The value that the curriculum reads: the PRODUCT of the two changed-tick rates,
+            // against the frontier threshold. An empty population counts as 1.0, so the
+            // `joint/changed` chart does not show this value.
             (
                 "curriculum/frontier",
                 plane(&[
@@ -503,8 +514,8 @@ impl StepMetrics {
                     ("gate", curriculum.threshold * 100.),
                 ]),
             ),
-            // window counts: how deep into the song this epoch is allowed to go, and the two
-            // ceilings that can bind it (the config's, and the song's own length).
+            // The window counts: the window cap of this epoch, and its two ceilings (the
+            // config value and the length of the song).
             (
                 "curriculum/window_cap",
                 plane(&[
@@ -515,8 +526,9 @@ impl StepMetrics {
             ),
             ("optim/lr", plane(&[("lr", lr as f32)])),
         ];
-        // rim-gate engagement: both halves start at the init-open bias, and divergence is
-        // learned path arbitration. Means of sigmoids, so percent like every other rate.
+        // The rim gates. Both start at the open bias of the init. A difference between them is
+        // the mix that the model learned. They are means of sigmoids, so the chart shows
+        // percentages, as for each other rate.
         if let Some((tmp, rim_copy)) = self.rim_gate_means {
             planes.push((
                 "rim_gate/mean",
@@ -524,35 +536,35 @@ impl StepMetrics {
                 plane(&[("temporal", tmp * 100.), ("copy", rim_copy * 100.)]),
             ));
         }
-        // a chart whose every population was empty this window has nothing to write.
+        // A chart with only empty populations in this window has no value to write.
         planes.retain(|(_, series)| !series.is_empty());
         planes
     }
 }
 
-/// The window curriculum's per-window metrics. They live on the trainer's loop rather than
-/// on the output heads, so they reach [`StepMetrics::scalar_planes`] as an argument.
+/// The metrics of the window curriculum for one window. The trainer loop holds them, not the
+/// output heads, so they go to [`StepMetrics::scalar_planes`] as an argument.
 #[derive(Clone, Copy)]
 struct CurriculumStep {
-    /// The live per-epoch window cap, read AFTER this window's frontier check — i.e. the cap that
-    /// decides whether window `i + 1` runs. Resets to 1 each epoch.
+    /// The live window cap of the epoch, read AFTER the frontier check of this window. It is
+    /// the cap that decides whether window `i + 1` runs. It starts at 1 in each epoch.
     cap: usize,
-    /// `max_consecutive_windows`: the config's hard ceiling on the cap.
+    /// `max_consecutive_windows`: the fixed ceiling of the cap in the config.
     limit: usize,
-    /// How many windows this song's grid offers at all — the other thing that can bind the
-    /// depth, and the reason a low `cap` is not always the curriculum's doing.
+    /// The number of windows of the grid of this song. It is the other ceiling of the depth.
+    /// Thus a low `cap` does not always come from the curriculum.
     song_windows: usize,
-    /// `frontier_threshold`, the value the frontier product must clear to grow the cap.
+    /// `frontier_threshold`: the value that the frontier must reach to increase the cap.
     threshold: f32,
 }
 
-/// One chart's series, values already in their logged units.
+/// The series of one chart, with the values already in their logged units.
 fn plane(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
     pairs.iter().map(|(k, v)| ((*k).into(), *v)).collect()
 }
 
-/// One chart's series as percentages, dropping every counted metric whose population
-/// was empty this window (`count == 0` reads a vacuous 1.0, not a real 100%).
+/// The series of one chart as percentages. It removes each counted metric whose population
+/// is empty in this window (`count == 0` reads an empty 1.0, not a real 100%).
 fn counted(pairs: &[(&str, (f32, f32))]) -> HashMap<String, f32> {
     pairs
         .iter()
@@ -572,11 +584,11 @@ impl<'a> Env<'a> {
         crate::utils::device::configure_dtype(&mut plain_device);
         plain_device.seed(config.run.seed);
 
-        // Config-constant invariants (hoisted out of the epoch loop). One song's aligned grid
-        // is its own length, so batching different songs is not supported.
+        // The invariants of the configs, checked once, not in the epoch loop. The grid of a
+        // song has its own length, so a batch cannot hold different songs.
         assert_eq!(
             1, config.run.batch_size,
-            "the global-grid alignment requires batch_size == 1"
+            "the grid alignment requires batch_size == 1"
         );
         assert!(
             config.window_ticks >= 2,
@@ -585,7 +597,8 @@ impl<'a> Env<'a> {
         assert_eq!(
             config.io.io_dim(),
             model_config.io_dim(),
-            "the model's io layout must match the data's (sourced in `ar_launch`)"
+            "the io layout of the model must match the io layout of the data (`ar_launch` \
+             copies it)"
         );
 
         Self {
@@ -614,20 +627,20 @@ impl<'a> Env<'a> {
             lr: Some(self.config.run.lr.get_lr(0).into()),
         };
 
-        // Resume counters from the newest on-disk checkpoint, if the artifacts dir already
-        // holds history (the canonical model/optim were loaded from that same checkpoint).
+        // Take the counters from the newest checkpoint on disk, if the run directory holds
+        // one. The model and the optimizer came from that same checkpoint.
         let resume = train_harness::resume(self.app_args);
         if resume.epoch > 0 {
             log::info!(
-                "resuming from checkpoint e{}-it{} (continuing at epoch {})",
+                "resume from checkpoint e{}-it{}. The next epoch is {}.",
                 resume.epoch,
                 resume.total_batch_iterations,
                 resume.epoch + 1
             );
         }
-        // Clear any stale completion sentinel at startup: it is written only when the run
-        // finishes ALL `num_epochs`, so the outer `while` loop can tell "relaunch me" (time
-        // finalize, no sentinel) from "done" (sentinel present).
+        // Remove an old completion sentinel at the start. Training writes it only when the run
+        // completes ALL `num_epochs`. Thus the outer `while` loop can tell "start again" (stop
+        // at the runtime cap, no sentinel) from "done" (the sentinel is present).
         train_harness::clear_sentinel(self.app_args);
 
         TrainerState {
@@ -649,24 +662,24 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// One epoch = one song: the window loop over its aligned grid. Returns the model with
-    /// the epoch's [`EpochOutcome`].
+    /// One epoch = one song: the window loop over its grid. Returns the model and the
+    /// [`EpochOutcome`] of the epoch.
     pub(super) fn run_epoch(
         &self,
         st: &mut TrainerState,
         mut model: IoAr,
         item: PreparedSong,
     ) -> (IoAr, EpochOutcome) {
-        // Capture the first streamed song as the fixed sample seed when no `sample_song_file`
-        // was configured, so every checkpoint's sample starts from the SAME song.
+        // Without a `sample_song_file`, keep the first streamed song as the fixed seed song.
+        // Thus the render of each checkpoint starts from the SAME song.
         if st.sample_song.is_none() {
             st.sample_song = Some(item.song.clone());
         }
 
         st.epoch += 1;
         if st.epoch > self.config.run.num_epochs {
-            // Natural completion — drop the sentinel so the outer restart loop stops instead
-            // of relaunching a finished run.
+            // The run is complete. Write the sentinel, so that the outer restart loop stops and
+            // does not start a completed run again.
             train_harness::write_sentinel(self.app_args);
             return (model, EpochOutcome::Completed);
         }
@@ -674,18 +687,18 @@ impl<'a> Env<'a> {
         let aligned = &item.aligned;
         if aligned.t_global() < 2 {
             log::info!(
-                "e {}: song too short to train ({} ticks)",
+                "e {}: skip the song. It is too short to train ({} ticks).",
                 st.epoch,
                 aligned.t_global()
             );
             return (model, EpochOutcome::Continue);
         }
-        // Defensive: a song whose whole curriculum prefix is silent would spend the epoch
-        // teaching rests, which the set phase and the corpus's abundant real rests already
-        // cover. (Shouldn't happen for a real `.mid`, but a malformed one is cheap to skip.)
+        // A defensive check. If no note sounds in the curriculum prefix of a song, the epoch
+        // teaches only rests. The many real rests of the corpus already teach them. A real
+        // `.mid` does not do this, but the skip of a malformed file is cheap.
         if !aligned.has_any_note() {
             log::info!(
-                "e {}: song is silent across the curriculum prefix — skipped",
+                "e {}: skip the song. No note sounds in the curriculum prefix.",
                 st.epoch
             );
             return (model, EpochOutcome::Continue);
@@ -695,20 +708,20 @@ impl<'a> Env<'a> {
             .layers
             .zero_caches(self.config.run.batch_size, &self.train_device);
 
-        // One cursor set per epoch = per song: the start latents open the song's FIRST window
-        // and are behind the cursor for every later one, which is exactly what a rollout does
-        // with one `prime` followed by `step`s. `full_len` is the song's own grid length —
-        // free to state, and inert for `Start` latents (only `Middle`/`End` resolve against
-        // it), so it is passed for the contract's sake rather than for an effect.
+        // One cursor set for each epoch, thus for each song. The start latents open the FIRST
+        // window of the song, and the cursor is past them for each later window. A rollout
+        // does the same with one `prime` and then its `step`s. `full_len` is the grid length
+        // of the song. It has no effect on `Start` latents (only `Middle` and `End` latents
+        // use it). The call gives it only to satisfy the contract.
         let mut cursors = ClassCursors::new(aligned.t_global());
 
         let mut outcome = EpochOutcome::Continue;
         let mut max_window_index = 1;
         for i in 0.. {
-            // The final window may be PARTIAL (the song's tail): it is consumed as long as it
-            // holds ≥ 2 real ticks (⇒ ≥ 1 real target tick); `train_window` completes it with
-            // a tail fill and masks the tail fill out of the loss. Windows OVERLAP BY ONE TICK —
-            // the stride is `TrainingConfig::window_start`'s, not `window_ticks`.
+            // The last window can be PARTIAL (the end of the song). The loop uses it while it
+            // holds ≥ 2 real ticks (⇒ ≥ 1 real target tick). `train_window` completes it with
+            // a tail fill, and the loss masks the tail fill. The windows OVERLAP BY ONE TICK:
+            // the stride comes from `TrainingConfig::window_start`, and it is not `window_ticks`.
             if i + 1 > max_window_index
                 || self.config.window_start(i) + 2 > aligned.t_global()
                 || i >= self.config.max_consecutive_windows
@@ -735,9 +748,15 @@ impl<'a> Env<'a> {
         (model, outcome)
     }
 
-    /// One window: slice + upload the grid, teacher-forced forward + the output heads, metrics,
-    /// backward + optimizer update, then the periodic checkpoint/sample. Returns `capped = true`
-    /// when `run_checkpoint` hit the `max_runtime_secs` finalize.
+    /// Trains one window, in this order:
+    ///
+    /// 1. Cuts the grid and uploads it.
+    /// 2. Runs the teacher-forced forward and the output heads, and logs the metrics.
+    /// 3. Runs the backward and the optimizer update.
+    /// 4. Runs the periodic checkpoint and the renders.
+    ///
+    /// Returns `capped = true` when `run_checkpoint` stopped the process at
+    /// `max_runtime_secs`.
     #[allow(clippy::too_many_arguments)]
     fn train_window(
         &self,
@@ -751,17 +770,17 @@ impl<'a> Env<'a> {
     ) -> (IoAr, Vec<Mamba3Cache>, bool) {
         let io_cfg = &self.config.io;
         let t = self.config.window_ticks;
-        // **Windows overlap by one tick** ([`TrainingConfig::window_start`]): this window's
-        // closing tick is a target only and is handed to the next window as its opening
-        // input, so the fed stream is contiguous over the whole song and the target ticks
-        // partition it.
+        // **The windows overlap by one tick** ([`TrainingConfig::window_start`]). The last
+        // tick of this window is only a target, and the next window reads it as its first
+        // input. Thus the input stream has no gap over the full song, and the target ticks
+        // divide it.
         let start = self.config.window_start(i);
         let real = t.min(aligned.t_global() - start);
-        // The class-latent cursor must be at the sequence start on the epoch's first window
-        // and nowhere else — that is what makes the start latents fire exactly once per song.
-        // Every earlier window fed `t - 1` input ticks (only the last one can be partial, and
-        // nothing follows it), so the offset past the first is a closed form: the latents the
-        // first window spliced plus every tick handed over since.
+        // The class-latent cursor must be at the sequence start in the first window of the
+        // epoch, and at no other window. Thus the start latents run exactly once for each
+        // song. Each earlier window fed `t - 1` input ticks (only the last window can be
+        // partial, and no window comes after it). Thus the offset after the first window has a
+        // closed form: the start latents of the first window plus each tick fed after them.
         assert_eq!(
             if i == 0 {
                 0
@@ -769,19 +788,21 @@ impl<'a> Env<'a> {
                 model.start_latents() + i * (t - 1)
             },
             cursors.stack,
-            "window {i}: the class-latent cursor does not match the windows fed so far"
+            "window {i}: the class-latent cursor does not match the count of the fed windows"
         );
-        // One extra leading prediction — the window's own opening tick, predicted from the
-        // latents instead of from a tick — so the target range opens one tick earlier.
+        // One more prediction at the start: the start latents predict the first tick of the
+        // window, so the target range starts one tick earlier.
         let primed = model.primed_predictions(cursors);
-        let targets = t - 1 + primed; // one target tick per prediction
+        let targets = t - 1 + primed; // One target tick for each prediction.
         let real_targets = real - 1 + primed;
         let target_start = start + 1 - primed;
 
-        // ---- the window's io, with its tail fill to the exact shape, as ONE host upload ----
-        // Every constant of the window (the io, the validity, the loss weight, the clock) is
-        // built on the PLAIN device under `train_device`: it enters the tracked forward
-        // as a constant, so it costs no graph step, and the targets need no `detach`.
+        // ---- The io of the window and its tail fill, in ONE upload ----
+        //
+        // The trainer builds each constant of the window (the io, the validity, the loss
+        // weight, the clock) on the PLAIN device under `train_device`. It goes into the
+        // tracked forward as a constant. Thus it adds no graph step, and the targets need no
+        // `detach`.
         let host_io = aligned.window_io_filled(start, real, t, io_cfg);
         let io: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(host_io, [1, t, LANES * io_cfg.io_dim()]),
@@ -789,12 +810,12 @@ impl<'a> Env<'a> {
         )
         .cast(crate::PRECISION_D_TYPE);
 
-        // ---- per-target-tick sidecars (the target ticks are `1 - primed .. t`) ----
-        // note-bearing flags per target lane-tick; the loss weight below is built from them
-        // host-side, so they never need to become a tensor of their own.
+        // ---- The sidecars of each target tick (the target ticks are `1 - primed .. t`) ----
+        // The sound flags of each target lane tick. The trainer builds the loss weight below
+        // from them on the host, so they do not become a tensor.
         let active_host = aligned.window_active_filled(target_start, real_targets, targets);
-        // validity: 0.0 on the tail-fill targets, so they leave both the loss's
-        // weighted means and the frontier populations entirely.
+        // The validity: 0.0 on the targets of the tail fill. Thus they are not in the
+        // weighted means of the loss or in the frontier populations.
         let valid: Tensor<3> = {
             let data: Vec<f32> = (0..targets)
                 .flat_map(|j| std::iter::repeat_n(if j < real_targets { 1.0 } else { 0.0 }, LANES))
@@ -805,11 +826,12 @@ impl<'a> Env<'a> {
             )
             .cast(crate::PRECISION_D_TYPE)
         };
-        // active-channel weighting (loss only; `1.0` is a no-op), optionally covering the tick
-        // a lane RELEASES on — see `TrainingConfig::active_weight_covers_releases`. The
-        // release's predecessor is the grid tick before the first target, which sits outside
-        // the target range: it is the last input tick for a later window, and the pre-song io
-        // (all resting ⇒ nothing to release) on the song's first, primed one.
+        // The weight of the lane ticks that sound (only the loss uses it, and `1.0` has no
+        // effect). It can also cover the tick at which a lane RELEASES (see
+        // `TrainingConfig::active_weight_covers_releases`). For the first target, the tick
+        // before the release is the grid tick before the first target, outside the target
+        // range. In a later window, it is the last input tick. In the first window of a song
+        // (the primed window), it is the pre-song io (each lane rests ⇒ no release).
         let loss_weight: Option<Tensor<3>> = (self.config.active_channel_loss_weight != 1.0)
             .then(|| {
                 let prev_active = match target_start {
@@ -828,15 +850,18 @@ impl<'a> Env<'a> {
                 )
                 .cast(crate::PRECISION_D_TYPE)
             });
-        // Frontier mask — metric-only, PLAIN device. `0.0` withholds a target tick from the
-        // curriculum's decision variable (it is reported as `joint/changed/lead_in` instead).
-        // The opening lead-in is the only withheld population: lane `c` first names its
-        // instrument at global tick `c`, and `LaneOrder::Random` redraws which channel that is
-        // on every parse, so those targets are a fresh draw each epoch — entropy the model
-        // cannot remove. A lane settles that tick with its stack bit still set, so the reveals
-        // land in `changed_stacked` and pin it far below `frontier_threshold`; since the cap resets
-        // to 1 per epoch and every window 0 carries the whole lead-in, no song would ever
-        // reach window 1. Loss-side they stay fully weighted — see `regression_loss`.
+        // The frontier mask. Only the metrics use it, so it is on the PLAIN device. `0.0`
+        // excludes a target tick from the frontier (the trainer logs it as
+        // `joint/changed/lead_in`). The lead-in is the only excluded population.
+        //
+        // Lane `c` names its instrument first at global tick `c`. `LaneOrder::Random` draws a
+        // new channel for that lane at each parse, so those targets are a new draw in each
+        // epoch. The model cannot remove that entropy.
+        //
+        // A lane settles that tick with its stack bit still 1, so these targets go into
+        // `changed_stacked`. They keep it far below `frontier_threshold`. The cap starts at 1
+        // in each epoch, and each window 0 holds the full lead-in. Thus, without the mask, no
+        // song reaches window 1. The loss gives them their full weight (see `regression_loss`).
         let frontier: Option<Tensor<3>> = io_cfg.opening_lead_in.then(|| {
             let data: Vec<f32> = (0..targets)
                 .flat_map(|j| std::iter::repeat_n(f32::from(target_start + j >= LANES), LANES))
@@ -847,14 +872,14 @@ impl<'a> Env<'a> {
             )
             .cast(crate::PRECISION_D_TYPE)
         });
-        // collection masks — metric-only, so they ride the PLAIN device.
+        // The collection masks. Only the metrics use them, so they are on the PLAIN device.
         let collection_host = aligned.window_collection_filled(target_start, real_targets, targets);
         let collection: Tensor<3> = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(collection_host, [1, targets, LANES * 12]),
             &self.plain_device,
         )
         .cast(crate::PRECISION_D_TYPE);
-        // clock over the WHOLE window (the forward narrows it to the target ticks).
+        // The clock over the FULL window (the forward cuts it to the target ticks).
         let clock: Option<Tensor<3>> = self.clock_enabled.then(|| {
             let positions = aligned.window_clock_filled(start, real, t);
             crate::song::clock::clock_signals(
@@ -865,12 +890,12 @@ impl<'a> Env<'a> {
         });
 
         if st.epoch == 1 {
-            log::info!("forward training (first epoch)");
+            log::info!("run the training forward (first epoch)");
         }
         let (output, caches_) = model.forward_regression(
             io,
             clock,
-            1.0, // note_loss_scale: the real data trains every output head
+            1.0, // note_loss_scale: the real data trains each output head.
             Some(valid),
             loss_weight,
             Some(collection),
@@ -879,9 +904,9 @@ impl<'a> Env<'a> {
             cursors,
             io_cfg,
         );
-        // Carry the state, not its graph: burn-stack's cache detach takes each tensor down and
-        // lifts it back with the strategy of its device, so the next window starts a new
-        // lineage and this window's backward frees the graph behind it.
+        // Carry the state, not its graph. The `cache_detach` of burn-stack takes each tensor
+        // down and lifts it again with the strategy of its device. Thus the next window starts
+        // a new graph, and the backward of this window releases the graph behind it.
         let caches = cache_detach(caches_);
         let loss: Tensor<1> = output.loss.clone();
         assert_eq!([1], loss.dims());
@@ -889,38 +914,39 @@ impl<'a> Env<'a> {
         let m = StepMetrics::read(&output);
         assert!(
             m.loss.is_finite(),
-            "non-finite loss at e{} it{}",
+            "the loss is not finite at e{} it{}",
             st.epoch,
             st.total_batch_iterations
         );
 
-        // Window curriculum: advance only when the model actually predicts the CHANGED
+        // The window curriculum. Increase the cap only when the model predicts the CHANGED
         // ticks well (see `TrainingConfig::frontier_threshold`).
         if m.frontier() >= self.config.frontier_threshold {
             *max_window_index += 1;
         }
 
         if st.epoch == 1 {
-            log::info!("calculating backwards (first epoch)");
+            log::info!("run the backward (first epoch)");
         }
         let grads = loss.backward();
         let grads = burn::optim::GradientsParams::from_grads(grads, &model);
 
-        // per-training-step learning rate from the schedule (warmup + cosine decay).
+        // The learning rate of this training step, from the LR schedule (warmup + cosine
+        // decay).
         let lr = self.config.run.lr.get_lr(st.total_batch_iterations);
 
         let curriculum = CurriculumStep {
             cap: *max_window_index,
             limit: self.config.max_consecutive_windows,
-            // the epoch loop consumes window `i` while `window_start(i) + 2 ≤ t_global` (a
-            // window needs ≥ 2 real ticks to hold one real target tick).
+            // The epoch loop uses window `i` while `window_start(i) + 2 ≤ t_global` (a window
+            // needs ≥ 2 real ticks to hold one real target tick).
             song_windows: self.config.song_windows(aligned.t_global()),
             threshold: self.config.frontier_threshold,
         };
         for (chart, series) in m.scalar_planes(lr, curriculum) {
             st.log_writer
                 .add_scalars(chart, &series, st.total_batch_iterations);
-            // note: tensorboard flush may be delayed
+            // The TensorBoard flush can come later.
         }
 
         st.metric_meta.iteration = Some(st.total_batch_iterations + 1);
@@ -935,8 +961,9 @@ impl<'a> Env<'a> {
             .expect("the iteration-speed metric must accept the training step");
         let pc = |(acc, count): (f32, f32)| if count >= 0.5 { acc * 100. } else { f32::NAN };
         log::info!(
-            "e {}/{}; it {}/{max_window_index}; loss {:0>7.4}; joint act {:0>5.1}% sil {:0>5.1}%; \
-             changed {:0>5.1}% (stk {:0>5.1} iso {:0>5.1}); on* {:0>5.1}%; instr {:0>5.1}%; lr {:.2e}",
+            "e {}/{}, it {}/{max_window_index}, loss {:0>7.4}. Joint: act {:0>5.1}%, \
+             sil {:0>5.1}%, changed {:0>5.1}% (stk {:0>5.1} iso {:0>5.1}). on* {:0>5.1}%, \
+             instr {:0>5.1}%, lr {:.2e}.",
             st.epoch,
             self.config.run.num_epochs,
             i + 1,
@@ -972,17 +999,18 @@ impl<'a> Env<'a> {
 
         if st.cleanup_timing.elapsed() > std::time::Duration::from_secs(30) {
             st.cleanup_timing = tokio::time::Instant::now();
-            st.log_writer.flush(); // ensure the tensorboard log is sometimes flushed
+            st.log_writer.flush(); // Flush the TensorBoard log at intervals.
         }
 
         (model, caches, capped)
     }
 
-    /// Checkpoint + the periodic renders, then the `max_runtime_secs` graceful-finalize check
-    /// (returns `capped = true` when the process should exit for the restart loop).
+    /// Saves the checkpoint and the periodic renders, then checks the runtime cap
+    /// `max_runtime_secs`. Returns `capped = true` when the process must stop for the restart
+    /// loop.
     fn run_checkpoint(&self, st: &mut TrainerState, model: IoAr) -> (IoAr, bool) {
         let epoch = st.epoch;
-        log::info!("e: {epoch}; starting checkpoint");
+        log::info!("e: {epoch}. Start the checkpoint.");
         let total_batch_iterations = st.total_batch_iterations;
         train_harness::save_checkpoint(
             self.app_args,
@@ -1009,25 +1037,30 @@ impl<'a> Env<'a> {
         let seed_song = st
             .sample_song
             .clone()
-            .expect("the sample seed song must be set by the first checkpoint");
+            .expect("the first checkpoint must have the seed song of the renders");
         let valid = model.valid();
 
-        // Both renders below write one `.mid` per decode of the model's own logits, from a
-        // SINGLE rollout each: the decodes ride the model batch, so two renders cost one
-        // sequence of `step` calls rather than two. `Sampled` keeps the historical file name
-        // and is the honest render (it is the distribution, and it is what a listener hears
-        // — a note gate at σ = 0.4 fires 40% of the time); `Greedy` writes a `-argmax` sibling and
-        // is what every frontier metric scores, so it is the render that should agree with
-        // the charts. The gap between the two is calibration, which no single render shows.
+        // Each render below writes one `.mid` for each decode of the logits of the model, from
+        // ONE rollout. The decodes use the batch of the model, so two renders cost one
+        // sequence of `step` calls, not two.
         //
-        // Order matters for reproducibility and this is the safe one: a greedy collapse draws
-        // from `rng` nowhere (`sampling::fingers::pick_class` returns before touching it) and
-        // `clean_decoded_ticks` walks its batch rows in index order, so the sampled render
-        // sees exactly the rng stream it saw before the argmax sibling existed.
+        // - `Sampled` writes the file without a suffix. It is the render to listen to. It is
+        //   the distribution, and a listener hears it (a note gate at σ = 0.4 sounds in 40% of
+        //   the ticks).
+        // - `Greedy` writes a `-argmax` file next to it. Each frontier metric scores this
+        //   decode, so this render must agree with the charts.
+        //
+        // The difference between the two is the calibration, and one render alone does not
+        // show it.
+        //
+        // The order is important for reproducibility, and this order is safe. A greedy
+        // decode draws no value from `rng` (`sampling::fingers::pick_class` returns before it
+        // uses `rng`), and `clean_decoded_ticks` reads its batch rows in index order. Thus the
+        // sampled render gets the same rng stream as it gets with no greedy decode.
         let decodes = [DecodeSource::Sampled, DecodeSource::Greedy];
 
-        // (1) free-run sample: teacher-forced through the song's leading aligned ticks, then
-        // the model's own output feeds back.
+        // (1) The free-run render: teacher-forced through the first grid ticks of the song.
+        // Then the output of the model feeds back.
         let seed_patches = generation::build_aligned_seed_patches(
             &seed_song,
             &self.config.io,
@@ -1043,10 +1076,10 @@ impl<'a> Env<'a> {
             &sample_dir,
             &mut st.rng,
         );
-        // (2) teacher-forced render: the same span with the REAL io fed at every tick, so what
-        // you hear is the per-tick distribution with no drift. Song ticks — the opening
-        // lead-in rides on top (`build_aligned_seed_patches`), exactly as it does in the
-        // free-run sample's seed above, so the two renders stay tick-for-tick comparable.
+        // (2) The teacher-forced render: the same span, with the REAL io fed at each tick.
+        // Thus a listener hears the distribution of each tick with no drift. The count is in
+        // ticks of the song. The lead-in comes in addition (`build_aligned_seed_patches`), as
+        // in the seed of the free-run render above. Thus the two renders align tick for tick.
         let render_ticks = self.config.sample_seed_ticks + self.config.sample_max_ticks;
         if self.config.sample_teacher_forced {
             generation::render::render_teacher_forced(
@@ -1060,7 +1093,7 @@ impl<'a> Env<'a> {
                 &mut st.rng,
             );
         }
-        // (3) the ground-truth reference, once per run — what every render is compared to.
+        // (3) The ground-truth render, once in each process. Each render compares with it.
         if !st.emitted_reference {
             generation::render::emit_quantized_song(
                 &gen_config,
@@ -1072,15 +1105,16 @@ impl<'a> Env<'a> {
             );
             st.emitted_reference = true;
         }
-        log::info!("e: {epoch}; checkpoint + samples saved to {sample_dir:?}");
+        log::info!("e: {epoch}. The checkpoint and the renders are in {sample_dir:?}.");
         st.checkpoint_timing = tokio::time::Instant::now();
 
-        // Graceful finalize for the RAM-leak mitigation: now that a fresh checkpoint is on
-        // disk, exit if this process has run past its wall-clock cap. The outer `while` loop
-        // relaunches and resumes seamlessly from the just-saved state.
+        // The clean stop of the mitigation of the host-RAM leak. A new checkpoint is on disk.
+        // Stop if this process ran longer than its wall-clock cap. The outer `while` loop
+        // starts the process again, and it resumes from the checkpoint that it just saved.
         if train_harness::runtime_capped(&st.train_start, self.config.run.max_runtime_secs) {
             log::info!(
-                "max_runtime_secs reached ({}s ≥ {}s) at e {epoch}/it {total_batch_iterations} — finalizing for restart",
+                "the process reached max_runtime_secs ({}s ≥ {}s) at e {epoch}/it \
+                 {total_batch_iterations}. Stop for the restart.",
                 st.train_start.elapsed().as_secs(),
                 self.config.run.max_runtime_secs.unwrap(),
             );
@@ -1090,9 +1124,9 @@ impl<'a> Env<'a> {
     }
 }
 
-/// The blocking training driver (runs inside `block_in_place`): build the [`Env`], load the
-/// model, init the [`TrainerState`], then drive one [`Env::run_epoch`] per streamed song
-/// until completion / runtime cap / channel end.
+/// The blocking training driver (it runs in `block_in_place`). It builds the [`Env`], loads
+/// the model and makes the [`TrainerState`]. Then it runs one [`Env::run_epoch`] for each
+/// streamed song, until the run completes, the runtime cap stops it, or the channel closes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_training(
     config: &TrainingConfig,
@@ -1106,16 +1140,16 @@ pub(super) fn run_training(
 ) {
     let env = Env::new(config, model_config, app_args, train_device);
     let mut model: IoAr = app_args.load_or_save_model(model_config, &env.train_device);
-    log::info!("Number of parameters: {}", model.num_params());
+    log::info!("number of parameters: {}", model.num_params());
 
     let mut st = env.init_state(log_dir, rng, sample_song, songs_rx);
 
-    log::info!("starting training loop");
+    log::info!("start the training loop");
     loop {
         let Ok(item) =
             tokio::runtime::Handle::current().block_on(async { st.songs_rx.recv().await })
         else {
-            // The reader channel closed — end the loop (no completion sentinel).
+            // The reader channel closed. Stop the loop (with no completion sentinel).
             break;
         };
         let (model_, outcome) = env.run_epoch(&mut st, model, item);
@@ -1125,5 +1159,5 @@ pub(super) fn run_training(
             EpochOutcome::Completed | EpochOutcome::RuntimeCapped => break,
         }
     }
-    log::info!("finished training");
+    log::info!("the training stopped");
 }

@@ -49,7 +49,7 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
 - **The batches.** Three writer agents run one at a time, with one brief:
   1. `auto_regressive/mod.rs` and `model/mod.rs` (2.4k lines), commit `0e8a331`.
   2. `model/regression.rs` and `model/tests.rs` (2.8k lines), commit `41574d5`.
-  3. `train/` (2.5k lines). This batch is in progress.
+  3. `train/` (2.5k lines), the commit of batch 3.
 - **The hard STE violations** (`ste-lint.py --enable history`), before at `21b0c82`:
 
   | File                    | Docs and comments | Messages |
@@ -57,19 +57,24 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
   | `model/mod.rs`          | 156 → 0           | 6 → 0    |
   | `model/regression.rs`   | 56 → 0            | 0 → 0    |
   | `model/tests.rs`        | 46 → 0            | 1 → 0    |
-  | `train/trainer.rs`      | 44 → open         | 10 → open |
-  | `train/aligned/mod.rs`  | 22 → open         | 0 → open |
-  | `train/mod.rs`          | 17 → open         | 0 → open |
-  | `train/aligned/tests.rs`| 12 → open         | 0 → open |
-  | `train/tests.rs`        | 4 → open          | 0 → open |
+  | `train/trainer.rs`      | 44 → 0            | 10 → 0   |
+  | `train/aligned/mod.rs`  | 22 → 0            | 0 → 0    |
+  | `train/mod.rs`          | 17 → 0            | 0 → 0    |
+  | `train/aligned/tests.rs`| 12 → 0            | 0 → 0    |
+  | `train/tests.rs`        | 4 → 0             | 0 → 0    |
   | `auto_regressive/mod.rs`| 0 → 0             | 0 → 0    |
+  | **Total**               | **357 → 0**       | **17 → 0** |
 
+  The linter does not read log strings. Each log string of the area is a
+  Strict sentence, by eye.
 - **The missing docs.** The area had 43 public items with no doc (25 in
-  `model/mod.rs`, 15 in `model/regression.rs`, 3 in `train/mod.rs`). Batches 1
-  and 2 gave a doc to the 40 items of `model/`.
-- **No logic change.** A token compare of batches 1 and 2, with the comments
+  `model/mod.rs`, 15 in `model/regression.rs`, 3 in `train/mod.rs`). Each has
+  a doc. `-W missing-docs` gives no finding in the area.
+- **No logic change.** A token compare of the 9 files, with the comments
   removed, shows only changes of string literals. No test matches a changed
-  part.
+  part. No TensorBoard tag, CLI flag, file name or persisted config field
+  changed. No script parses a changed log string. The status line of a window
+  uses `,` and `.` in place of `;`.
 - **Open question for the user: the settled mask.** `joint_metrics`
   (`model/regression.rs`, the `settled` block) marks tick `t` as settled when
   the target stack bit of tick `t + 1` is 0. The stack bit is a look-ahead bit:
@@ -87,9 +92,17 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
   - The MLP has about 10.6M parameters, not ~13M.
   - The experiment config sets `RotationKind::Complex2D`, not the model.
   - The finger block is `1+pc+octave+drum` wide, not 129.
-  - `tiny_io` has an `io_dim` of 28, not 24.
+  - `tiny_io` of the model tests has an `io_dim` of 28, not 24.
+  - The `true_key` floor is 1/132 on a melodic lane and 1/65 on the drum
+    lane, not 1/128.
+  - The grid order is `[t][lane][io]`.
 
   The full lists are in the batch reports of `tmp/t08/`.
+- **Check the intent: the reference render.** The doc of
+  `emitted_reference` (`train/trainer.rs`) said "once per run". `init_state`
+  sets it to `false` in each process. So each restart of `run.sh` writes the
+  ground-truth render again. If "once per run" is the intent, the code is the
+  bug.
 - **Check the intent:** `apply_chain_cond` gives a resting finger with a held
   key a non-zero octave correction. Only a finger before its first strike has
   an all-zero selector.
@@ -99,6 +112,9 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
   - the HAR-036 named-slot misses (88 of 248)
 
   The numbers stay in the docs, with no run name.
-- **New terms** that `GLOSSARY.md` does not have: column group
-  (`rim_gate_slots`), coordinate columns (`finger_coord_dim`), state rim,
-  content prefix (`content_width`), settled collection, tail fill.
+- **New terms** that `GLOSSARY.md` does not have:
+  - of `model/`: column group (`rim_gate_slots`), coordinate columns
+    (`finger_coord_dim`), state rim, content prefix (`content_width`),
+    settled collection, tail fill
+  - of `train/`: pre-turn lane tick, waiting tick, global tick (`t_global`),
+    sound flag, weight tilt
