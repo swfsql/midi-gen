@@ -1,8 +1,8 @@
-//! Tests for the hand-frame analyzer's segmentation logic. Every expected value is
-//! hand-derived from the module-doc semantics (onset-driven, extend → slide → move
-//! cascade, bounded lookahead fill, ±1 alteration hatch + core-pc audit, drop-highest
-//! overflow, hand-region runs, transition decomposition, running-collection probe) —
-//! never pinned to what the code returns.
+//! Tests for the hand-frame analyzer's segmentation logic. Every expected value comes by hand
+//! from the module semantics. These cover onset-driven frames, the extend-slide-move cascade,
+//! lookahead fill, the alteration hatch, the core-pc audit, overflow, hand-region runs,
+//! frame-relation counts, and the running-collection probe. Never pin a test to what the code
+//! happens to return.
 
 use super::*;
 
@@ -24,7 +24,7 @@ fn no_coll(len: usize) -> Vec<u16> {
 /// the whole set, so it is the channel's ONLY frame event.
 #[test]
 fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
-    // C D E F G C D (key classes; distinct musical steps, one onset each).
+    // C D E F G C D (key classes across distinct musical steps, one onset each).
     let onsets: Vec<Vec<usize>> = vec![
         vec![60],
         vec![62],
@@ -45,7 +45,7 @@ fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
         &mut stats,
     );
 
-    // one initial move; fill collects 62,64,65,67 (dups skipped) → frame [60,62,64,65,67].
+    // One initial move. Fill collects 62, 64, 65, 67 (dups skipped) -> frame [60, 62, 64, 65, 67].
     assert_eq!(1, stats.moves);
     assert_eq!(1, stats.initial_moves);
     assert_eq!(0, stats.extends);
@@ -54,7 +54,7 @@ fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
     assert_eq!(7, stats.onsets);
     assert_eq!(7, stats.onset_musical_steps);
     assert_eq!(1, stats.channels);
-    // the single frame serves all 7 onset musical steps; the hand-region run spans them too.
+    // The single frame serves all 7 onset musical steps, and the hand-region run spans them too.
     assert_eq!(vec![7u32], stats.seg_lens);
     assert_eq!(vec![7u32], stats.move_runs);
     // per-channel capture: 7 onsets over 1 event.
@@ -72,15 +72,15 @@ fn lookahead_fill_covers_a_whole_set_in_one_initial_move() {
     assert_eq!(1, stats.press[&0b10000]);
     // frame size 5, recorded once.
     assert_eq!(1, stats.frame_size_hist[5]);
-    // the only move is channel-initial → no command, no transition, no out-pitch probe.
+    // The only move is channel-initial -> no command, no frame relation, no out-pitch probe.
     assert!(stats.cmd_move.is_empty());
     assert_eq!(0u64, stats.trans.iter().flatten().sum::<u64>());
     assert_eq!(0, stats.out_pitches);
 }
 
-/// A short lookahead leaves future material uncovered, so in-reach growth arrives as an
-/// extend (not a move), the segment lengths split at the event, and the hand-region run
-/// stays unbroken (extends crawl within a run).
+/// A short lookahead leaves future material uncovered, so in-reach growth arrives as an extend
+/// rather than a move. Segment lengths split at the event, while the hand-region run stays
+/// unbroken because extends crawl within a run.
 #[test]
 fn out_of_frame_onset_that_fits_extends_in_place() {
     let onsets: Vec<Vec<usize>> = vec![vec![60], vec![62], vec![64]];
@@ -98,7 +98,7 @@ fn out_of_frame_onset_that_fits_extends_in_place() {
     // t0: initial move, fill sees only t1 → frame [60,62]. t2: 64 fits → extend.
     assert_eq!(1, stats.moves);
     assert_eq!(1, stats.extends);
-    // first frame served t0,t1 (2 onset musical steps); the extended frame served t2 (1).
+    // First frame served t0, t1 (2 onset musical steps). The extended frame served t2 (1).
     assert_eq!(vec![2u32, 1], stats.seg_lens);
     // no non-initial move ⇒ one unbroken hand-region run of all 3 onset musical steps.
     assert_eq!(vec![3u32], stats.move_runs);
@@ -112,14 +112,13 @@ fn out_of_frame_onset_that_fits_extends_in_place() {
     // the only move is channel-initial → no move command interned.
     assert!(stats.cmd_move.is_empty());
     assert!(stats.cmd_slide.is_empty());
-    // transition: old [60,62] pcs {0,2} vs new [60,62,64] pcs {0,2,4} — new prime.
+    // Frame relation: old [60, 62] pcs {0, 2} vs new [60, 62, 64] pcs {0, 2, 4} -> new prime.
     assert_eq!(1, stats.trans[TR_EXTEND][3]);
 }
 
-/// The ±1 hatch absorbs a chromatic neighbor without any frame event, and the audit
-/// classifies the absorbed pitch against the channel's core pc-set AND the running
-/// collection; with the hatch off the same onset forces a move (the frame is at
-/// capacity), whose Δbass is counted.
+/// The ±1 hatch absorbs a chromatic neighbor without a frame event, and the audit classifies it
+/// against the core pc-set and running collection. With the hatch off, the full frame forces a
+/// move and counts its bass delta.
 #[test]
 fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 62, 64], vec![63]];
@@ -127,7 +126,7 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
     let core_with = 1u16 << 2;
     let core_without = 0u16;
 
-    // hatch ON: 63 alters position 1 (63−1 = 62, preferred and unused) — no event.
+    // Hatch ON: 63 alters position 1 (63 - 1 = 62, preferred and unused) with no event.
     let mut on = FrameStats::default();
     analyze_channel(
         &onsets,
@@ -149,8 +148,8 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
     // t0 pressed all three positions.
     assert_eq!(1, on.press[&0b111]);
 
-    // same run with pc 2 outside the core ⇒ the alteration audits as chromatic — and
-    // with pc 2 in the CHANNEL collection (but not the song's) the probe columns split.
+    // Same run with pc 2 outside the core: the alteration audits as chromatic. With pc 2 in
+    // the channel collection (not the song collection), the probe columns split.
     let mut chroma = FrameStats::default();
     analyze_channel(
         &onsets,
@@ -188,9 +187,9 @@ fn alteration_hatch_absorbs_a_chromatic_neighbor_and_audits_its_pitch_class() {
     assert_eq!(vec![1u32, 1], off.move_runs);
     // the single-pitch frame has the empty shape ("a bare hand, anywhere").
     assert_eq!(1, off.shapes[&vec![]].count);
-    // move command: Δbass=+3 → quant_delta(3)=7; the new 1-pitch frame has no intervals.
+    // Move command: Δbass=+3 -> quant_delta(3)=7. The new 1-pitch frame has no intervals.
     assert_eq!(1, off.cmd_move[&vec![7u8]]);
-    // the frame-stressing out-pitch 63 was counted (zero mask ⇒ not in-collection).
+    // The analyzer counts frame-stressing out-pitch 63 (zero mask -> not in-collection).
     assert_eq!(1, off.out_pitches);
     assert_eq!(0, off.out_in_coll);
 }
@@ -213,14 +212,14 @@ fn overflow_at_a_move_drops_the_highest_and_presses_only_kept_positions() {
     assert_eq!(1, stats.moves);
     assert_eq!(1, stats.overflow_dropped); // 67 dropped, [60,64] kept
     assert!(stats.concrete.contains_key(&vec![60u8, 64]));
-    // 60 → bit 0, 64 → bit 1; the dropped 67 sets nothing (hatch off).
+    // 60 -> bit 0, 64 -> bit 1. The dropped 67 sets nothing (hatch off).
     assert_eq!(1, stats.press[&0b11]);
     assert_eq!(vec![1u32], stats.seg_lens);
     assert_eq!(vec![(3u64, 1u64)], stats.channel_counts);
 }
 
-/// Material above the frame top slides the hand up: the bass position is evicted, the
-/// rest keep their identity, and the hand-region run is NOT broken.
+/// Material above the frame top slides the hand up. The slide evicts the bass position, keeps
+/// the remaining positions, and leaves the hand-region run unbroken.
 #[test]
 fn upward_slide_evicts_the_bass_and_keeps_the_run_unbroken() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67], vec![69]];
@@ -252,8 +251,8 @@ fn upward_slide_evicts_the_bass_and_keeps_the_run_unbroken() {
     assert_eq!(1, stats.press[&0b100]);
     // slide command: up (1), 69 past the old top 67 by 2 → quant_delta(2)=6.
     assert_eq!(1, stats.cmd_slide[&vec![1u8, 6]]);
-    // transition: major triad (prime (3,4,5)) → [64,67,69] (necklace (2,7,3), prime
-    // (2,3,7)) — a new prime.
+    // Frame relation: major triad (prime (3,4,5)) -> [64,67,69] (necklace (2,7,3), prime
+    // (2,3,7)) -> new prime.
     assert_eq!(1, stats.trans[TR_SLIDE][3]);
     // anchored pc-set records: [0,4,7]@octave (60−1)/12=4 and [0,3,5]@octave (64−1)/12=5.
     assert_eq!(1, stats.pcset_reg[&vec![0u8, 4, 7, 104]]);
@@ -287,14 +286,13 @@ fn downward_slide_evicts_the_top() {
     assert_eq!(1, stats.cmd_slide[&vec![0u8, 10]]);
 }
 
-/// Out-of-frame onsets on BOTH sides can't be a shift — the hand relocates (move), which
-/// breaks the hand-region run. The two-level probe classifies each stressing pitch
-/// against the running collection.
+/// Out-of-frame onsets on both sides cannot slide, so the hand moves and breaks the
+/// hand-region run. The probe classifies each stressing pitch against the running collection.
 #[test]
 fn straddling_onsets_force_a_move_not_a_slide() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 64, 67], vec![55, 69]];
     let mut stats = FrameStats::default();
-    // pc(55) = 54%12 = 6 is in the t1 CHANNEL mask; the SONG mask also holds pc(69) = 8.
+    // pc(55) = 54%12 = 6 is in the t1 channel mask. The song mask also holds pc(69) = 8.
     analyze_channel(
         &onsets,
         0,
@@ -309,17 +307,17 @@ fn straddling_onsets_force_a_move_not_a_slide() {
     assert_eq!(0, stats.slides);
     assert!((stats.move_dist - 5.0).abs() < 1e-9); // |Δbass| = |55−60|
     assert_eq!(vec![1u32, 1], stats.move_runs);
-    // move command: Δbass=−5 → quant_delta(−5)=9; new frame [55,69] interval 14 → bin 13.
+    // Move command: Δbass=-5 -> quant_delta(-5)=9. New frame [55,69] interval 14 -> bin 13.
     assert_eq!(1, stats.cmd_move[&vec![9u8, 13]]);
-    // two-level probe: both out-pitches counted; only 55 (pc 6) is in the CHANNEL
-    // collection, while the wider SONG collection holds both.
+    // Probe: both out-pitches count. Only 55 (pc 6) is in the channel collection, while the
+    // wider song collection holds both.
     assert_eq!(2, stats.out_pitches);
     assert_eq!(1, stats.out_in_coll);
     assert_eq!(2, stats.out_in_song);
 }
 
-/// A "slide" that would evict the whole hand is a relocation: it degrades to a move
-/// (with its overflow handling), even though all onsets lie beyond one edge.
+/// A displacement that evicts the whole hand is a relocation. It degrades to a move (with
+/// overflow handling), even when all onsets lie beyond one edge.
 #[test]
 fn whole_hand_displacement_degrades_to_a_move() {
     let onsets: Vec<Vec<usize>> = vec![vec![60, 62], vec![70, 72, 74]];
@@ -334,18 +332,17 @@ fn whole_hand_displacement_degrades_to_a_move() {
         &mut stats,
     );
 
-    // t1: evict = 2+3−2 = 3 ≥ |frame| = 2 → move; [70,72,74] overflows to [70,72].
+    // t1: evict = 2+3-2 = 3 >= |frame| = 2 -> move. [70,72,74] overflows to [70,72].
     assert_eq!(2, stats.moves);
     assert_eq!(0, stats.slides);
     assert_eq!(1, stats.overflow_dropped);
     assert!(stats.concrete.contains_key(&vec![70u8, 72]));
-    // transition: [60,62] → [70,72] is the same shape [2] — a pure transposition.
+    // Frame relation: [60,62] -> [70,72] has the same shape [2], a pure transposition.
     assert_eq!(1, stats.trans[TR_MOVE][0]);
 }
 
-/// The same interval pattern at two transpositions in two songs collapses to ONE shape
-/// (count 2, both songs) while the concrete vocab keeps both — the cross-key reuse V3
-/// is after.
+/// The same interval pattern at two transpositions in two songs collapses to one shape (count 2,
+/// both songs). The concrete vocabulary keeps both, showing the cross-key reuse.
 #[test]
 fn transposed_repeats_share_a_shape_across_songs_but_not_a_concrete_frame() {
     let mut stats = FrameStats::default();
@@ -376,12 +373,12 @@ fn transposed_repeats_share_a_shape_across_songs_but_not_a_concrete_frame() {
     assert_eq!(2, entry.songs.len());
 }
 
-/// The transition decomposition's remaining buckets: a move between different
-/// transpositions of the SAME set class family lands in rot/inv, not new-prime.
+/// Frame-relation buckets: moves across transpositions of the same set class land in rot or inv,
+/// not new-prime.
 #[test]
 fn transition_decomposition_distinguishes_rotation_and_inversion_relations() {
-    // octave-duplicate extend: [60,62] + 74 (= 62+12) keeps the pc-set {0,2} — the
-    // shapes differ ([2] vs [2,12]) but the necklace is unchanged → rotation bucket.
+    // Octave-duplicate extend: [60,62] + 74 (= 62+12) keeps pc-set {0,2}. Shapes differ
+    // ([2] vs [2,12]), but the necklace stays equal -> rotation bucket.
     let mut rot = FrameStats::default();
     analyze_channel(
         &[vec![60], vec![62], vec![74]],
@@ -410,12 +407,12 @@ fn transition_decomposition_distinguishes_rotation_and_inversion_relations() {
     assert_eq!(1, inv.trans[TR_MOVE][2]);
 }
 
-/// Onset extraction from raw multi-hots: sustains and restrikes are not onsets (a key
-/// active on consecutive musical steps constrains nothing twice), releases re-arm.
+/// Onset extraction from raw multi-hots: held keys and restrikes are not onsets (a key
+/// sounding on consecutive musical steps constrains nothing twice). Releases re-arm.
 #[test]
 fn channel_onsets_marks_only_newly_active_keys() {
-    // 129-wide multi-hots; key class 60 sounds at t0..t1 (sustain), rests at t2, re-onsets
-    // at t3; key 64 joins at t1.
+    // 129-wide multi-hots: key class 60 sounds at t0..t1 (held), rests at t2, and re-onsets at
+    // t3. Key 64 joins at t1.
     let mut t0 = vec![0f32; 129];
     t0[60] = 1.;
     let mut t1 = vec![0f32; 129];
@@ -429,22 +426,22 @@ fn channel_onsets_marks_only_newly_active_keys() {
     assert_eq!(vec![vec![60usize], vec![64], vec![], vec![60]], onsets,);
 }
 
-/// The core pc-set takes pitch classes in descending onset-count order until the
-/// coverage target is met; raising coverage to 1.0 pulls in the rare tail.
+/// The core pc-set takes pitch classes in descending onset-count order until they reach the
+/// coverage goal. Raising coverage to 1.0 pulls in the rare tail.
 #[test]
 fn core_pc_mask_covers_the_requested_onset_mass() {
     // 10 onsets of key class 1 (pc 0), 10 of class 5 (pc 4), 1 of class 8 (pc 7).
     let mut onsets: Vec<Vec<usize>> = vec![vec![1]; 10];
     onsets.extend(vec![vec![5]; 10]);
     onsets.push(vec![8]);
-    // 90% of 21 = 18.9 → ceil 19: pc0 (10) + pc4 (20 ≥ 19) suffice; pc 7 excluded.
+    // 90% of 21 = 18.9 -> ceil 19: pc0 (10) + pc4 (20 >= 19) suffice, excluding pc 7.
     assert_eq!((1 << 0) | (1 << 4), core_pc_mask(&onsets, 0.90));
     // full coverage pulls in the rare pc 7 as well.
     assert_eq!((1 << 0) | (1 << 4) | (1 << 7), core_pc_mask(&onsets, 1.0));
 }
 
-/// The rotation fold canonicalizes anchor choice within a collection; the T·I fold —
-/// and ONLY that fold — conflates major and minor triads (the classic (037) warning).
+/// The rotation fold canonicalizes anchor choice within a collection. Only the T*I fold
+/// conflates major and minor triads (the classic (037) warning).
 #[test]
 fn interval_necklace_is_rotation_canonical_and_prime_folds_inversion() {
     // C-major triad {0,4,7}: cyclic intervals (4,3,5) → minimal rotation (3,5,4).
@@ -463,8 +460,8 @@ fn interval_necklace_is_rotation_canonical_and_prime_folds_inversion() {
     // the same collection anchored at a different member folds to the same class:
     // C-major triad anchored at E is {0,3,8} (E,G,C).
     assert_eq!(interval_necklace(&[0, 4, 7]), interval_necklace(&[0, 3, 8]));
-    // a single pc has the wrap-only necklace [12]; the whole-tone scale is
-    // rotation-symmetric so every rotation is already canonical.
+    // A single pc has the wrap-only necklace [12]. The whole-tone scale is rotation-symmetric,
+    // so every rotation is already canonical.
     assert_eq!(vec![12u8], interval_necklace(&[0]));
     assert_eq!(vec![2u8; 6], interval_necklace(&[0, 2, 4, 6, 8, 10]));
 }
@@ -501,9 +498,9 @@ fn symmetry_ladder_conflates_major_and_minor_only_at_the_prime_fold() {
     assert_eq!(1, stats.shape_binned[&vec![3u8, 4]]);
 }
 
-/// The collection tracker modulates when the pc budget is exceeded, its probe masks
-/// carry the PRE-move collection on modulation musical steps (while the post masks carry the
-/// new one), and transposed triads fold to one collection class.
+/// The collection tracker modulates when an onset exceeds the pc budget. Probe masks hold the
+/// pre-move collection on modulation musical steps and the new one afterward. Transposed triads
+/// fold to one collection class.
 #[test]
 fn track_collection_modulates_and_folds_transposed_collections() {
     // pcs 0,4,7 (C-major triad material) then 6,10,1 (F#-major triad material).
@@ -511,22 +508,22 @@ fn track_collection_modulates_and_folds_transposed_collections() {
     let mut stats = CollectionStats::default();
     let trace = track_collection(&onsets, 3, 20, &mut stats);
 
-    // t0: initial move {0} + fill {4,7} → cap; t3: pc 6 can't fit → modulation to
-    // {6} + fill {10,1}.
+    // t0: initial move {0} + fill {4,7} -> cap. t3: pc 6 cannot fit -> modulation to {6} +
+    // fill {10,1}.
     assert_eq!(2, stats.moves);
     assert_eq!(1, stats.initial);
     assert_eq!(0, stats.extends);
     assert_eq!(6, stats.onsets);
     assert_eq!(1, stats.channels);
-    // probe masks: initial pushes the post-move collection {0,4,7} = 145; the t3
-    // modulation pushes the PRE-move collection; afterwards the new {1,6,10} = 1090.
+    // Probe masks: initial pushes post-move {0,4,7} = 145. The t3 modulation pushes pre-move
+    // {0,4,7}, and later musical steps push {1,6,10} = 1090.
     let c_major = (1 << 0) | (1 << 4) | (1 << 7);
     let f_sharp = (1 << 1) | (1 << 6) | (1 << 10);
     assert_eq!(
         vec![c_major, c_major, c_major, c_major, f_sharp, f_sharp],
         trace.probe
     );
-    // post masks switch AT the modulation musical step; the modulation is flagged there.
+    // Post masks switch at the modulation musical step, where `moved` flags the change.
     assert_eq!(
         vec![c_major, c_major, c_major, f_sharp, f_sharp, f_sharp],
         trace.post
@@ -540,9 +537,8 @@ fn track_collection_modulates_and_folds_transposed_collections() {
     assert_eq!(2, stats.primes[&vec![3u8, 4, 5]]);
 }
 
-/// A new degree within the pc budget joins by a collection extend (no modulation), the
-/// masks reflect the grown collection immediately — and the SETTLED segment masks
-/// back-propagate the fully-accreted collection over the whole segment.
+/// A new degree within the pc budget joins by a collection extend without modulation. Masks
+/// reflect the grown collection at once, and settled masks propagate it back over the segment.
 #[test]
 fn track_collection_extends_within_capacity() {
     let onsets: Vec<Vec<usize>> = vec![vec![1], vec![3]]; // pcs 0 then 2
@@ -561,9 +557,8 @@ fn track_collection_extends_within_capacity() {
     assert_eq!(1, stats.classes[&vec![2u8, 10]]);
 }
 
-/// Degree mapping: pitch → octave·|C| + rank-in-collection + 1, monotone in pitch;
-/// out-of-collection pcs are counted unmapped; a diatonic scale run maps to CONSECUTIVE
-/// degrees.
+/// Degree mapping: `pitch -> octave * |C| + rank + 1`, monotone in pitch. Out-of-collection
+/// pitch classes drop and count as unmapped. A diatonic scale run maps to consecutive degrees.
 #[test]
 fn degree_onsets_maps_scale_runs_to_consecutive_degrees() {
     // C D E F G (keys 61,63,65,66,68 = pcs 0,2,4,5,7 at octave 5) over the C-major
@@ -627,8 +622,8 @@ fn degree_space_scale_run_is_a_single_frame_of_unit_intervals() {
     assert_eq!(1, stats.shapes[&vec![1u8, 1, 1, 1]].count); // consecutive degrees
 }
 
-/// Interval binning is exact within the octave and bands beyond; the nearest-member
-/// delta is signed and prefers the lower member on equidistant ties.
+/// Interval binning is exact within the octave and bands beyond. Nearest-member delta returns a
+/// signed interval and prefers the lower member on equidistant ties.
 #[test]
 fn bin_interval_and_nearest_member_delta_are_exact() {
     assert_eq!(1, bin_interval(1));
@@ -643,8 +638,8 @@ fn bin_interval_and_nearest_member_delta_are_exact() {
     assert_eq!(1, nearest_member_delta(63, &[62, 64]));
 }
 
-/// Perplexity of a uniform 4-symbol distribution is exactly 4; nearest-rank percentiles
-/// hit the documented ranks (u32 and f64 variants).
+/// Perplexity of a uniform 4-symbol distribution is 4. Nearest-rank percentiles hit the
+/// documented ranks for both `u32` and `f64` slices.
 #[test]
 fn ppl_and_percentile_helpers_are_exact() {
     assert!((ppl([2u64, 2, 2, 2].into_iter()) - 4.0).abs() < 1e-9);

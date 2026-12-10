@@ -1,126 +1,66 @@
-//! **V3 hand-frame feasibility diagnostic, iteration 2** (read-only, corpus-wide, no
-//! model, no tensors).
+//! Hand-frame and running-collection diagnostic for `--stage sanity` (read-only, corpus-wide,
+//! no model, no tensors).
 //!
-//! Probes the proposed V3 representation — io = a hand **frame** (an ascending tuple of
-//! ≤ `note_on_fingers` concrete key classes: a set-theoretic "hand position") plus
-//! per-finger **press** bits indexing into it, with keys DERIVED (frame position ×
-//! index) and never named in io — by running a deterministic bounded-lookahead frame
-//! segmentation over every note-bearing melodic channel and measuring whether the corpus
-//! has the **rare-command structure** the idea depends on. This is the first
-//! kill/green-light check before any model rework (the same genre as `finger_bands`,
-//! whose transition-rarity numbers set the ppl strategy).
+//! This module measures a hand-frame representation for melodic channels. A hand **frame** is an
+//! ascending tuple of at most `note_on_fingers` key classes, paired with per-finger press bits
+//! that index into the frame. Keys come from frame position and press index. The analyzer scans
+//! every note-bearing melodic channel in `--corpus` with deterministic bounded lookahead.
 //!
-//! **Analyzer semantics** (the doctrine choices, mirrored from the V3 spec):
-//! - **Onset-driven with held-note pinning**: only *newly struck* keys constrain the
-//!   frame; a sounding key struck under an earlier frame stays pinned to it (pianist
-//!   pivot), so sustains and restrikes never force frame churn.
-//! - **Frame events** (each = ONE io change in V3 — a single stack tick, like an
-//!   instrument change), tried in cascade order:
-//!   1. **extend** — the out-of-frame onsets fit in place (`|frame|+n ≤ F`);
-//!   2. **slide** (slide variants only) — they don't fit but ALL lie beyond one edge of
-//!      the frame: the hand shifts, evicting exactly enough positions from the opposite
-//!      edge (a pianist hand shift; degenerates to a move if it would evict the whole
-//!      hand). Slides close frame segments but NOT "hand-region runs" (below);
-//!   3. **move** — rebuild from this musical step's onsets + a **bounded-lookahead fill**
-//!      (earliest-first future onsets up to `F` positions — the hand pre-positions over
-//!      the upcoming material; this is where the deliberate, structured non-causality
-//!      lives). A channel's first placement is a move (counted, reported `channel-initial`).
-//! - **Alteration hatch** (on/off variant): an out-of-frame onset within ±1 semitone of
-//!   an *unused* frame position is absorbed as a per-finger alteration instead of
-//!   triggering an event (`p−1` preferred, deterministic). The **audit** classifies
-//!   each absorption against the channel's **core pc-set** (smallest pc set covering
-//!   ≥ `CORE_COVERAGE` of the channel's onset mass): in-core = the hatch is eating scale
-//!   material (⇒ must be first-class io or dropped), out-of-core = the intended
-//!   chromatic escape.
-//! - **Overflow**: more simultaneous onsets than `F` at a move drops the highest
-//!   (MovingHand's convention).
+//! The diagnostic also runs under `--stage sanity` and exposes `settled_musical_step_masks`
+//! for the `note_on/in_mask` metric (ADR-0008). No analyzer output enters the io or the loss.
 //!
-//! **Read the report as**: `ONSETS/EVENT` = how many notes each hand position serves —
-//! the headline; ≲ a few ⇒ frames churn like notes and V3 is dead, ≳ 10–50 with a
-//! factorable reusable alphabet ⇒ green light. **Hand-region runs** (onset musical steps
-//! between MOVES; extends/slides don't close them) tell whether crawling melodies are
-//! served by cheap shifts instead of full rebuilds — iteration 1's short segment medians
-//! were the open caveat. The **factored vocab** line sizes the frame-command factors
-//! separately: pc-set (the set-class-flavored alphabet) × voicing (shape given pc-set —
-//! exact, since the shape determines its pc-set) × bass-octave anchor bits; iteration 1
-//! showed the flat shape vocab (12–19k) doesn't enumerate but pc-sets fold ~10×. The
-//! **per-channel** percentiles + the worst-channels listing locate frame-hostile material
-//! (short-median channels) and check for corpus bimodality.
+//! **Analyzer semantics**:
+//! - **Onset-driven with held-note pinning**: only newly struck keys constrain the frame. A
+//!   sounding key struck under an earlier frame stays pinned to it, so held keys and restrikes
+//!   cause no frame churn.
+//! - **Frame events** (one io change per event, tried in order):
+//!   1. **extend**: out-of-frame onsets fit in place (`|frame| + n <= F`).
+//!   2. **slide** (when enabled): all out-of-frame onsets lie beyond one edge of the frame. The
+//!      hand shifts and evicts positions from the opposite edge, keeping at least one old
+//!      position. A slide ends a frame segment, not a hand-region run.
+//!   3. **move**: rebuilds the frame from this musical step's onsets plus a bounded-lookahead
+//!      fill (earliest-first future onsets up to `F` positions). A channel's first placement is
+//!      an initial move (`channel-initial`).
+//! - **Alteration hatch** (when enabled): an unused frame position within ±1 semitone absorbs an
+//!   out-of-frame onset as a per-finger alteration (`p - 1` preferred). The audit classifies
+//!   each absorption against the channel's **core pc-set**. That core set is the smallest pc-set
+//!   covering at least `CORE_COVERAGE` of the channel's onset mass.
+//! - **Overflow**: more than `F` simultaneous onsets at a move drop the highest key classes
+//!   (the `MovingHand` convention).
 //!
-//! **Iteration 3** adds two spec-sizing metrics. (1) The **symmetry ladder**: the frame
-//! vocabulary re-interned under successively coarser folds — concrete → transposition
-//! (shape) → octave (bass-anchored pc-set) → rotation (set class, canonical
-//! cyclic-interval necklace) → inversion (prime form) — each rung's ppl drop = the bits
-//! that symmetry explains, i.e. the budget a weight-sharing prior of that symmetry would
-//! buy. ⚠️The T·I rung is measurement ONLY — prime forms conflate major/minor triads
-//! (both fold to (3,4,5)); never bake inversion equivalence into the representation. A
-//! side rung bins shape intervals (exact ≤ 12, bands beyond) to price coarsening large
-//! leaps. (2) **Command accounting**: the actual incremental command symbols the V3 io
-//! would emit — extend = quant-binned signed interval(s) to the nearest pre-extend
-//! member; slide = direction + quant-binned interval(s) past the old edge; move
-//! (non-initial) = quant-binned Δbass + the new frame's binned shape — interned per
-//! class and reported as vocab / ppl / amortized bits per onset musical step, plus the 4-way
-//! class-selection entropy (none/extend/slide/move): together the V3 event-io budget.
+//! **Reported metrics**:
+//! - `ONSETS/EVENT` counts how many notes each hand position serves. **Hand-region runs** count
+//!   onset musical steps between moves, because extends and slides stay inside one run.
+//! - **Symmetry ladder**: re-interns frames across concrete tuples, transposition (`shape`),
+//!   octave (bass-anchored pc-set), rotation (set class, canonical necklace), and inversion
+//!   (prime form). Prime form is for measurement only because it conflates major and minor
+//!   triads. A side rung bins shape intervals (`<= 12` exact, bands beyond).
+//! - **Factored vocabulary**: separates pc-set, voicing (shape given pc-set), and bass-octave
+//!   anchor bits (`100 + octave`).
+//! - **Command accounting**: measures the command budget across `extend` (nearest-member
+//!   interval), `slide` (direction and intervals past the old edge), and non-initial `move`
+//!   (bass delta and binned shape). It adds 4-way class entropy.
+//! - **Event relations**: classifies each old-to-new frame change hierarchically as same shape
+//!   (transposition), same necklace (rotation), same prime (inversion), or new prime.
+//! - **Per-channel percentiles** and worst channels (at least `WORST_MIN_ONSETS` onsets).
 //!
-//! **Iteration 4** tests the two-level (collection × window) hypothesis behind "group
-//! ops as hand commands". (1) **Transition decomposition**: every frame event's old→new
-//! pair classified hierarchically — same shape (pure transposition) → same necklace
-//! (rotation-related) → same prime (inversion-related) → new prime — per event class:
-//! the direct test of whether hand movements are group operations at the WINDOW level
-//! (adjacent windows over a scale are generally NOT group-related — C-D-E-F-G vs
-//! D-E-F-G-A are different set classes — so low T/rot/inv shares here argue the group
-//! coordinates belong to the COLLECTION level). (2) **Running-collection probe**: the
-//! same analyzer re-run on pc space — collection = ≤K pitch classes, extend vs move
-//! (= MODULATION) events, lookahead fill — at K ∈ `COLLECTION_CAPS`, reporting
-//! modulation rarity and the collection-class vocabulary. The K=`CANONICAL_COLLECTION_CAP`
-//! tracker's per-musical-step masks feed the per-variant **two-level probe**: the fraction of
-//! alterations and frame-stressing out-pitches that are in-collection — the mass that
-//! degree-indexed presses over a collection would absorb without chromatic machinery.
-//! Mask semantics: on a (non-initial) modulation musical step the PRE-move collection (a
-//! pitch only counts absorbable if it didn't itself require the modulation); the post-update
-//! collection otherwise; frame-initial events don't count out-pitches (channel seeds).
+//! **Running-collection probe** (channel and song scope):
+//! - Runs the extend/move cascade on pitch-class masks of capacity `K` in `COLLECTION_CAPS`,
+//!   with `COLLECTION_LOOKAHEAD` lookahead. Rebuilds are modulations.
+//! - Per-musical-step masks from `K = CANONICAL_COLLECTION_CAP` feed the channel-and-song
+//!   probe. On a non-initial modulation musical step, the probe reads the pre-move collection.
+//!   Otherwise it reads the post-update collection. Initial moves count no out-pitches.
+//! - Song scope pools all melodic channels per musical step (union, deduplicated). This is
+//!   measurement only, with no per-channel or per-song embeddings in the model.
+//! - **Time-weighted occupancy** counts onset musical steps under each settled segment
+//!   collection from `segment_final_masks`, avoiding accretion smear.
 //!
-//! **Iteration 5** re-expresses the window machinery in **DEGREE SPACE**: each pitch
-//! maps to `octave·|C| + rank(pc in C) + 1`, where `C` is the channel's SETTLED segment
-//! collection — the K=`CANONICAL_COLLECTION_CAP` tracker's segment-final mask (a
-//! backward pass replaces each accretion stage with its segment's fully-grown
-//! collection, so only real modulations (~1/channel) cause remapping; the ~2–3% chromatic
-//! residue sits inside the K=9 slack and simply becomes extra degrees). The same
-//! extend/slide/move cascade + command accounting then runs on the degree line (hatch
-//! N/A — a scale step IS ±1 degree); the falsifiable prediction is that move/slide
-//! symbol ppls collapse and the frame-command budget drops well below pitch-space's
-//! ~0.83 b/onset musical step. Also adds the **time-weighted occupancy** metric (onset
-//! musical steps under each settled collection class), fixing iteration-4's accretion smear on the
-//! collection vocabulary. Design note (user, 2026-07-16): the channel↔collection
-//! correlation must NOT be baked in as per-channel metadata or specialized embeddings —
-//! the collection stays dynamic io the model reads/emits (like the instrument), so it
-//! can in principle be changed mid-stream; degrees here are relative to whatever
-//! collection is current, carrying no channel identity.
+//! **Degree space**: maps each pitch to `octave * |C| + rank(pc in C) + 1`, where `C` is the
+//! channel's settled segment collection (`K = CANONICAL_COLLECTION_CAP`). It runs the same
+//! extend/slide/move cascade and command accounting without the alteration hatch.
 //!
-//! **Iteration 6** adds the **SONG-level collection tracker**: all melodic channels'
-//! onsets pooled per musical step (union, deduped) into one stream, tracked at the same
-//! K's — testing whether run 5's long-tailed per-channel occupancy is a sparse-channel SUBSET
-//! artifact (channels realizing fragments of a shared ambient scale). Reports song-level
-//! modulation rarity + time-weighted occupancy, the per-song distinct-pc histogram
-//! (how chromatic songs are; whether the K caps bind at song level), and extends the
-//! per-variant two-level probe with a vs-SONG-collection column. MEASUREMENT only: per
-//! the user constraint (2026-07-17), V3 gets NO per-channel and NO per-song embeddings —
-//! the collection stays dynamic in-stream io (like the instrument); pooling is the
-//! diagnostic's view, not an io shape.
-//!
-//! Iteration-1 baseline (2026-07-16, no slides): ONSETS/EVENT 8.5–31.8 over the k ×
-//! hatch grid; moves were k-invariant under hatch OFF (36010 — mathematically forced:
-//! eager earliest-first fill ≡ lazy extend accretion). Slides break that invariant by
-//! design (memberships diverge once evictions happen). Iteration-2 run: crawling
-//! confirmed (runs p50 ~20 ≫ segment p50 ~4; relocations ~1.3% of onset musical steps), hatch
-//! 81–84% in-core ⇒ alteration must be first-class io, and the LAZY inversion (small k +
-//! incremental commands beats eager prefill ⇒ near-causal analyzer). Iteration-3 run:
-//! frame-command budget 0.7–1.9 b/onset musical step vs press ~4.9 b; set-class/prime vocab
-//! saturates at 324/203 across all variants (a corpus constant); interval binning free.
-//!
-//! Drums (ch9) are excluded (unpitched — frames are meaningless there; V3 keeps a
-//! separate representation for them). Works on RAW musical-step note-on content (no
-//! finger assignment, no stack expansion — V3 replaces that machinery).
+//! Channel 9 (drums) has no pitch frames, so the analyzer skips it. The analyzer reads raw
+//! musical-step `note_on` content with no finger assignment and no stack expansion.
 
 use crate::song::io::IoConfig;
 use crate::song::note_sequence::{NoteSequenceConfig, notes_sequence};
@@ -136,8 +76,8 @@ const LOOKAHEADS: [usize; 3] = [4, 20, 80];
 /// Onset-mass coverage defining a channel's **core pc-set** for the alteration audit.
 const CORE_COVERAGE: f64 = 0.90;
 
-/// Minimum channel onsets to qualify for the worst-channels listing (tiny channels have
-/// trivially poor ratios — one initial move over a handful of notes).
+/// Minimum channel onsets to qualify for the worst-channels listing. Tiny channels have poor
+/// ratios from one initial move over a handful of notes.
 const WORST_MIN_ONSETS: u64 = 200;
 
 /// Running-collection tracker capacities (pitch classes a "scale" may hold): 7 = strict
@@ -147,15 +87,16 @@ const COLLECTION_CAPS: [usize; 2] = [7, 9];
 /// Lookahead (musical steps) for the collection tracker's modulation rebuilds.
 const COLLECTION_LOOKAHEAD: usize = 20;
 
-/// The tracker capacity whose per-musical-step masks feed the per-variant two-level probe.
+/// The tracker capacity whose per-musical-step masks feed the channel-and-song probe across
+/// configurations.
 const CANONICAL_COLLECTION_CAP: usize = 9;
 
-/// Transition rows (event class) and columns (old→new frame relation).
+/// Event-class table indices (`trans` first dimension).
 const TR_EXTEND: usize = 0;
 const TR_SLIDE: usize = 1;
 const TR_MOVE: usize = 2;
 
-/// One analyzer configuration (a report is emitted per configuration).
+/// One analyzer configuration. The analyzer prints one report for each configuration.
 struct FrameParams {
     /// Frame capacity = `IoConfig::note_on_fingers` (positions a hand can cover).
     fingers: usize,
@@ -174,8 +115,8 @@ struct ShapeEntry {
     songs: HashSet<u32>,
 }
 
-/// Channel identity for the worst-channels listing (built once; index-aligned with every
-/// variant's `FrameStats::channel_counts`).
+/// Channel identity for the worst-channels listing. This slice aligns by index with each
+/// configuration's `FrameStats::channel_counts`.
 struct ChannelMeta {
     song: String,
     channel: usize,
@@ -187,28 +128,28 @@ struct ChannelMeta {
 struct FrameStats {
     /// Note-bearing melodic channels analyzed.
     channels: u64,
-    /// Musical steps scanned (including silent ones).
+    /// Musical steps scanned (including empty musical steps).
     musical_steps: u64,
     /// Musical steps with ≥ 1 onset.
     onset_musical_steps: u64,
     /// Total struck keys.
     onsets: u64,
-    /// Frame rebuilds (includes each channel's initial placement — see `initial_moves`).
+    /// Frame rebuilds, including each channel's initial placement (see `initial_moves`).
     moves: u64,
-    /// Channel-initial placements (subset of `moves`; no Δbass, no real "change").
+    /// Channel-initial placements (subset of `moves` with no bass change).
     initial_moves: u64,
     /// In-place frame growths.
     extends: u64,
-    /// Edge-coherent shifts (slide variants only).
+    /// Edge-coherent shifts (slide configurations only).
     slides: u64,
     /// Σ positions evicted over slides (mean = shift magnitude in positions).
     slide_evicted: u64,
     /// Σ |Δ bass| over slides (semitones).
     slide_dist: f64,
-    /// Out-of-frame onsets absorbed by the ±1 hatch (alteration variants only).
+    /// Out-of-frame onsets absorbed by the ±1 hatch (alteration configurations only).
     alterations: u64,
-    /// Alterations whose absolute pitch class is in the channel's core pc-set (scale
-    /// material — the hatch doing structural work, not chromatic escapes).
+    /// Alterations whose pitch class lies in the channel's core pc-set (scale material rather
+    /// than chromatic escapes).
     alt_in_core: u64,
     /// Simultaneous onsets beyond `fingers` dropped at a move (highest-first).
     overflow_dropped: u64,
@@ -223,18 +164,18 @@ struct FrameStats {
     frame_size_hist: Vec<u64>,
     /// Concrete frames (absolute key tuples) → occurrence count (vocab size metric).
     concrete: HashMap<Vec<u8>, u64>,
-    /// Shapes (successive intervals — transposition-invariant) → count + song set.
+    /// Shapes (successive intervals, transposition-invariant) mapped to count and song set.
     shapes: HashMap<Vec<u8>, ShapeEntry>,
-    /// Shapes with quant-binned intervals ([`bin_interval`]) → count: the ladder's
-    /// side rung pricing the coarsening of large leaps.
+    /// Shapes with quant-binned intervals ([`bin_interval`]) mapped to count. This side rung
+    /// prices the coarsening of large leaps.
     shape_binned: HashMap<Vec<u8>, u64>,
     /// Pc-sets (intervals from bass mod 12, sorted, deduped) → count.
     pcsets: HashMap<Vec<u8>, u64>,
-    /// Set classes (canonical cyclic-interval necklaces, [`interval_necklace`]) → count:
-    /// the rotation fold of the ladder.
+    /// Set classes (canonical necklaces from [`interval_necklace`]) mapped to count.
+    /// This is the rotation fold of the symmetry ladder.
     necklace: HashMap<Vec<u8>, u64>,
-    /// Prime forms (necklace ∧ inverted necklace, [`prime_necklace`]) → count: the T·I
-    /// fold — measurement only, never a representation choice.
+    /// Prime forms (necklace and inverted necklace min from [`prime_necklace`]) mapped to count.
+    /// This is for measurement only, never for representation.
     prime: HashMap<Vec<u8>, u64>,
     /// Pc-set + bass-octave byte (`100 + octave`) → count: the anchored factor.
     pcset_reg: HashMap<Vec<u8>, u64>,
@@ -249,19 +190,18 @@ struct FrameStats {
     cmd_move: HashMap<Vec<u8>, u64>,
     /// Per onset musical step press bitmask over frame positions → count.
     press: HashMap<u16, u64>,
-    /// Per channel `(onsets, events)` — index-aligned with the driver's `ChannelMeta` list.
+    /// Per-channel `(onsets, events)`, aligned by index with the driver's `ChannelMeta` list.
     channel_counts: Vec<(u64, u64)>,
-    /// `[event class][relation]` transition counts: rows [`TR_EXTEND`]/[`TR_SLIDE`]/
-    /// [`TR_MOVE`] (moves non-initial); columns same-shape(T) / same-necklace(rot) /
-    /// same-prime(inv) / new-prime.
+    /// `[event class][relation]` frame-change counts. Indices use [`TR_EXTEND`], [`TR_SLIDE`],
+    /// and [`TR_MOVE`] (non-initial). Columns record same-shape, same-necklace, same-prime, and
+    /// new-prime counts.
     trans: [[u64; 4]; 3],
-    /// Alterations whose pc is in the running collection at that musical step (two-level
-    /// probe).
+    /// Alterations whose pitch class lies in the running collection at that musical step.
     alt_in_coll: u64,
     /// Frame-event out-pitches (post-hatch, non-initial events) + those in-collection.
     out_pitches: u64,
     out_in_coll: u64,
-    /// The same two probe counters against the SONG-level pooled collection.
+    /// Same two probe counters against the song-level pooled collection.
     alt_in_song: u64,
     out_in_song: u64,
 }
@@ -281,15 +221,15 @@ struct CollectionStats {
     primes: HashMap<Vec<u8>, u64>,
     /// `[size]` = events that produced a collection of that many pcs.
     size_hist: Vec<u64>,
-    /// Time-weighted occupancy: onset musical steps spent under each SETTLED segment
-    /// collection's class (necklace / prime) — the accretion-smear-free vocabulary.
+    /// Time-weighted occupancy: onset musical steps spent under each settled segment
+    /// collection's class (necklace or prime). This avoids accretion smear in the vocabulary.
     occupancy: HashMap<Vec<u8>, u64>,
     occupancy_prime: HashMap<Vec<u8>, u64>,
 }
 
 /// Per-musical-step outputs of one [`track_collection`] pass over a channel.
 struct CollectionTrace {
-    /// Probe masks for the two-level probe (PRE-move on non-initial modulation musical
+    /// Probe masks for the channel-and-song probe (pre-move on non-initial modulation musical
     /// steps).
     probe: Vec<u16>,
     /// Post-update collection at each musical step.
@@ -323,8 +263,8 @@ pub async fn frame_analysis(
             }
         }
     }
-    // degree-space variants: same cascade on the degree line; the hatch is N/A there
-    // (a scale step IS ±1 degree — absorbing it would erase genuine melody).
+    // Degree-space configurations: same cascade on degrees, without the alteration hatch.
+    // A ±1 degree change is a normal diatonic interval, not a chromatic alteration.
     let mut degree_variants: Vec<(FrameParams, FrameStats)> = Vec::new();
     for slide in [false, true] {
         for lookahead in LOOKAHEADS {
@@ -362,12 +302,12 @@ pub async fn frame_analysis(
             let channels = notes_sequence(smf, note_sequence_config, io_config);
             let song_idx = song_count;
             song_count += 1;
-            // first pass: per-channel onsets + metadata (the channel analyses run after the
-            // song-level tracker so its masks exist).
+            // First pass: per-channel onsets and metadata. Channel analyses run after the
+            // song-level tracker builds its masks.
             let mut melodic_channels: Vec<(Vec<Vec<usize>>, u16)> = Vec::new();
             for (ichannel, channel) in channels.channels.iter().enumerate() {
                 if ichannel == 9 || channel.notes.is_empty() {
-                    continue; // drums are unpitched — frames are meaningless there.
+                    continue; // Channel 9 (drums) has no pitch frames.
                 }
                 let onsets = channel_onsets(channel.notes.iter().map(|t| t.note_on.as_slice()));
                 if onsets.iter().all(|o| o.is_empty()) {
@@ -389,8 +329,7 @@ pub async fn frame_analysis(
             if melodic_channels.is_empty() {
                 continue;
             }
-            // song-level pooled stream: the ambient-scale view (measurement only — io
-            // stays in-stream; no per-song anything).
+            // Song-level pooled stream for measurement only (no analyzer output enters io).
             let pooled = pool_onsets(melodic_channels.iter().map(|(o, _c)| o.as_slice()));
             let mut song_masks: Vec<u16> = Vec::new();
             for (cap, cs) in song_coll_stats.iter_mut() {
@@ -450,19 +389,17 @@ pub async fn frame_analysis(
         Ok(())
     })?;
 
-    log::info!("scanned {song_count} songs (ch9/drums excluded)");
+    log::info!("scanned {song_count} songs without channel 9 drums");
     log::info!(
-        "=== running-collection tracker, per-CHANNEL (the frame analyzer on pc space; \
-         lookahead {COLLECTION_LOOKAHEAD} musical steps; the K={CANONICAL_COLLECTION_CAP} masks \
-         feed the probe's CHANNEL column) ===",
+        "=== Channel running-collection tracker (lookahead {COLLECTION_LOOKAHEAD} musical steps). \
+         K={CANONICAL_COLLECTION_CAP} masks feed the CHANNEL probe column. ===",
     );
     for (cap, cs) in &coll_stats {
         report_collections(*cap, cs);
     }
     log::info!(
-        "=== running-collection tracker, SONG-level (all melodic channels pooled per musical step — \
-         tests the sparse-channel subset hypothesis; MEASUREMENT only, io stays in-stream; \
-         the K={CANONICAL_COLLECTION_CAP} masks feed the probe's SONG column) ===",
+        "=== Song running-collection tracker (pooled melodic channels). \
+         K={CANONICAL_COLLECTION_CAP} masks feed the SONG probe column (measurement only). ===",
     );
     for (cap, cs) in &song_coll_stats {
         report_collections(*cap, cs);
@@ -474,7 +411,7 @@ pub async fn frame_analysis(
         .map(|(n, &c)| format!("{n}:{c}"))
         .collect();
     log::info!(
-        "  song distinct-pc content (melodic channels, whole song; pcs:songs): {}",
+        "  song distinct-pc counts across melodic channels (pcs:songs): {}",
         pc_hist.join(" "),
     );
     let headlines: Vec<String> = variants
@@ -491,10 +428,8 @@ pub async fn frame_analysis(
         .collect();
 
     log::info!(
-        "=== DEGREE-SPACE window analysis (pitch → octave·|C| + rank + 1 on the \
-         K={CANONICAL_COLLECTION_CAP} SETTLED segment collection; accretion churn removed \
-         by segment-final masks; hatch N/A — a scale step IS ±1 degree) === unmapped \
-         onsets={unmapped} (overflow-dropped pcs)",
+        "=== Degree-space analysis on K={CANONICAL_COLLECTION_CAP} settled collections. \
+         Unmapped overflow onsets={unmapped}. ===",
     );
     let dheadlines: Vec<String> = degree_variants
         .iter()
@@ -508,13 +443,11 @@ pub async fn frame_analysis(
         })
         .collect();
 
-    // frame-hostile channels, flagship variant (k=20, hatch ON, slide ON): the material a
-    // V3 rework would struggle with — check for bimodality / a hostile genre before
-    // committing.
+    // Flagship configuration (k=20, hatch ON, slide ON): list channels with the lowest ratios.
     let flagship = variants
         .iter()
         .position(|(p, _s)| p.lookahead == 20 && p.alteration && p.slide)
-        .expect("flagship variant is constructed above");
+        .expect("variants contains the k=20 alteration slide configuration");
     let stats = &variants[flagship].1;
     let mut worst: Vec<(f64, usize)> = stats
         .channel_counts
@@ -525,8 +458,8 @@ pub async fn frame_analysis(
         .collect();
     worst.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     log::info!(
-        "=== frame-hostile channels (flagship k=20 hatch ON slide ON; channels ≥{WORST_MIN_ONSETS} \
-         onsets, worst onsets/event; {} qualifying of {}) ===",
+        "=== Lowest onsets/event channels (k=20, hatch ON, slide ON, >= {WORST_MIN_ONSETS} \
+         onsets): {} qualifying of {} ===",
         worst.len(),
         stats.channel_counts.len(),
     );
@@ -542,24 +475,21 @@ pub async fn frame_analysis(
     }
 
     log::info!(
-        "=== verdict — ONSETS PER FRAME EVENT (how many notes one hand position serves; \
-         ≲ a few = frames churn like notes ⇒ V3 dead, ≳ 10–50 with a factorable reusable \
-         alphabet = green light) === {}",
+        "=== Pitch-space verdict (onsets per frame event): {} ===",
         headlines.join("  |  "),
     );
     log::info!(
-        "=== degree-space verdict — ONSETS/EVENT @ frame-command b/onset musical step (compare \
-         the pitch-space flagship ≈ 0.83 b) === {}",
+        "=== Degree-space verdict (onsets/event at command bits per onset musical step): {} ===",
         dheadlines.join("  |  "),
     );
     Ok(())
 }
 
-/// Per-MUSICAL-STEP settled-collection masks for one channel's musical-step note-on multi-hots —
-/// the reference of the trainer's **in-mask probability mass** metric (the canonical
-/// K=[`CANONICAL_COLLECTION_CAP`] tracker + [`segment_final_masks`]). MEASUREMENT ONLY
-/// by the standing V3 io principle: these masks feed metrics, never io and never the
-/// loss — the model must DISCOVER the scale correlation, not be given it.
+/// Per-musical-step settled-collection masks for one channel's musical-step note-on multi-hots.
+///
+/// This helper feeds the trainer's `note_on/in_mask` metric using `K =`
+/// [`CANONICAL_COLLECTION_CAP`] and [`segment_final_masks`]. The masks feed only metrics, never
+/// the io or the loss (ADR-0008).
 pub(crate) fn settled_musical_step_masks<'a>(
     note_ons: impl Iterator<Item = &'a [f32]>,
 ) -> Vec<u16> {
@@ -574,10 +504,10 @@ pub(crate) fn settled_musical_step_masks<'a>(
     segment_final_masks(&trace)
 }
 
-/// Per-musical-step **onset** lists from the note-on multi-hots of a channel. An onset is a
-/// key active now that was not active at the previous musical step (ascending; index 0 = the
-/// rest sentinel, skipped). Sustains and restrikes are NOT onsets: a restrike keeps its key
-/// in the active sets of both musical steps. Held-note pinning falls out of this for free.
+/// Per-musical-step onset lists from the note-on multi-hots of a channel. An onset is a key
+/// sounding in the current musical step that did not sound before (index 0 is the rest sentinel
+/// and skipped). Held keys and restrikes keep their key sounding across consecutive musical
+/// steps, so they are not onsets.
 fn channel_onsets<'a>(note_ons: impl Iterator<Item = &'a [f32]>) -> Vec<Vec<usize>> {
     let mut prev: BTreeSet<usize> = BTreeSet::new();
     let mut out = Vec::new();
@@ -623,11 +553,11 @@ fn core_pc_mask(onsets: &[Vec<usize>], coverage: f64) -> u16 {
     mask
 }
 
-/// Run the frame segmentation over one channel's per-musical-step onset lists. `core_pcs` = the
-/// channel's core pc-set (alteration audit); `collection` = the canonical per-CHANNEL
-/// running-collection masks and `song_collection` = the canonical SONG-level pooled
-/// masks (two-level probe, both columns). See the module docs for the event cascade;
-/// every branch here is pinned by a hand-derived test.
+/// Run the frame segmentation over one channel's per-musical-step onset lists.
+///
+/// `core_pcs` is the channel's core pc-set for the alteration audit. `collection` holds the
+/// canonical channel running-collection masks, and `song_collection` holds the canonical
+/// song-level pooled masks. Hand-derived tests pin every branch here.
 fn analyze_channel(
     onsets: &[Vec<usize>],
     core_pcs: u16,
@@ -649,7 +579,7 @@ fn analyze_channel(
     for (t, onset) in onsets.iter().enumerate() {
         stats.musical_steps += 1;
         if onset.is_empty() {
-            continue; // silence: the hand stays put for free.
+            continue; // No onset: the hand holds its frame.
         }
         any = true;
         stats.onset_musical_steps += 1;
@@ -669,8 +599,8 @@ fn analyze_channel(
         }
         if params.alteration {
             out.retain(|&p| {
-                // p ≥ 1 (the rest sentinel is never an onset), so p−1 can't underflow;
-                // p−1 preferred over p+1 — deterministic tie-break.
+                // p >= 1 (the rest sentinel is never an onset), so p - 1 cannot underflow.
+                // Tie-break prefers p - 1 over p + 1.
                 for q in [p - 1, p + 1] {
                     if let Ok(i) = frame.binary_search(&q)
                         && !used[i]
@@ -693,8 +623,8 @@ fn analyze_channel(
             });
         }
 
-        // two-level probe: frame-stressing out-pitches (post-hatch, non-initial events)
-        // classified against the running collection — the mass degree-presses absorb.
+        // Probe: classify out-pitches (post-hatch, non-initial events) against running masks.
+        // This measures the mass that degree presses absorb.
         if !frame.is_empty() {
             for &p in &out {
                 stats.out_pitches += 1;
@@ -708,7 +638,7 @@ fn analyze_channel(
         }
 
         if !out.is_empty() {
-            // frame event (= exactly one io change in V3, a single stack tick).
+            // Frame event: one frame change at this musical step.
             if !frame.is_empty() {
                 stats.seg_lens.push(seg);
             }
@@ -722,9 +652,8 @@ fn analyze_channel(
             let up = !initial && out.iter().all(|&p| p > *frame.last().unwrap());
             let down = !initial && out.iter().all(|&p| p < frame[0]);
             if !initial && !over {
-                // extend: the out onsets fit in place — the hand stretches, no relocation.
-                // command symbol: per added pitch, its interval to the nearest member of
-                // the PRE-extend frame (captured before the mutation).
+                // Extend: out onsets fit in place without relocating the hand.
+                // Command symbol: binned interval from each added pitch to the nearest old member.
                 let sym: Vec<u8> = out
                     .iter()
                     .map(|&p| quant_delta(nearest_member_delta(p, &frame)))
@@ -736,9 +665,8 @@ fn analyze_channel(
                 stats.extends += 1;
                 stats.trans[TR_EXTEND][relation(&old_sig, &frame_sig(&frame))] += 1;
             } else if params.slide && (up || down) && evict < frame.len() {
-                // slide: shift the hand — evict from the edge opposite the new material.
-                // command symbol: direction + per admitted pitch, its interval past the
-                // OLD edge (captured before the mutation).
+                // Slide: shift the hand and evict positions from the opposite edge.
+                // Command symbol: direction plus binned interval past the old edge for each pitch.
                 let mut sym = vec![u8::from(up)];
                 if up {
                     let top = *frame.last().unwrap();
@@ -808,9 +736,8 @@ fn analyze_channel(
             record_frame(&frame, song_idx, stats);
         }
 
-        // press bitmask over the (final) frame's positions: exact members first, then —
-        // hatch variants only — alterations claim their ±1 neighbor's bit; overflow-dropped
-        // onsets set no bit.
+        // Press bitmask over frame positions: exact members first, then alterations if enabled.
+        // Overflow-dropped onsets set no bit.
         let mut mask: u16 = 0;
         let mut taken = vec![false; frame.len()];
         for &p in onset {
@@ -850,11 +777,11 @@ fn analyze_channel(
     }
 }
 
-/// Record a just-changed frame in the vocabularies + the size histogram. Shape =
-/// successive intervals (a single-pitch frame has the empty shape — "a bare hand,
-/// anywhere"); pc-set = intervals from the bass mod 12, sorted + deduped; the anchored
-/// variant appends the bass octave as `100 + (bass−1)/12` (unambiguous: pc bytes are
-/// 0..=11 and exactly one anchor byte is appended).
+/// Record a changed frame in the vocabularies and size histogram.
+///
+/// The shape is the list of successive intervals (empty for a single-pitch frame). The pc-set
+/// holds intervals from the bass mod 12, sorted and deduplicated. The anchored entry appends
+/// `100 + (bass - 1) / 12` to the pc-set (unambiguous because pc bytes are in `0..=11`).
 fn record_frame(frame: &[usize], song_idx: u32, stats: &mut FrameStats) {
     debug_assert!(!frame.is_empty());
     let size = frame.len();
@@ -883,9 +810,9 @@ fn record_frame(frame: &[usize], song_idx: u32, stats: &mut FrameStats) {
     *stats.pcset_reg.entry(pcr).or_insert(0) += 1;
 }
 
-/// A frame's (shape, necklace, prime) signature for the transition decomposition. Same
-/// derivations as [`record_frame`]; each is a function of the previous (shape → pcs →
-/// necklace → prime), so equality checks nest hierarchically.
+/// Build a frame's `(shape, necklace, prime)` signature for frame-change classification. Each
+/// component derives from the previous (`shape -> pcs -> necklace -> prime`), so equality
+/// checks nest hierarchically.
 fn frame_sig(frame: &[usize]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     debug_assert!(!frame.is_empty());
     let shape: Vec<u8> = frame.windows(2).map(|w| (w[1] - w[0]) as u8).collect();
@@ -898,9 +825,8 @@ fn frame_sig(frame: &[usize]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (shape, neck, prime)
 }
 
-/// Old→new frame relation, checked hierarchically (same shape ⇒ same necklace ⇒ same
-/// prime): 0 = same shape (pure transposition), 1 = same necklace (rotation-related),
-/// 2 = same prime (inversion-related), 3 = new prime.
+/// Classify an old-to-new frame change: `0` = same shape (transposition), `1` = same necklace
+/// (rotation), `2` = same prime (inversion), `3` = new prime.
 fn relation(old: &(Vec<u8>, Vec<u8>, Vec<u8>), new: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> usize {
     if old.0 == new.0 {
         0
@@ -913,12 +839,11 @@ fn relation(old: &(Vec<u8>, Vec<u8>, Vec<u8>), new: &(Vec<u8>, Vec<u8>, Vec<u8>)
     }
 }
 
-/// Run the running-collection tracker over one channel: the frame analyzer's extend/move
-/// cascade on PC space (collection = bitmask of ≤ `cap` pitch classes; a move = a
-/// MODULATION, rebuilt from the musical step's pcs — dropping the highest on overflow — plus a
-/// lookahead fill). Returns the per-musical-step [`CollectionTrace`] (probe masks with their
-/// pre-/post-move semantics, post-update masks, modulation flags) and accumulates the
-/// tracker's corpus stats.
+/// Run the running-collection tracker over one channel.
+///
+/// This runs the extend/move cascade on 12-bit pitch-class masks of at most `cap` bits. Moves
+/// (modulations) rebuild from the musical step's pitch classes (dropping the highest on
+/// overflow) plus a `lookahead` fill. Returns [`CollectionTrace`] and updates `stats`.
 fn track_collection(
     onsets: &[Vec<usize>],
     cap: usize,
@@ -944,7 +869,7 @@ fn track_collection(
             if new != 0 {
                 let initial = c == 0;
                 if !initial && (c | new).count_ones() as usize <= cap {
-                    // extend: a new degree admitted in place — no modulation.
+                    // Extend: admit new pitch classes in place without a modulation.
                     c |= new;
                     stats.extends += 1;
                     probe = c;
@@ -953,7 +878,7 @@ fn track_collection(
                     let before = c;
                     let mut nc = musical_step_pcs;
                     while nc.count_ones() as usize > cap {
-                        // overflow: drop the highest pc (deterministic; rare).
+                        // Overflow: drop the highest pitch class deterministically.
                         nc &= !(1 << (15 - nc.leading_zeros()));
                     }
                     'fill: for future in onsets.iter().take(t + 1 + lookahead).skip(t + 1) {
@@ -987,9 +912,10 @@ fn track_collection(
     trace
 }
 
-/// Pool several channels' per-musical-step onset lists into one SONG-level stream: per
-/// musical step, the union of all channels' onsets (sorted, deduped). Channels may be ragged;
-/// the pooled length is the longest channel's.
+/// Pool per-musical-step onset lists across channels into one song-level stream.
+///
+/// Each musical step takes the sorted, deduplicated union of all channels' onsets. Output
+/// length equals the longest channel length.
 fn pool_onsets<'a>(channels: impl Iterator<Item = &'a [Vec<usize>]>) -> Vec<Vec<usize>> {
     let mut pooled: Vec<Vec<usize>> = Vec::new();
     for channel in channels {
@@ -1039,10 +965,10 @@ fn record_occupancy(mask: u16, stats: &mut CollectionStats) {
     *stats.occupancy.entry(neck).or_insert(0) += 1;
 }
 
-/// Map a channel's onsets into DEGREE space against the settled segment collections:
-/// pitch `p` (key class) → `octave·|C| + rank(pc in C) + 1` (1-based; monotone in
-/// pitch). Pcs outside the settled collection (overflow-dropped at a modulation) are
-/// skipped and counted as unmapped. Returns `(degree onsets, unmapped)`.
+/// Map a channel's onsets into degree space using the settled segment collections.
+///
+/// Each pitch `p` maps to `octave * |C| + rank(pc in C) + 1`. The function skips pitch classes
+/// outside the settled mask and counts them as unmapped. Returns `(degree_onsets, unmapped)`.
 fn degree_onsets(onsets: &[Vec<usize>], finals: &[u16]) -> (Vec<Vec<usize>>, u64) {
     debug_assert_eq!(onsets.len(), finals.len());
     let mut out = Vec::with_capacity(onsets.len());
@@ -1073,15 +999,15 @@ fn record_collection(c: u16, stats: &mut CollectionStats) {
         stats.size_hist.resize(size + 1, 0);
     }
     stats.size_hist[size] += 1;
-    // anchor at the lowest pc — the rotation fold makes the anchor choice immaterial.
+    // Anchor at the lowest pitch class. The rotation fold makes anchor choice immaterial.
     let rel: Vec<u8> = pcs.iter().map(|&pc| pc - pcs[0]).collect();
     let neck = interval_necklace(&rel);
     *stats.primes.entry(prime_necklace(&neck)).or_insert(0) += 1;
     *stats.classes.entry(neck).or_insert(0) += 1;
 }
 
-/// Ascending frame interval → a small bin: exact within an octave (1..=12), `13` for
-/// 13..=24, `14` beyond — prices coarsening large leaps in shapes/move commands.
+/// Map an ascending frame interval to a compact bin: exact for `1..=12`, `13` for `13..=24`,
+/// and `14` beyond. This prices coarsening large leaps in shapes and move commands.
 fn bin_interval(d: u8) -> u8 {
     if d <= 12 {
         d
@@ -1092,9 +1018,8 @@ fn bin_interval(d: u8) -> u8 {
     }
 }
 
-/// Signed interval from pitch `p` to its nearest member of `frame` (ascending,
-/// non-empty). Equidistant ties prefer the LOWER member (first minimal |Δ| wins while
-/// scanning ascending) — deterministic.
+/// Signed interval from pitch `p` to its nearest member of ascending non-empty `frame`.
+/// Equidistant ties prefer the lower member deterministically.
 fn nearest_member_delta(p: usize, frame: &[usize]) -> i32 {
     let mut best: Option<(u32, i32)> = None;
     for &m in frame {
@@ -1107,12 +1032,12 @@ fn nearest_member_delta(p: usize, frame: &[usize]) -> i32 {
     best.expect("frame is non-empty").1
 }
 
-/// **Rotation fold (set class)**: the canonical cyclic-interval necklace of a
-/// bass-anchored pc-set (sorted, deduped, starts at 0). The cyclic successive-interval
-/// vector (summing to 12; a single pc → `[12]`) is rotation-covariant with the choice
-/// of anchor, so its lexicographically minimal rotation is a canonical representative
-/// of the pc-set's transposition+rotation class — e.g. the C-major triad anchored at C
-/// `{0,4,7}` and at E `{0,3,8}` both fold to `(3,5,4)`.
+/// Compute the canonical cyclic-interval necklace (set class) of a bass-anchored pc-set.
+///
+/// The caller passes `pcs` as a sorted, deduplicated slice starting at `0`. Its cyclic interval
+/// vector sums to `12` (a single pitch class gives `[12]`). Its lexicographically minimal
+/// rotation puts transpositions and rotations in one canonical class, such as `(3, 5, 4)` for
+/// C-major `{0, 4, 7}` and `{0, 3, 8}`.
 fn interval_necklace(pcs: &[u8]) -> Vec<u8> {
     debug_assert!(!pcs.is_empty() && pcs[0] == 0);
     let mut iv: Vec<u8> = pcs.windows(2).map(|w| w[1] - w[0]).collect();
@@ -1180,7 +1105,7 @@ fn fpercentile(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
-/// One transition row as `T x% / rot x% / inv x% / new-prime x% (n=…)`.
+/// Format one frame-change count entry as `T x% / rot x% / inv x% / new-prime x% (n=...)`.
 fn rel_str(row: &[u64; 4]) -> String {
     let n: u64 = row.iter().sum();
     if n == 0 {
@@ -1211,9 +1136,9 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
         .map(|(s, &c)| format!("{s}:{:.1}%", c as f64 / events.max(1) as f64 * 100.))
         .collect();
     log::info!(
-        "  K={cap}: modulations={} [initial {}], extends={} → onsets/modulation={:.1}, \
-         onsets/event={:.1}; classes: necklace vocab={} ppl {:.1} (top-1 {:.1}%, top-3 \
-         {:.1}%), prime vocab={} ppl {:.1}; sizes at events: {}",
+        "  K={cap}: modulations={} (initial {}), extends={}, onsets/modulation={:.1}, \
+         onsets/event={:.1}. Necklace vocab={} ppl {:.1} (top-1 {:.1}%, top-3 {:.1}%). \
+         Prime vocab={} ppl {:.1}. Event sizes: {}.",
         stats.moves,
         stats.initial,
         stats.extends,
@@ -1233,9 +1158,8 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
     let occ_top =
         |n: usize| occ.iter().take(n).sum::<u64>() as f64 / occ_total.max(1) as f64 * 100.;
     log::info!(
-        "       time-weighted occupancy (onset musical steps under the SETTLED segment \
-         collection — accretion-smear-free): necklace vocab={} ppl {:.1} (top-1 {:.1}%, \
-         top-3 {:.1}%, top-10 {:.1}%); prime vocab={} ppl {:.1}",
+        "       settled occupancy: necklace vocab={} ppl {:.1} (top-1 {:.1}%, top-3 {:.1}%, \
+         top-10 {:.1}%). Prime vocab={} ppl {:.1}.",
         stats.occupancy.len(),
         ppl(stats.occupancy.values().copied()),
         occ_top(1),
@@ -1246,11 +1170,10 @@ fn report_collections(cap: usize, stats: &CollectionStats) {
     );
 }
 
-/// Emit one DEGREE-SPACE configuration's slim report (only the fields that are
-/// meaningful on the degree line: events, segments/runs, degree-shapes, presses, and
-/// the command accounting — the pitch-semantic metrics (pc-sets, ladder, factored,
-/// two-level probe) don't apply). Returns `(onsets/event, frame-command b/onset musical step)`
-/// for the degree verdict line.
+/// Emit one degree-space configuration's slim report.
+///
+/// Logs only degree-valid fields (events, segments, runs, degree shapes, presses, and command
+/// accounting). Returns `(onsets/event, command bits per onset musical step)`.
 fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     let events = stats.moves + stats.extends + stats.slides;
     let ope = stats.onsets as f64 / events.max(1) as f64;
@@ -1275,8 +1198,8 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     runs.sort_unstable();
     let run_mean = runs.iter().map(|&s| s as f64).sum::<f64>() / runs.len().max(1) as f64;
     log::info!(
-        "  segments: mean={seg_mean:.1} p50={} p90={}; hand-region runs: mean={run_mean:.1} \
-         p50={} p90={} p99={}{}",
+        "  segments: mean={seg_mean:.1} p50={} p90={}. Hand-region runs: mean={run_mean:.1} \
+         p50={} p90={} p99={}.{}",
         percentile(&segs, 0.50),
         percentile(&segs, 0.90),
         percentile(&runs, 0.50),
@@ -1284,7 +1207,7 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
         percentile(&runs, 0.99),
         if params.slide {
             format!(
-                "; slides mean evicted {:.2} pos, |Δbass-degree| mean {:.1}",
+                " Slides evicted mean {:.2} positions, |Δbass-degree| mean {:.1}.",
                 stats.slide_evicted as f64 / stats.slides.max(1) as f64,
                 stats.slide_dist / stats.slides.max(1) as f64,
             )
@@ -1294,8 +1217,8 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     );
     let ppl_press = ppl(stats.press.values().copied());
     log::info!(
-        "  degree-shapes: vocab={} (ppl {:.1}); frame sizes p(8)={:.1}%; press patterns: \
-         vocab={}, ppl={ppl_press:.1}",
+        "  degree-shapes: vocab={} (ppl {:.1}). Frame size 8 share={:.1}%. Press patterns: \
+         vocab={}, ppl={ppl_press:.1}.",
         stats.shapes.len(),
         ppl(stats.shapes.values().map(|e| e.count)),
         stats.frame_size_hist.get(8).copied().unwrap_or(0) as f64 / events.max(1) as f64 * 100.,
@@ -1320,9 +1243,9 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
         + amort(stats.slides, ppl_cs)
         + amort(stats.moves - stats.initial_moves, ppl_cm);
     log::info!(
-        "  command accounting: class-select H={h_class:.3} b; extend vocab={} ppl {ppl_ce:.1}, \
-         slide vocab={} ppl {ppl_cs:.1}, move[non-init] vocab={} ppl {ppl_cm:.1} → \
-         frame-command total ≈ {total:.3} b/onset musical step (+ press {:.2} b)",
+        "  command accounting: class H={h_class:.3} b. Extend vocab={} ppl {ppl_ce:.1}, \
+         slide vocab={} ppl {ppl_cs:.1}, move vocab={} ppl {ppl_cm:.1}. \
+         Command total is {total:.3} b/onset musical step, press is {:.2} b.",
         stats.cmd_extend.len(),
         stats.cmd_slide.len(),
         stats.cmd_move.len(),
@@ -1331,8 +1254,7 @@ fn report_degree(params: &FrameParams, stats: &FrameStats) -> (f64, f64) {
     (ope, total)
 }
 
-/// Emit one configuration's report; returns its onsets-per-event headline for the
-/// cross-variant verdict line.
+/// Emit one configuration's report. Returns its onsets-per-event ratio for the verdict line.
 fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     let events = stats.moves + stats.extends + stats.slides;
     let ope = stats.onsets as f64 / events.max(1) as f64;
@@ -1362,7 +1284,8 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     segs.sort_unstable();
     let seg_mean = segs.iter().map(|&s| s as f64).sum::<f64>() / segs.len().max(1) as f64;
     log::info!(
-        "  segments (onset musical steps under one frame): mean={seg_mean:.1} p50={} p90={} p99={} max={}",
+        "  segments (onset musical steps under one frame): \
+         mean={seg_mean:.1} p50={} p90={} p99={} max={}",
         percentile(&segs, 0.50),
         percentile(&segs, 0.90),
         percentile(&segs, 0.99),
@@ -1372,7 +1295,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     runs.sort_unstable();
     let run_mean = runs.iter().map(|&s| s as f64).sum::<f64>() / runs.len().max(1) as f64;
     log::info!(
-        "  hand-region runs (onset musical steps between MOVES; slides/extends crawl within a run): \
+        "  hand-region runs (onset musical steps between moves): \
          mean={run_mean:.1} p50={} p90={} p99={} max={}",
         percentile(&runs, 0.50),
         percentile(&runs, 0.90),
@@ -1417,15 +1340,14 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         sizes.join(" ")
     );
     log::info!(
-        "  transitions (old→new frame relation): extend {}; slide {}; move[non-init] {}",
+        "  frame relations: extend {}. Slide {}. Non-initial move {}.",
         rel_str(&stats.trans[TR_EXTEND]),
         rel_str(&stats.trans[TR_SLIDE]),
         rel_str(&stats.trans[TR_MOVE]),
     );
     log::info!(
-        "  two-level probe (K={CANONICAL_COLLECTION_CAP}): vs the CHANNEL collection — \
-         alterations in-collection {:.1}% of {}, frame-event out-pitches {:.1}% of {}; \
-         vs the SONG collection — alterations {:.1}%, out-pitches {:.1}%",
+        "  probe (K={CANONICAL_COLLECTION_CAP}): channel in-collection alterations {:.1}% of {} \
+         and out-pitches {:.1}% of {}. Song alterations {:.1}% and out-pitches {:.1}%.",
         stats.alt_in_coll as f64 / stats.alterations.max(1) as f64 * 100.,
         stats.alterations,
         stats.out_in_coll as f64 / stats.out_pitches.max(1) as f64 * 100.,
@@ -1443,9 +1365,8 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         stats.pcsets.len(),
     );
     log::info!(
-        "  factored: pc-set ppl {ppl_pcs:.1} × voicing (shape|pc-set, exact — a shape \
-         determines its pc-set) ppl {:.1}; bass-octave anchor adds {:.2} bits \
-         (pc-set×octave: vocab={}, ppl {ppl_pcr:.1})",
+        "  factored: pc-set ppl {ppl_pcs:.1}, voicing (shape|pc-set) ppl {:.1}. \
+         Bass-octave anchor adds {:.2} bits (pc-set×octave vocab={}, ppl {ppl_pcr:.1}).",
         ppl_shape / ppl_pcs.max(1e-9),
         ppl_pcr.max(1.).log2() - ppl_pcs.max(1.).log2(),
         stats.pcset_reg.len(),
@@ -1456,12 +1377,10 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     let ppl_prime = ppl(stats.prime.values().copied());
     let fold_bits = |from: f64, to: f64| from.max(1.).log2() - to.max(1.).log2();
     log::info!(
-        "  symmetry ladder (fold chain; [+b] = bits that fold explains — the \
-         weight-sharing budget; T·I is measurement ONLY): concrete {} (ppl {ppl_conc:.1}) \
-         → T/shape {} (ppl {ppl_shape:.1}) [+{:.2}] → octave/pc-set {} (ppl {ppl_pcs:.1}) \
-         [+{:.2}] → rotation/set-class {} (ppl {ppl_neck:.1}) [+{:.2}] → T·I/prime {} \
-         (ppl {ppl_prime:.1}) [+{:.2}]; side: shape quant-binned {} (ppl {ppl_shape_b:.1}) \
-         [+{:.2} vs shape]",
+        "  symmetry ladder: concrete {} (ppl {ppl_conc:.1}), T/shape {} (ppl {ppl_shape:.1}, \
+         +{:.2} b), octave/pc-set {} (ppl {ppl_pcs:.1}, +{:.2} b). Rotation/set-class {} \
+         (ppl {ppl_neck:.1}, +{:.2} b), T·I/prime {} (ppl {ppl_prime:.1}, +{:.2} b). \
+         Binned shape {} (ppl {ppl_shape_b:.1}, +{:.2} b vs shape).",
         stats.concrete.len(),
         stats.shapes.len(),
         fold_bits(ppl_conc, ppl_shape),
@@ -1484,7 +1403,7 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         .map(|e| e.count)
         .sum();
     log::info!(
-        "  shape reuse: top-10 shapes cover {:.1}% of events; multi-song shapes cover {:.1}%",
+        "  shape reuse: top-10 shapes cover {:.1}% of events. Multi-song shapes cover {:.1}%.",
         top10 as f64 / total_ev.max(1) as f64 * 100.,
         multi_song as f64 / total_ev.max(1) as f64 * 100.,
     );
@@ -1493,9 +1412,8 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
         "  press patterns (per onset musical step position bitmask): vocab={}, ppl={ppl_press:.1}",
         stats.press.len(),
     );
-    // command accounting: the V3 event-io budget. Class selection (none/extend/slide/
-    // move — ≤1 event per onset musical step, so the classes partition onset musical steps) + each
-    // class's symbol alphabet, amortized to bits per onset musical step.
+    // Command accounting: class selection (none/extend/slide/move, at most 1 event per onset
+    // musical step) plus each class's symbol alphabet, amortized per onset musical step.
     let os = stats.onset_musical_steps.max(1) as f64;
     let none = stats.onset_musical_steps - (stats.moves + stats.extends + stats.slides);
     let h_class: f64 = [none, stats.extends, stats.slides, stats.moves]
@@ -1514,10 +1432,10 @@ fn report(params: &FrameParams, stats: &FrameStats) -> f64 {
     let b_sli = amort(stats.slides, ppl_cs);
     let b_mov = amort(stats.moves - stats.initial_moves, ppl_cm);
     log::info!(
-        "  command accounting: class-select H={h_class:.3} b/onset musical step (none {:.1}% / extend \
-         {:.1}% / slide {:.1}% / move {:.1}%); symbols: extend vocab={} ppl {ppl_ce:.1} \
-         ({b_ext:.3} b), slide vocab={} ppl {ppl_cs:.1} ({b_sli:.3} b), move[non-init] \
-         vocab={} ppl {ppl_cm:.1} ({b_mov:.3} b)",
+        "  command accounting: class H={h_class:.3} b/onset musical step (none {:.1}%, extend \
+         {:.1}%, slide {:.1}%, move {:.1}%). Extend vocab={} ppl {ppl_ce:.1} ({b_ext:.3} b), \
+         slide vocab={} ppl {ppl_cs:.1} ({b_sli:.3} b), move vocab={} \
+         ppl {ppl_cm:.1} ({b_mov:.3} b).",
         none as f64 / os * 100.,
         stats.extends as f64 / os * 100.,
         stats.slides as f64 / os * 100.,
