@@ -23,6 +23,8 @@ pub struct SliceBatch {
     pub seq_len: usize,
     /// Number of event slots per slice.
     pub max_events: usize,
+    /// `true` when at least one slice position in the batch is right-padded.
+    pub has_padding: bool,
     /// Right-padding mask, `[b, m]`, `true` on padded slices past a song end.
     pub slice_pad_bm: Tensor<2, Bool>,
     /// Delta-time class index (`0..DELTA_BINS`), `[b, m]`.
@@ -61,6 +63,20 @@ impl SliceBatch {
         max_events: usize,
         device: &Device,
     ) -> Self {
+        Self::from_windows_padded(slices_per_row, harmony_per_row, max_events, 0, device)
+    }
+
+    /// Pack slice windows into one right-padded [`SliceBatch`] of length at least `min_seq_len`.
+    ///
+    /// Setting `min_seq_len = max_window_slices` keeps every training step at a fixed tensor shape
+    /// so the GPU memory pool avoids allocator fragmentation across variable-length songs.
+    pub fn from_windows_padded(
+        slices_per_row: &[&[Slice]],
+        harmony_per_row: &[&[[f32; PITCH_BINS]]],
+        max_events: usize,
+        min_seq_len: usize,
+        device: &Device,
+    ) -> Self {
         assert!(!slices_per_row.is_empty(), "batch must hold at least one row");
         assert_eq!(slices_per_row.len(), harmony_per_row.len());
         assert!(max_events > 0, "max_events must be positive");
@@ -70,13 +86,15 @@ impl SliceBatch {
         );
 
         let b = slices_per_row.len();
-        let m = slices_per_row
+        let max_real = slices_per_row
             .iter()
             .map(|s| s.len())
             .max()
             .unwrap_or(0);
+        let m = max_real.max(min_seq_len);
         assert!(m > 0, "batch must hold at least one slice");
         let k = max_events;
+        let has_padding = slices_per_row.iter().any(|s| s.len() < m);
 
         let bm = b * m;
         let bmk = b * m * k;
@@ -151,6 +169,7 @@ impl SliceBatch {
             batch_size: b,
             seq_len: m,
             max_events: k,
+            has_padding,
             slice_pad_bm: Tensor::<2, Bool>::from_data(TensorData::new(pad_host, [b, m]), device),
             delta_bm: make_i2(delta_host),
             ev_kind_bmk: make_i3(kind_host),
@@ -187,6 +206,7 @@ impl SliceBatch {
             batch_size: self.batch_size,
             seq_len: len,
             max_events: self.max_events,
+            has_padding: self.has_padding,
             slice_pad_bm: self.slice_pad_bm.clone().narrow(1, start, len),
             delta_bm: self.delta_bm.clone().narrow(1, start, len),
             ev_kind_bmk: self.ev_kind_bmk.clone().narrow(1, start, len),

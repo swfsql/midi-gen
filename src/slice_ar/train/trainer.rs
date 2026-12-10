@@ -327,7 +327,7 @@ impl<'a> Env<'a> {
         }
 
         let mut caches: Vec<Mamba3Cache> = model.layers.zero_caches(b, &self.train_device);
-        let mut cursors = ClassCursors::new(max_len);
+        let mut cursors = ClassCursors::new(max_len.max(self.config.max_window_slices));
 
         for win_idx in 0.. {
             let start = self.config.window_start(win_idx);
@@ -365,10 +365,11 @@ impl<'a> Env<'a> {
                 self.plain_device.memory_cleanup();
             }
 
-            let batch = SliceBatch::from_windows(
+            let batch = SliceBatch::from_windows_padded(
                 &slice_refs,
                 &harm_refs,
                 self.config.slice.max_events_per_slice,
+                self.config.max_window_slices,
                 &self.plain_device,
             );
             let (out, next_caches) = model.forward_regression(&batch, caches, &mut cursors);
@@ -492,7 +493,7 @@ impl<'a> Env<'a> {
             top_p: self.config.sample_top_p,
         };
 
-        // 1. Seedless free runs (sampled and greedy).
+        // 1. Seedless free run (sampled).
         let seedless_s = rollout_song(
             &valid,
             &self.plain_device,
@@ -508,22 +509,7 @@ impl<'a> Env<'a> {
         )
         .expect("failed to write seedless sampled render");
 
-        let seedless_g = rollout_song(
-            &valid,
-            &self.plain_device,
-            None,
-            self.config.sample_max_slices,
-            DecodeMode::Greedy,
-            &mut st.rng,
-        );
-        write_song_mid(
-            &seedless_g,
-            &self.config.slice,
-            &sample_dir.join("seedless-greedy.mid"),
-        )
-        .expect("failed to write seedless greedy render");
-
-        // 2. Seeded continuation and teacher-forced renders on the fixed sample song.
+        // 2. Seeded continuations and teacher-forced render on the fixed sample song.
         if let Some(seed_song) = &st.sample_song {
             let seed_len = self.config.sample_seed_slices.min(seed_song.len());
             let seed_prefix = &seed_song.slices[..seed_len];
@@ -574,21 +560,6 @@ impl<'a> Env<'a> {
                     &sample_dir.join("teacher-forced-sampled.mid"),
                 )
                 .expect("failed to write teacher-forced sampled render");
-
-                let tf_g = render_teacher_forced_song(
-                    &valid,
-                    &self.plain_device,
-                    seed_song,
-                    tf_limit,
-                    DecodeMode::Greedy,
-                    &mut st.rng,
-                );
-                write_song_mid(
-                    &tf_g,
-                    &self.config.slice,
-                    &sample_dir.join("teacher-forced-greedy.mid"),
-                )
-                .expect("failed to write teacher-forced greedy render");
             }
 
             if !st.emitted_reference {
@@ -605,6 +576,9 @@ impl<'a> Env<'a> {
                 st.emitted_reference = true;
             }
         }
+
+        drop(valid);
+        self.plain_device.memory_cleanup();
 
         info!("Saved checkpoint and renders into {sample_dir:?}.");
         st.checkpoint_timing = tokio::time::Instant::now();

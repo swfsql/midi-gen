@@ -627,27 +627,44 @@ impl SliceAr {
         usize::from(self.start_latents() > 0 && cursors.stack == 0)
     }
 
+    /// Embed all event slots of `batch` once into `[b, m, k, d_inner]`.
+    fn embed_batch_events(&self, batch: &SliceBatch) -> Tensor<4> {
+        let b = batch.batch_size;
+        let m = batch.seq_len;
+        let k = batch.max_events;
+        assert_eq!(self.max_events_per_slice, k);
+        let n = b * m;
+        self.event_embed
+            .embed_grid(
+                batch.ev_kind_bmk.clone().reshape([n, k]),
+                batch.ev_instr_bmk.clone().reshape([n, k]),
+                batch.ev_group_bmk.clone().reshape([n, k]),
+                batch.ev_pitch_bmk.clone().reshape([n, k]),
+                batch.ev_pc_bmk.clone().reshape([n, k]),
+                batch.ev_oct_bmk.clone().reshape([n, k]),
+                batch.ev_drum_bmk.clone().reshape([n, k]),
+                batch.ev_dur_bmk.clone().reshape([n, k]),
+                batch.ev_tempo_bmk.clone().reshape([n, k]),
+                batch.ev_kit_bmk.clone().reshape([n, k]),
+            )
+            .reshape([b, m, k, self.d_inner])
+    }
+
     /// Encode each slice of `batch` with the bidirectional intra-slice encoder into `[b, m, d_model]`.
     pub fn encode_slices(&self, batch: &SliceBatch) -> Tensor<3> {
+        let ev_bmkd = self.embed_batch_events(batch);
+        self.encode_slices_with_embs(batch, ev_bmkd)
+    }
+
+    /// Encode each slice of `batch` using precomputed event embeddings `ev_bmkd` (`[b, m, k, d_inner]`).
+    fn encode_slices_with_embs(&self, batch: &SliceBatch, ev_bmkd: Tensor<4>) -> Tensor<3> {
         let b = batch.batch_size;
         let m = batch.seq_len;
         let k = batch.max_events;
         assert_eq!(self.max_events_per_slice, k);
         let n = b * m;
         let d = self.d_inner;
-
-        let ev_nkd = self.event_embed.embed_grid(
-            batch.ev_kind_bmk.clone().reshape([n, k]),
-            batch.ev_instr_bmk.clone().reshape([n, k]),
-            batch.ev_group_bmk.clone().reshape([n, k]),
-            batch.ev_pitch_bmk.clone().reshape([n, k]),
-            batch.ev_pc_bmk.clone().reshape([n, k]),
-            batch.ev_oct_bmk.clone().reshape([n, k]),
-            batch.ev_drum_bmk.clone().reshape([n, k]),
-            batch.ev_dur_bmk.clone().reshape([n, k]),
-            batch.ev_tempo_bmk.clone().reshape([n, k]),
-            batch.ev_kit_bmk.clone().reshape([n, k]),
-        );
+        let ev_nkd = ev_bmkd.reshape([n, k, d]);
 
         let delta_n1d = self
             .delta_embed
@@ -701,17 +718,30 @@ impl SliceAr {
         caches: Vec<Mamba3Cache>,
         cursors: &mut ClassCursors,
     ) -> (Tensor<3>, Vec<Mamba3Cache>) {
+        let ev_bmkd = self.embed_batch_events(inputs);
+        self.forward_temporal_with_embs(inputs, ev_bmkd, caches, cursors)
+    }
+
+    /// Run the slice encoder and Mamba-3 stack using precomputed event embeddings `ev_bmkd`.
+    fn forward_temporal_with_embs(
+        &self,
+        inputs: &SliceBatch,
+        ev_bmkd: Tensor<4>,
+        caches: Vec<Mamba3Cache>,
+        cursors: &mut ClassCursors,
+    ) -> (Tensor<3>, Vec<Mamba3Cache>) {
         let seq = inputs.seq_len;
         let primed = self.primed_predictions(cursors);
-        let s_bmd = self.encode_slices(inputs);
+        let s_bmd = self.encode_slices_with_embs(inputs, ev_bmkd);
 
         let before = cursors.stack;
+        let pad = inputs.has_padding.then(|| inputs.slice_pad_bm.clone());
         let (x_bmd, caches) = self.layers.forward(
             s_bmd,
             Some(caches),
             self.scan_options.clone(),
             Some(cursors),
-            Some(inputs.slice_pad_bm.clone()),
+            pad,
         );
         let inserted = cursors.stack - before - seq;
         assert_eq!(
@@ -776,14 +806,16 @@ impl SliceAr {
     /// Run the causal intra-slice decoder in parallel over all target slices (teacher-forced).
     pub fn decode_teacher_forced(&self, h_bmd: Tensor<3>, targets: &SliceBatch) -> SliceLogits {
         let dec_targets = targets.decoder_targets_with_end();
-        self.decode_teacher_forced_with_targets(h_bmd, targets, &dec_targets)
+        let ev_bmkd = self.embed_batch_events(targets);
+        self.decode_teacher_forced_with_embs(h_bmd, targets, ev_bmkd, &dec_targets)
     }
 
-    /// Run the causal intra-slice decoder using prebuilt [`batch::DecoderTargets`].
-    fn decode_teacher_forced_with_targets(
+    /// Run the causal intra-slice decoder using precomputed event embeddings and targets.
+    fn decode_teacher_forced_with_embs(
         &self,
         h_bmd: Tensor<3>,
         targets: &SliceBatch,
+        ev_bmkd: Tensor<4>,
         dec_targets: &batch::DecoderTargets,
     ) -> SliceLogits {
         let [b, m, _d_model] = h_bmd.dims();
@@ -803,18 +835,7 @@ impl SliceAr {
             .forward(targets.delta_bm.clone().reshape([n, 1]));
         let ctx_n1d = h_dec_n1d + delta_n1d;
 
-        let ev_nkd = self.event_embed.embed_grid(
-            targets.ev_kind_bmk.clone().reshape([n, k]),
-            targets.ev_instr_bmk.clone().reshape([n, k]),
-            targets.ev_group_bmk.clone().reshape([n, k]),
-            targets.ev_pitch_bmk.clone().reshape([n, k]),
-            targets.ev_pc_bmk.clone().reshape([n, k]),
-            targets.ev_oct_bmk.clone().reshape([n, k]),
-            targets.ev_drum_bmk.clone().reshape([n, k]),
-            targets.ev_dur_bmk.clone().reshape([n, k]),
-            targets.ev_tempo_bmk.clone().reshape([n, k]),
-            targets.ev_kit_bmk.clone().reshape([n, k]),
-        );
+        let ev_nkd = ev_bmkd.reshape([n, k, d]);
 
         let pos_1ld = self.dec_pos_embed.val().reshape([1, l, d]);
         let mut u_nld = Tensor::cat(vec![ctx_n1d, ev_nkd], 1) + pos_1ld.expand([n, l, d]);
@@ -935,12 +956,17 @@ impl SliceAr {
         let n = batch.seq_len - 1;
         let primed = self.primed_predictions(cursors);
 
+        // Embed all events of the window once and share across encoder and decoder.
+        let ev_bmkd = self.embed_batch_events(batch);
+        let in_embs = ev_bmkd.clone().narrow(1, 0, n);
+        let tgt_embs = ev_bmkd.narrow(1, 1 - primed, n + primed);
+
         let inputs = batch.narrow_slices(0, n);
         let targets = batch.narrow_slices(1 - primed, n + primed);
 
-        let (h_bmd, caches) = self.forward_temporal(&inputs, caches, cursors);
+        let (h_bmd, caches) = self.forward_temporal_with_embs(&inputs, in_embs, caches, cursors);
         let dec_targets = targets.decoder_targets_with_end();
-        let logits = self.decode_teacher_forced_with_targets(h_bmd, &targets, &dec_targets);
+        let logits = self.decode_teacher_forced_with_embs(h_bmd, &targets, tgt_embs, &dec_targets);
         let output = slice_loss(logits, &dec_targets);
         (output, caches)
     }

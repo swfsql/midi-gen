@@ -74,7 +74,7 @@ pub fn block_config() -> Mamba3Config {
 pub fn slice() -> SliceConfig {
     SliceConfig::new()
         .with_ppq(24)
-        .with_max_events_per_slice(16)
+        .with_max_events_per_slice(12)
 }
 
 /// Default production [`SliceArConfig`] sized for an RTX 2060 (<= 4.6 GB VRAM).
@@ -103,31 +103,31 @@ pub fn model_config() -> SliceArConfig {
         .with_multi_gate_streams(4)
 }
 
-/// Default production [`TrainingConfig`] for full-song length-bucketed training.
+/// Default production [`TrainingConfig`] for fixed-window full-song training.
 pub fn training_config() -> TrainingConfig {
     let lr = Lr::CosineAnnealing(
-        CosineAnnealingLr::new(100_000)
-            .with_max_lr(3e-4)
-            .with_min_lr(3e-5)
+        CosineAnnealingLr::new(200_000)
+            .with_max_lr(2e-4)
+            .with_min_lr(2e-5)
             .with_warmup_training_steps(200),
     );
 
     TrainingConfig::new(slice(), adam_w())
         .with_run(
             RunConfig::new()
-                .with_num_epochs(500)
-                .with_batch_size(2)
+                .with_num_epochs(250)
+                .with_batch_size(1)
                 .with_lr(lr)
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(1200)
                 .with_max_runtime_secs(Some(7200))
                 .with_sample_song_file(Some("runescape-harmony.mid".into())),
         )
-        .with_max_window_slices(768)
+        .with_max_window_slices(512)
         .with_sample_seed_slices(32)
-        .with_sample_max_slices(256)
+        .with_sample_max_slices(128)
         .with_sample_temperature(1.0)
         .with_sample_top_p(0.95)
         .with_sample_teacher_forced(true)
-        .with_vram_cleanup_every(16)
+        .with_vram_cleanup_every(8)
 }

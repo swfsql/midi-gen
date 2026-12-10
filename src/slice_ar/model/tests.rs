@@ -326,3 +326,47 @@ fn active_harmony_off_control_runs_cleanly() {
     let loss_val = out.loss.cast(DType::F32).into_scalar::<f32>();
     assert!(loss_val.is_finite() && loss_val > 0.0);
 }
+
+#[test]
+fn fixed_window_right_padding_preserves_exact_loss() {
+    let device = Device::default();
+    device.seed(19);
+    let cfg = tiny_config(true);
+    let model = cfg.init(&device);
+    let song = sample_song_b();
+    let harm = song.active_harmony();
+
+    let unpadded = SliceBatch::from_windows(
+        &[song.slices.as_slice()],
+        &[harm.as_slice()],
+        cfg.max_events_per_slice,
+        &device,
+    );
+    let (out_u, _) = model.forward_regression(
+        &unpadded,
+        model.layers.zero_caches(1, &device),
+        &mut ClassCursors::new(song.len()),
+    );
+
+    let padded = SliceBatch::from_windows_padded(
+        &[song.slices.as_slice()],
+        &[harm.as_slice()],
+        cfg.max_events_per_slice,
+        8,
+        &device,
+    );
+    assert!(padded.has_padding);
+    assert_eq!(8, padded.seq_len);
+    let (out_p, _) = model.forward_regression(
+        &padded,
+        model.layers.zero_caches(1, &device),
+        &mut ClassCursors::new(8),
+    );
+
+    let lu = out_u.loss.cast(DType::F32).into_scalar::<f32>();
+    let lp = out_p.loss.cast(DType::F32).into_scalar::<f32>();
+    assert!(
+        (lu - lp).abs() < 1e-4,
+        "padded loss {lp} drifted from unpadded loss {lu}"
+    );
+}

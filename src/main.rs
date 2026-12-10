@@ -119,12 +119,14 @@ fn sanity(app_args: &AppArgs) -> anyhow::Result<()> {
         .flat_map(|(_, s)| s.slices.iter().skip(1))
         .filter(|sl| sl.delta == 0)
         .count();
-    let max_ev_in_slice: usize = songs
+    let mut ev_counts: Vec<usize> = songs
         .iter()
         .flat_map(|(_, s)| s.slices.iter())
         .map(|sl| sl.events.len())
-        .max()
-        .unwrap_or(0);
+        .collect();
+    ev_counts.sort_unstable();
+    let max_ev_in_slice = ev_counts.last().copied().unwrap_or(0);
+    let ev_pct = |p: usize| ev_counts[((ev_counts.len() - 1) * p) / 100];
 
     let pct = |p: usize| lengths[((n - 1) * p) / 100];
     println!("Corpus: {n} songs (ppq={}, max_events_per_slice={})", slice_cfg.ppq, slice_cfg.max_events_per_slice);
@@ -138,9 +140,13 @@ fn sanity(app_args: &AppArgs) -> anyhow::Result<()> {
         total_slices as f64 / n as f64
     );
     println!(
-        "Events/slice: mean {:.2}, max {} (wait slices: {}, zero-delta overflow slices: {})",
-        total_events as f64 / total_slices.max(1) as f64,
+        "Events/slice: p50 {}, p90 {}, p95 {}, p99 {}, max {}, mean {:.2} (wait slices: {}, overflow slices: {})",
+        ev_pct(50),
+        ev_pct(90),
+        ev_pct(95),
+        ev_pct(99),
         max_ev_in_slice,
+        total_events as f64 / total_slices.max(1) as f64,
         wait_slices,
         overflow_slices
     );

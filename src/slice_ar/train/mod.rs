@@ -34,7 +34,7 @@ pub struct TrainingConfig {
     ///
     /// Songs up to this length train in a single full-song pass. Longer songs split into
     /// consecutive overlapping windows that carry Mamba-3 caches with `cache_detach`.
-    #[config(default = 768)]
+    #[config(default = 512)]
     pub max_window_slices: usize,
 
     /// Number of initial real slices fed as a seed prefix for the seeded checkpoint render.
@@ -42,7 +42,7 @@ pub struct TrainingConfig {
     pub sample_seed_slices: usize,
 
     /// Number of free-run slices generated at each checkpoint render.
-    #[config(default = 256)]
+    #[config(default = 128)]
     pub sample_max_slices: usize,
 
     /// Softmax temperature for sampled checkpoint renders.
@@ -58,7 +58,7 @@ pub struct TrainingConfig {
     pub sample_teacher_forced: bool,
 
     /// Call `Device::memory_cleanup()` every `N` training steps (`0` disables cleanup).
-    #[config(default = 16)]
+    #[config(default = 8)]
     pub vram_cleanup_every: usize,
 }
 
