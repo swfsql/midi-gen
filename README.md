@@ -1,8 +1,8 @@
 # midi-gen
 
-`midi-gen` generates MIDI songs with a Mamba-3 autoregressor on
-[Burn](https://github.com/tracel-ai/burn). It reads one tick of all 16 MIDI
-channels and predicts the io of the next tick. The Mamba-3 block comes from
+`midi-gen` generates MIDI songs across 16 channels with a Mamba-3 autoregressor
+on [Burn](https://github.com/tracel-ai/burn). It reads one tick of all 16 lanes
+and predicts the io of the next tick. The Mamba-3 block comes from
 [`burn-mamba`](https://github.com/swfsql/burn-mamba).
 
 ## How it works
@@ -42,9 +42,9 @@ Train with [`run.sh`](run.sh) in a restart loop:
 
 `run.sh` builds the CUDA release binary, copies it with [`cubecl.toml`](cubecl.toml)
 into `<artifacts-dir>`, and runs `--stage ar --training` in a loop. After
-`max_runtime_secs`, training stops right after a checkpoint so each restart
-frees leaked host RAM and resumes from disk. The loop stops on a non-zero exit
-or when training writes `ar-COMPLETE` after all `num_epochs`.
+`max_runtime_secs`, training stops right after a checkpoint. Each restart frees
+leaked host RAM, and training resumes from disk. The loop stops on a non-zero
+exit or when training writes `ar-COMPLETE` after all `num_epochs`.
 
 Run inference on a trained directory to write `.mid` renders into
 `<artifacts-dir>/inference/`:
@@ -56,11 +56,10 @@ cargo run --release --features "backend-cuda,fusion" -- \
 
 ## Corpus
 
-Stages that read songs take `--corpus <dir>`: `--training`, `--lane-diag`, and
-`--stage sanity`. The reader loads `*.mid` files directly inside `<dir>` and
+`--training`, `--lane-diag`, and `--stage sanity` read songs and take
+`--corpus <dir>`. The reader loads `*.mid` files directly inside `<dir>` and
 skips subdirectories. The default training config sets `sample_song_file` to
-`runescape-harmony.mid` inside `<dir>`. Place that file in `<dir>`, or change
-`sample_song_file` in the training config.
+`runescape-harmony.mid` inside `<dir>` unless you change that field.
 
 ## Inspect a run
 
