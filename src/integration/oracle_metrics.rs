@@ -19,15 +19,15 @@ use crate::auto_regressive::model::regression::regression_loss;
 use crate::auto_regressive::model::{fold_lanes, logit_view};
 
 /// Song covering every case that frontier populations distinguish.
-/// It includes a chord (a stacked musical step) and a lane that releases to silence (an
-/// isolated changed tick with no active finger).
+/// It includes a stacked musical step and a lane that releases to silence (an isolated
+/// changed tick with no active finger).
 /// It also includes a holding melodic lane and the drum lane (flat drum-key output head).
 fn mixed_song() -> Smf<'static> {
     Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
         tracks: vec![vec![
             ev(0, tempo(500_000)),
-            ev(0, note(0, 60, true)), // ch0: a chord ⇒ a stacked musical step
+            ev(0, note(0, 60, true)), // ch0: two notes ⇒ a stacked musical step
             ev(0, note(0, 64, true)),
             ev(0, note(1, 67, true)), // ch1: one note, released early ⇒ isolated silence
             ev(0, note(9, 36, true)), // ch9: a drum hit
@@ -200,7 +200,7 @@ fn an_oracle_predictor_scores_every_joint_population_at_one_hundred_percent() {
         "the frontier population must include a release to full silence"
     );
     // Both frontier splits must stay non-empty so the product cannot pass vacuously.
-    // The global stack bit marks every tick of a multi-change step.
+    // The global stack bit marks every tick of a multi-change musical step.
     // Thus `isolated` holds only when a musical step spans one tick across all 16 lanes.
     assert!(changed.iter().any(|(_, _, _, isolated)| *isolated));
     assert!(changed.iter().any(|(_, _, _, isolated)| !*isolated));

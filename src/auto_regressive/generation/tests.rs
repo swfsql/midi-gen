@@ -166,7 +166,7 @@ fn finger_slots_keep_the_decodes_own_layout_instead_of_re_deriving_one() {
 
 #[test]
 fn a_sustained_key_is_pinned_to_the_finger_already_holding_it() {
-    // Pin sustained key 2 to finger 2 so decode drift does not create two slot changes.
+    // Pin held key 2 to finger 2 so decode drift does not create two slot changes.
     let slots = reconcile_finger_slots(&[2, 0, 0], &[0, 0, 2], &on_mask(5, &[2]), true, 3);
     assert_eq!(vec![0, 0, 2], slots);
 }
@@ -180,7 +180,7 @@ fn a_released_key_frees_its_finger_for_whatever_the_decode_put_there() {
 
 #[test]
 fn a_new_key_displaced_by_a_pinned_one_falls_back_to_the_lowest_free_finger() {
-    // Finger 1 keeps sustained class 2, so displaced class 4 moves to lowest free finger 0.
+    // Finger 1 keeps held class 2, so displaced class 4 moves to lowest free finger 0.
     let slots = reconcile_finger_slots(&[2, 4, 0], &[0, 2, 0], &on_mask(5, &[2, 4]), true, 3);
     assert_eq!(vec![4, 2, 0], slots);
 }
@@ -202,7 +202,7 @@ fn a_mid_stack_two_fingers_one_key_collision_passes_through_untouched() {
 
 #[test]
 fn a_collision_on_a_settled_tick_releases_the_newcomer() {
-    // Release the newcomer finger 0 at a settled tick so sustained finger 1 keeps class 3.
+    // Release the newcomer finger 0 at a settled tick so held finger 1 keeps class 3.
     let slots = reconcile_finger_slots(&[3, 3, 0], &[0, 3, 0], &on_mask(5, &[3]), true, 3);
     assert_eq!(vec![0, 3, 0], slots);
 }

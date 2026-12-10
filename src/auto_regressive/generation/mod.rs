@@ -181,7 +181,7 @@ pub struct TickSchedule {
     pub more: bool,
 }
 
-/// Mutable state for incremental MIDI emission and decoded tick cleaning across a rollout.
+/// Mutable state for incremental MIDI emission and the legality projection across a rollout.
 pub struct SmfState<'a> {
     /// Output MIDI files, with shape [`GenerationConfig::batch_size`].
     pub smfs: Vec<midly::Smf<'a>>,
@@ -196,10 +196,10 @@ pub struct SmfState<'a> {
     /// Previous cleaned note-on finger assignment per `(batch, channel)` (`0` = rest).
     ///
     /// Carries the model's own decoded layout across [`SmfState::clean_decoded_ticks`] calls.
-    /// Pins sustained keys to the finger holding them (see [`reconcile_finger_slots`]).
+    /// Pins held keys to the finger holding them (see [`reconcile_finger_slots`]).
     /// [`SingleTickNotes::write_io`] derives restrike bits from these slots and `note_off_after`.
     prev_slots: HashMap<(Batch, usize), Vec<usize>>,
-    /// Per-batch flag indicating that the previous decoded tick was all-null.
+    /// Per-batch flag indicating that the previous decoded tick was empty.
     ///
     /// Used only by [`CleanMode::Reconstruction`] to mark the next tick as an instrument tick.
     prev_all_null: Vec<bool>,
@@ -252,7 +252,7 @@ fn resolve_decoded_instrument(instr_class: usize, ichannel: usize) -> Option<Ins
 /// When `settled` is `true`, the newcomer finger releases so the existing finger keeps the key.
 ///
 /// Three passes:
-/// 1. Pin sustained keys to the finger holding them.
+/// 1. Pin held keys to the finger holding them.
 ///    This removes non-strike drift that would look like two slot changes in one tick.
 ///    At a settled tick, the lowest-index finger keeps any carried collision.
 /// 2. Keep each remaining decoded key on its decoded finger.
@@ -273,7 +273,7 @@ fn reconcile_finger_slots(
     let mut slots = vec![0usize; fingers];
     let mut taken: HashSet<usize> = HashSet::new();
 
-    // 1. Sustained keys keep their existing finger (lowest index wins carried collisions).
+    // 1. Held keys keep their existing finger (lowest index wins carried collisions).
     for f in 0..fingers {
         let k = prev[f];
         if kept(k) && taken.insert(k) {
@@ -296,7 +296,7 @@ fn reconcile_finger_slots(
             slots[f] = k;
             taken.insert(k);
         } else {
-            displaced.push(k); // A sustained key already holds this finger.
+            displaced.push(k); // A held key already holds this finger.
         }
     }
     // 3. Place displaced keys onto free fingers in ascending order.
@@ -851,7 +851,7 @@ impl<'a> SmfState<'a> {
         } // note-on loop
 
         // Reconcile finger slots for encoded feedback while keeping the model's assignment.
-        // Sustained keys stay pinned to their holding finger (see [`reconcile_finger_slots`]).
+        // Held keys stay pinned to their holding finger (see [`reconcile_finger_slots`]).
         // MIDI emission above ignores finger slots, and reconstruction discards this output.
         {
             let fingers = io.note_on_fingers;
@@ -1004,7 +1004,7 @@ impl<'a> SmfState<'a> {
                     };
                 }
 
-                // Reconstruction instrument tick after an all-null tick: keep held notes, update
+                // Reconstruction instrument tick after an empty tick: keep held notes, update
                 // instruments, emit ProgramChange events, and skip timing.
                 if core::mem::take(&mut self.prev_all_null[ibatch]) {
                     transparent[ibatch] = true;
@@ -1373,8 +1373,8 @@ pub(crate) struct Rollout<'a> {
     /// Real ticks always use [`DecodeSource::RealIo`] regardless of `source`.
     ///
     /// Sampled renders follow the model distribution, whereas greedy renders follow argmax.
-    /// Frontier metrics score greedy (`note gate > 0` and argmax), so comparing both shows
-    /// calibration.
+    /// Frontier metrics score argmax (`note gate >= 0`), whereas greedy decodes check
+    /// `note gate > 0`. Comparing both shows calibration.
     pub(crate) outputs: &'a [(DecodeSource, &'a str)],
 }
 
@@ -1758,7 +1758,7 @@ pub(crate) fn rollout(
                     );
                 }
             }
-            // Update musical-step clock for tick t. Cleaning resolves the acting lane later.
+            // Update musical-step clock for tick t. The projection resolves the acting lane later.
             match &grid_timing {
                 // Real grid timing keeps every decode aligned to the reference MIDI.
                 Some(timing) => {
@@ -1918,7 +1918,7 @@ pub(crate) fn rollout(
             // Clean and emit tick `t`.
             // `cond.is_none()` marks real io because predictions carry correction tables.
             let is_real = cond.is_none();
-            // Capture decode 0 raw logits before cleaning consumes `io`.
+            // Capture decode 0 raw logits before the projection consumes `io`.
             if let Some(cap) = capture.as_deref_mut() {
                 cap.logits.extend(
                     io.clone()
@@ -1942,7 +1942,7 @@ pub(crate) fn rollout(
                 rng,
             );
 
-            // Update frozen lanes after cleaning resolves the actor.
+            // Update frozen lanes after the projection resolves the actor.
             // Under grid timing, the real grid overrides predicted stack bits and actors.
             let mut frozen = vec![true; decodes * LANES];
             match &grid_timing {
@@ -1975,7 +1975,7 @@ pub(crate) fn rollout(
             let mask3 = keep_old.reshape([decodes * LANES, 1, 1]).cast(clean_info.dtype());
             last_clean_info =
                 last_clean_info.clone() * mask3.clone() + clean_info * (mask3.neg() + 1.);
-            // Pin global scheduler columns and clear frozen restrike pulses at step start.
+            // Pin global scheduler columns and clear frozen restrike pulses at musical-step start.
             let new_musical_step: Vec<bool> = pos_in_musical_step.iter().map(|&p| p == 0).collect();
             last_clean_info = pin_schedule_columns(
                 last_clean_info,

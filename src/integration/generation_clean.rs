@@ -137,7 +137,7 @@ fn greedy_clean_is_deterministic_for_the_same_decoded_input() {
 
     let va: Vec<f32> = a.into_data().iter::<f32>().collect();
     let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
-    assert_eq!(va, vb, "greedy cleaning must be deterministic");
+    assert_eq!(va, vb, "greedy projection must be deterministic");
 }
 
 /// Clean a decoded tensor under an explicit [`DecodeSource`] and RNG seed.
@@ -285,7 +285,7 @@ fn generation_mode_cleans_real_io_seed_ticks_deterministically() {
     let b = clean(2, real);
     let va: Vec<f32> = a.into_data().iter::<f32>().collect();
     let vb: Vec<f32> = b.into_data().iter::<f32>().collect();
-    assert_eq!(va, vb, "real-io cleaning must be seed-independent");
+    assert_eq!(va, vb, "real-io projection must be seed-independent");
 }
 
 #[test]

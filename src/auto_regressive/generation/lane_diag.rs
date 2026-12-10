@@ -11,7 +11,7 @@
 //! (`scripts/bpk_read.py`) shows the mechanism, and this dump measures the effect.
 //!
 //! **Why the logits suffice without a query dump.** Each lane computes temporal content as
-//! `y_c = expand_fingers(lane_output_map(q_c))`. Because all lanes share both maps, similar
+//! `y_c = expand_fingers(lane_out(q_c))`. Because all lanes share both maps, similar
 //! queries produce similar temporal-path logits.
 //!
 //! **How the analysis isolates the temporal path.** The final logits add the rim copy
@@ -32,10 +32,10 @@
 //! strikes a note. That measures per-tick propensity, while the free-run dump shows persistence.
 //!
 //! The **free-run dump** in `lane-diag-free/` captures the same rollout as `generation-*.mid`
-//! via [`RolloutCapture`]. Because it captures from inside the rollout loop, its timing, legality projection, and lane freeze
-//! match the renders. Its `targets.npy` holds the model's committed io ticks rather than the
-//! real song. Analyzing against the model's own timeline shows whether a leak persists across
-//! ticks.
+//! via [`RolloutCapture`]. Because it captures from inside the rollout loop, its timing,
+//! legality projection, and lane freeze match the renders. Its `targets.npy` holds the
+//! model's committed io ticks rather than the real song. Analyzing against the model's own
+//! tick sequence shows whether a leak persists across ticks.
 //!
 //! # Chained correction tables
 //!

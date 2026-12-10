@@ -195,7 +195,7 @@ fn the_metric_populations_partition_the_window() {
     // Settled populations are subsets of their parent populations.
     assert!(n(&j.active_settled_count) <= n(&j.active_count));
     assert!(n(&j.silent_settled_count) <= n(&j.silent_count));
-    // This song stacks a chord, so the stacked population is non-empty.
+    // This song stacks two notes, so the stacked population is non-empty.
     assert!(n(&j.changed_stacked_count) > 0.0);
     // With no frontier mask, the metric withholds nothing from the frontier.
     assert_eq!(0.0, n(&j.lead_in_count));

@@ -5,11 +5,11 @@
 # It back-fills the first note's stamp to musical step 0 and forward-fills each later
 # stamp to the end of the song. As a result:
 #
-#   * a program change with no note after it is invisible;
-#   * a channel with no notes is "no-instrument" (group 0) for the whole song, while a
+#   * A program change with no note after it is invisible.
+#   * A channel with no notes is "no-instrument" (group 0) for the whole song, while a
 #     sounding channel keeps an instrument from musical step 0 (so none -> instrument
-#     and instrument -> none never appear in the io);
-#   * a channel can change from one instrument to another mid-song, which this script counts.
+#     and instrument -> none never appear in the io).
+#   * A channel can change from one instrument to another mid-song, which this script counts.
 #
 # Program-to-class mapping mirrors `song/instruments`: `NON_DRUM_PROGRAMS` (114 classes)
 # for channels != 9, `DRUM_PROGRAMS` (7 classes, unknown -> kit 0) for channel 9, and the

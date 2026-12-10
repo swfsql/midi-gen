@@ -6,7 +6,7 @@
 //! ticks (at least 1).
 //! The lanes take turns in ascending index, and each lane freezes outside its own turn.
 //!
-//! [`chord_plus_single_song`] gives channel 0 a 2-note chord and channel 1 a single note.
+//! [`chord_plus_single_song`] gives channel 0 two simultaneous notes and channel 1 a single note.
 //! An alignment bug misplaces downstream lanes, so training and rollout would disagree.
 
 use super::*;
@@ -17,11 +17,11 @@ fn a_widened_musical_step_freezes_the_lane_that_settled_first() {
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
 
-    // The chord lane needs at least two change ticks.
+    // Channel 0 needs at least two change ticks.
     let widest = (0..a.plan.n_musical_steps).map(|s| a.plan.d_of(s)).max().unwrap();
     assert!(
         widest >= 2,
-        "the chord musical step must serialize into ≥2 ticks, got {widest}"
+        "the stacked musical step must serialize into ≥2 ticks, got {widest}"
     );
 
     // Outside its own turn, a lane must hold one lane tick.
@@ -102,7 +102,7 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
 #[test]
 fn the_clock_freezes_across_a_stacked_musical_step() {
     // The clock advances once per musical step.
-    // Every tick of a widened musical step keeps that position, so a chord renders together.
+    // Every tick of a widened musical step keeps that position, so stacked notes render together.
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let clock = a.window_clock(0, a.t_global());

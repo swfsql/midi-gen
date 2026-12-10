@@ -63,7 +63,7 @@ ground truth past the teacher-forced prefix. Three free-run sections run instead
 F1. WHO PLAYS. Onsets per lane over the free run, split into busy and sparse lanes.
 F2. ONSETS PER LANE OVER TIME. Tracks whether one lane drops to zero while another grows.
 F3. SPARSE-LANE COINCIDENCE. Counts sparse-lane onsets that land on a tick where a busy
-    lane also has an onset, and how often they share a pitch class against random chance.
+    lane also has an onset. Reports how often they share a pitch class against random chance.
 """
 
 import json

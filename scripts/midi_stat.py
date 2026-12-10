@@ -3,8 +3,8 @@
 
 The TensorBoard frontier metrics decode by argmax at `note gate >= 0`, while a free run
 samples `rng.random_bool(sigmoid(note gate))`. A note gate at sigmoid = 0.4 scores as
-correct in metrics yet fires 40% of the time when rendered, making a noisy `.mid` file look
-clean on charts. This script reads `.mid` files directly to measure audible output.
+correct in metrics, yet it fires 40% of the time when rendered. That makes a noisy `.mid`
+file look clean on charts. This script reads `.mid` files directly to measure audible output.
 
 The `--against` mode scores renders against the ground-truth `quantized-song-*.mid` and
 splits onsets into two groups:
@@ -20,8 +20,8 @@ arrangement, so which channels play need not match the reference. For free-run r
 `total` and its ratio to the reference.
 
 **Phase markers are stripped.** `SmfState::emit_marker_note` writes a diagnostic note on all
-16 channels at once: C3 at song start, C5 at the teacher-forced to free-run switch, and C4
-at song end (`generation::MARKER_KEY_*`). A teacher-forced render carries 2 markers per
+16 channels at once (`generation::MARKER_KEY_*`). It uses C3 at song start, C5 at the
+teacher-forced to free-run switch, and C4 at song end. A teacher-forced render carries 2 markers per
 channel, and a free-run render carries 3. The script detects markers by structure (a marker
 key struck by every channel on one MIDI tick), because marker count depends on the render.
 

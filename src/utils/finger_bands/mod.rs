@@ -137,8 +137,8 @@ pub async fn finger_bands(
         m.4 * 100.,
     );
     log::info!(
-        "=== finger replacements === Sticky {:.0} ({:.4}/step) -> MovingHand {:.0} \
-         ({:.4}/step) ({:+.1}%)",
+        "=== finger replacements === Sticky {:.0} ({:.4}/musical step) -> MovingHand {:.0} \
+         ({:.4}/musical step) ({:+.1}%)",
         s.5,
         s.6,
         m.5,
@@ -290,7 +290,7 @@ fn report(name: &str, stats: &Stats) -> (f64, f64, f64, f64, f64, f64, f64) {
     );
     log::info!(
         "  -- finger replacements: total={tot_repl}, {repl_per_musical_step:.4}/musical step, \
-         {repl_pct_active:.1}% of active finger steps"
+         {repl_pct_active:.1}% of active finger musical steps"
     );
     (
         went,
@@ -628,7 +628,7 @@ fn report_transitions(name: &str, stats: &TransStats) -> (f64, f64) {
     );
     log::info!(
         "shape+register ppl: sensitive {ppl_sens_reg:.1}, floor {ppl_floor_reg:.1} (register \
-         +{reg_bits:.2} bits). Raw ceiling ppl: {ppl_abs:.1} ({total} steps).",
+         +{reg_bits:.2} bits). Raw ceiling ppl: {ppl_abs:.1} ({total} musical steps).",
     );
     let (jsum, jcnt, jtm) = mass_grid(&stats.recs, &stats.sensitive, total);
     log_mass_grid(name, &jsum, &jcnt, jtm);

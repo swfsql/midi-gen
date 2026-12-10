@@ -202,8 +202,9 @@ pub(super) fn chord_plus_single_song() -> Smf<'static> {
 /// Lanes take turns in ascending index, so the middle musical step takes two ticks:
 ///
 /// - Channel 0 restrikes on tick 1 and freezes on tick 2 with its restrike bit live.
-/// - Channel 1 restrikes on tick 2, then waits during channel 0's turn in the release step.
-///   While waiting, it shows its settled lane tick from step 1 without the restrike bit.
+/// - Channel 1 restrikes on tick 2, then waits during channel 0's turn in the release
+///   musical step. While waiting, it shows its settled lane tick from musical step 1 without
+///   the restrike bit.
 pub(super) fn restruck_pair_song() -> Smf<'static> {
     Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(TPQN))),
@@ -240,13 +241,13 @@ pub(super) fn aligned(smf: Smf<'static>, io: &IoConfig) -> AlignedSong {
     AlignedSong::new(&parse_song(smf, io), io, usize::MAX)
 }
 
-/// A whole aligned song as the model's `[1, ticks, 16 · io_dim]` input.
+/// A whole grid as the model's `[1, ticks, 16 · io_dim]` input.
 pub(super) fn aligned_window(aligned: &AlignedSong, io: &IoConfig, device: &Device) -> Tensor<3> {
     aligned_window_at(aligned, 0, aligned.t_global(), io, device)
 }
 
-/// The `len` grid ticks from `start` of an aligned song, as the model's `[1, len, 16 · io_dim]`
-/// input: one training window.
+/// The `len` grid ticks from `start` of a grid, as the model's `[1, len, 16 · io_dim]` input:
+/// one training window.
 pub(super) fn aligned_window_at(
     aligned: &AlignedSong,
     start: usize,
