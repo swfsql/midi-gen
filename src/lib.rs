@@ -6,6 +6,8 @@
 //! finite guards ([`DENY_NAN`], [`DENY_INF`]). The guards themselves are in
 //! [`utils::sanity`]. The header of [`auto_regressive`] gives the pipeline.
 
+#![warn(missing_docs)]
+
 use burn::tensor::DType;
 pub mod auto_regressive;
 pub mod cli;

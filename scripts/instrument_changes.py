@@ -1,25 +1,23 @@
-# Mid-song instrument changes in the corpus, in the *representation's* terms.
+# Mid-song instrument changes in the corpus, matching the Rust representation.
 #
-# `note_sequence::parse` does not store a program change as an event. It keeps a running
-# `active_instruments[16]`, stamps it onto each note-on, and then builds a per-musical-step
-# sustained attribute out of the note stamps: the first note's instrument is back-filled to
-# musical step 0 and every later note forward-fills to the end of the song. Consequences this
-# script reproduces exactly:
+# `note_sequence::parse` does not store a program change as an event.
+# It keeps a running `active_instruments[16]` array and stamps it onto each note-on.
+# It back-fills the first note's stamp to musical step 0 and forward-fills each later
+# stamp to the end of the song. As a result:
 #
 #   * a program change with no note after it is invisible;
-#   * a channel with no notes at all is "no-instrument" (group 0) for the whole song, and a
-#     channel with notes carries an instrument from musical step 0 — so the io can never show
-#     a none -> instrument or instrument -> none change;
-#   * a channel *can* change from one instrument to another mid-song, and that is what this
-#     script counts.
+#   * a channel with no notes is "no-instrument" (group 0) for the whole song, while a
+#     sounding channel keeps an instrument from musical step 0 (so none -> instrument
+#     and instrument -> none never appear in the io);
+#   * a channel can change from one instrument to another mid-song, which this script counts.
 #
-# Program -> class mapping mirrors `song/instruments`: NON_DRUM_PROGRAMS (114 classes) for
-# channels != 9, DRUM_PROGRAMS (7 classes, unknown -> kit 0) for channel 9, and the
-# group x member axes the io actually carries.
+# Program-to-class mapping mirrors `song/instruments`: `NON_DRUM_PROGRAMS` (114 classes)
+# for channels != 9, `DRUM_PROGRAMS` (7 classes, unknown -> kit 0) for channel 9, and the
+# group x member axes carried by the io.
 #
-# Timing is the default `NoteSequenceConfig`: quantization 192 @ TPQN 960 @ 120 bpm =
-# 100 ms per musical step. mido resolves the tempo map for us, so a song with tempo
-# changes lands on the same grid the Rust parse builds.
+# Timing uses the default `NoteSequenceConfig`: quantization 192 at TPQN 960 at 120 bpm
+# equals 100 ms per musical step. `mido` resolves the tempo map, so songs with tempo
+# changes align with the musical steps built by the Rust parse.
 #
 # Usage:
 #   python3 scripts/instrument_changes.py --dir <corpus> [--verbose]
@@ -68,15 +66,17 @@ for _f in range(16):
 
 
 def instrument_index(program, is_drum):
-    """`InstrumentIndex::from_{drum,non_drum}_program`. Rust panics on an unmapped melodic
-    program; we return None so a corpus outlier is reported instead of crashing."""
+    """Mirror `InstrumentIndex::from_{drum,non_drum}_program`.
+
+    Return None on an unmapped melodic program so a corpus outlier is reported instead of crashing.
+    """
     if is_drum:
         return DRUM_TO_INDEX.get(program, len(NON_DRUM_PROGRAMS))
     return NON_DRUM_TO_INDEX.get(program)
 
 
 def group_member(index):
-    """`InstrumentIndex::group` / `::member` — the two axes the io carries."""
+    """Return `(group, member)` matching `InstrumentIndex::group` and `InstrumentIndex::member`."""
     if index >= len(NON_DRUM_PROGRAMS):
         return GROUP_DRUMS, index - len(NON_DRUM_PROGRAMS)
     group = 1 + NON_DRUM_PROGRAMS[index] // 8
@@ -87,8 +87,7 @@ def group_member(index):
 
 
 def open_midi(path):
-    """mido rejects the corpus's one RIFF-wrapped file (`.mid` holding RMID); midly reads it,
-    so strip the wrapper and keep the song in the population."""
+    """Open a MIDI file, stripping any RIFF/RMID wrapper that mido rejects."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:4] == b"RIFF":
@@ -118,7 +117,7 @@ def analyse(path):
                 active[ch] = idx
         elif msg.type == "note_on":
             ch = msg.channel
-            # non-drum vel==0 is a note-off; on ch9 it is a hit (parse rule)
+            # Non-drum velocity 0 is a note-off. On channel 9, velocity 0 is a hit.
             if ch != 9 and msg.velocity == 0:
                 continue
             if active[ch] is None:
@@ -166,7 +165,7 @@ def main():
     for path in files:
         try:
             channels, unmapped = analyse(path)
-        except Exception as exc:  # a malformed file should not abort the sweep
+        except Exception as exc:  # Report malformed files without stopping the sweep.
             print(f"!! {os.path.basename(path)}: {exc}")
             continue
         unmapped_all.update(unmapped)
@@ -223,9 +222,8 @@ def main():
               f"min {gap_musical_steps[0]}  p50 {gap_musical_steps[n // 2]}  "
               f"p90 {gap_musical_steps[min(n - 1, int(0.9 * n))]}  max {gap_musical_steps[-1]}")
     if change_pos:
-        # The window curriculum has never got past ~2.6 windows of 192 aligned grid ticks
-        # (~500 grid ticks). One musical step spans >= 1 grid tick, so counting changes
-        # inside the first 500 *musical steps* is an upper bound on how many are ever trained.
+        # One musical step spans at least 1 grid tick. Counting changes inside the first
+        # 500 musical steps gives an upper bound on changes within 500 grid ticks.
         reach = 500
         seen = sum(1 for musical_step, _ in change_pos if musical_step < reach)
         frac = sorted(t / L for t, L in change_pos if L)

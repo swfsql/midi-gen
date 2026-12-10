@@ -1,36 +1,32 @@
 #!/usr/bin/env python3
-"""Per-channel statistics for the renders in an artifacts dir — the *audible* metrics.
+"""Per-channel statistics for renders in an artifacts directory.
 
-Why this exists: the TensorBoard frontier metrics all decode through an **argmax** at
-`note gate >= 0`, while generation **samples** `rng.random_bool(sigmoid(note gate))`. A note
-gate sitting at
-sigmoid = 0.4 is "correct" to every metric and fires 40% of the time when rendered, so the
-charts can look healthy while the `.mid` is a wall of noise. This script reads the `.mid`
-files directly and reports what you would hear.
+The TensorBoard frontier metrics decode by argmax at `note gate >= 0`, while a free run
+samples `rng.random_bool(sigmoid(note gate))`. A note gate at sigmoid = 0.4 scores as
+correct in metrics yet fires 40% of the time when rendered, making a noisy `.mid` file look
+clean on charts. This script reads `.mid` files directly to measure audible output.
 
-The headline mode is `--against`, which scores a render against the ground-truth
-`quantized-song-*.mid` and splits its onsets into two populations:
+The `--against` mode scores renders against the ground-truth `quantized-song-*.mid` and
+splits onsets into two groups:
 
-  * **spurious** — onsets on channels that are SILENT in the reference span. Under the
-    `teacher-forced` render (real io in, the model's own answer out) these cannot be drift;
-    they are the per-tick distribution's false positives, one number for "how much does
-    silence leak".
-  * **voiced** — onsets on the channels that genuinely sound. Read together they separate a
-    threshold problem (spurious falls, voiced holds) from a knowledge problem (both fall).
+  * **spurious**: onsets on channels that are muted in the reference span. In a
+    teacher-forced render (real io in, model prediction out), these cannot come from drift,
+    so they measure the per-tick distribution's false positives.
+  * **voiced**: onsets on channels that sound in the reference span. Together, they separate
+    a threshold problem (spurious falls, voiced holds) from a knowledge problem (both fall).
 
-Only `teacher-forced` is directly comparable channel by channel. A **free-run** render invents
-its own arrangement, so which channels it plays on is not required to match the reference —
-for those, read `total` and its ratio to the reference instead.
+Only `teacher-forced` is comparable channel by channel. A free-run render invents its own
+arrangement, so which channels play need not match the reference. For free-run renders, read
+`total` and its ratio to the reference.
 
-**Phase markers are stripped.** `SmfState::emit_marker_note` writes a diagnostic note on ALL
-16 channels at once — C3 at the song start, C5 at the teacher->free-run switch, C4 at the end
-(`generation::MARKER_KEY_*`) — so a teacher-forced render carries 2 per channel and a free-run
-3. They are detected structurally (a marker key struck by every channel on the same MIDI
-tick), not by subtracting a hardcoded count, since which markers appear depends on the render
-mode.
+**Phase markers are stripped.** `SmfState::emit_marker_note` writes a diagnostic note on all
+16 channels at once: C3 at song start, C5 at the teacher-forced to free-run switch, and C4
+at song end (`generation::MARKER_KEY_*`). A teacher-forced render carries 2 markers per
+channel, and a free-run render carries 3. The script detects markers by structure (a marker
+key struck by every channel on one MIDI tick), because marker count depends on the render.
 
-No third-party dependencies: the SMF parser below is ~60 lines and `mido` is not installed on
-the training host.
+No third-party packages are needed: the SMF parser takes ~60 lines because `mido` is not
+installed on the training host.
 
 Usage
 -----
@@ -39,7 +35,7 @@ Usage
     scripts/midi_stat.py --against ART/quantized-song-0-0.mid ART/ar-sample-*/*.mid
 
     # `quantization` (one musical step, in MIDI ticks) sets the "1-musical-step note"
-    # threshold. It is read from a run's config when you point at one, else it defaults to 192.
+    # threshold. Reads from `--config` if given, or defaults to 192.
     scripts/midi_stat.py --config ART/ar-training_config.json --against ... ...
 """
 
@@ -50,14 +46,13 @@ import struct
 import sys
 from collections import defaultdict
 
-# `generation::MARKER_KEY_{START,SWITCH,END}` — distinct octaves of C, written to every
-# channel at once, so they stay identifiable even if they blend.
+# `generation::MARKER_KEY_{START,SWITCH,END}`: distinct octaves of C, written to every
+# channel at once so they stay identifiable.
 MARKER_KEYS = (48, 72, 60)  # C3 song start, C5 teacher->free-run switch, C4 end
-MARKER_CHANNELS = 16  # a marker is struck on ALL of them; a real unison never is
+MARKER_CHANNELS = 16  # Struck on all 16 channels so it stays distinct from real music.
 
 # `NoteSequenceConfig::quantization`: one musical step in MIDI ticks. A note this short lasted
-# a single musical step — the shape a sampled false positive takes, since the next musical step
-# un-strikes it.
+# a single musical step, which is the shape a sampled false positive takes.
 DEFAULT_QUANTIZATION = 192
 
 
@@ -77,11 +72,8 @@ def _vlq(b, i):
 def parse(path):
     """Read a Standard MIDI File into `(division, [(abs_midi_tick, channel, kind, key, value)])`.
 
-    `kind` is `"on"` / `"off"` / `"prog"`. Note-on with velocity 0 is folded into `"off"`
-    (the running-status idiom). Tracks are merged and the result is sorted by absolute MIDI
-    tick.
-    Meta and sysex events are skipped; controllers and pitch bend are parsed only far enough
-    to advance past them.
+    `kind` is `"on"`, `"off"`, or `"prog"`. Velocity-0 note-on events fold into `"off"`.
+    Tracks merge and sort by absolute MIDI tick. Meta and sysex events are skipped.
     """
     b = open(path, "rb").read()
     if b[0:4] != b"MThd":
@@ -137,11 +129,11 @@ def parse(path):
 
 
 def marker_midi_ticks(events):
-    """The `(midi_tick, key)` pairs that are diagnostic phase markers, not music.
+    """Return `(midi_tick, key)` pairs that are diagnostic phase markers, not music.
 
-    Structural, not a count: a marker is a marker key struck by every channel on the same
-    MIDI tick. Which markers a file carries depends on the render mode (a free-run has the
-    extra teacher->free-run C5), so subtracting a fixed number per channel silently miscounts.
+    Detects markers by structure (a marker key struck by every channel on the same MIDI tick).
+    A free-run render has an extra C5 switch marker, so subtracting a fixed count per channel
+    would miscount.
     """
     hits = defaultdict(set)
     for midi_tick, channel, kind, key, _v in events:
@@ -151,7 +143,7 @@ def marker_midi_ticks(events):
 
 
 class SongStats:
-    """One `.mid` reduced to what the renders are judged on."""
+    """Summary statistics for one `.mid` file."""
 
     def __init__(self, path, quantization=DEFAULT_QUANTIZATION):
         self.path = path
@@ -181,17 +173,14 @@ class SongStats:
         return sum(self.onsets.values())
 
     def voiced_channels(self):
-        """Channels bearing at least one real onset — 'this channel sounds in this span'."""
+        """Return channels with at least one real onset."""
         return [c for c in range(16) if self.onsets[c] > 0]
 
     def all_durations(self):
         return [d for c in range(16) for d in self.durations[c]]
 
     def one_musical_step_fraction(self):
-        """Share of notes lasting a single musical step — the shape of a sampled false positive.
-
-        Returns `None` when nothing sounded (no notes to take a share of).
-        """
+        """Return the share of notes lasting at most one musical step, or `None` if no notes sounded."""
         d = self.all_durations()
         if not d:
             return None
@@ -206,7 +195,7 @@ def _pct(x):
 
 
 def print_table(stats):
-    """Per-channel dump of one file."""
+    """Print a per-channel summary table for one file."""
     print(f"== {stats.path}  division={stats.division} last_midi_tick={stats.last_midi_tick}")
     print(f"   {'chan':>4} {'onsets':>7} {'median dur':>11} {'1-musical-step':>14}  programs")
     for c in range(16):
@@ -227,7 +216,7 @@ def print_table(stats):
 
 
 def print_comparison(reference, renders):
-    """Score each render against the ground truth. See the module docstring."""
+    """Score each render against the ground truth."""
     voiced = reference.voiced_channels()
     quiet = [c for c in range(16) if c not in voiced]
     never = [c for c in range(16) if not reference.programs[c]]
@@ -261,7 +250,7 @@ def print_comparison(reference, renders):
 
 
 def quantization_from_config(path):
-    """Read `note_sequence_config.quantization` out of an `ar-training_config.json`."""
+    """Read `note_sequence_config.quantization` from an `ar-training_config.json` file."""
     with open(path) as f:
         return json.load(f)["note_sequence_config"]["quantization"]
 
@@ -288,7 +277,7 @@ def main(argv):
     if config_path:
         quantization = quantization_from_config(config_path)
     elif reference_path:
-        # convenience: a render dir usually sits next to the run's config
+        # Check for the run's config next to the reference file.
         guess = os.path.join(os.path.dirname(reference_path), "ar-training_config.json")
         if os.path.exists(guess):
             quantization = quantization_from_config(guess)

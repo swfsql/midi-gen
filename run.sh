@@ -15,29 +15,22 @@ mkdir -p "$ARTIFACTS" || { echo "mkdir failed, stopping"; exit 1; }
 
 cd "$PROJECT" || { echo "project dir not found: $PROJECT"; exit 1; }
 
-# Pre-flight check (same features as the build, so it actually de-risks it; debug
-# profile ⇒ fails faster than the release build would). Drop to a bare
-# `cargo check` if you'd rather have a quicker, default-features sanity gate.
+# Run a debug check before the release build so errors fail fast.
+# Includes fusion to catch feature-gated errors too.
 echo "cargo check…"
 cargo check --features "backend-cuda,fusion" \
   || { echo "check failed, stopping"; exit 1; }
 
-# Compile ONCE, then run a frozen copy from the artifacts dir so later relaunches
-# reuse this exact binary (no recompile) and it's archived next to its output.
-
-# echo "building debug binary…"
-# cargo build --features "backend-cuda" \
-#   || { echo "build failed, stopping"; exit 1; }
-
+# Build once, then run the copied binary from the artifacts directory.
+# Relaunches reuse this archived binary without a rebuild.
 echo "building release binary…"
 cargo build --release --features "backend-cuda" \
   || { echo "build failed, stopping"; exit 1; }
 
-# echo "building release (fusion) binary…"
+# Optional release feature sets:
 # cargo build --release --features "backend-cuda,fusion" \
 #   || { echo "build failed, stopping"; exit 1; }
- 
-# echo "building release (fusion+autotune) binary…"
+#
 # cargo build --release --features "backend-cuda,fusion,dev-autotune" \
 #   || { echo "build failed, stopping"; exit 1; }
 
@@ -47,8 +40,7 @@ cp -f cubecl.toml "$ARTIFACTS/cubecl.toml" \
   || { echo "cubecl.toml copy failed, stopping"; exit 1; }
 echo "binary + cubecl.toml copied to $ARTIFACTS"
 
-# Snapshot the exact code state the binary was built from (commit + clean/dirty +
-# uncommitted diff) so runs can be compared and reproduced later.
+# Save the git commit and working-tree diff next to the artifacts.
 {
   echo "date:     $(date -Is)"
   echo "branch:   $(git rev-parse --abbrev-ref HEAD)"
@@ -67,8 +59,8 @@ echo "binary + cubecl.toml copied to $ARTIFACTS"
   || { echo "git snapshot failed, stopping"; exit 1; }
 echo "git snapshot written to $ARTIFACTS/git-status.txt"
 
-# Run from $ARTIFACTS so the binary finds its sibling cubecl.toml (max_streams=1,
-# the VRAM-leak guard). $BIN, --artifacts-path and --corpus are absolute, so cwd is free.
+# Run from $ARTIFACTS so the binary reads its sibling cubecl.toml
+# (max_streams = 1 prevents a VRAM leak).
 cd "$ARTIFACTS" || { echo "artifacts dir not found: $ARTIFACTS"; exit 1; }
 
 while true; do

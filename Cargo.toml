@@ -51,11 +51,11 @@ features = ["derive"]
 [dependencies.midly]
 version = "0.5.3"
 
-# soundfont format
+# SoundFont format
 [dependencies.soundfont]
 version = "0.1.0"
 
-# machine learning framework
+# Machine learning framework
 [dependencies.burn]
 ### For the main branch. ###
 version = "0.22.1"
@@ -67,30 +67,8 @@ version = "0.22.1"
 default-features = false
 features = ["autodiff", "dataset", "std", "optim", "train", "flex", "simd"]
 
-# [dependencies.burn-cuda]
-# path = "../burn/crates/burn-cuda"
-# ## version = "0.19.0"
-# #git = "https://github.com/tracel-ai/burn.git"
-# ## 2025-10-24 main
-# #rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
-# default-features = false
-# features = ["std"]
-# #features = ["std", "autotune"]
-# optional = true
-
-# [dependencies.burn-wgpu]
-# path = "../burn/crates/burn-wgpu"
-# ## version = "0.19.0"
-# #git = "https://github.com/tracel-ai/burn.git"
-# ## 2025-10-24 main
-# #rev = "87aa0be058624e9f1bc860482fd7cd144b5e1152"
-# default-features = false
-# features = ["std"]
-# #features = ["std", "autotune"]
-# optional = true
-
-# burnpack file format (the same burn as above). The cli tests read a saved record
-# through its low-level `Reader`.
+# Burnpack file format (must match the burn dependency above). The cli tests read a saved
+# record through its low-level `Reader`.
 [dependencies.burn-pack]
 ### For the main branch. ###
 version = "0.22.1"
@@ -102,7 +80,7 @@ version = "0.22.1"
 default-features = false
 features = ["std"]
 
-# machine learning architecture
+# Machine learning architecture
 [dependencies.burn-mamba]
 # path = "../burn-mamba"
 git = "https://github.com/swfsql/burn-mamba.git"
@@ -111,7 +89,7 @@ default-features = false
 # features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]
 
-# # temporary settings for testing
+# Release debug checks for testing:
 # [profile.release]
 # overflow-checks = true
 # debug-assertions = true

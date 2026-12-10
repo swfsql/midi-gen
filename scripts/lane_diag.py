@@ -1,83 +1,69 @@
 #!/usr/bin/env python3
-"""Does the model still know which lane is which? (`BACKLOG.md` open item 1.)
+"""Inspect lane identity from `--lane-diag` dumps (`BACKLOG.md` open item 1).
 
-⚠ Unlike the rest of `scripts/`, this one **requires numpy** — it works on whole logit
-tensors rather than a handful of scalars, which pure Python cannot carry.
+Requires **numpy** to reduce full logit tensors rather than a few scalars.
 
 Reads the dump written by `midi-gen --lane-diag` (see
 `auto_regressive::generation::lane_diag`): `logits.npy`, `targets.npy`, `octave_cond.npy`,
-`member_cond.npy`, `named_cond.npy`, `meta.json`, all for one teacher-forced span of the fixed
+`member_cond.npy`, `named_cond.npy`, and `meta.json` for one teacher-forced span of the
 sample song.
 
-THE CHAIN CORRECTION IS NOT OPTIONAL. The rim emits the octave and member segments as the
-chain's first factor only; the second factor is finished by a correction selected by the
-first factor's outcome (the target here, as in training). That correction is where the
-REGISTER decision lives — reading an octave argmax off the raw segment scores the octave
-marginal and reads ~53% where the model's real accuracy is 100%. Every decode below applies
-it, exactly as `regression_loss` and the sampler do.
+Applying the chain correction is required. The rim emits unconditioned base logits for
+octave and member. Adding the correction selected by the first factor's outcome (pitch
+class or instrument group, here from the target as in training) finishes the second factor.
+That correction decides the register, so reading an octave argmax off the raw segment
+scores only the marginal (~53% vs 100% conditioned). Every decode below applies it, matching
+`regression_loss` and the sampler.
 
-`named_cond.npy` is the third chain — the correction added to the slot the SCHEDULER named
-(`IoArConfig::named_cond`) — and the analysis below deliberately does not apply it. It cannot
-matter here: the leak measurement compares lanes whose input io is identical (resting, no
-instrument), and such a lane is by definition not the actor, so its mask is zero and its
-correction with it. Any NEW analysis that reads an acting lane's logits must add it, or it is
-reading a marginal for exactly the slot it is asking about.
+`named_cond.npy` holds the third chain: the correction added to the change slot named by the
+scheduler (`IoArConfig::named_cond`). The analysis below omits it because it compares lanes
+whose input io is identical (resting, no instrument). Such a lane is not the actor, so its
+mask and correction are zero. Any new analysis that reads an acting lane's logits must add
+`named_cond.npy` to avoid reading a marginal for that change slot.
 
-    scripts/lane_diag.py <artifacts>/HAR-034/lane-diag
-    scripts/lane_diag.py <artifacts>/HAR-034/lane-diag --model <artifacts>/HAR-034/ar-model.bpk
+    scripts/lane_diag.py <artifacts>/<name>--NNN/lane-diag
+    scripts/lane_diag.py <artifacts>/<name>--NNN/lane-diag --model <artifacts>/<name>--NNN/ar-model.bpk
 
-THE SPAN IS TEACHER-FORCED, which bounds what it can see. Every lane is handed its own
-correct input every tick, so a lane cannot *drift* into another's part here — the sustained
-migration heard in the free run is out of reach. What survives teacher-forcing is the SEED of
-it: a single-tick leak, which section 2 measures directly and which is where the free run's
-version starts before feedback compounds it. Read section 2 as the per-tick propensity and
-the free-run renders as the consequence.
+The span is teacher-forced, so every lane receives its correct input each tick and cannot
+drift into another lane's part. What appears instead is a single-tick leak (measured in
+section 2), which is the per-tick propensity before feedback compounds it in a free run.
 
-Five measurements, in order of how directly they answer the question.
+Five measurements on a teacher-forced dump:
 
-1. IDENTICAL-INPUT PAIRS — the clean one.
-   Output tick `t` is predicted from input tick `t-1`. Everything memoryless in the model
-   (the rim copy `β ⊙ logit_view(io)`, the silence gate) is a function of that lane's
-   own input io, so two lanes whose input io is *byte-identical* share those terms
-   exactly. Any difference left in their output logits therefore comes only from their
-   queries. Resting lanes with no instrument are abundant (~26% of lane slots never sound),
-   so the population is large and free.
+1. IDENTICAL-INPUT PAIRS.
+   Output tick `t` is predicted from input tick `t-1`. Memoryless parts of the model
+   (the rim copy `beta * logit_view(io)`, the rectified veto) depend only on that lane's
+   own input io. Two lanes with byte-identical input io share those terms, so any
+   difference in their output logits comes from their queries. Resting lanes with no
+   instrument are common (~26% of channels never sound).
+   A `mean |delta gate|` near 0 means the model cannot tell those lanes apart.
 
-   Read it as: `mean |Δgate|` near 0 means the model literally cannot tell those lanes apart,
-   which is both "pops appear on every silent lane at once" and "lanes collapse into one".
+2. CROSS-LANE ONSET BLEED.
+   Measures whether a holding lane fires when another lane has an onset on that tick.
+   This catches cross-contamination, which complements the assignment matrix below.
+   Reports the bleed rate against ticks where no other lane has an onset, and whether the
+   leaked note carries the other lane's pitch class.
 
-2. CROSS-LANE ONSET BLEED — the one that catches the audible symptom.
-   Does a lane that should be HOLDING fire because some other lane onset this tick? That is
-   cross-contamination, and it is the complement of the assignment matrix below: a model can
-   place every role correctly and still leak an event sideways. Reported against the same
-   rate on ticks where nobody onsets, plus whether the leaked note carries the *other* lane's
-   pitch class.
+3. CROSS-LANE ASSIGNMENT.
+   `S[p, t]` is the joint-correct rate of predicted lane `p` scored against target lane `t`
+   on ticks where target lane `t` changes. If the model commits to per-lane roles, the
+   diagonal dominates each row and column. The drum lane is excluded because its io uses
+   flat `DRUM_KEYS` instead of pitch class x octave.
 
-3. CROSS-LANE ASSIGNMENT — roles.
-   `S[p, t]` = joint-correct rate of predicted lane `p` scored against target lane `t`, over
-   the ticks where target lane `t` changes. If the model has committed to per-lane roles the
-   diagonal dominates every row and column. The drum lane is excluded: its io speaks a
-   different key language (flat `DRUM_KEYS` vs pitch class × octave), so cross terms with it
-   are meaningless rather than informative.
+4. RAW CROSS-LANE LOGIT COHERENCE.
+   Includes the lane-specific rim copy, which understates collapse.
+   Reported before and after subtracting each tick's cross-lane mean.
 
-4. RAW CROSS-LANE LOGIT COHERENCE — context only.
-   Includes the rim copy, which is lane-specific by construction and so *understates*
-   collapse. Reported before and after removing each tick's cross-lane mean.
+5. STATIC READ-MAP COHERENCE (with `--model`).
+   Measures the shared-energy fraction of `lane_addr_out` across the 15 non-drum lanes.
 
-5. STATIC READ-MAP COHERENCE (with `--model`) — the mechanism, from the weights alone.
-   The shared-energy fraction of `lane_addr_out` across the 15 non-drum lanes.
-
-On a FREE-RUN dump (`lane-diag-free/`) sections 1-4 do not apply — there is no aligned truth
-past the seed — and three others take their place:
+On a FREE-RUN dump (`lane-diag-free/`), sections 1-4 do not apply because there is no aligned
+ground truth past the teacher-forced prefix. Three free-run sections run instead:
 
 F1. WHO PLAYS. Onsets per lane over the free run, split into busy and sparse lanes.
-F2. ONSETS PER LANE OVER TIME. A lane whose column falls to zero while another's grows is the
-    hand-off: one lane absorbing another's part.
-F3. DO THE SPARSE LANES' NOTES COME FROM THE BUSY ONES? Of a sparse lane's onsets, how many
-    land on a tick where a busy lane also onsets, and how many of those share its pitch class
-    (against the chance of hitting one of the pitch classes sounding). This is the free-run
-    counterpart of section 2, and unlike it the leak is never corrected, so what it measures
-    is the symptom itself rather than its seed.
+F2. ONSETS PER LANE OVER TIME. Tracks whether one lane drops to zero while another grows.
+F3. SPARSE-LANE COINCIDENCE. Counts sparse-lane onsets that land on a tick where a busy
+    lane also has an onset, and how often they share a pitch class against random chance.
 """
 
 import json
@@ -88,12 +74,11 @@ import numpy as np
 
 
 def load(dump_dir):
-    """Either dump. `meta['mode']` is `teacher-forced` or `free-run`.
+    """Load a teacher-forced or free-run dump (`meta['mode']`).
 
-    In a FREE RUN `targets` is not the song — it is the model's own cleaned tick, which is what
-    later ticks were conditioned on, and past the seed the two timelines have diverged. The
-    correction tables are absent there (the sampler already finished the chain host-side, so
-    the decoded lane ticks carry the conditioned outcome) and `predicted` marks the seed boundary.
+    In a free run, `targets` holds the model's own legality-projected ticks instead of the
+    real song. The correction tables are absent because the sampler finished the chain
+    host-side, and `predicted` marks the boundary after the teacher-forced prefix.
     """
     with open(os.path.join(dump_dir, "meta.json")) as f:
         meta = json.load(f)
@@ -120,11 +105,10 @@ def load(dump_dir):
 
 
 def segments(meta):
-    """END offsets of the io's segments, per `IoConfig::split`.
+    """End offsets of the io segments, per `IoConfig::split`.
 
-    The tail past `member` is the serialized grammar's scheduler: the global stack bit, this
-    lane's `acting` column (a one-hot ACROSS the 16 lanes) and the `change` one-hot naming
-    which of its slots it moves. Dumps that predate those two omit them from `meta`.
+    The tail after `member` holds the scheduler: the global stack bit, the `acting` one-hot
+    across 16 lanes, and the `change` one-hot naming the change slot. Missing fields default to 0.
     """
     f, w = meta["fingers"], meta["finger_width"]
     note_on = f * w
@@ -145,15 +129,14 @@ def note_gate_cols(meta):
 
 
 def decode_symbols(lane_ticks, meta, drum, oct_cond=None, sel_pc=None):
-    """Per-finger decoded symbol: 0 = rest, else key+1. Mirrors `all_correct_per_tick`.
+    """Per-finger decoded symbol: 0 = rest, else key + 1. Mirrors `all_correct_per_tick`.
 
     `lane_ticks` is `[..., io_dim]` of logits (note gate thresholded at >= 0, argmax per softmax).
-    `drum` picks the flat drum-key axis over pitch class x octave, per the lane's kind.
+    `drum` selects the flat drum-key axis over pitch class x octave.
 
-    On a melodic lane the octave logits MUST be finished with the chain correction
-    (`oct_cond` `[..., fingers, pc, octave]`) selected by `sel_pc` `[..., fingers]` — the
-    first factor's outcome, which is the target's pitch class here exactly as in training.
-    Without it this reads the octave marginal (~53% where the truth is 100%).
+    On a melodic lane, finish the octave logits with `oct_cond` `[..., fingers, pc, octave]`
+    indexed by `sel_pc` `[..., fingers]` (the target pitch class, matching training). Without
+    this correction, decoding reads only the octave marginal (~53% vs 100% conditioned).
     """
     f, w = meta["fingers"], meta["finger_width"]
     pc, oct_ = meta["key_pc_bins"], meta["key_octave_bins"]
@@ -174,7 +157,7 @@ def decode_symbols(lane_ticks, meta, drum, oct_cond=None, sel_pc=None):
 
 
 def target_symbols(lane_ticks, meta, drum):
-    """The same symbol off a hard 0/1 io, where column 0 is the REST sentinel."""
+    """Decode per-finger symbols from a hard 0/1 io where column 0 is the rest sentinel."""
     f, w = meta["fingers"], meta["finger_width"]
     pc, oct_ = meta["key_pc_bins"], meta["key_octave_bins"]
     blocks = lane_ticks[..., : f * w].reshape(lane_ticks.shape[:-1] + (f, w))
@@ -189,7 +172,7 @@ def target_symbols(lane_ticks, meta, drum):
 
 
 def target_pitch_classes(lane_ticks, meta):
-    """The target's per-finger pitch class — the octave chain's selector, `[..., fingers]`."""
+    """Return the target's per-finger pitch class (`[..., fingers]`), the octave chain selector."""
     f, w = meta["fingers"], meta["finger_width"]
     pc = meta["key_pc_bins"]
     blocks = lane_ticks[..., : f * w].reshape(lane_ticks.shape[:-1] + (f, w))
@@ -197,16 +180,15 @@ def target_pitch_classes(lane_ticks, meta):
 
 
 def target_groups(lane_ticks, meta):
-    """The target's instrument group — the member chain's selector, `[...]`."""
+    """Return the target's instrument group (`[...]`), the member chain selector."""
     s = segments(meta)
     return lane_ticks[..., s["restrike"] : s["group"]].argmax(-1)
 
 
 def instrument_ok(pred, tgt, meta, mem_cond=None, sel_group=None):
-    """Chained instrument correctness: group right, and member too where one is named.
+    """Chained instrument correctness: group matches, and member matches when named.
 
-    As with the octave, the member logits are the chain's unfinished second factor until
-    `mem_cond` `[..., groups, members]` is added at the selected group.
+    Finish the member logits by adding `mem_cond` `[..., groups, members]` at `sel_group`.
     """
     s = segments(meta)
     pg = pred[..., s["restrike"] : s["group"]].argmax(-1)
@@ -262,13 +244,10 @@ def section_identical_pairs(meta, logits, targets):
 
 
 def section_onset_bleed(meta, logits, targets):
-    """Does one lane's onset leak into the lanes that are holding through that tick?
+    """Measure false note-on bleed onto holding lanes when another lane has an onset.
 
-    This is the measurement that catches the audible symptom, and it is the *complement* of
-    the assignment matrix below: that one asks whether lane p can impersonate lane t on t's
-    own changed ticks, which is a question about roles. This one asks whether lane p fires AT
-    ALL on a tick where it should be holding and some other lane onsets — cross-contamination
-    rather than impersonation. A model can be perfect on the first and bad on this.
+    Complements the assignment matrix: checks whether a lane fires while holding instead of
+    checking whether one lane impersonates another on changed ticks.
     """
     print("\n== 2. cross-lane ONSET BLEED (a holding lane firing when another lane onsets)")
     nT, nL = logits.shape[0], logits.shape[1]
@@ -299,8 +278,7 @@ def section_onset_bleed(meta, logits, targets):
               f"sampled {100 * prob[:, melodic][m][rest[m]].mean():.3f}%   "
               f"({m.sum()} lane-ticks)")
 
-    # Is the leaked note the OTHER lane's note? Compare against the chance of hitting one of
-    # the pitch classes onset elsewhere at random.
+    # Check whether the leaked note matches another lane's onset pitch class vs random chance.
     hits, matches, base = 0, 0, []
     per_lane = {}
     for t in range(nT):
@@ -344,8 +322,7 @@ def section_cross_lane(meta, logits, targets, oct_cond, mem_cond):
             m = changed[j]
             if not m.any():
                 continue
-            # The chain's selector is TARGET lane t's outcome — the cell asks "does lane p's
-            # prediction reproduce lane t's tick", so lane t supplies both factors' truth.
+            # Condition with target lane t's outcome to test if lane p reproduces lane t's tick.
             pred_sym = decode_symbols(
                 logits[:, p][m], meta, False,
                 oct_cond[:, p][m], target_pitch_classes(targets[:, t][m], meta),
@@ -357,9 +334,8 @@ def section_cross_lane(meta, logits, targets, oct_cond, mem_cond):
             )
             S[i, j] = float(np.mean(fingers_ok & instr))
 
-    # A lane that never sounds in the span has a constant all-rest target, so EVERY lane
-    # scores ~100% against it and it says nothing about assignment — the same vacuous
-    # population the frontier metrics skip. Print the whole matrix, judge on sounding lanes.
+    # A lane that never sounds has an all-rest target, so every lane scores ~100% on it.
+    # Print the full matrix, but score only sounding lanes.
     sounds = np.array([bool((tgt_sym[j] != 0).any()) for j in range(len(melodic))])
 
     print("   rows = predicted lane, cols = target lane (%, over that target's changed ticks)")
@@ -408,11 +384,10 @@ def section_raw_coherence(meta, logits):
 
 
 def free_run_sections(meta, targets, predicted):
-    """The free-run analyses. `targets` is the model's own committed stream (see `load`).
+    """Run the free-run analyses on the model's committed stream (`targets`, see `load`).
 
-    Nothing here compares against the song: past the seed there is no aligned truth to compare
-    to. These are questions about the model's own output — who plays, when, and whether one
-    lane's material shows up on another.
+    Past the teacher-forced prefix, there is no aligned ground truth. These sections measure
+    who plays, when each lane plays, and whether sparse lanes copy busy lanes.
     """
     nT, nL = targets.shape[0], targets.shape[1]
     f, w = meta["fingers"], meta["finger_width"]
@@ -443,8 +418,7 @@ def free_run_sections(meta, targets, predicted):
         row = [int(onset[edges[i]:edges[i + 1], c].sum()) for i in range(nwin)]
         if sum(row):
             print(f"   {c:4d} |" + "".join(f"{v:6d}" for v in row))
-    # How many lanes are sounding at all, per window. A rising count is contamination
-    # ACCUMULATING — the thing a free run does that teacher-forcing cannot show.
+    # Count sounding lanes per window; rising counts show accumulating cross-lane bleed.
     live = [
         int(sum(onset[edges[i]:edges[i + 1], c].any() for c in range(nL)))
         for i in range(nwin)
@@ -471,8 +445,7 @@ def free_run_sections(meta, targets, predicted):
                     coincident += 1
                     matched += int(pc_of[t, b, i]) in busy_pcs
                     base.append(len(busy_pcs) / pc)
-    # Coincidence needs its own baseline: onsets cluster on musical-step boundaries, so
-    # "landed on a busy tick" is only meaningful against how many ticks ARE busy ticks.
+    # Compare against the fraction of free-run ticks that carry any busy-lane onset.
     busy_tick = np.array([bool(onset[t, busy].any()) for t in range(nT)])
     base_coin = busy_tick[seed:].mean()
     print(f"   sparse-lane onsets: {total_on}")
@@ -532,8 +505,8 @@ def main():
           f"{meta['drum_lane']}")
 
     if mode == "free-run":
-        # `targets` is the model's own stream, so the teacher-forced sections do not apply:
-        # there is no aligned truth to score against and no correction table to decode with.
+        # `targets` holds the model's own stream, so there is no aligned ground truth or
+        # correction table for teacher-forced sections.
         free_run_sections(meta, targets, predicted)
     else:
         section_identical_pairs(meta, logits, targets)

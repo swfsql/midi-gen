@@ -1,42 +1,40 @@
 # scripts/
 
-Read-only analysis helpers for a training run's artifacts and for the corpus. Python 3,
-**no third-party dependencies by default** — the training host has neither `mido` nor
-`tensorboard` nor `protobuf`, so each script carries the ~60 lines of format parsing it
-needs. Nothing here writes to an artifacts dir or touches the model.
+Read-only analysis tools for a training run and its corpus.
+The scripts use Python 3 with no third-party packages by default.
+The training host lacks `mido`, `tensorboard`, and `protobuf`, so each script includes its own format parser.
+No script writes to an artifacts directory or modifies the model.
 
-Two exceptions, both declared in **`requirements.txt`** (`pip install -r
-scripts/requirements.txt` — the box does not preserve pip installs, so expect to redo this):
-`lane_diag.py` needs **numpy** because it reduces whole logit tensors (millions of floats)
-rather than the handful of scalars the others read, and `instrument_changes.py` needs
-**mido** because it re-derives the parse's own semantics over all 415 files and hand-rolling
-a second SMF reader would just be a second place for them to drift.
+Two scripts require extra packages from **`requirements.txt`** (`pip install -r scripts/requirements.txt`).
+The host clears installed packages on reset, so reinstall them when needed.
+`lane_diag.py` requires **numpy** to reduce full logit tensors instead of a few scalars.
+`instrument_changes.py` requires **mido** to reproduce the MIDI parse across all 415 corpus files.
 
-Each file's module docstring is the real documentation (`--help`, or just read the top of the
-file). This is the index.
+Each script's module docstring holds its full documentation (`--help`, or the top of the file).
+This file is the index.
 
 | script | reads | reach for it when |
 |---|---|---|
-| `midi_stat.py` | `*.mid` renders | "what would I actually hear?" — the metrics decode by argmax, generation samples |
-| `tb_read.py` | `ar-tensorboard/` | a series' value or trend, without launching TensorBoard |
-| `bpk_read.py` | `ar-model.bpk` | "what did the model decide?" — small learned scalars the loss curves cannot show |
-| `lane_diag.py` ⚠ | `lane-diag/` + `lane-diag-free/` dumps (`--lane-diag`) | **needs numpy** — does one lane's material end up on another (`BACKLOG.md` open item 1)? |
-| `instrument_changes.py` ⚠ | the corpus `.mid` files | **needs mido** — how often does a channel change instrument mid-song, and where in the song? |
+| `midi_stat.py` | `*.mid` renders | Inspecting audible output (metrics decode by argmax, while a free run samples) |
+| `tb_read.py` | `ar-tensorboard/` | Reading a series value or trend without TensorBoard |
+| `bpk_read.py` | `ar-model.bpk` | Inspecting learned scalar parameters that loss curves hide |
+| `lane_diag.py` ⚠ | `lane-diag/` + `lane-diag-free/` dumps (`--lane-diag`) | Testing lane identity with **numpy** (`BACKLOG.md` open item 1) |
+| `instrument_changes.py` ⚠ | the corpus `.mid` files | Counting mid-song channel instrument changes with **mido** |
 
 ```bash
-ART=<artifacts>/HAR-032
+ART=<artifacts>/<name>--NNN
 CORPUS=<corpus>
 
-# Score renders against the ground truth. `spurious` = onsets on channels that are SILENT in the
-# reference span; on a teacher-forced render those cannot be drift, so they are the per-tick
-# distribution's false positives. `voiced` = onsets on the channels that genuinely sound.
-# Falling spurious with steady voiced = a threshold problem; both falling = a knowledge problem.
+# Score renders against the ground truth. `spurious` counts onsets on channels that are muted in
+# the reference span. On a teacher-forced render those cannot be drift, so they measure the
+# per-tick distribution's false positives. `voiced` counts onsets on channels that sound.
+# Falling spurious with steady voiced indicates a threshold problem. Both falling indicates a knowledge problem.
 scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" "$ART/ar-sample-e*/teacher-forced-0-0.mid"
 
-# Each sample dir holds BOTH decodes of each render: the plain name is sampled, the `-argmax`
-# sibling is the deterministic one the frontier metrics actually score. Comparing the pair at
-# one checkpoint measures the calibration — same model, same span, same span of truth, so
-# the whole difference is the distribution's spread around its own mode.
+# Each sample dir holds BOTH decodes of each render: the plain name is sampled, and `-argmax`
+# is the deterministic decode that the frontier metrics score. Comparing the pair at one checkpoint
+# measures calibration: same model, same span, same ground truth, so the difference is the
+# distribution's spread around its argmax.
 scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" \
   "$ART/ar-sample-e10595-it14006/teacher-forced-0-0.mid" \
   "$ART/ar-sample-e10595-it14006/teacher-forced-argmax-0-0.mid"
@@ -44,51 +42,52 @@ scripts/midi_stat.py --against "$ART/quantized-song-0-0.mid" \
 # Per-channel dump of one file (onsets, median duration, 1-musical-step share, programs).
 scripts/midi_stat.py "$ART/ar-sample-e10595-it14006/generation-0-0.mid"
 
-# Every logged series, or a filtered set. `gate/specificity` also prints itself as the
-# expected number of sampled false note-ons per grid tick, which is the number that matters.
+# Every logged series, or a filtered set. `gate/specificity` also prints the expected count of
+# sampled false note-ons per grid tick.
 scripts/tb_read.py "$ART/ar-tensorboard"
 scripts/tb_read.py "$ART/ar-tensorboard" note_on/gate joint/changed
-scripts/tb_read.py "$ART/ar-tensorboard" --trend note_on/gate/specificity   # is it rotting?
+scripts/tb_read.py "$ART/ar-tensorboard" --trend note_on/gate/specificity
 
 # Learned scalars. Named tensors of <= 32 elements are printed outright.
-scripts/bpk_read.py "$ART/ar-model.bpk" rim_copy_scale sil_proj.bias _tied.scale
+scripts/bpk_read.py "$ART/ar-model.bpk" rim_copy_scale veto_proj.bias _tied.scale
 scripts/bpk_read.py "$ART/ar-model.bpk" --names
 
-# Lane identity (open item 1). One run writes BOTH halves — the teacher-forced per-tick
-# distribution and the free run's own trajectory; no training, and only the free half emits .mid:
+# Lane identity (open item 1). One run writes both halves (teacher-forced per-tick distribution
+# and free-run trajectory) without training. Only the free half emits `.mid`:
 #   cargo run --release --features "backend-cuda,fusion" -- --lane-diag --artifacts-path "$ART" --corpus "$CORPUS"
-# then analyse either as many times as you like, for free:
+# Then run analysis on either dump:
 scripts/lane_diag.py "$ART/lane-diag" --model "$ART/ar-model.bpk"   # propensity: does it leak?
 scripts/lane_diag.py "$ART/lane-diag-free"                          # consequence: does it stick?
 
-# Corpus question, no run needed (~90 s over 415 files). `$CORPUS` is the directory that a
-# run reads with `--corpus`. The full set is in its `bak/`.
+# Corpus check, no run needed (~90 s over 415 files). `$CORPUS` is the directory that a run
+# reads with `--corpus`. The full set lives in its `bak/` directory.
 scripts/instrument_changes.py --dir "$CORPUS/bak"
 scripts/instrument_changes.py --dir "$CORPUS/bak" --verbose   # per-song listing
 ```
 
 ## Three traps these encode
 
-**Percentages hide counts.** `note_on/gate/specificity` is a per-element rate over
-`16 lanes x 8 fingers = 128` rest slots per tick, so 98% and 99.9% look identical on a 0-100
-chart and differ by 20x in audible noise: 98% is ~2.5 spurious note-ons *every tick*. `tb_read`
-prints that conversion next to the series.
+**Percentages hide counts.**
+`note_on/gate/specificity` is a per-element rate over `16 lanes x 8 fingers = 128` rest positions per tick.
+On a 0-100 chart, 98% and 99.9% look close, yet they differ by 20x in audible noise.
+A 98% specificity equals ~2.5 spurious note-ons on each tick.
+`tb_read.py` prints that count next to the series.
 
-**A MIDI event is not a representation event.** Counting `ProgramChange` messages answers a
-question the model never sees: the parse keeps a running `active_instruments[16]`, stamps it
-onto each *note-on*, back-fills the first note's stamp to musical step 0 and forward-fills every
-later one to the end of the song. So a program change with no note after it is invisible, a
-silent channel is no-instrument for the whole song, and a sounding one carries an instrument
-from musical step 0. `instrument_changes.py` reproduces that pipeline rather than counting
-messages, which is why its sounding-channel total lands on the documented 4902 exactly — treat
-that agreement as
-the script's regression test if you edit it.
+**A MIDI event is not a representation event.**
+Counting `ProgramChange` messages answers a question the model never sees.
+The parse keeps a running `active_instruments[16]` array and stamps it onto each note-on.
+It back-fills the first note's stamp to musical step 0 and forward-fills each later stamp to the end of the song.
 
-**Guessed file offsets fail silently.** A `.bpk`'s `data_offsets` are relative to the start of
-the tensor blob, not the file, and the length prefix is not a plain u32. Guessing the blob base
-returns plausible-looking floats read out of a neighbouring tensor — a decayed-looking
-`rim_copy_scale` that is really someone else's weights. `bpk_read.load` derives the base as
-`len(file) - max(end offset)`, which is exact. Likewise `midi_stat` strips the diagnostic phase
-markers structurally (a marker key struck by all 16 channels on one MIDI tick) rather than
-subtracting a fixed count per channel, because a free-run render carries the extra C5
-teacher->free-run marker that a teacher-forced one does not.
+As a result, a program change with no note after it is invisible.
+A muted channel holds no instrument for the whole song, and a sounding channel keeps one from musical step 0.
+`instrument_changes.py` reproduces this pipeline instead of counting messages, so its sounding-channel total matches 4902.
+Treat that match as its regression check when you edit the script.
+
+**Guessed file offsets fail without an error.**
+In a `.bpk` file, `data_offsets` is relative to the tensor blob start, not the file start.
+The length prefix is not a plain `u32`.
+Guessing the blob base returns plausible floats from a neighbor tensor, such as a wrong `rim_copy_scale`.
+`bpk_read.load` derives the exact base as `len(file) - max(end offset)`.
+
+Similarly, `midi_stat.py` detects diagnostic phase markers by structure (a marker key struck by all 16 channels on one MIDI tick).
+It does not subtract a fixed count per channel, because a free-run render has an extra C5 switch marker.

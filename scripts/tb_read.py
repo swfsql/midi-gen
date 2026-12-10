@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """Read a run's TensorBoard scalars without TensorBoard installed.
 
-`StepMetrics::scalar_planes` writes each series into its own run directory
-`<logdir>/<chart>/<series>` (that is what `add_scalars` does), so the tree under
-`ar-tensorboard/` is exactly two levels deep and every leaf holds `events.out.tfevents.*`
-files — one per process launch, since the restart loop relaunches training every
-`max_runtime_secs`. This reads all of them, in training-step order.
+`StepMetrics::scalar_planes` writes each series to `<logdir>/<chart>/<series>`.
+The tree under `ar-tensorboard/` is two levels deep, and each leaf holds
+`events.out.tfevents.*` files (one per launch across the `max_runtime_secs` restart loop).
+This script reads all of them in training-step order.
 
-Both formats here are hand-rolled and dependency-free (neither `tensorboard` nor `protobuf`
-is installed on the training host):
+Both parsers use only the Python standard library because neither `tensorboard` nor `protobuf`
+is installed on the training host:
 
-  * the **tfrecord** frame: `u64 length | u32 masked-crc of the length | payload | u32 crc`.
-    Both CRCs are skipped rather than checked.
-  * the **protobuf** subset needed for `Event { step, Summary { Value { tag, simple_value } } }`.
-    Unknown fields are skipped by wire type, so a newer writer degrades to "fewer fields
-    recognised" rather than a parse error.
+  * **tfrecord** frame: `u64 length | u32 masked-crc of length | payload | u32 crc`.
+    Both CRCs are skipped.
+  * **protobuf** subset for `Event { step, Summary { Value { tag, simple_value } } }`.
+    Unknown fields are skipped by wire type instead of failing.
 
-The default report prints, per series, its first value, its last, and a trailing mean —
-enough to see direction. Percentages are logged as 0-100 (`scalar_planes` scales everything
-in `[0, 1]`), so a specificity of `98.24` means a per-element false-positive rate of 1.76%.
+The default report prints each series's first value, last value, and trailing mean.
+Percentages are logged as 0-100 (`scalar_planes` scales values in `[0, 1]`), so a
+specificity of `98.24` means a 1.76% per-element false-positive rate.
 
 Usage
 -----
@@ -37,10 +35,9 @@ import os
 import struct
 import sys
 
-# `note_on/gate/specificity` is `E[1 - sigmoid(note gate)]` over REST fingers, so the expected
-# number of sampled false note-ons per grid tick is `LANES * FINGERS * (1 - specificity)`.
-# 128 rest slots means 98% specificity is ~2.5 spurious onsets every tick — the reason this
-# series should be read as a count, not as a percentage.
+# `note_on/gate/specificity` is `E[1 - sigmoid(note gate)]` over resting fingers.
+# Expected sampled false note-ons per grid tick is `LANES * FINGERS * (1 - specificity)`.
+# With 128 rest fingers, 98% specificity equals ~2.5 spurious onsets per tick.
 REST_SLOTS = 16 * 8
 
 
@@ -48,7 +45,7 @@ REST_SLOTS = 16 * 8
 
 
 def _records(path):
-    """Yield each tfrecord payload in a `events.out.tfevents.*` file."""
+    """Yield each tfrecord payload in an `events.out.tfevents.*` file."""
     data = open(path, "rb").read()
     i = 0
     while i + 12 <= len(data):
@@ -74,9 +71,8 @@ def _varint(b, i):
 def _fields(b):
     """Yield `(field_number, wire_type, value)` for one protobuf message.
 
-    `value` is an int for varints, bytes for length-delimited fields, and raw bytes for the
-    fixed-width ones. Every wire type is consumed so an unrecognised field cannot desync the
-    stream.
+    `value` is an int for varints or bytes for length-delimited and fixed-width fields.
+    Every wire type is consumed so an unknown field does not desync the stream.
     """
     i = 0
     while i < len(b):
@@ -117,10 +113,10 @@ def _event(record):
 
 
 def series(directory):
-    """All `(step, value)` points in one series directory, sorted by training step.
+    """Return all `(step, value)` points in one series directory, sorted by training step.
 
-    Every launch of the training process opens its own `events.out.tfevents.*` in the same
-    directory, so a resumed run has several and they interleave in training-step order.
+    Each launch of the training process opens a new `events.out.tfevents.*` file in the same
+    directory, so a resumed run interleaves them in training-step order.
     """
     points = []
     for f in sorted(glob.glob(os.path.join(directory, "events.out.tfevents.*"))):
@@ -133,7 +129,7 @@ def series(directory):
 
 
 def find_series(root):
-    """`{"chart/name/series": directory}` for every leaf under an `ar-tensorboard` root."""
+    """Return `{"chart/name/series": directory}` for every leaf under `ar-tensorboard`."""
     out = {}
     for d in sorted(glob.glob(os.path.join(root, "*", "*", "*"))):
         if os.path.isdir(d):
@@ -150,10 +146,9 @@ def _mean(xs):
 
 def print_summary(root, filters, tail=200):
     found = find_series(root)
-    # Runs from before the `note_on/false_ons` chart existed only carry the percentage, so
-    # the count is estimated from it (assuming all 128 finger slots rest). When the run logs
-    # the real thing, the estimate is dropped — the logged series counts the ACTUAL rest
-    # fingers and splits by lane kind, which the estimate cannot do.
+    # When a run omits `note_on/false_ons`, estimate the count from `gate/specificity`
+    # assuming all 128 fingers rest. Logged `false_ons` series count actual rest fingers
+    # and split by voiced vs muted lane.
     estimate = not any(n.startswith("note_on/false_ons/") for n in found)
     print(f"{'series':<38} {'n':>7} {'first':>10} {'last':>10} {'mean(last %d)' % tail:>14}")
     for name, d in found.items():
@@ -175,7 +170,7 @@ def print_summary(root, filters, tail=200):
 
 
 def print_trend(root, filters, buckets=8, window=200):
-    """Value at evenly spaced points through the run — is it improving or rotting?"""
+    """Print values at evenly spaced points across the run."""
     for name, d in find_series(root).items():
         if filters and not any(f in name for f in filters):
             continue
