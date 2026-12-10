@@ -1,17 +1,16 @@
-//! The full training mechanism end-to-end: `forward_regression` → `backward()` →
-//! `GradientsParams` → `AdamW::step`.
+//! The training step end-to-end: `forward_regression`, `backward`, `GradientsParams`, and
+//! `AdamW::step`.
 //!
-//! Unlike the single-`backward()` regression test, the memorize test closes the optimizer loop
-//! on a fixed window and checks that the loss actually *decreases* — i.e. gradients, the
-//! grad→param mapping, and the AdamW update all agree well enough for a tiny model to memorize
-//! one trivial song. A wiring break (grads not reaching params, an update on the wrong tensor)
-//! leaves the loss flat and trips this, where a one-shot backward would not.
+//! The memorize test closes the optimizer loop on one fixed window and checks that the loss
+//! decreases.
+//! Gradients, parameter mapping, and the AdamW update must agree for a tiny model to memorize
+//! one song.
+//! A broken gradient path or wrong tensor update leaves the loss flat.
 //!
-//! The carry test trains two consecutive windows of one song, and carries the SSM caches from
-//! the first to the second the way the trainer does.
-//!
-//! Every test here trains on [`balanced_device`], the device the binary trains on, and builds
-//! its windows plain, as the trainer builds them.
+//! The carry test trains two consecutive windows of one song.
+//! It carries the caches from the first window to the second as the trainer does.
+//! Both tests train on [`balanced_device`] and build windows as plain tensors, matching the
+//! binary.
 
 use super::*;
 use burn::optim::{AdamWConfig, GradientsParams};
@@ -25,7 +24,7 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
     let mut model = cfg.init(&device);
     let mut optim = AdamWConfig::new().init();
 
-    // one fixed real song, taught repeatedly. The window is a plain constant, as in the trainer.
+    // Teach one fixed song repeatedly. Build the window as a plain tensor, as the trainer does.
     let a = aligned(chord_plus_single_song(), &io);
     let window = aligned_window(&a, &io, &device.clone().inner());
 
@@ -40,11 +39,11 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
             None,
             None,
             ar_caches(&model, 1, &device),
-            // each iteration re-teaches the song from its start, so the latents fire every time
+            // Each training step restarts from tick 0, so the start latents fire every time.
             &mut ar_cursors(a.t_global()),
             &io,
         );
-        // read the scalar off a plain copy (the log adds no op to the graph).
+        // Read the scalar from a plain copy so logging adds no op to the autodiff graph.
         losses.push(out.loss.clone().inner().into_scalar::<f32>());
 
         let mut grads = out.loss.backward();
@@ -61,29 +60,26 @@ fn the_model_memorizes_a_fixed_window_over_a_few_adamw_steps() {
 
 #[test]
 fn a_cache_carries_across_two_trained_windows() {
-    // The trainer's window loop, cut down to two windows of one song: each window runs the
-    // forward, a backward and an AdamW step, and the SSM caches go from the first window to the
-    // second through the trainer's carry (burn-stack's `cache_detach`), in the trainer's order
-    // (carry right after the forward, before the backward). The carry must take the graph off
-    // the cache without breaking its `Balanced` strategy: a carried cache with another
-    // strategy panics in the second forward, and one that still holds the first window's
-    // graph sends the second backward into a graph that the first backward already consumed.
+    // Run two consecutive windows of one song with forward, backward, and AdamW::step.
+    // Carry the caches through `cache_detach` right after the forward, before `backward`.
+    // `cache_detach` must strip the autodiff graph without changing the `Balanced` strategy.
+    // Another strategy panics on the next forward, and an unstripped graph fails on backward.
     let device = balanced_device();
     let io = io_tiny();
     let cfg = tiny_io_ar_config(&io);
     let mut model = cfg.init(&device);
     let mut optim = AdamWConfig::new().init();
 
-    // The song, counted by hand: the opening lead-in (16 ticks, lane `c` names its instrument
-    // at tick `c`), the strike musical step (channel 0's two fingers and channel 1's one
-    // finger, one change per tick ⇒ 3 ticks), the release musical step (the same 3 changes ⇒
-    // 3 ticks), and the closing musical step, where nothing changes (1 tick).
+    // Count the song ticks by hand:
+    // - lead-in: 16 ticks (lane `c` names its instrument at tick `c`),
+    // - strike musical step: 3 ticks (two fingers on channel 0 and one on channel 1),
+    // - release musical step: 3 ticks (same three changes),
+    // - closing musical step: 1 tick (no change).
     let a = aligned(chord_plus_single_song(), &io);
     assert_eq!(16 + 3 + 3 + 1, a.t_global());
 
-    // Two whole windows at the trainer's stride `t − 1` (`TrainingConfig::window_start`) that
-    // cover the song: ticks 0..=11, then 11..=22 — the end of the lead-in, the strike, the
-    // release and the closing musical step.
+    // Two windows of length `t = 12` at stride `t - 1` (`TrainingConfig::window_start`).
+    // They cover ticks `0..12` and `11..23`, through the closing musical step.
     let t = 12;
     assert_eq!(2 * t - 1, a.t_global());
 
@@ -92,8 +88,7 @@ fn a_cache_carries_across_two_trained_windows() {
     let mut caches = ar_caches(&model, 1, &device);
     for i in 0..2 {
         let start = i * (t - 1);
-        // What the same model scores the second window at from a FRESH cache. This forward
-        // only measures, so it runs on the plain device, through `valid()`.
+        // Measure the second window from a fresh cache on the plain device via `valid()`.
         let fresh = (i == 1).then(|| {
             let (out, _) = model.valid().forward_regression(
                 aligned_window_at(&a, start, t, &io, &plain),
@@ -125,7 +120,7 @@ fn a_cache_carries_across_two_trained_windows() {
         caches = cache_detach(caches_);
         let loss = out.loss.clone().inner().into_scalar::<f32>();
         assert!(loss.is_finite(), "window {i}: loss {loss}");
-        // The second window starts from the carried cache, not from a fresh one.
+        // The second window reads the carried cache, not a fresh cache.
         if let Some(fresh) = fresh {
             assert_ne!(fresh, loss, "window {i} must read the carried cache");
         }

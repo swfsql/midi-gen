@@ -1,13 +1,13 @@
-//! Parse → stack-expand → **globally align** → model, end to end on a real (in-memory) song.
+//! The grid alignment from an in-memory song to a model forward and loss.
 //!
-//! The 16 lanes are expanded independently and are therefore *ragged*: a musical step where
-//! lane `i` changes `cᵢ` slots becomes `cᵢ` ticks. The grid then serializes the lanes against
-//! each other too — musical step `s` spans `D = Σᵢ cᵢ` ticks and the lanes take their turns
-//! in ascending index — so a lane is FROZEN for all of the musical step but its own turn.
-//! [`chord_plus_single_song`] makes the lanes disagree on purpose: channel 0 strikes a
-//! 2-note chord (≥2 change ticks) while channel 1 strikes one note (1 tick). Getting this
-//! wrong misplaces every lane downstream, and the model would train against a grid
-//! generation does not reproduce.
+//! [`expand_lane`] expands each of the 16 lanes on its own.
+//! A musical step where lane `i` changes `cᵢ` change slots becomes `cᵢ` ticks.
+//! The grid serializes the lanes against each other, so musical step `s` spans `D = Σᵢ cᵢ`
+//! ticks (at least 1).
+//! The lanes take turns in ascending index, and each lane freezes outside its own turn.
+//!
+//! [`chord_plus_single_song`] gives channel 0 a 2-note chord and channel 1 a single note.
+//! An alignment bug misplaces downstream lanes, so training and rollout would disagree.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
@@ -17,15 +17,15 @@ fn a_widened_musical_step_freezes_the_lane_that_settled_first() {
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
 
-    // the chord lane needs at least two change ticks somewhere.
+    // The chord lane needs at least two change ticks.
     let widest = (0..a.plan.n_musical_steps).map(|s| a.plan.d_of(s)).max().unwrap();
     assert!(
         widest >= 2,
         "the chord musical step must serialize into ≥2 ticks, got {widest}"
     );
 
-    // Outside its own turn a lane must show a lane tick it is HOLDING — the tick before its first
-    // change while it waits, its settled tick once it is done — never a fresh one.
+    // Outside its own turn, a lane must hold one lane tick.
+    // It holds the waiting tick before its turn, and its settled tick after its turn.
     let mut froze_somewhere = false;
     let mut t = 0usize;
     for s in 0..a.plan.n_musical_steps {
@@ -92,8 +92,8 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
     );
     let loss = output.loss.into_scalar::<f32>();
     assert!(loss.is_finite() && loss > 0.0, "loss {loss}");
-    // every lane-tick of the window is scored, split between the two frontier populations —
-    // including the opening tick, which the primed start latents predict.
+    // The loss scores every lane tick of the window, including tick 0 from the start latents.
+    // The two frontier populations split that total count.
     let count = |t: Tensor<1>| t.into_scalar::<f32>();
     let total = count(output.joint.active_count) + count(output.joint.silent_count);
     assert_eq!((LANES * (a.t_global() - 1 + primed)) as f32, total);
@@ -101,8 +101,8 @@ fn the_aligned_grid_drives_a_real_forward_and_loss() {
 
 #[test]
 fn the_clock_freezes_across_a_stacked_musical_step() {
-    // The clock advances once per MUSICAL step, so every tick of a widened musical step shares
-    // one position — that is what lets a stack land as a simultaneous chord at render time.
+    // The clock advances once per musical step.
+    // Every tick of a widened musical step keeps that position, so a chord renders together.
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let clock = a.window_clock(0, a.t_global());
@@ -113,6 +113,6 @@ fn the_clock_freezes_across_a_stacked_musical_step() {
             t += 1;
         }
     }
-    // and it is monotonic, never skipping a musical step.
+    // The clock is non-decreasing and advances by at most 1.
     assert!(clock.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1));
 }

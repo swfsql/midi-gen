@@ -1,12 +1,10 @@
-//! **The tail fill of a song**: the last window of a song is almost never a whole
-//! `window_ticks`. To drop it would discard the ENDING of each song (its final cadence and
-//! note-offs) at each visit. So a tail fill completes the window to the exact shape. The tail
-//! fill repeats the last real tick, the same freeze that the aligned grid uses, so the JIT
-//! sees one window shape. The target ticks of the tail fill have zero weight in the loss.
+//! The tail fill of a song: the last window of a song is rarely a full `window_ticks`.
+//! Dropping it would discard the ending of each song, so a tail fill pads the window shape.
+//! The tail fill copies the last real tick so the backend sees one fixed window shape.
+//! Tail-fill target ticks have zero weight in the loss.
 //!
-//! The contract under test: **the tail fill changes the shape and nothing else.** A filled
-//! window with its tail fill masked must give exactly the loss of its real prefix. Else
-//! phantom targets would dilute the real ticks of the tail, with no sign of it.
+//! A filled window with its tail fill masked must match the loss of its real prefix.
+//! Otherwise phantom targets would dilute the real ticks of the tail without detection.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
@@ -41,15 +39,14 @@ fn the_tail_fill_repeats_the_last_real_tick() {
             "tail-fill tick {t}"
         );
     }
-    // and the tail fill does not change the real prefix.
+    // And the tail fill leaves the real prefix unchanged.
     assert_eq!(a.window_io(0, real, &io), host[..real * tick_width]);
 }
 
 #[test]
 fn the_sidecars_fill_as_absent_not_as_repeats() {
-    // The tail fill of `active` and of the collection masks is ZEROS. A tail-fill tick is
-    // neither note-bearing nor a mask reference, so each masked metric excludes it with no
-    // more help.
+    // The tail fill of `active` and of the collection masks is zero.
+    // A tail-fill tick bears no note and has no mask reference, so masked metrics skip it.
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let real = a.t_global().min(3);
@@ -63,8 +60,8 @@ fn the_sidecars_fill_as_absent_not_as_repeats() {
     assert_eq!(filled_len * LANES * 12, collection.len());
     assert!(collection[real * LANES * 12..].iter().all(|v| *v == 0.0));
 
-    // The tail fill of the clock REPEATS its last position instead. The tail fill is a hold,
-    // and a hold does not advance the musical step.
+    // The tail fill of the clock copies its last position instead.
+    // The tail fill is a hold, and a hold does not advance the musical step.
     let clock = a.window_clock_filled(0, real, filled_len);
     assert_eq!(filled_len, clock.len());
     assert!(clock[real - 1..].iter().all(|p| *p == clock[real - 1]));

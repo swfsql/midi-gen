@@ -1,13 +1,13 @@
-//! End-to-end **training** path: [`IoAr::forward_regression`] on a real parsed song.
+//! End-to-end training forward and backward: [`IoAr::forward_regression`] on a real parsed song.
 //!
-//! This is the whole objective wired up on one forward: the teacher-forced shift pairs input
-//! tick `t` with target tick `t+1`, the 16 lanes are folded into the batch axis, and every
-//! output head (note-gate×key note-on, restrike, stack bit, instrument) scores the same window.
-//! What is pinned here is the wiring the unit tests cannot see: that the loss backpropagates
-//! to both rims, that the shared alphabets carry gradient from every lane, that the metric
-//! populations partition the window exactly, and that a song's consecutive windows carry the
-//! class-latent cursor the way the trainer's loop assumes. The backward tests run on
-//! [`balanced_device`], the device the binary trains on.
+//! One call runs the full objective.
+//! The teacher-forced shift pairs tick `t` with target `t + 1`, folds the 16 lanes into the
+//! batch axis, and scores every output head.
+//! These tests pin wiring that unit tests miss: gradients reach both rims and the shared
+//! alphabets.
+//! Metric populations partition the window, and consecutive windows advance the class-latent
+//! cursors as the trainer expects.
+//! The backward tests train on [`balanced_device`], the device that the binary uses.
 
 use super::*;
 use crate::auto_regressive::model::LANES;
@@ -21,7 +21,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
     let model = cfg.init(&device);
 
     let (out, _caches) = model.forward_regression(
-        // a plain constant, as the trainer builds a window
+        // Build the window as a plain constant, as the trainer does.
         aligned_window(&a, &io, &device.clone().inner()),
         None,
         1.0,
@@ -50,18 +50,17 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         "early_out_proj",
         &model.early_out_proj.as_ref().unwrap().weight,
     );
-    // the io alphabet shared across the 16 lane slots — the whole point of factoring it.
+    // All 16 lanes share the lane alphabet.
     has_grad("lane_in", &model.lane_in.as_ref().unwrap().weight);
     has_grad("lane_out", &model.lane_out.as_ref().unwrap().weight);
-    // the coordinate alphabet shared across fingers AND lanes: one gradient here is every
-    // finger of every lane contributing to the same pitch-class / octave / drum directions.
+    // All fingers and lanes share the finger alphabet.
+    // Every finger of every lane contributes gradients to pitch-class, octave, and drum weights.
     has_grad("finger_embed", &model.finger_embed.as_ref().unwrap().weight);
     has_grad(
         "finger_unembed",
         &model.finger_unembed.as_ref().unwrap().weight,
     );
-    // the chained heads' interaction: zero-init, so it only ever moves off the independent
-    // product because a gradient pushed it there.
+    // Chained-head interactions start at zero, so gradients must push them off zero.
     has_grad(
         "octave_cond.proj",
         &model.octave_cond.proj.as_ref().unwrap().weight,
@@ -72,7 +71,7 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
         &model.member_cond.proj.as_ref().unwrap().weight,
     );
     has_grad("member_cond.bias", &model.member_cond.bias);
-    // the rim copy's scale is trainable too (the rim gates decide *when* it applies).
+    // The rim-copy scale is trainable, and rim gates choose when it applies.
     let beta = model.rim_copy_scale.as_ref().unwrap();
     assert!(
         beta.val().grad(&grads).is_some(),
@@ -82,25 +81,25 @@ fn the_teacher_forced_loss_backpropagates_into_both_shared_alphabets() {
 
 #[test]
 fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
-    // Every tie collapses a pair of maps into one Param, and the lane-address factorization
-    // replaces 16 independent rim blocks with a per-lane address into one shared bottleneck.
-    // What must survive all of that: the loss still reaches every remaining weight, including
-    // the ones that are now doing double duty (a tied map gets gradient from BOTH rims) and
-    // the per-output-map scales that buy the output magnitude back.
+    // Tied pairs collapse two maps into one parameter.
+    // Lane-address factorization replaces 16 lane rim blocks with per-lane addresses into one
+    // shared bottleneck.
+    // Gradients must reach every remaining weight, including tied maps shared by both rims and
+    // output scales that restore output magnitude.
     let device = balanced_device();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
     let cfg = tiny_io_ar_config_shared(&io);
     let model = cfg.init(&device);
 
-    // the mirrored sides own no weights at all — that is the tie.
+    // The mirrored sides hold no weights when tied.
     assert!(model.finger_unembed.is_none());
     assert!(model.lane_out.is_none());
     assert!(model.early_out_proj.is_none());
     assert!(model.lane_addr_out.is_none());
 
     let (out, _caches) = model.forward_regression(
-        // a plain constant, as the trainer builds a window
+        // Build the window as a plain constant, as the trainer does.
         aligned_window(&a, &io, &device.clone().inner()),
         None,
         1.0,
@@ -121,7 +120,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
             .unwrap_or_else(|| panic!("{name} got no gradient"));
         assert!(all_finite(&g), "{name} gradient is not finite");
     };
-    // the owners of the three tied pairs: each now carries its rim's gradient AND its twin's.
+    // Owners of the three tied pairs each carry gradients from both rims.
     has_grad(
         "finger_embed (tied both ways)",
         model.finger_embed.as_ref().unwrap().weight.val(),
@@ -131,7 +130,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
         model.lane_in.as_ref().unwrap().weight.val(),
     );
     has_grad("in_proj (tied both ways)", model.in_proj.weight.val());
-    // the per-lane addresses, which are also the per-lane reads under `tie_rims`.
+    // Per-lane addresses also serve as per-lane output reads under `tie_rims`.
     assert!(
         model
             .lane_addr_in
@@ -142,7 +141,7 @@ fn a_fully_shared_model_trains_through_its_single_copy_of_each_weight() {
             .is_some(),
         "lane_addr_in got no gradient"
     );
-    // and the insurance scalars.
+    // Output scales and biases for the tied projections.
     for (name, tied) in [
         ("finger", &model.finger_unembed_tied),
         ("lane", &model.lane_out_tied),
@@ -169,7 +168,7 @@ fn the_metric_populations_partition_the_window() {
     let model = cfg.init(&device);
 
     let mut cursors = ar_cursors(a.t_global());
-    // the start latents predict the window's opening tick, so it is a target too
+    // The start latents predict tick 0 of the window, so tick 0 counts as a target.
     let primed = model.primed_predictions(&cursors);
     let (out, _caches) = model.forward_regression(
         aligned_window(&a, &io, &device),
@@ -186,43 +185,41 @@ fn the_metric_populations_partition_the_window() {
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
     let j = &out.joint;
     let targets = (LANES * (a.t_global() - 1 + primed)) as f32;
-    // note-bearing + silent covers every lane-tick exactly once …
+    // Note-bearing plus silent covers every lane tick once.
     assert_eq!(targets, n(&j.active_count) + n(&j.silent_count));
-    // … and so does the changed/stacked/isolated split of the changed-tick population.
+    // Stacked plus isolated partitions the changed-tick population.
     assert_eq!(
         n(&j.changed_count),
         n(&j.changed_stacked_count) + n(&j.changed_isolated_count)
     );
-    // the settled populations are subsets of their parents.
+    // Settled populations are subsets of their parent populations.
     assert!(n(&j.active_settled_count) <= n(&j.active_count));
     assert!(n(&j.silent_settled_count) <= n(&j.silent_count));
-    // this song stacks a chord, so the hard population is non-empty.
+    // This song stacks a chord, so the stacked population is non-empty.
     assert!(n(&j.changed_stacked_count) > 0.0);
-    // no frontier mask ⇒ nothing is withheld from the frontier.
+    // With no frontier mask, the metric withholds nothing from the frontier.
     assert_eq!(0.0, n(&j.lead_in_count));
 
-    // The silence split partitions the same window at the real io width: every scored
-    // lane-tick lands in exactly one of the two lane kinds, and so does every rest finger.
-    // (`voiced + muted = the aggregate` is what lets the trainer report the two as a
-    // decomposition of one number rather than as two unrelated series.)
+    // Voiced and muted lane counts partition the window and its rest fingers.
+    // That lets the trainer report voiced and muted rates as parts of one total.
     let (v, m) = (&out.note_on.silence_voiced, &out.note_on.silence_muted);
     assert_eq!(targets, n(&v.lane_ticks) + n(&m.lane_ticks));
     assert_eq!(
         n(&out.note_on.rest_count),
         n(&v.rest_count) + n(&m.rest_count)
     );
-    // this song sounds on some lanes and not others, so neither population is empty —
-    // which is the case the trainer's empty-population check has to survive.
+    // This song voices some lanes and mutes others, so both populations are non-empty.
+    // The trainer's empty-population guard relies on handling both cases.
     assert!(n(&v.lane_ticks) > 0.0);
     assert!(n(&m.lane_ticks) > 0.0);
 }
 
 #[test]
 fn the_frontier_mask_moves_ticks_from_the_frontier_to_the_lead_in_series() {
-    // The lead-in exclusion contract. A withheld target tick must leave all three `changed`
-    // populations (the curriculum's decision variable) and reappear under `lead_in`, with the
-    // total changed population conserved — the frontier stops looking, nothing is hidden, and the
-    // loss is untouched (the mask is metric-only).
+    // Lead-in exclusion contract: a withheld target tick leaves all three `changed`
+    // populations and appears under `lead_in`.
+    // Total changed ticks stay conserved, nothing disappears, and the loss stays identical
+    // because the mask affects metrics only.
     let device = Device::default();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
@@ -233,7 +230,7 @@ fn the_frontier_mask_moves_ticks_from_the_frontier_to_the_lead_in_series() {
     let n = |t: &Tensor<1>| t.clone().into_scalar::<f32>();
 
     let run = |withheld: usize| {
-        // 0.0 on the first `withheld` target ticks (the lead-in's shape), 1.0 after.
+        // Zero on the first `withheld` target ticks (the lead-in shape), 1.0 after.
         let mask = (withheld > 0).then(|| {
             let data: Vec<f32> = (0..targets)
                 .flat_map(|j| std::iter::repeat_n(f32::from(j >= withheld), LANES))
@@ -262,37 +259,37 @@ fn the_frontier_mask_moves_ticks_from_the_frontier_to_the_lead_in_series() {
     let masked = run(2);
     let (b, m) = (&base.joint, &masked.joint);
 
-    // `lead_in` is the CHANGED subset of the withheld ticks (holds there are still free under
-    // the rim copy and belong in no frontier population), so it is non-empty but bounded by
-    // the withheld lane-ticks.
+    // `lead_in` holds the changed subset of withheld ticks, because holds remain free under the
+    // rim copy and stay outside frontier populations.
+    // Thus `lead_in` is non-empty and bounded by the withheld lane ticks.
     assert!(n(&m.lead_in_count) > 0.0);
     assert!(n(&m.lead_in_count) <= (2 * LANES) as f32);
     assert_eq!(0.0, n(&b.lead_in_count));
-    // … the changed population is conserved: what the frontier dropped, `lead_in` picked up.
+    // Total changed ticks stay conserved: `lead_in` receives what the frontier drops.
     assert_eq!(
         n(&b.changed_count),
         n(&m.changed_count) + n(&m.lead_in_count)
     );
-    // … and the split still partitions what remains.
+    // Stacked and isolated still partition the remaining frontier ticks.
     assert_eq!(
         n(&m.changed_count),
         n(&m.changed_stacked_count) + n(&m.changed_isolated_count)
     );
-    // the mask is metric-only: the loss must not move by so much as a float.
+    // The frontier mask affects metrics only, so the loss stays unchanged.
     assert_eq!(
         base.loss.clone().into_scalar::<f32>(),
         masked.loss.clone().into_scalar::<f32>()
     );
-    // the populations the frontier does NOT read are untouched.
+    // Populations outside the frontier stay unchanged.
     assert_eq!(n(&b.active_count), n(&m.active_count));
     assert_eq!(n(&b.silent_count), n(&m.silent_count));
 }
 
 #[test]
 fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
-    // The tail-fill contract: a target tick masked to 0 must not move the loss and must
-    // not be counted by any population — `weighted_mean` drops it from numerator AND
-    // denominator, so the remaining ticks are not diluted either.
+    // Tail-fill contract: a target tick masked to 0 moves neither loss nor population counts.
+    // `weighted_mean` drops zero-weight elements from numerator and denominator without diluting
+    // remaining ticks.
     let device = Device::default();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
@@ -325,12 +322,12 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
         burn::tensor::TensorData::new(all_valid, [1, targets, LANES]),
         &device,
     )));
-    // an all-ones mask must be identical to no mask at all.
+    // An all-ones mask matches having no mask.
     let (loss_none, count_none) = run(None);
     assert!((loss_full - loss_none).abs() < 1e-5);
     assert_eq!(count_full, count_none);
 
-    // masking the LAST target tick drops exactly 16 lane-ticks from the populations.
+    // Masking the last target tick removes 16 lane ticks from the populations.
     let mut partial: Vec<f32> = vec![1.0; targets * LANES];
     for l in 0..LANES {
         partial[(targets - 1) * LANES + l] = 0.0;
@@ -344,10 +341,10 @@ fn a_zero_validity_mask_removes_a_tick_from_both_the_loss_and_the_metrics() {
 
 #[test]
 fn consecutive_windows_prime_only_the_first() {
-    // The trainer carries ONE cursor set across a song's windows and asserts its offset with a
-    // closed form (`start_latents + i · (window_ticks − 1)`). This pins the contract that
-    // formula reads: the start latents fire on window 0 and add its extra leading target, and
-    // every later window is a plain teacher-forced shift resuming where the last one stopped.
+    // The trainer carries one cursor state across a song's windows and checks its offset with
+    // `start_latents + i · (window_ticks − 1)`.
+    // Start latents fire on window 0 and add one leading target.
+    // Every later window runs a plain teacher-forced shift from where the prior window stopped.
     let device = Device::default();
     let io = io_tiny();
     let a = aligned(chord_plus_single_song(), &io);
@@ -356,11 +353,9 @@ fn consecutive_windows_prime_only_the_first() {
     let latents = model.start_latents();
     assert!(latents > 0, "the default config carries the bootstrap");
 
-    // Two whole windows out of the song's grid, at the trainer's own stride
-    // (`TrainingConfig::window_start`): `t - 1`, so they OVERLAP BY ONE TICK. A window's
-    // closing tick is a target only, so it has to open the next window as its first input or
-    // the fed stream skips it. (The cursor assertion below is blind to that — it counts ticks
-    // FED, which is `t - 1` per window at any stride — so the overlap is asserted directly.)
+    // Two windows at stride `t - 1` (`TrainingConfig::window_start`) overlap by one tick.
+    // Window 0 uses its closing tick as a target only, so window 1 opens on that tick as input.
+    // The cursor counts fed ticks (`t - 1` per window), so the test checks the overlap directly.
     let t = 3;
     assert!(a.t_global() >= 2 * t - 1, "need two whole windows");
     let window = |start: usize| {
@@ -370,8 +365,8 @@ fn consecutive_windows_prime_only_the_first() {
         )
     };
 
-    // The overlap, directly: window 0's last INPUT tick is `t - 2`, so window 1 must open on
-    // `t - 2 + 1` — i.e. window 0's closing tick, which it only ever saw as a target.
+    // Window 0's last input tick is `t - 2`, so window 1 opens on `t - 1` (window 0's
+    // closing target tick).
     let diff = (window(0).narrow(1, t - 1, 1) - window(t - 1).narrow(1, 0, 1))
         .abs()
         .max()
@@ -405,7 +400,7 @@ fn consecutive_windows_prime_only_the_first() {
         let scored = n(out.joint.active_count) + n(out.joint.silent_count);
         assert_eq!((LANES * (t - 1 + primed)) as f32, scored, "window {i}");
     }
-    // the latents were spliced once, and the cursor counts them plus every tick fed since.
+    // Start latents fired once, and the cursor counts them plus every fed tick.
     assert_eq!(latents + 2 * (t - 1), cursors.stack);
 }
 
