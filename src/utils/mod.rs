@@ -1,13 +1,8 @@
-//! Shared helpers for artifact paths, caches, runtime dtype, finite guards, and diagnostics.
+//! Shared helpers for artifact paths, caches, runtime dtype, and finite guards.
 
 pub mod cache;
 pub mod device;
-pub mod finger_bands;
-pub mod finger_count;
-pub mod frame_analysis;
-pub mod quantization;
 pub mod sanity;
-pub mod stack_dump;
 
 use log::info;
 use std::path::{Path, PathBuf};

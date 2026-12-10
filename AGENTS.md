@@ -2,10 +2,12 @@
 
 ## What This Project Is
 
-midi-gen generates MIDI songs with a Mamba-3 autoregressor. The model reads one tick of all 16
-lanes and predicts the io of the next tick through its output heads. The grid of a song carries
-at most one change in each tick (ADR-0001). The block comes from [`burn-mamba`](../burn-mamba), which
-re-exports [`burn-stack`](../burn-stack): the layer stack, the caches and the class latents.
+midi-gen generates polyphonic multi-instrument MIDI songs with a beat-relative Mamba-3 slice
+autoregressor (`SliceAr`). Each song parses into beat-relative simultaneity slices (`PPQ = 24`).
+A bidirectional slice encoder embeds each slice. A `burn-mamba` `Layers<Mamba3>` stack models
+temporal progression with `O(1)` recurrent state. A causal slice decoder emits the delta time
+and canonical event sequence of the next slice. [`burn-mamba`](../burn-mamba) re-exports
+[`burn-stack`](../burn-stack): the layer stack, the caches and the class latents.
 
 ## Build & Test Commands
 
@@ -29,10 +31,8 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
 - **The VRAM limit.** The GPU is an RTX 2060 with 6GB. Keep the training peak at or below
   ~4.6GB. Above it, an out-of-memory in burn can give no error and corrupt memory.
   `cubecl.toml` pins `max_streams = 1` against a VRAM leak.
-- **`--stage`.** `ar` (the default) takes `--training`, `--inference` or `--lane-diag`.
-  `--lane-diag` dumps the logits of one span from a checkpoint and returns before training, so
-  it cannot change a run (`scripts/README.md` gives its command). `sanity` runs a corpus
-  diagnostic (see `src/main.rs`).
+- **`--stage`.** `ar` (the default) takes `--training` or `--inference`. `sanity` parses the
+  corpus and prints a beat-relative slice census (see `src/main.rs`).
 - **The run directory** `<artifacts>/<name>--NNN` holds the `ar-` files of one run: the configs,
   the `.bpk` records, `ar-tensorboard/`, the renders and `ar-COMPLETE`. The first launch writes
   the experiment config (`src/_main/config/auto_regressive/a.rs`) there.
@@ -52,7 +52,7 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
   mandatory in the persisted JSON. `#[config(default = …)]` feeds only the builder. The default
   of a new field is the new behavior. Each new mechanism is its own A/B knob, and the
   experiment config sets its control when you measure against it.
-- `TrainingConfig::io` is the source of truth for the io layout. `ar_launch` copies it.
+- `TrainingConfig::slice` is the source of truth for the slice layout. `ar_launch` copies it.
 - **Gradient-free work runs on plain tensors.** The terms are those of
   `../burn-stack/docs/burn/autodiff-semantics.md`. Read it before you write autodiff code.
   - Only the model forward, the loss terms of `backward` and the cache carry are autodiff (with
@@ -98,19 +98,15 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
 
 ### Runs and metrics
 
-- **The block is stateful.** `IoAr` maps `(io_t, state_{t−1})` to `(logits of io_{t+1},
-  state_t)`. The state is a large input and an output, so a layout also chooses what the state
-  holds. A layout that looks redundant to a stateless counter can be easier for the state
-  (ADR-0001, ADR-0012). Before you reject it, check whether it keeps the state continuous.
-- **Read `joint/changed`, never a rate over all lane ticks.** The rim copy predicts each hold
-  for free, so `joint/unmasked` is high from the start (ADR-0002). Read `joint/changed` with
-  the counts of its `stacked` and `isolated` series. The curriculum reads only those
-  (ADR-0011). Expect `joint/changed/lead_in` to be low.
-- **Read `schedule/acc` on `moving`.** "No lane moves" is the majority outcome, so the rate over
-  all ticks is near its ceiling for free. A miss on `moving` gives the tick to the wrong lane.
-- **The metrics decode by argmax, and generation samples.** A note gate at `σ = 0.4` is correct
-  on the charts and sounds in 40% of the ticks. Read `note_on/false_ons`. Score a render
-  against the ground truth with `scripts/midi_stat.py --against`.
+- **The temporal stack is stateful.** `SliceAr` encodes each slice with a bidirectional
+  Transformer and advances `Layers<Mamba3>` with `O(1)` recurrent state. A causal Transformer
+  and factored conditional heads then decode the next slice.
+- **Read exact NLL and per-head planes.** Training optimizes exact unweighted NLL per valid
+  decoder slot (`loss/total`). Track `loss/song` (`per_slice`, `per_note`), `loss/head`, and
+  `acc/head` across all nine categorical heads (`delta`, `kind`, `instr`, `pitch`, `dur`,
+  `drum`, `drum_dur`, `tempo`, `kit`).
+- **The metrics decode by argmax, and generation samples.** Check both `sampled` and `greedy`
+  checkpoint renders alongside `teacher-forced` and `ground-truth.mid`.
 - **The user runs all training and all CUDA runs.** An agent only builds and checks. A claim
   about training quality waits for a run of the user (`docs/agents/testing.md`).
 - **A fresh run directory.** A change of a persisted config field or of the param set stops the
@@ -179,9 +175,9 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
   `../burn-stack/GLOSSARY.md`: the terms of the containers and the calls.
 - `docs/adr/`: the decisions with a trade-off. Read the ADRs of an area before you change it.
 - The module header of each file: its mechanism, its math and its non-obvious choices. The
-  headers of `src/auto_regressive/model/mod.rs` (the forward) and `model/regression.rs` (the
-  loss and the metrics) are the math reference. `src/auto_regressive/mod.rs` gives the
-  pipeline.
+  headers of `src/slice_ar/model/mod.rs` (the forward) and `src/slice_ar/model/loss.rs` (the
+  loss and the metrics) are the math reference. `src/slice_ar/mod.rs` gives the pipeline.
+  `.scratch/slice-ar/spec.md` gives the full architecture spec.
 - `BACKLOG.md`: the priority list of the open work, and the measured evidence behind the
   decisions. Its §History decodes old commits, old run configs and memory files. Read it
   before you trust an old memory file or commit message.
@@ -229,14 +225,13 @@ commit. See `docs/agents/code-review.md`.
 
 ## Notation
 
-A tensor name ends with a suffix that gives its shape (`logits_tli`, `mask_btp`), and an
-`assert_eq!` on `.dims()` backs it. New tensor code uses the suffixes. Old names are not
-retrofitted. The letters: `b` batch (one song, or its 16 lanes after `fold_lanes`), `t` tick,
-`l` lane, `f` finger, `p` pitch class, `i` io width (`io_dim`). Burn's `Tensor<N>` has only a
-rank, because of the Dispatch backend.
+A tensor name ends with a suffix that gives its shape (`delta_bmc`, `kind_nlc`, `ev_kind_bmk`),
+and an `assert_eq!` on `.dims()` backs it. The batch and slice axes are `b` (songs), `m`
+(slices), and `n` (flattened `b * m`). The event and feature axes are `k` (`max_events`), `l`
+(`k + 1`), `d` (feature width), `p` (128 pitches), and `c` (classes). Burn's `Tensor<N>` has
+only a rank, because of the Dispatch backend.
 
-A name that ends with `_m` (`targets_m`, `frontier_mask_m`) is a plain copy that feeds only
-metrics.
+A name that ends with `_m` (`count_m`, `nll_m`) is a plain copy that feeds only metrics.
 
 ## File Map
 
@@ -246,34 +241,26 @@ holds. A module with tests is `name/mod.rs` with a sibling `name/tests.rs`.
 ```text
 src/
 ├─ lib.rs                the crate root: `Error`, `Precision`, the `DENY_NAN`/`DENY_INF` flags
-├─ main.rs               the binary: `--stage ar` (training, inference, `--lane-diag`) or `sanity`
+├─ main.rs               the binary: `--stage ar` (training, inference) or `sanity` (slice census)
 ├─ _main/config/         the experiment configs, binary-only: `auto_regressive/a.rs`, `generation/a.rs`
-├─ song/                 the MIDI data, from a `.mid` file to the io
-│  ├─ note_sequence/     parse → musical steps → fingers → the stack expansion → the io writer
-│  ├─ io/                `IoConfig`: the io layout and the loss weights of the output heads
-│  ├─ instruments/       program ↔ class tables, the group × member axes, `DRUM_KEYS`, `DRUM_LANE`
-│  ├─ clock/             the positional clock and `ClockCursor`
-│  └─ corpus/            the `.mid` files to `ChannelsNotes`, and `LaneOrder`
-├─ auto_regressive/      the model, its training and its generation (header: the pipeline)
-│  ├─ model/             `IoAr` (header: the forward). `regression.rs`: the loss and the metrics
-│  ├─ train/             `TrainingConfig` and the data pipeline. `trainer.rs`: the epoch and window loop
-│  │  └─ aligned/        the grid: `AlignedGrid`, and `AlignedSong` with its window views
-│  └─ generation/        the rollout and the MIDI writer. `render.rs`: the diagnostic renders
-├─ loss/                 the loss and metric functions of the output heads
-├─ sampling/             `DecodeSource`, the decode of the output heads, the named-slot decode
+├─ song/                 the MIDI data, from a `.mid` file to beat-relative `SliceSong`
+│  ├─ slice/             `SliceConfig`, `SliceSong`, `ActiveHarmonyTracker`, `parse_smf`, `to_smf`
+│  ├─ instruments/       program ↔ class tables, `MELODIC_GROUPS`, `DRUM_KEYS`, `DRUM_LANE`
+│  └─ corpus/            load `*.mid` files from a corpus directory into `SliceSong`
+├─ slice_ar/             the slice autoregressor: model, training and generation
+│  ├─ model/             `SliceAr`, `EventEmbed`, `EventHeads`. `attention.rs`, `batch.rs`, `loss.rs`
+│  ├─ train/             `TrainingConfig` and `trainer.rs` (length-bucketed full-song loop)
+│  └─ generation/        `DecodeMode`, `rollout_song`, `render_teacher_forced_song`, MIDI export
 ├─ cli/                  `AppArgs`, the load and save of configs and records, the checkpoint prune
 ├─ train_harness/        the run lifecycle: `RunConfig`, resume, checkpoint, sentinel, runtime cap
-├─ utils/                `get_sub_dir`, and the `--stage sanity` diagnostics (`finger_count.rs`, `stack_dump.rs`, …)
+├─ utils/                `get_sub_dir`, `create_artifact_sub_dir`
 │  ├─ cache/             `broadcast_batch` and `blend_caches` over burn-stack's cache traversal
 │  ├─ device/            the runtime dtype (`dev-f16`). Its tests pin the burn autodiff behaviour
-│  ├─ frame_analysis/    the hand-frame analysis, and the masks of `note_on/in_mask`
-│  ├─ finger_bands/      the pitch band of each finger, and the bigram perplexity
-│  ├─ sanity.rs          the finite guards (`san`)
-│  └─ quantization.rs    a dump of each quantized song
-└─ integration/          the integration tests on tiny models (header: the builders, the test hints)
+│  └─ sanity.rs          the finite guards (`san`)
+└─ integration/          end-to-end integration tests on tiny `SliceAr` models
 scripts/                 `check.sh`, and the Python readers of a run (`scripts/README.md`)
 docs/                    `adr/`, `agents/`, `box.tsv`
 run.sh                   the training restart loop that the user runs
 cubecl.toml              `max_streams = 1`, against a VRAM leak
-.scratch/                the issue tracker
+.scratch/                the issue tracker and design specs (`slice-ar/spec.md`)
 ```

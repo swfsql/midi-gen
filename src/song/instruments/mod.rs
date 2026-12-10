@@ -86,7 +86,7 @@ pub const DRUM_LANE: usize = 9;
 /// The drum lane is the one lane whose keys are **not** factored into pitch class × octave. A
 /// GM percussion note number selects a *sound* (36 = kick, 38 = snare, 42 = closed hi-hat), not
 /// a pitch. Thus neither coordinate carries structure there. Lane 9 keeps a flat softmax over
-/// this vocabulary instead (see [`crate::song::io::IoConfig`]).
+/// this vocabulary instead (see [`crate::song::slice::SliceConfig`]).
 ///
 /// The table comes from the 415-file corpus, under the rules of the parse:
 ///
@@ -144,6 +144,62 @@ pub const GROUP_DRUMS: usize = 17;
 pub const INSTRUMENT_GROUP_BINS: usize = 18;
 /// The width of the member axis. The largest group is a full GM family of 8 programs.
 pub const INSTRUMENT_MEMBER_BINS: usize = 8;
+
+/// The number of non-drum instrument classes in [`NON_DRUM_PROGRAMS`].
+pub const NUM_MELODIC_INSTRUMENTS: usize = NON_DRUM_PROGRAMS.len();
+
+/// The number of General MIDI melodic instrument families.
+pub const NUM_MELODIC_GROUPS: usize = 16;
+
+/// The number of drum kit programs in [`DRUM_PROGRAMS`].
+pub const NUM_DRUM_KITS: usize = DRUM_PROGRAMS.len();
+
+/// The number of drum keys in [`DRUM_KEYS`].
+pub const NUM_DRUM_KEYS: usize = DRUM_KEYS.len();
+
+/// The General MIDI family (`0..16`) for each melodic instrument in [`NON_DRUM_PROGRAMS`].
+pub const MELODIC_GROUPS: [usize; NUM_MELODIC_INSTRUMENTS] = {
+    let mut groups = [0usize; NUM_MELODIC_INSTRUMENTS];
+    let mut i = 0;
+    while i < NUM_MELODIC_INSTRUMENTS {
+        groups[i] = (NON_DRUM_PROGRAMS[i] / 8) as usize;
+        i += 1;
+    }
+    groups
+};
+
+/// Resolve a MIDI program (`0..=127`) to its index in [`NON_DRUM_PROGRAMS`] (`0..114`).
+///
+/// If the program is absent from [`NON_DRUM_PROGRAMS`], this function returns the nearest
+/// program in the same General MIDI family.
+pub fn melodic_instrument_index(program: u8) -> usize {
+    if let Some(&idx) = NON_DRUM_PROGRAMS_TO_INSTRUMENT_INDEX.get(&program) {
+        return idx;
+    }
+    let family = (program / 8) as usize;
+    let start = FAMILY_OFFSETS[family];
+    let end = FAMILY_OFFSETS[family + 1];
+    let mut best = start;
+    let mut best_dist = u8::MAX;
+    for (offset, &candidate) in NON_DRUM_PROGRAMS[start..end].iter().enumerate() {
+        let dist = candidate.abs_diff(program);
+        if dist < best_dist {
+            best_dist = dist;
+            best = start + offset;
+        }
+    }
+    best
+}
+
+/// Resolve a MIDI drum program (`0..=127`) to its index in [`DRUM_PROGRAMS`] (`0..7`).
+///
+/// An unlisted program maps to kit `0`.
+pub fn drum_kit_index(program: u8) -> usize {
+    DRUM_PROGRAMS_TO_INSTRUMENT_INDEX
+        .get(&program)
+        .map(|&idx| idx - NON_DRUM_PROGRAMS.len())
+        .unwrap_or(0)
+}
 
 /// The number of *used* programs in each GM family: the row lengths of [`NON_DRUM_PROGRAMS`]
 /// (Piano 7, Guitar 6, Synth Lead 5, Sound Effects 4, …). The code derives it from the table,

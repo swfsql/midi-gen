@@ -1,4 +1,4 @@
-//! The **run harness** of the trainer (`auto_regressive/train/`): the config fields of the run
+//! The **run harness** of the trainer (`slice_ar/train/`): the config fields of the run
 //! lifecycle, and the thin orchestration over the checkpoint primitives of [`crate::cli`].
 //!
 //! This module holds the logic of the resume, the checkpoint cadence, the save sequence, the
@@ -29,8 +29,7 @@ use tokio::time::Instant;
 /// The default of `checkpoint_secs` is `600`. The experiment config sets its own value.
 #[derive(Config, Debug)]
 pub struct RunConfig {
-    /// The number of songs in a training batch. The trainer asserts that it is `1`, because
-    /// the grid alignment needs it.
+    /// The number of songs in a training mini-batch.
     #[config(default = 1)]
     pub batch_size: usize,
 

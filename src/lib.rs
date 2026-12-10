@@ -1,18 +1,14 @@
-//! midi-gen: a Mamba-3 autoregressor that generates MIDI songs, one tick at a time, for the
-//! 16 lanes at once.
+//! midi-gen: a beat-relative slice autoregressor for polyphonic multi-instrument MIDI songs.
 //!
 //! The crate root holds [`Error`] and its [`Result`] alias, the working float type
-//! ([`Precision`], [`PRECISION_D_TYPE`]: f32, or f16 under `dev-f16`), and the flags of the
-//! finite guards ([`DENY_NAN`], [`DENY_INF`]). The guards themselves are in
-//! [`utils::sanity`]. The header of [`auto_regressive`] gives the pipeline.
+//! ([`Precision`], [`PRECISION_D_TYPE`]: `f32`, or `f16` under `dev-f16`), and the flags of
+//! the finite guards ([`DENY_NAN`], [`DENY_INF`]). The pipeline lives in [`slice_ar`].
 
 #![warn(missing_docs)]
 
 use burn::tensor::DType;
-pub mod auto_regressive;
 pub mod cli;
-pub mod loss;
-pub mod sampling;
+pub mod slice_ar;
 pub mod song;
 pub mod train_harness;
 pub mod utils;
@@ -64,27 +60,15 @@ pub enum Error {
 }
 
 /// When `true`, [`utils::sanity`] panics if it finds a `NaN`.
-///
-/// A compile-time guard for the debug of numerical problems. The `check-nan` feature sets it
-/// to `true`. Without the feature, it is `false`, and that removes the check entirely.
 #[cfg(feature = "check-nan")]
 pub const DENY_NAN: bool = true;
 /// When `true`, [`utils::sanity`] panics if it finds a `NaN`.
-///
-/// A compile-time guard for the debug of numerical problems. The `check-nan` feature sets it
-/// to `true`. Without the feature, it is `false`, and that removes the check entirely.
 #[cfg(not(feature = "check-nan"))]
 pub const DENY_NAN: bool = false;
 
 /// When `true`, [`utils::sanity`] panics if it finds an `Inf`.
-///
-/// A compile-time guard, the companion of [`DENY_NAN`]. The `check-inf` feature sets it to
-/// `true`. Without the feature, it is `false`.
 #[cfg(feature = "check-inf")]
 pub const DENY_INF: bool = true;
 /// When `true`, [`utils::sanity`] panics if it finds an `Inf`.
-///
-/// A compile-time guard, the companion of [`DENY_NAN`]. The `check-inf` feature sets it to
-/// `true`. Without the feature, it is `false`.
 #[cfg(not(feature = "check-inf"))]
 pub const DENY_INF: bool = false;

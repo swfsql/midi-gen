@@ -33,7 +33,6 @@ fn args_in(dir: &std::path::Path) -> AppArgs {
         stage: Stage::Ar,
         training: false,
         inference: false,
-        lane_diag: false,
         remove_artifacts: false,
         training_config: None,
         model_config: None,
@@ -58,7 +57,7 @@ fn the_corpus_flag_parses_into_its_directory() {
 
 #[test]
 fn a_stage_that_reads_songs_stops_without_the_corpus_flag() {
-    for stage in [&["--training"][..], &["--lane-diag"], &["--stage", "sanity"]] {
+    for stage in [&["--training"][..], &["--stage", "sanity"]] {
         let args = [stage, &["-a", "art"]].concat();
         match parse(&args) {
             Err(e @ ArgsError::MissingCorpus) => {

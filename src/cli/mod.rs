@@ -23,8 +23,8 @@ pub trait ModelConfigExt: Config {
     fn init(&self, device: &Device) -> Self::Model;
 }
 
-impl ModelConfigExt for crate::auto_regressive::model::IoArConfig {
-    type Model = crate::auto_regressive::model::IoAr;
+impl ModelConfigExt for crate::slice_ar::model::SliceArConfig {
+    type Model = crate::slice_ar::model::SliceAr;
     fn init(&self, device: &Device) -> Self::Model {
         self.init(device)
     }
@@ -33,7 +33,7 @@ impl ModelConfigExt for crate::auto_regressive::model::IoArConfig {
 /// The task that the binary runs. midi-gen is one binary with several tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// The io autoregressor. `--training` trains it, and `--inference` generates `.mid` files.
+    /// The slice autoregressor. `--training` trains it, and `--inference` generates `.mid` files.
     Ar,
     /// The sanity dumps (corpus diagnostics), with no training.
     Sanity,
@@ -49,21 +49,18 @@ impl Stage {
     }
 }
 
-/// The `--help` text: each flag, and the flow of the training, the inference and the
-/// configs.
+/// The `--help` text: each flag, and the flow of training, inference, and configs.
 pub const HELP: &str = "\
 midi-gen
 
-Generate MIDI songs with a Mamba-3 autoregressor over a stacked note
-representation. An artifacts directory holds the models, the optimizers and the
-configurations.
+Generate MIDI songs with a beat-relative Mamba-3 slice autoregressor.
+An artifacts directory holds the models, the optimizers, and the configurations.
 
 USAGE:
     midi-gen [OPTIONS] [-- <EXTRA_ARGS>...]
 
-With --stage ar, when you give none of --training, --inference and
---lane-diag, the program reads the configurations, prints this help, then
-stops.
+With --stage ar, when neither --training nor --inference is set, the program
+reads the configurations, prints this help, and stops.
 
 FLAGS:
     -h, --help                  Show this help message and exit
@@ -73,14 +70,8 @@ OPTIONS:
     -t, --training              Run training (creates or updates model / optimizer)
     -i, --inference             Run inference (generate .mid) after training (if both
                                 flags) or immediately
-        --lane-diag             Diagnostic: dump the per-lane logits and targets of one
-                                teacher-forced span as .npy into <artifacts>/lane-diag/,
-                                and the free-run dump into <artifacts>/lane-diag-free/.
-                                Then exit. It reads a trained checkpoint. It trains
-                                nothing and writes no .mid. Analyse the dumps with
-                                scripts/lane_diag.py
-    -r, --remove-artifacts      Before training, delete the model, optimizer and
-                                training-state files and the checkpoint history from
+    -r, --remove-artifacts      Before training, delete the model, optimizer, and
+                                training-state files and checkpoint history from
                                 the artifacts directory
     -c, --training-config <PATH>
                                 Load training configuration from this file
@@ -88,13 +79,11 @@ OPTIONS:
     -m, --model-config <PATH>   Load model configuration from this file
                                 (overrides any config in the artifacts directory)
     -a, --artifacts-path <PATH>
-                                The directory that holds the configurations, the
-                                model weights and the optimizer state. The program
-                                creates it if it is missing. The default is a new
-                                temporary directory, and the program prints its path.
-        --corpus <DIR>          The directory of the songs. The stage reads each
-                                *.mid file in it. --training, --lane-diag and
-                                --stage sanity need it.
+                                The directory that holds configurations, model weights,
+                                and optimizer state. The program creates it if missing.
+                                The default is a new temporary directory.
+        --corpus <DIR>          The directory of songs. The stage reads each *.mid file
+                                in it. --training and --stage sanity require it.
 
 ARGS:
     -- <EXTRA_ARGS>             The program keeps all arguments after -- as given.
@@ -107,9 +96,7 @@ pub enum ArgsError {
     #[error(transparent)]
     Parse(#[from] pico_args::Error),
     /// A stage that reads songs has no `--corpus`.
-    #[error(
-        "--training, --lane-diag and --stage sanity read songs. Give the corpus directory with --corpus <dir>."
-    )]
+    #[error("--training and --stage sanity read songs. Pass the corpus directory with --corpus <dir>.")]
     MissingCorpus,
 }
 
@@ -122,21 +109,17 @@ pub struct AppArgs {
     pub training: bool,
     /// Whether to run inference.
     pub inference: bool,
-    /// Whether to run the lane-identity dump, in place of the training and the inference.
-    /// See `auto_regressive::generation::lane_diag`.
-    pub lane_diag: bool,
-    /// Whether to delete the old model and optimizer artifacts before training.
+    /// Whether to delete old model and optimizer artifacts before training.
     pub remove_artifacts: bool,
-    /// The optional path of the training config to load.
+    /// Optional path of the training config to load.
     pub training_config: Option<PathBuf>,
-    /// The optional path of the model config to load.
+    /// Optional path of the model config to load.
     pub model_config: Option<PathBuf>,
-    /// The directory of the configs, the model weights and the optimizer state.
+    /// Directory for configs, model weights, and optimizer state.
     pub artifacts_path: PathBuf,
-    /// The corpus directory: the stage reads each `*.mid` file in it. Read it with
-    /// [`Self::corpus`].
+    /// Corpus directory holding `*.mid` files. Read it with [`Self::corpus`].
     corpus: Option<PathBuf>,
-    /// The arguments after `--`, as given. No code of this crate reads them.
+    /// Arguments after `--`, as given.
     pub extra_args: Vec<OsString>,
 }
 
@@ -179,7 +162,6 @@ impl AppArgs {
         // the flags must parse after the values
         let training = pargs.contains(["-t", "--training"]);
         let inference = pargs.contains(["-i", "--inference"]);
-        let lane_diag = pargs.contains("--lane-diag");
         let remove_artifacts = pargs.contains(["-r", "--remove-artifacts"]);
 
         let remaining = pargs.finish();
@@ -188,7 +170,7 @@ impl AppArgs {
         }
         // Inference starts from the start latents, so it reads no song.
         let reads_songs = match stage {
-            Stage::Ar => training || lane_diag,
+            Stage::Ar => training,
             Stage::Sanity => true,
         };
         if reads_songs && corpus.is_none() {
@@ -209,7 +191,6 @@ impl AppArgs {
             stage,
             training,
             inference,
-            lane_diag,
             remove_artifacts,
             training_config,
             model_config,

@@ -1,8 +1,15 @@
-//! The defaults of a standalone generation (`--stage ar --inference`). The model and data
-//! configs come from the artifacts directory. Only the rollout knobs are here.
+//! Defaults for standalone generation (`--stage ar --inference`).
+//!
+//! Model and slice configs come from the artifacts directory. Only rollout knobs live here.
 
-/// The rollout length of each generated song, in ticks.
-pub const MAX_TICKS: usize = 1024;
+/// Number of slices generated per song.
+pub const MAX_SLICES: usize = 512;
 
-/// The number of songs to generate.
-pub const ITEMS: usize = 10;
+/// Number of sampled songs generated.
+pub const ITEMS: usize = 6;
+
+/// Sampling temperature for stochastic generation.
+pub const TEMPERATURE: f32 = 1.0;
+
+/// Nucleus (top-p) probability cutoff for stochastic generation.
+pub const TOP_P: f32 = 0.95;

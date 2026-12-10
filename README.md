@@ -1,30 +1,34 @@
 # midi-gen
 
-`midi-gen` generates MIDI songs across 16 channels with a Mamba-3 autoregressor
-on [Burn](https://github.com/tracel-ai/burn). It reads one tick of all 16 lanes
-and predicts the io of the next tick. The Mamba-3 block comes from
+`midi-gen` generates polyphonic multi-instrument MIDI songs with a beat-relative
+Mamba-3 slice autoregressor (`SliceAr`) on [Burn](https://github.com/tracel-ai/burn).
+The Mamba-3 temporal stack comes from
 [`burn-mamba`](https://github.com/swfsql/burn-mamba).
 
 ## How it works
 
-The model reads one tick of all 16 lanes in
-[codec-minimal io](docs/adr/0008-a-codec-minimal-io.md) and predicts the io
-logits of the next tick. Each musical step serializes into
-[one change per tick](docs/adr/0001-one-change-per-tick.md), with
-[moving-hand fingers](docs/adr/0012-moving-hand-fingers.md) and a
-[random lane order](docs/adr/0006-a-random-lane-order.md). On the output rim,
-the [rim copy](docs/adr/0002-the-rim-copy-makes-holds-free.md) predicts holds, a
-[rectified veto](docs/adr/0003-a-rectified-veto.md) releases notes, and
-[chained output heads](docs/adr/0004-chained-output-heads.md) predict keys,
-instruments and named slots.
-[Start latents](docs/adr/0005-a-seedless-start.md) open each song without real
-song input. Training uses
-[the corpus as it is](docs/adr/0007-train-on-the-generated-distribution.md) with
-[no held-out split](docs/adr/0010-no-held-out-split.md), and the
-[curriculum reads changed ticks](docs/adr/0011-the-curriculum-reads-changed-ticks.md).
-At decode time, a
-[legality projection](docs/adr/0009-a-legality-projection-at-decode-time.md)
-keeps each free run inside the stacked grammar.
+Each MIDI file parses into beat-relative simultaneity **slices** at `PPQ = 24`
+ticks per quarter note. Each slice holds a delta time (`0..=48` ticks) and a
+canonically sorted list of events (`Tempo`, `DrumKit`, `Drum`, and `Melodic`).
+Both melodic notes and drum hits carry quantized durations.
+
+The model separates intra-slice structure from temporal progression:
+
+1. **Slice encoder**: a small bidirectional Transformer encodes the events of
+   one slice, its delta time, and an optional deterministic active-harmony
+   vector.
+2. **Temporal stack**: a `burn-mamba` `Layers<Mamba3>` stack maps the slice
+   sequence to temporal context vectors with `O(1)` recurrent state.
+   [Start latents](docs/adr/0005-a-seedless-start.md) open each song without
+   seed input.
+3. **Slice decoder**: predicts the next delta time, then runs a small causal
+   Transformer with factored conditional heads to emit the events of the next
+   slice.
+
+Training optimizes exact unweighted negative log-likelihood over full-song
+length-bucketed mini-batches with [no held-out split](docs/adr/0010-no-held-out-split.md).
+Songs longer than `max_window_slices` split into overlapping consecutive windows
+that carry Mamba-3 caches through `cache_detach`.
 
 ## Build and run
 
@@ -32,6 +36,12 @@ Build the CUDA binary:
 
 ```bash
 cargo build --release --features "backend-cuda,fusion"
+```
+
+Run a corpus slice census without training:
+
+```bash
+cargo run --release -- --stage sanity --artifacts-path /tmp/sanity --corpus <corpus-dir>
 ```
 
 Train with [`run.sh`](run.sh) in a restart loop:
@@ -56,24 +66,20 @@ cargo run --release --features "backend-cuda,fusion" -- \
 
 ## Corpus
 
-`--training`, `--lane-diag`, and `--stage sanity` read songs and take
-`--corpus <dir>`. The reader loads `*.mid` files directly inside `<dir>` and
-skips subdirectories. The default training config sets `sample_song_file` to
-`runescape-harmony.mid` inside `<dir>` unless you change that field.
-
-## Inspect a run
-
-[`scripts/README.md`](scripts/README.md) documents the read-only Python tools for
-TensorBoard logs, `.bpk` checkpoints, `.mid` renders, `--lane-diag` dumps, and
-corpus checks.
+`--training` and `--stage sanity` read songs and take `--corpus <dir>`. The
+reader loads `*.mid` files directly inside `<dir>` and skips subdirectories. The
+default training config sets `sample_song_file` to `runescape-harmony.mid`
+inside `<dir>` unless you change that field.
 
 ## Docs
 
-- [`GLOSSARY.md`](GLOSSARY.md): project terms for songs, ticks, the model,
-  training, and decodes.
-- [`docs/adr/`](docs/adr/): architecture decisions (`0001` through `0012`).
-- [`CLAUDE.md`](CLAUDE.md): build commands, coding rules, and file map.
-- [`BACKLOG.md`](BACKLOG.md): open work, measured evidence, and history decoder.
+- [`GLOSSARY.md`](GLOSSARY.md): project terms for songs, slices, the model,
+  training, and renders.
+- [`AGENTS.md`](AGENTS.md): build commands, coding rules, and file map.
+- [`.scratch/slice-ar/spec.md`](.scratch/slice-ar/spec.md): design specification
+  of `SliceAr`.
+- [`docs/adr/`](docs/adr/): architecture decisions.
+- [`BACKLOG.md`](BACKLOG.md): open work and measured evidence.
 - [`scripts/README.md`](scripts/README.md): Python inspection tools for runs and
   the corpus.
 - [`docs/agents/`](docs/agents/): test seams, domain rules, and review workflow.
