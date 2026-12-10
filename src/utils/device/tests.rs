@@ -1,12 +1,10 @@
-//! Pins of the burn 0.22.1 autodiff behaviour that midi-gen's take-downs rely on (see
-//! the Code rules of `CLAUDE.md`, and `docs/burn/autodiff-semantics.md` of
-//! burn-stack, §5.1).
+//! Tests pinning Burn 0.22.1 autodiff behavior (see `CLAUDE.md` and burn-stack's
+//! `docs/burn/autodiff-semantics.md`, §5.1).
 //!
-//! Every take-down of gradient-free work (a metric, a logged copy, a sanity check) is an
-//! unconditional `inner()`. That is sound only because `inner()` (an alias of
-//! `without_autodiff()`) takes an autodiff tensor down AND returns a plain tensor unchanged —
-//! so a function that runs both in training and on `model.valid()` needs no autodiff flag.
-//! The metric read-back batches its copies in one `Transaction`, which must be homogeneous.
+//! Every gradient-free read-back calls `inner()` unconditionally. That works because `inner()`
+//! (alias `without_autodiff()`) drops autodiff on an autodiff tensor and leaves a plain tensor
+//! unchanged. So metrics, logged copies, and sanity checks run identically during training and
+//! `model.valid()`. Read-back batches its plain copies in one homogeneous `Transaction`.
 
 use super::*;
 
@@ -38,8 +36,7 @@ fn inner_returns_a_plain_tensor_unchanged() {
 
 #[test]
 fn a_transaction_of_plain_tensors_reads_back_in_order() {
-    // The metric read-back's shape: every copy taken down, then ONE sync. The first copy is
-    // a taken-down autodiff tensor, the second was plain from the start.
+    // Check the metric read-back pattern: convert autodiff copies to plain, then run one sync.
     let device = Device::default().autodiff();
     let taken_down = Tensor::<1>::from_floats([5.0], &device).inner();
     let plain = Tensor::<1>::from_floats([6.0, 7.0], &Device::default());
@@ -57,9 +54,9 @@ fn a_transaction_of_plain_tensors_reads_back_in_order() {
 #[test]
 #[should_panic(expected = "Tensor is on the wrong backend")]
 fn a_transaction_that_mixes_plain_and_autodiff_panics() {
-    // The fact the docs keep beside the burn doc: a `Transaction` dispatches on the kind of
-    // its FIRST tensor and unwraps the rest as that kind, so one autodiff copy after a plain
-    // one panics. This is why every metric copy is taken down before it is registered.
+    // `Transaction` dispatches on the backend kind of its first tensor and unwraps the rest as
+    // that kind. Mixing an autodiff tensor after a plain tensor panics, so callers convert
+    // every metric tensor to plain before registering it.
     let plain = Tensor::<1>::from_floats([1.0], &Device::default());
     let autodiff = Tensor::<1>::from_floats([2.0], &Device::default().autodiff());
     let _ = burn::tensor::Transaction::default()

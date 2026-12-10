@@ -1,12 +1,10 @@
-//! Stack-grammar sanity dump (read-only, one song): eyeball the always-on event
-//! serialization before a CUDA run.
+//! Stack-grammar sanity dump for one song.
 //!
-//! Parses the first corpus MIDI file, builds the musical-step note sequence, expands one
-//! note-bearing channel through [`expand_lane`] (the V2 stack representation), and prints the
-//! first `MAX_TICKS` expanded ticks: the frozen-clock position, the stack bit, each
-//! finger's applied key + Phase-B held key, the restrike bits, and the instrument. A blank
-//! line separates musical steps (a run sharing one clock value), so multi-finger stacks
-//! are visible as `stack_bit` runs under a held clock. No model, no tensors.
+//! Reads the first MIDI file in `--corpus`, builds its musical-step sequence, and expands one
+//! sounding channel with [`expand_lane`]. It prints the first `MAX_TICKS` expanded ticks:
+//! clock position, stack bit, finger key, held key, restrike bit, and instrument. Blank lines
+//! separate musical steps, showing multi-finger stacks under a constant clock. No model or
+//! tensors run here.
 
 use crate::song::clock::ClockCursor;
 use crate::song::io::IoConfig;
@@ -25,7 +23,9 @@ pub async fn stack_dump(
     tokio::task::block_in_place(|| -> crate::Result<()> {
         let entry = crate::song::corpus::corpus_files(corpus)?
             .next()
-            .ok_or_else(|| crate::Error::from(std::io::Error::other("no MIDI files matched")))??;
+            .ok_or_else(|| {
+                crate::Error::from(std::io::Error::other("No MIDI file exists in corpus."))
+            })??;
         let filename = entry.file_name().unwrap().to_string_lossy().to_string();
         let bytes = std::fs::read(&entry)?;
         let smf = Smf::parse(&bytes)?.make_static();
@@ -46,7 +46,9 @@ pub async fn stack_dump(
             expanded.len(),
             expanded.len().min(MAX_TICKS),
         );
-        log::info!("(key class: 0=rest, k=MIDI key k-1; held=Phase-B last-struck; *=restrike)");
+        log::info!(
+            "(key class: 0 = rest, k = MIDI key k - 1, (k) = held key, * = restrike)"
+        );
 
         let mut prev_clk: Option<usize> = None;
         for (i, (tick, &clk)) in expanded.iter().zip(positions.iter()).enumerate() {

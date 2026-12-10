@@ -1,30 +1,27 @@
-//! Batch-axis helpers over the SSM caches of the layer stack (`Vec<Mamba3Cache>`, one cache
-//! per layer).
+//! Batch-axis helpers over layer-stack caches (`Vec<Mamba3Cache>`, one cache per layer).
 //!
-//! Both run on burn-stack's cache traversal ([`CacheTensors::zip_tensors`]), which visits
-//! every tensor of a cache and keeps axis 0 as the batch. So they cover every tensor that a
-//! Mamba-3 cache holds, and a new cache field upstream needs no change here.
+//! Both helpers use burn-stack's cache traversal ([`CacheTensors::zip_tensors`]), which visits
+//! every tensor of a cache with axis 0 as batch. New upstream cache fields require no change
+//! here.
 //!
-//! The cache carry between training windows is burn-stack's
-//! [`cache_detach`](burn_mamba::burn_stack::modules::cache_detach), and a copy of the caches
-//! is a plain `clone()` (a `Vec` of caches is `Clone`).
+//! To carry caches between training windows, call burn-stack's
+//! [`cache_detach`](burn_mamba::burn_stack::modules::cache_detach). To copy caches, call
+//! `clone()`.
 
 use burn::prelude::*;
 use burn_mamba::burn_stack::modules::TensorZip;
 use burn_mamba::prelude::*;
 
-/// Broadcast a batch-1 cache set to batch `n` along the batch dim (dim 0) of every cache
-/// tensor, via a zero-copy `expand` (no materialization).
+/// Broadcast a batch-1 cache set to batch `n` along dim 0 via zero-copy `expand`.
 ///
-/// `expand` is autodiff-aware — its backward sums the gradient from the `n` broadcast slots
-/// back into the single source cache — so a state shared this way still trains end to end.
+/// Autodiff sums the gradients from all `n` broadcast rows back into the single source cache,
+/// so a shared initial state trains end to end.
 pub fn broadcast_batch(caches: Vec<Mamba3Cache>, n: usize) -> Vec<Mamba3Cache> {
     struct Broadcast(usize);
     impl TensorZip for Broadcast {
         fn zip<const D: usize>(&mut self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
             drop(b);
-            // Expand dim 0 (batch, currently 1) to `n`, keeping every other dim as-is
-            // (`-1` = leave unchanged).
+            // Expand dim 0 from 1 to `n`, leaving all other dimensions unchanged (`-1`).
             let mut shape = [-1i32; D];
             shape[0] = self.0 as i32;
             a.expand(shape)
@@ -33,10 +30,10 @@ pub fn broadcast_batch(caches: Vec<Mamba3Cache>, n: usize) -> Vec<Mamba3Cache> {
     caches.clone().zip_tensors(caches, &mut Broadcast(n))
 }
 
-/// Per-batch-slice blend of two cache sets along the batch dim (dim 0): where
-/// `keep_old[b] == 1` take `old`'s slice, else `new`'s. It **reverts frozen rows**: run a
-/// step over every row, then restore the pre-step state of the rows that must not advance.
-/// `keep_old` is `[batch]` (1.0 = frozen/keep-old, 0.0 = advance/take-new).
+/// Blend two cache sets along dim 0: take `old` where `keep_old[b] == 1`, else `new`.
+///
+/// Reverts frozen rows after a recurrent step over the whole batch. `keep_old` has shape
+/// `[batch]` (`1.0` = keep `old`, `0.0` = take `new`).
 pub fn blend_caches(
     new: Vec<Mamba3Cache>,
     old: Vec<Mamba3Cache>,

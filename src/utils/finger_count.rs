@@ -1,12 +1,10 @@
-//! Corpus-wide polyphony diagnostic: how many note-on "fingers" do we need?
+//! Corpus polyphony diagnostic for sizing `IoConfig::note_on_fingers`.
 //!
-//! Scans every MIDI file in the corpus directory (`--corpus`). For each file, it builds the
-//! quantized note sequence for the given configs, and counts the simultaneous note-on keys
-//! per musical step (per channel). It then reports the maximum and a coverage table. With
-//! them you can pick `IoConfig::note_on_fingers` that captures (almost) all musical steps without
-//! over-provisioning — analogous to the quantization sanity check. (The restrike head
-//! reuses the same `note_on_fingers`, so it needs no separate sizing.) No model, no
-//! tensors, read-only.
+//! Scans every MIDI file in `--corpus`, builds its quantized note sequence, and counts
+//! simultaneous note-on keys per musical step and channel. It logs the maximum count and a
+//! coverage table so you can choose `IoConfig::note_on_fingers` without over-provisioning. The
+//! restrike output head reuses `note_on_fingers`. This diagnostic reads files only and uses no
+//! model or tensors.
 
 use crate::song::corpus::corpus_files;
 use crate::song::io::IoConfig;
@@ -14,8 +12,8 @@ use crate::song::note_sequence::{NoteSequenceConfig, notes_sequence};
 use midly::Smf;
 use std::path::Path;
 
-/// Count, per musical step per channel across the whole corpus, the simultaneous note-on and
-/// note-off keys, then report how many fingers are needed. See the module docs.
+/// Count simultaneous note-on keys per musical step and channel across `corpus`, then log
+/// coverage. See the module docs.
 pub async fn finger_count(
     corpus: &Path,
     note_sequence_config: &NoteSequenceConfig,
@@ -73,8 +71,7 @@ fn report(name: &str, hist: &[u64], current_fingers: usize) {
 
     // coverage table: for F fingers, the fraction of active musical steps fully captured
     // (count <= F). Also the fraction of all notes captured (min(count, F) per musical step).
-    // Capped to a readable number of rows; the max is always reported via the
-    // suggestions below.
+    // Cap table rows for readability. The suggestions below always report the true maximum.
     let table_max = max.min(24);
     let mut cum_musical_steps: u64 = 0;
     for f in 1..=table_max {

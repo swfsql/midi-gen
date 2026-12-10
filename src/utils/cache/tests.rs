@@ -1,11 +1,9 @@
-//! Tests for the SSM cache blend/broadcast helpers.
+//! Tests for the layer-stack cache blend and broadcast helpers.
 //!
-//! We build **tiny** caches from the zero cache of a tiny Mamba-3 block (the smallest valid
-//! shapes: 1 head, 1 per-head dim, state rank 2, MIMO rank 1), fill each set with a constant
-//! so batch slices are distinguishable, then check that:
-//!   - `blend_caches` reverts exactly the `keep_old == 1` batch lanes (the per-lane
-//!     freeze), taking `new` elsewhere, across every cached tensor;
-//!   - `broadcast_batch` fans a batch-1 cache out to batch `n` without altering values.
+//! Each test builds tiny caches from a minimal Mamba-3 block (1 head, per-head dim 1,
+//! state rank 2, MIMO rank 1). Each set holds a constant:
+//! - `blend_caches` reverts `keep_old == 1` rows and keeps `new` elsewhere across all tensors.
+//! - `broadcast_batch` expands a batch-1 cache to batch `n` with identical values.
 
 use super::*;
 
@@ -45,11 +43,11 @@ fn ssm_rows(caches: &[Mamba3Cache]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// The rotation-angle tensor's first scalar of batch row `i` (checks blend touches
-/// the rotation state too, not just the SSM state).
+/// Return the rotation-angle tensor's first scalar of batch row `i` (verifies rotation state
+/// blending alongside `ssm_bhpr`).
 fn rotation_first(caches: &[Mamba3Cache], i: usize) -> f32 {
     let RotationState::Angle(t) = &caches[0].frame.rotation else {
-        panic!("expected Angle");
+        panic!("Expected RotationState::Angle.");
     };
     t.clone()
         .narrow(0, i, 1)
@@ -59,13 +57,13 @@ fn rotation_first(caches: &[Mamba3Cache], i: usize) -> f32 {
         .unwrap()
 }
 
-/// The tap FIFO's first `x` scalar of batch row `i` (the trapezoid's carried sample).
+/// Return the tap FIFO's first `x` scalar of batch row `i` (the trapezoid's carried sample).
 fn tap_x_first(caches: &[Mamba3Cache], i: usize) -> f32 {
     let fifo = caches[0]
         .frame
         .tap_fifo
         .as_ref()
-        .expect("the lag-1 tap pattern keeps a tap FIFO");
+        .expect("Lag-1 tap pattern requires a tap FIFO.");
     fifo.x_buhp
         .clone()
         .narrow(0, i, 1)
@@ -86,16 +84,16 @@ fn blend_caches_reverts_frozen_lanes_and_advances_the_rest() {
     let rows = ssm_rows(&blended);
     assert!(
         rows[0].iter().all(|&v| (v - 1.0).abs() < 1e-6),
-        "frozen lane keeps old"
+        "Frozen row must keep old cache."
     );
     assert!(
         rows[1].iter().all(|&v| (v - 2.0).abs() < 1e-6),
-        "active lane takes new"
+        "Advancing row must take new cache."
     );
-    // the rotation state is blended by the same rule.
+    // Blend the rotation state by the same rule.
     assert!((rotation_first(&blended, 0) - 1.0).abs() < 1e-6);
     assert!((rotation_first(&blended, 1) - 2.0).abs() < 1e-6);
-    // and so is the tap FIFO.
+    // Blend the tap FIFO by the same rule.
     assert!((tap_x_first(&blended, 0) - 1.0).abs() < 1e-6);
     assert!((tap_x_first(&blended, 1) - 2.0).abs() < 1e-6);
 }

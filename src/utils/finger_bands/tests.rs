@@ -1,10 +1,7 @@
-//! Tests for the `finger_bands` diagnostic's pure bucketing / symbol-packing helpers.
+//! Tests for the `finger_bands` bucketing and symbol-packing helpers.
 //!
-//! These build the transition-rarity symbol alphabet the codebook-ppl diagnostic reports
-//! on, so their boundaries must be exact: `quant_delta`'s exact-vs-banded interval bins,
-//! `register_bin`'s 26-semitone bands, the churn/occupancy buckets, the 3-bit event ×
-//! 5-bit value byte packing, and the `Interner`'s dense-id counting + Shannon entropy
-//! (whose `2^H` is the reported perplexity).
+//! Covers `quant_delta` interval bins, `register_bin` 26-semitone bands, churn and occupancy
+//! buckets, `pack` bit layout, and `Interner` ID assignment and Shannon entropy (`2^H`).
 
 use super::*;
 
@@ -19,7 +16,8 @@ fn quant_delta_is_exact_within_four_semitones_centered_at_four() {
 
 #[test]
 fn quant_delta_bands_larger_leaps_with_a_sign_split() {
-    // beyond 4: bands 5-7,8-12,13-19,≥20 at bases 9,11,13,15; positive → base+1, negative → base.
+    // Beyond 4: bands `5-7`, `8-12`, `13-19`, `>=20` use bases `9, 11, 13, 15`.
+    // Positive steps take `base + 1`, and negative steps take `base`.
     assert_eq!(9, quant_delta(-5)); // band0 neg
     assert_eq!(10, quant_delta(5)); // band0 pos
     assert_eq!(11, quant_delta(-8)); // band1 neg
@@ -32,7 +30,7 @@ fn quant_delta_bands_larger_leaps_with_a_sign_split() {
 
 #[test]
 fn register_bin_folds_pitch_into_five_bands_and_flags_absence() {
-    // None (no bass) → the sentinel 5; else (b-1)/26 clamped to 0..=4.
+    // Return sentinel `5` for `None`, else `(b - 1) / 26` clamped to `0..=4`.
     assert_eq!(5, register_bin(None));
     assert_eq!(0, register_bin(Some(1))); // (0)/26 = 0
     assert_eq!(0, register_bin(Some(26))); // (25)/26 = 0
@@ -59,7 +57,7 @@ fn pack_puts_the_event_in_the_high_three_bits_and_masks_the_value_to_five() {
     // (ev << 5) | (valbin & 0x1f): event sorts first, value occupies the low 5 bits.
     assert_eq!((EV_ONSET << 5) | 5, pack(EV_ONSET, 5));
     assert_eq!(EV_REGISTER << 5, pack(EV_REGISTER, 0));
-    // value is masked to 5 bits (0x1f) — the 0x20 bit is dropped, not bleeding into the event.
+    // Mask value to 5 bits (`0x1f`) so bit `0x20` drops without changing the event bits.
     assert_eq!(pack(EV_HOLD, 0), pack(EV_HOLD, 0x20));
 }
 

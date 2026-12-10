@@ -1,3 +1,5 @@
+//! Shared helpers for artifact paths, caches, runtime dtype, finite guards, and diagnostics.
+
 pub mod cache;
 pub mod device;
 pub mod finger_bands;
@@ -10,73 +12,35 @@ pub mod stack_dump;
 use log::info;
 use std::path::{Path, PathBuf};
 
-/// The directory `sub_dir` in `parent`.
+/// Return `sub_dir` joined under `parent`.
 ///
 /// # Panics
 ///
-/// When the result is not a direct child of `parent`, for example for `a/b`.
+/// Panics if the joined path is not a direct child of `parent` (for example, `a/b`).
 pub fn get_sub_dir(parent: &Path, sub_dir: &str) -> PathBuf {
     let sub_dir = parent.join(sub_dir);
-    // let sub_dir = sub_dir.canonicalize().unwrap();
     assert_eq!(
         parent,
         sub_dir.parent().unwrap(),
-        "{parent:?} not a parent of {:?}",
-        sub_dir
+        "{parent:?} is not a parent of {sub_dir:?}."
     );
     sub_dir
 }
 
-// Remove existing artifacts before to get an accurate learner summary
+/// Delete and recreate `artifact_sub_dir` as a direct child of `parent`.
+///
+/// # Panics
+///
+/// Panics if `artifact_sub_dir.parent()` is not `parent`.
 pub fn create_artifact_sub_dir(parent: &Path, artifact_sub_dir: &Path) {
     assert_eq!(parent, artifact_sub_dir.parent().unwrap());
     info!(
-        "cleaning/creating artifact directory {}/*",
+        "Recreating artifact directory {}.",
         artifact_sub_dir.to_string_lossy()
     );
     std::fs::remove_dir_all(artifact_sub_dir).ok();
     std::fs::create_dir_all(artifact_sub_dir).ok();
 }
-
-// pub fn div_eps() -> B::FloatElem {
-//     use burn::tensor::Element;
-//     use ElementConversion;
-//     match <B::FloatElem as Element>::dtype() {
-//         DType::F64 => {
-//             let raw_exp = -(-f64::MIN_EXP as f32 * 2.3f32).powf(0.35f32);
-//             let eps_exp = (f64::EPSILON as f32).log10();
-//             let avg = (raw_exp + eps_exp) / 2f32;
-//             10f32.powf(avg).elem()
-//         }
-//         DType::F32 | DType::Flex32 => {
-//             let raw_exp = -(-f32::MIN_EXP as f32 * 2.3f32).powf(0.35f32);
-//             let eps_exp = f32::EPSILON.log10();
-//             let avg = (raw_exp + eps_exp) / 2f32;
-//             10f32.powf(avg).elem()
-//         }
-//         DType::F16 => {
-//             let raw_exp = -(-half::f16::MIN_EXP.to_f32() * 2.3f32).powf(0.35f32);
-//             let eps_exp = half::f16::EPSILON.to_f32().log10();
-//             let avg = (raw_exp + eps_exp) / 2f32;
-//             10f32.powf(avg).elem()
-//         }
-//         DType::BF16 => {
-//             let raw_exp = -(-half::bf16::MIN_EXP.to_f32() * 2.3f32).powf(0.35f32);
-//             let eps_exp = half::bf16::EPSILON.to_f32().log10();
-//             let avg = (raw_exp + eps_exp) / 2f32;
-//             10f32.powf(avg).elem()
-//         }
-//         DType::I64 | DType::I32 | DType::I16 | DType::I8 | DType::U64 | DType::U32 | DType::U16 | DType::U8 => {
-//             unreachable!()
-//         }
-//         DType::Bool => {
-//             unreachable!()
-//         }
-//         DType::QFloat(_) => {
-//             unimplemented!()
-//         }
-//     }
-// }
 
 #[cfg(test)]
 mod tests;

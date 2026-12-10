@@ -1,8 +1,7 @@
 //! Tests for the artifact-path helpers.
 //!
-//! [`get_sub_dir`] must join a single-segment name under the parent directory that it gets.
-//! It asserts that the result is a *direct* child of that parent. A nested path would escape
-//! the expected artifacts root, so that assert must fire.
+//! [`get_sub_dir`] joins a single-segment name under `parent` and asserts that the result is
+//! a direct child. A nested path escapes the artifacts root and triggers a panic.
 
 use super::*;
 
@@ -17,6 +16,6 @@ fn get_sub_dir_joins_a_direct_child_of_its_parent() {
 #[test]
 #[should_panic]
 fn get_sub_dir_rejects_a_nested_path() {
-    // "a/b" would sit under artifacts/a, not under artifacts. The parent check asserts.
+    // `"a/b"` nests under `artifacts/a` rather than `artifacts`, so the parent check panics.
     let _ = get_sub_dir(Path::new("artifacts"), "a/b");
 }

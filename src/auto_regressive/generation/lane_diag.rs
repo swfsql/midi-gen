@@ -1,65 +1,49 @@
 //! **`--lane-diag`: the lane-identity dump.**
 //!
-//! Writes one teacher-forced span's raw per-lane logits and targets to disk so questions about
-//! *lane identity* can be answered offline, in Python, without spending a CUDA run per
-//! hypothesis. Read-only with respect to everything else: it loads a trained checkpoint and
-//! writes four arrays, and touches no part of the model, the trainer or the render path.
+//! Write one teacher-forced span's raw per-lane logits and targets to disk for offline Python
+//! analysis. This diagnostic loads a trained checkpoint, writes four or five arrays, and touches
+//! no part of the model, the trainer, or the render path.
 //!
 //! # What it answers
 //!
-//! `BACKLOG.md` open item 1: the per-lane read maps are converging on a shared component, which
-//! should show up behaviourally as "several lanes predict the same thing" — the audible
-//! symptom being several lanes' melodic content collapsing onto one. The static weight
-//! coherence (`scripts/bpk_read.py`) is the *mechanism*; this is the *effect*.
+//! If the per-lane read maps converge on a shared component, several lanes predict similar
+//! temporal outputs and melodies collapse onto one lane. Static weight coherence
+//! (`scripts/bpk_read.py`) shows the mechanism, and this dump measures the effect.
 //!
-//! **Why the logits are enough, and no query dump is needed.** A lane's temporal content is
-//! `y_c = expand_fingers(lane_out(q_c))` and BOTH maps are shared across lanes, so two similar
-//! queries necessarily produce similar temporal logits — logit coherence is query coherence
-//! pushed through one fixed linear map.
+//! **Why the logits suffice without a query dump.** Each lane computes temporal content as
+//! `y_c = expand_fingers(lane_output_map(q_c))`. Because all lanes share both maps, similar
+//! queries produce similar temporal-path logits.
 //!
-//! **The catch, which the analysis has to handle.** The final logits also carry the
-//! rim copy, `β ⊙ logit_view(io_t[c])`, which is a function of *lane c's own input io* and is
-//! therefore strongly lane-specific whatever the queries do. Raw cross-lane logit similarity
-//! would UNDERSTATE a collapse. The clean way around it needs no model change: compare lanes
-//! whose **input io is identical at that tick** (any two lanes resting with no instrument —
-//! abundant, since ~26% of lane slots never sound). There the rim copy cancels exactly, so all
-//! that is left in the difference is the temporal path. `scripts/lane_diag.py` does that.
+//! **How the analysis isolates the temporal path.** The final logits add the rim copy
+//! `β ⊙ logit_view(io_t[c])`, which depends on lane `c`'s input io. Raw cross-lane similarity
+//! understates a collapse. To cancel the rim copy, `scripts/lane_diag.py` compares lanes whose
+//! input io is identical at that tick (for example, lanes resting with no instrument). The
+//! difference then contains only the temporal path.
 //!
-//! # Span, and what teacher-forcing can and cannot show
+//! # Span and teacher forcing
 //!
-//! Exactly the span the periodic renders use — `sample_seed_ticks + sample_max_ticks` ticks of
-//! actual song, on the fixed sample song at `LaneOrder::Sorted` — so the dump explains the
-//! `.mid` files already scored by `scripts/midi_stat.py`. It is one chunked forward
-//! (`super::chunked_span`), the same call training makes over a window, with the timing taken
-//! from the real grid: every input tick is real, so no decode is involved anywhere.
+//! The dump covers `sample_seed_ticks + sample_max_ticks` song ticks (plus lead-in) on the
+//! sample song under `LaneOrder::Sorted`. It runs one chunked forward (`super::chunked_span`)
+//! with real grid timing, so no decode occurs. That matches the span of the renders that
+//! `scripts/midi_stat.py` scores.
 //!
-//! **Teacher-forcing bounds what this can see, but not as tightly as it first appears.** The
-//! audible symptom — lane A's melody migrating onto lane B and staying there — is a free-run
-//! one: here every lane is handed its own correct input every tick, so no lane can *drift*
-//! into another's part. What does survive is the **seed** of that drift, a single-tick leak,
-//! and it is plainly measurable: on HAR-034 a holding lane's argmax false-positive rate is
-//! `0.148%` on ticks where another lane onsets against **exactly `0.000%`** where none does,
-//! and 82% of those leaked notes carry the pitch class the other lane just struck (chance
-//! 10%). So this dump measures the per-tick **propensity**; the free-run renders show what
-//! feedback then does with it.
+//! Under teacher forcing, every lane receives its correct input at every tick, so no lane can
+//! drift into another lane's part. What appears instead is a single-tick leak when another lane
+//! strikes a note. That measures per-tick propensity, while the free-run dump shows persistence.
 //!
-//! The **free-run dump** closes the gap and is written alongside it, into `lane-diag-free/`.
-//! It is the same rollout the `generation-*.mid` renders use — captured from inside that loop
-//! ([`super::RolloutCapture`](crate::auto_regressive::generation::RolloutCapture)) rather
-//! than re-run, so it cannot disagree with them on timing, cleaning or the per-lane freeze. Its `targets.npy` is not the song: it holds the model's own
-//! **committed** tick, which is what later ticks were actually conditioned on. Every question
-//! the teacher-forced analysis asks then re-asks itself against the model's own timeline —
-//! which is the only way to see a leak *persist*, since nothing corrects it there.
+//! The **free-run dump** in `lane-diag-free/` captures the same rollout as `generation-*.mid`
+//! via [`RolloutCapture`]. Because it captures from inside the rollout loop, its timing, legality projection, and lane freeze
+//! match the renders. Its `targets.npy` holds the model's committed io ticks rather than the
+//! real song. Analyzing against the model's own timeline shows whether a leak persists across
+//! ticks.
 //!
-//! # The chain tables ship with it
+//! # Chained correction tables
 //!
-//! The rim's octave and member segments are the chain's FIRST factor only
-//! (`IoAr::output_logits` returns them unconditioned); the correction that finishes them is
-//! selected by an outcome the forward does not have. That correction is not a rounding term —
-//! it is where the REGISTER decision lives, so an octave argmax read off the raw segment
-//! scores the octave *marginal* (measured at 53% against a true 100%). The whole correction
-//! table therefore goes in the dump, and the analysis applies it exactly as `regression_loss`
-//! and the sampler do.
+//! The rim's octave and member columns hold only the first factor of each chained head
+//! (`IoAr::output_logits`). The chained correction selects the register and member given the
+//! first factor's outcome. Because an argmax on the raw octave columns reads only the marginal
+//! (53% vs 100% conditioned), the dump writes the full correction tables. The Python script
+//! applies them just as `regression_loss` and the sampler do.
 
 use super::{GenerationConfig, build_aligned_seed_patches, chunked_span, real_grid_timing};
 use crate::auto_regressive::model::{IoAr, IoArConfig, LANES};
@@ -73,8 +57,7 @@ use midly::Smf;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-/// Run the dump. Writes `lane-diag/{logits,targets,octave_cond,member_cond}.npy` +
-/// `meta.json` under the artifacts dir.
+/// Run the lane-identity dump and write `lane-diag/` and `lane-diag-free/` under artifacts.
 pub fn lane_diag(
     model_config: IoArConfig,
     training_config: &TrainingConfig,
@@ -88,15 +71,13 @@ pub fn lane_diag(
         .run
         .sample_song_file
         .as_ref()
-        .expect("lane-diag needs run.sample_song_file (the fixed sample song)");
+        .expect("lane-diag requires run.sample_song_file.");
     let song_file_path = app_args.corpus().join(song_file);
     let bytes = std::fs::read(&song_file_path)?;
-    // The path as text, for `meta.json`.
+    // Store the song path string for `meta.json`.
     let song_path = &*song_file_path.to_string_lossy();
     let smf = Smf::parse(&bytes)?.make_static();
-    // `Sorted`, like the periodic renders: reproducible without the run seed, so this dump is
-    // comparable to the `.mid` files in the same artifacts dir. The rng is never drawn from at
-    // this order.
+    // Use `Sorted` lane order without RNG draws so this dump matches the periodic renders.
     let song = smf_to_channels_notes(
         smf,
         &training_config.note_sequence_config,
@@ -107,14 +88,14 @@ pub fn lane_diag(
 
     let model: IoAr = app_args
         .load_model(&model_config, &device)
-        .expect("no trained model found in the artifacts directory");
+        .expect("No trained model exists in the artifacts directory.");
     log::info!("lane-diag: model loaded");
 
-    // The render span, in ticks of actual song (the lead-in rides on top, as always).
+    // Span length in song ticks (lead-in ticks prepend onto this span).
     let ticks = training_config.sample_seed_ticks + training_config.sample_max_ticks;
     let real = build_aligned_seed_patches(&song, &io, ticks, &device);
     let total = real.len();
-    assert!(total >= 2, "lane-diag needs at least one input tick");
+    assert!(total >= 2, "lane-diag requires at least one input tick.");
     log::info!("lane-diag: {total} grid ticks ({ticks} song ticks + lead-in)");
 
     let gen_config = GenerationConfig::new(
@@ -124,8 +105,8 @@ pub fn lane_diag(
     )
     .with_batch_size(1);
 
-    // Timing from the real grid: every input tick is real, so the decoded stack bits are never
-    // consulted and the clock is exactly the grid's own (see `Rollout::timing_from_real_grid`).
+    // Take timing from the real grid because every input tick is real
+    // (`Rollout::timing_from_real_grid`).
     let change_idx = io_dim - io.change_bins();
     let acting_idx = change_idx - io.acting_width();
     let timing = real_grid_timing(&real, total, acting_idx - io.stack_width(), acting_idx);
@@ -139,26 +120,17 @@ pub fn lane_diag(
         &device,
     );
 
-    // `chunked_span` flattens each `[LANES, 1, io_dim]` tick into one lane-major vector, so the
-    // width index is `lane · io_dim + k` and this reshape is the layout, not a transpose.
+    // `chunked_span` flattens each `[LANES, 1, io_dim]` tick into `[lane * io_dim + k]`.
+    // Reshaping restores `[total, LANES, io_dim]` without transposing.
     let logits_tli = logits.reshape([total, LANES, io_dim]);
-    // Targets are the same real ticks: input `t` is answered at output `t`, and output 0 is the
-    // primed prediction of grid tick 0.
+    // Input `t` predicts output `t`, and output 0 is the primed prediction of grid tick 0.
     let targets_tli = Tensor::cat(real[..total].to_vec(), 1)
         .swap_dims(0, 1)
         .reshape([total, LANES, io_dim]);
 
-    // The rim's logits are UNCONDITIONED: the octave and member segments are the chain's FIRST
-    // factor only, and their second factor is finished by a correction that depends on an
-    // outcome the forward does not have (see `IoAr::output_logits`). Reading an octave argmax
-    // off the raw segment therefore reads the octave *marginal*, not the model's prediction —
-    // measured at 53% against a true 100%, because the correction is where the register
-    // decision actually lives. So the whole correction table ships with the dump and the
-    // analysis applies it, exactly as the loss and the sampler do.
-    // The same applies to the scheduler → content chain (`IoArConfig::named_cond`): the raw
-    // logits carry only the marginal, and the delta that answers "given this slot is the one that
-    // changes" is a separate term. It ships too — masked to nothing here, since the slot it
-    // belongs to is whichever one the analysis is asking about.
+    // Write the full octave, member, and named-slot correction tables alongside the raw logits.
+    // Raw logits hold only the first factor of each chained head (`IoAr::output_logits`), so
+    // offline analysis applies the tables just as the loss and sampler do.
     let (oct_tbl, mem_tbl, named_tbl) = model.cond_tables(&chain, total * LANES);
     let (f, pc, oct) = (io.note_on_fingers, io.key_pc_bins, io.key_octave_bins);
     let (groups, members) = (io.instrument_group_bins, io.instrument_member_bins);
@@ -171,7 +143,7 @@ pub fn lane_diag(
         targets_tli,
         &[total, LANES, io_dim],
     )?;
-    // `cond_tables` lane ticks are `(tick, lane)`-major, matching the reshape above.
+    // `cond_tables` uses `(tick, lane)`-major order, matching the reshape above.
     write_npy(
         &out_dir.join("octave_cond.npy"),
         oct_tbl.reshape([total * LANES * f * pc * oct]),
@@ -203,22 +175,16 @@ pub fn lane_diag(
     )
 }
 
-/// The **free-run** half: the same rollout the `generation-*.mid` renders use, captured from
-/// inside it ([`super::RolloutCapture`]) so it cannot disagree with them.
+/// Write the free-run dump to `lane-diag-free/` via [`super::RolloutCapture`].
 ///
-/// Writes `lane-diag-free/` with the same `logits.npy` shape plus:
-/// - `targets.npy` — **not the song**. It is the model's own CLEANED tick, which is what later
-///   ticks were conditioned on and therefore the only thing a free-run analysis can compare
-///   against; past the seed the song's timeline and the model's have diverged.
-/// - `predicted.npy` `[ticks]` — `1.0` where the tick is the model's own, `0.0` over the
-///   teacher-forced seed.
+/// Writes `logits.npy` with the same shape as `lane-diag/` plus two files:
+/// - `targets.npy`: the model's committed io ticks, which later ticks depend on.
+/// - `predicted.npy` `[ticks]`: `1.0` on model predictions and `0.0` on the teacher-forced prefix.
 ///
-/// **No correction tables here, deliberately.** The chain is finished host-side by the sampler
-/// during the rollout, so the *decoded* lane ticks already carry the conditioned outcome; the raw
-/// logits' octave/member segments are still the unfinished first factor and must not be
-/// argmax'd (see [`IoAr::output_logits`]). Every free-run question — does a leak happen, does it
-/// persist, does a lane drain — is a question about the decoded lane ticks, and the one thing
-/// read off the logits is the note-gate column, which the chain never touches.
+/// This dump omits correction tables because the sampler resolves chained heads host-side
+/// during the rollout. Analysis reads decoded lane ticks directly from `targets.npy` and reads
+/// unchained note-gate logits from `logits.npy`. Do not read argmax off raw octave or member
+/// columns (`IoAr::output_logits`).
 #[allow(clippy::too_many_arguments)]
 fn free_run_dump(
     model: &IoAr,
@@ -231,8 +197,8 @@ fn free_run_dump(
 ) -> crate::Result<()> {
     let io = training_config.io.clone();
     let io_dim = io.io_dim();
-    // Exactly the render's shape: `sample_seed_ticks` of real song (plus the lead-in on top)
-    // teacher-forced, then `sample_max_ticks` of free run.
+    // Match the render span: `sample_seed_ticks` of real song (plus lead-in), then
+    // `sample_max_ticks` of free run.
     let seed = build_aligned_seed_patches(song, &io, training_config.sample_seed_ticks, device);
     let gen_config = GenerationConfig::new(
         model_config.clone(),
@@ -240,15 +206,14 @@ fn free_run_dump(
         io.clone(),
     )
     .with_batch_size(1)
-    // ONE song: `items` defaults to 10 and `rollout` loops over it, which would concatenate ten
-    // trajectories into the capture (and write ten `.mid`s).
+    // Generate one song so capture records one trajectory and writes one `.mid` file.
     .with_items(1)
     .with_max_ticks(training_config.sample_max_ticks)
     .with_seed(training_config.run.seed);
 
     let total = seed.len() + training_config.sample_max_ticks;
     let mut capture = super::RolloutCapture::default();
-    // One decode, sampled — the render a listener hears, and the one the symptom lives in.
+    // Capture the sampled decode, matching the primary `generation-*.mid` render.
     let outputs = [(crate::sampling::DecodeSource::Sampled, "generation")];
     let out_dir = app_args.artifacts_path.join("lane-diag-free");
     std::fs::create_dir_all(&out_dir)?;
@@ -299,7 +264,7 @@ fn free_run_dump(
     Ok(())
 }
 
-/// The layout sidecar both dumps carry, so the analysis never has to guess an offset.
+/// Write the `meta.json` layout sidecar for offline Python scripts.
 fn write_meta(
     out_dir: &std::path::Path,
     io: &IoConfig,
@@ -308,34 +273,35 @@ fn write_meta(
     mode: &str,
 ) -> crate::Result<()> {
     let [pc, oct, drum] = [io.key_pc_bins, io.key_octave_bins, io.drum_key_bins];
-    let meta = format!(
-        "{{\n  \"mode\": \"{mode}\",\n  \"ticks\": {ticks},\n  \"lanes\": {LANES},\n  \
-         \"io_dim\": {},\n  \"fingers\": {},\n  \"finger_width\": {},\n  \
-         \"key_pc_bins\": {pc},\n  \"key_octave_bins\": {oct},\n  \"drum_key_bins\": {drum},\n  \
-         \"instrument_group_bins\": {},\n  \"instrument_member_bins\": {},\n  \
-         \"stack_width\": {},\n  \"acting_width\": {},\n  \"change_bins\": {},\n  \
-         \"drum_lane\": {},\n  \"lane_order\": \"Sorted\",\n  \
-         \"song\": \"{song_path}\"\n}}\n",
-        io.io_dim(),
-        io.note_on_fingers,
-        io.note_on_finger_width(),
-        io.instrument_group_bins,
-        io.instrument_member_bins,
-        io.stack_width(),
-        io.acting_width(),
-        io.change_bins(),
-        crate::song::instruments::DRUM_LANE,
-    );
-    std::fs::write(out_dir.join("meta.json"), meta)?;
+    let lines = [
+        "{".to_string(),
+        format!("  \"mode\": \"{mode}\","),
+        format!("  \"ticks\": {ticks},"),
+        format!("  \"lanes\": {LANES},"),
+        format!("  \"io_dim\": {},", io.io_dim()),
+        format!("  \"fingers\": {},", io.note_on_fingers),
+        format!("  \"finger_width\": {},", io.note_on_finger_width()),
+        format!("  \"key_pc_bins\": {pc},"),
+        format!("  \"key_octave_bins\": {oct},"),
+        format!("  \"drum_key_bins\": {drum},"),
+        format!("  \"instrument_group_bins\": {},", io.instrument_group_bins),
+        format!("  \"instrument_member_bins\": {},", io.instrument_member_bins),
+        format!("  \"stack_width\": {},", io.stack_width()),
+        format!("  \"acting_width\": {},", io.acting_width()),
+        format!("  \"change_bins\": {},", io.change_bins()),
+        format!("  \"drum_lane\": {},", crate::song::instruments::DRUM_LANE),
+        "  \"lane_order\": \"Sorted\",".to_string(),
+        format!("  \"song\": \"{song_path}\""),
+        "}\n".to_string(),
+    ];
+    std::fs::write(out_dir.join("meta.json"), lines.join("\n"))?;
     Ok(())
 }
 
-/// Write an f32 tensor as a `.npy` (v1.0) under the given logical `shape`, so `numpy.load`
-/// reads it directly. The tensor's own rank is free — only its element count and C order
-/// matter — which lets a rank-4 correction table land as the rank-5 array it logically is.
+/// Write an `f32` tensor as `.npy` (v1.0) under the logical `shape` for `numpy.load`.
 ///
-/// The header is a padded ASCII dict; the 10-byte preamble plus it must be a multiple of 64,
-/// and the whole thing ends in `\n`. That is the entire format for a C-contiguous dense array.
+/// Only the element count and C-order layout matter, so a rank-4 table can write as rank-5.
+/// The 10-byte preamble plus padded ASCII dict must total a multiple of 64 bytes and end in `\n`.
 fn write_npy<const D: usize>(
     path: &std::path::Path,
     t: Tensor<D>,
@@ -345,11 +311,10 @@ fn write_npy<const D: usize>(
     assert_eq!(
         shape.iter().product::<usize>(),
         values.len(),
-        "declared shape {shape:?} does not match the tensor's element count"
+        "Declared shape {shape:?} mismatches tensor element count."
     );
 
-    // numpy's own spelling: `(2,)` at rank 1, `(2, 3, 2)` above it — the trailing comma is what
-    // keeps a 1-D shape a tuple rather than a parenthesised int.
+    // Format a 1-D tuple with a trailing comma (`(2,)`) so Python parses a tuple.
     let dims = shape
         .iter()
         .map(|d| d.to_string())
@@ -381,8 +346,7 @@ fn write_npy<const D: usize>(
 mod tests {
     use super::*;
 
-    /// The `.npy` contract, which fails silently in `numpy.load` if the padding is wrong:
-    /// magic + version, a `u16` header length, and `10 + header` a multiple of 64.
+    /// Verify the `.npy` v1.0 contract: magic, `u16` length, 64-byte header alignment, and C order.
     #[test]
     fn the_npy_writer_emits_a_loadable_header_and_c_order_payload() {
         let device = Device::default();
@@ -399,13 +363,17 @@ mod tests {
 
         assert_eq!(b"\x93NUMPY\x01\x00", &bytes[..8]);
         let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        assert_eq!(0, (10 + header_len) % 64, "header must pad to a 64-byte boundary");
+        assert_eq!(
+            0,
+            (10 + header_len) % 64,
+            "Header must pad to 64 bytes."
+        );
         let header = std::str::from_utf8(&bytes[10..10 + header_len]).unwrap();
         assert!(header.starts_with("{'descr': '<f4', 'fortran_order': False, "));
         assert!(header.contains("'shape': (2, 3, 2)"));
-        assert!(header.ends_with('\n'), "the header is newline-terminated");
+        assert!(header.ends_with('\n'), "Header must end with newline.");
 
-        // C-order payload: `into_data` iterates row-major, so the values come back in order.
+        // Read the C-order payload and verify `into_data` preserves row-major order.
         let payload = &bytes[10 + header_len..];
         assert_eq!(12 * 4, payload.len());
         let read: Vec<f32> = payload

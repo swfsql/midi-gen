@@ -1,12 +1,8 @@
-//! Tests for the pure generation helpers: the decoded-instrument channel policy and the
-//! per-batch musical-time delta accumulator.
+//! Tests for the pure generation helpers: instrument channel rules and MIDI delta timing.
 //!
-//! [`resolve_decoded_instrument`] enforces the channel-9 drum convention — the drum channel
-//! is trusted and overrides the decode (a melodic decode there is upgraded to drums), while a
-//! drum decoded onto a melodic channel is discarded rather than destroying the lane. Getting
-//! any of the four (is_drum × is_ch9) cases wrong mis-renders instruments, so all four plus
-//! the "no instrument" sentinel are pinned. The [`SmfState`] delta helpers are a plain
-//! round-and-accumulate / drain-to-`u28` the MIDI emitter relies on for event timing.
+//! [`resolve_decoded_instrument`] enforces the channel-9 drum rule. It upgrades melodic decodes
+//! on channel 9 to drums and ignores drum decodes on melodic channels. The [`SmfState`] delta
+//! helpers round, accumulate, and drain pending MIDI delta ticks as `u28` per batch row.
 
 use super::*;
 
@@ -19,7 +15,7 @@ fn resolve_instrument_class_zero_is_no_instrument() {
 
 #[test]
 fn resolve_melodic_instrument_on_a_melodic_channel_is_kept() {
-    // class n ⇒ InstrumentIndex(n-1); index 0 is non-drum, channel 0 is melodic ⇒ kept.
+    // Class `n` maps to `InstrumentIndex(n - 1)`, so class 1 stays melodic on channel 0.
     let got = resolve_decoded_instrument(1, 0);
     assert_eq!(Some(InstrumentIndex(0)), got);
     assert!(!got.unwrap().is_drum());
@@ -27,7 +23,7 @@ fn resolve_melodic_instrument_on_a_melodic_channel_is_kept() {
 
 #[test]
 fn resolve_melodic_instrument_on_the_drum_channel_is_upgraded_to_drums() {
-    // a non-drum decode on channel 9 is UPGRADED to the standard drum program.
+    // Upgrade a non-drum decode on channel 9 to the standard drum program.
     let got = resolve_decoded_instrument(1, 9);
     assert_eq!(Some(InstrumentIndex::from_drum_program(u7::new(0))), got);
     assert!(got.unwrap().is_drum());
@@ -35,7 +31,7 @@ fn resolve_melodic_instrument_on_the_drum_channel_is_upgraded_to_drums() {
 
 #[test]
 fn resolve_drum_instrument_on_the_drum_channel_is_kept() {
-    // a genuine drum index decoded on channel 9 is the right kind ⇒ kept as-is.
+    // Keep a drum decode on channel 9 unchanged.
     let drum = InstrumentIndex::from_drum_program(u7::new(0));
     let got = resolve_decoded_instrument(drum.0 + 1, 9); // +1 undoes the class→index shift
     assert_eq!(Some(drum), got);
@@ -44,8 +40,7 @@ fn resolve_drum_instrument_on_the_drum_channel_is_kept() {
 
 #[test]
 fn resolve_drum_instrument_on_a_melodic_channel_is_ignored() {
-    // a drum index on a non-drum channel is invalid ⇒ None (caller holds current/unset),
-    // so a stray drum decode never destroys a melodic lane.
+    // Ignore a drum index on a melodic channel (`None` preserves the channel's held value).
     let drum = InstrumentIndex::from_drum_program(u7::new(0));
     assert_eq!(None, resolve_decoded_instrument(drum.0 + 1, 0));
 }
@@ -53,7 +48,7 @@ fn resolve_drum_instrument_on_a_melodic_channel_is_ignored() {
 #[test]
 fn inc_delta_rounds_and_accumulates_per_batch() {
     let mut st = SmfState::new(2, &NoteSequenceConfig::new());
-    // 1.4 rounds to 1, 1.4 more → 2 accumulated on batch 0; batch 1 stays independent.
+    // Batch 0 accumulates two rounded ticks (`1.4 -> 1` twice). Batch 1 stays independent.
     st.inc_delta(0, 1.4);
     st.inc_delta(0, 1.4);
     st.inc_delta(1, 2.6); // rounds to 3 on batch 1
@@ -66,7 +61,7 @@ fn get_and_reset_delta_drains_the_accumulator() {
     let mut st = SmfState::new(1, &NoteSequenceConfig::new());
     st.inc_delta(0, 5.0);
     assert_eq!(u28::new(5), st.get_and_reset_delta(0));
-    // after a drain the accumulator is back to zero.
+    // Verify that `get_and_reset_delta` resets the accumulator to zero.
     assert_eq!(u28::new(0), st.get_and_reset_delta(0));
 }
 
@@ -81,7 +76,7 @@ fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels()
 
     st.emit_closing_diagnostic(0, q);
 
-    // 1 dangling off + 16 common-note ons + 16 offs, and the dangling set is drained.
+    // Expect 1 dangling NoteOff, 16 NoteOns, and 16 NoteOffs with `active_notes` empty.
     let events = st.smfs[0].tracks[0][before..].to_vec();
     assert_eq!(1 + 16 + 16, events.len());
     assert!(st.active_notes.is_empty());
@@ -93,8 +88,7 @@ fn closing_diagnostic_ends_dangling_notes_and_plays_a_common_c_on_all_channels()
         TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, .. } }
             if channel == u4::new(3) && key == u7::new(72)
     ));
-    // common note: channel i's on at index 1+i — first one a musical step later, rest
-    // simultaneous.
+    // Channel `i` starts at `1 + i`: first channel waits one musical step, others follow at 0.
     for i in 0..16u8 {
         let e = &events[1 + i as usize];
         assert_eq!(u28::new(if i == 0 { q as u32 } else { 0 }), e.delta);
@@ -137,7 +131,7 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
     );
     for e in &events {
         let TrackEventKind::Midi { channel, message } = e.kind else {
-            panic!("marker events must be channel messages");
+            panic!("Marker events must be channel messages.");
         };
         assert_ne!(u4::new(5), channel);
         assert!(matches!(
@@ -146,15 +140,14 @@ fn marker_note_skips_channels_already_sounding_that_key_and_leaves_tracking_alon
                 if key == u7::new(MARKER_KEY_SWITCH)
         ));
     }
-    // deltas: one musical step to the first on, `hold_musical_steps` = 2 musical steps to the
-    // first off.
+    // Wait one musical step before the first NoteOn and two musical steps before the first NoteOff.
     assert_eq!(u28::new(q as u32), events[0].delta);
     assert_eq!(u28::new(0), events[1].delta);
     assert_eq!(u28::new(2 * q as u32), events[15].delta);
     assert_eq!(u28::new(0), events[16].delta);
 }
 
-/// Class-indexed `note_on` multi-hot of the CLEANED tick (index 0 = the rest sentinel).
+/// Return a class-indexed `note_on` multi-hot slice (index 0 is rest).
 fn on_mask(classes: usize, sounding: &[usize]) -> Vec<f32> {
     let mut v = vec![0f32; classes];
     for &c in sounding {
@@ -165,80 +158,65 @@ fn on_mask(classes: usize, sounding: &[usize]) -> Vec<f32> {
 
 #[test]
 fn finger_slots_keep_the_decodes_own_layout_instead_of_re_deriving_one() {
-    // The decode put class 3 on finger1 (e.g. its register band under MovingHand). The
-    // re-encoded feedback must keep it there: re-deriving the layout here (the old
-    // sticky pass) would fill the lowest free finger and hand back [3, 0, 0] — a key on
-    // a finger the model never trained to see it on.
+    // Keep the decoded finger layout (such as a register band) instead of packing with
+    // `FingerLayout::Sticky`, which would place the key on a different finger.
     let slots = reconcile_finger_slots(&[0, 3, 0], &[0, 0, 0], &on_mask(5, &[3]), true, 3);
     assert_eq!(vec![0, 3, 0], slots);
 }
 
 #[test]
 fn a_sustained_key_is_pinned_to_the_finger_already_holding_it() {
-    // finger2 holds class 2; the decode drifted it to finger0 without the note ending.
-    // Both parse-path layouts hold a key on ONE finger for its whole sounding run, and
-    // an un-erased drift reads as two slot changes in one tick (one-change-per-tick).
+    // Pin sustained key 2 to finger 2 so decode drift does not create two slot changes.
     let slots = reconcile_finger_slots(&[2, 0, 0], &[0, 0, 2], &on_mask(5, &[2]), true, 3);
     assert_eq!(vec![0, 0, 2], slots);
 }
 
 #[test]
 fn a_released_key_frees_its_finger_for_whatever_the_decode_put_there() {
-    // class 3 stopped sounding, so finger0 is not pinned; the decode's new class 4 on
-    // finger1 stays on finger1 (a genuine relocation is never erased).
+    // Class 3 ended, so finger 0 unpins and the new class 4 stays on finger 1.
     let slots = reconcile_finger_slots(&[0, 4, 0], &[3, 0, 0], &on_mask(5, &[4]), true, 3);
     assert_eq!(vec![0, 4, 0], slots);
 }
 
 #[test]
 fn a_new_key_displaced_by_a_pinned_one_falls_back_to_the_lowest_free_finger() {
-    // finger1 sustains class 2 (pinned) while the decode moved 2 to finger0 and asked
-    // for a new class 4 on finger1. The pin wins; the new key takes the lowest free
-    // finger — the rare arbitration case, and the only place a fallback rule applies.
+    // Finger 1 keeps sustained class 2, so displaced class 4 moves to lowest free finger 0.
     let slots = reconcile_finger_slots(&[2, 4, 0], &[0, 2, 0], &on_mask(5, &[2, 4]), true, 3);
     assert_eq!(vec![4, 2, 0], slots);
 }
 
 #[test]
 fn keys_dropped_by_the_cleaning_keep_no_finger() {
-    // A channel with no instrument emits no notes, so the cleaned tick sounds nothing —
-    // the slots must not carry keys the re-encode would then feed back as sounding.
+    // Drop keys that do not sound in `note_on` so feedback never emits muted notes.
     let slots = reconcile_finger_slots(&[1, 3, 0], &[0, 3, 0], &on_mask(5, &[]), true, 3);
     assert_eq!(vec![0, 0, 0], slots);
 }
 
 #[test]
 fn a_mid_stack_two_fingers_one_key_collision_passes_through_untouched() {
-    // `expand_lane` emits exactly this transient on a register re-rank: one change per
-    // tick means the arriving finger takes the key a tick BEFORE the leaving one gives
-    // it up, so both hold class 3 while the stack bit still says "more coming". Erasing
-    // it here would hand the model a state its training stream never contains.
+    // Allow two fingers to hold one key mid-stack while `settled` is `false`.
+    // During a register swap, `expand_lane` assigns the new finger before releasing the other.
     let slots = reconcile_finger_slots(&[3, 3, 0], &[0, 3, 0], &on_mask(5, &[3]), false, 3);
     assert_eq!(vec![3, 3, 0], slots);
 }
 
 #[test]
 fn a_collision_on_a_settled_tick_releases_the_newcomer() {
-    // Same decode, but the tick settles — the grammar admits no collision there (nor on
-    // any single-change tick). Finger1 already held class 3, so finger0 is the newcomer
-    // and rests; the note keeps sounding on finger1 rather than being dropped.
+    // Release the newcomer finger 0 at a settled tick so sustained finger 1 keeps class 3.
     let slots = reconcile_finger_slots(&[3, 3, 0], &[0, 3, 0], &on_mask(5, &[3]), true, 3);
     assert_eq!(vec![0, 3, 0], slots);
 }
 
 #[test]
 fn a_collision_carried_in_from_a_stack_resolves_when_the_stack_settles() {
-    // The previous (mid-stack) tick legally left class 3 on two fingers. At the settled
-    // tick the lowest-index holder keeps it, even when the decode still asks for both.
+    // Resolve a carried collision at a settled tick in favor of the lowest-index finger.
     let slots = reconcile_finger_slots(&[3, 3, 0], &[3, 3, 0], &on_mask(5, &[3]), true, 3);
     assert_eq!(vec![3, 0, 0], slots);
 }
 
 #[test]
 fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
-    // A run directory holds both decodes of the same span, so the two must not collide —
-    // and the sampled one must keep the name every existing render, script and habit already
-    // uses (`generation-0-0.mid`, `teacher-forced-0-0.mid`).
+    // Sampled renders keep the plain stem, while greedy renders add `-argmax`.
     assert_eq!("generation", decode_stem("generation", DecodeSource::Sampled));
     assert_eq!(
         "generation-argmax",
@@ -248,7 +226,7 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
         "teacher-forced-argmax",
         decode_stem("teacher-forced", DecodeSource::Greedy)
     );
-    // the ground-truth dump names no decode: every tick of it is real io.
+    // Ground-truth renders emit real io and keep the plain stem.
     assert_eq!(
         "quantized-song",
         decode_stem("quantized-song", DecodeSource::RealIo)
@@ -257,19 +235,11 @@ fn the_sampled_render_keeps_the_historical_stem_and_argmax_is_a_sibling() {
 
 // ---- grid-driven timing, and the chunked span it unlocks ----
 
-/// A `[LANES, 1, io_dim]` real tick: every lane resting, `stacking` naming the lanes whose
-/// stack bit is set ("more coming").
-/// One global tick of hard io. `established` names the lanes that have taken their opening
-/// turn by the END of this tick, and `actor` the lane whose change this tick applies.
+/// Build one `[LANES, 1, io_dim]` tick of hard io with an instrument-establishment change.
 ///
-/// The change is always an **instrument establishment** — the opening lead-in's own shape,
-/// and the simplest change that is unambiguously real: `none → some` moves the lane tick,
-/// needs no prior state, and is what the grammar requires before a lane may sound at all.
-///
-/// **The stream a caller builds has to be a valid one.** A tick that names a change but
-/// leaves the lane tick identical is not something `expand_lane` can emit, and the cleaner projects
-/// it back onto a hold — so a seed built from no-op changes would be feeding the rollout a
-/// grammar the corpus does not contain. Hence `established` accumulates.
+/// `more` sets the global stack bit. `actor` names the acting lane, and `established` lists
+/// the lanes that hold an instrument at the end of this tick. Every lane rests all fingers.
+/// Using `none -> some` instrument sets produces legal ticks without prior note state.
 fn timing_tick(
     io: &IoConfig,
     more: bool,
@@ -306,12 +276,10 @@ fn timing_tick(
 
 #[test]
 fn grid_timing_reads_the_musical_step_clock_and_freeze_off_the_real_grid_columns() {
-    // Hand-derived against the documented grammar. The stack bit is GLOBAL and the acting
-    // column names the one lane allowed to move, so the freeze is simply "everyone else":
-    //
-    //   tick 0: musical step continues, lane 0 acts -> musical step 0, all lanes but 0 frozen
-    //   tick 1: musical step ends,      lane 3 acts -> still musical step 0, all but 3 frozen
-    //   tick 2: a fresh one-tick musical step, nobody -> musical step 1, all 16 frozen
+    // Verify the musical-step clock and per-lane freeze against the real grid columns.
+    // Tick 0 (`more = true`, `actor = 0`): musical step 0, freeze all except lane 0.
+    // Tick 1 (`more = false`, `actor = 3`): musical step 0, freeze all except lane 3.
+    // Tick 2 (`more = false`, `actor = None`): musical step 1, freeze all 16 lanes.
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let ticks = vec![
@@ -323,8 +291,7 @@ fn grid_timing_reads_the_musical_step_clock_and_freeze_off_the_real_grid_columns
     let acting_idx = change_idx - io.acting_width();
     let t = real_grid_timing(&ticks, 3, acting_idx - io.stack_width(), acting_idx);
 
-    // the musical-step clock freezes for the whole of the stacked musical step, then advances
-    // once.
+    // The musical-step clock holds during the stack and increments after the settled tick.
     assert_eq!(vec![0, 0, 1], t.musical_step_pos);
     assert_eq!(vec![0, 1, 0], t.pos_in_musical_step);
     assert_eq!(vec![true, false, false], t.more);
@@ -339,20 +306,15 @@ fn grid_timing_reads_the_musical_step_clock_and_freeze_off_the_real_grid_columns
     );
     assert!(
         frozen_at(2).iter().all(|&f| f),
-        "a musical step that nothing moves in freezes every lane"
+        "A hold tick freezes all 16 lanes."
     );
 }
 
 #[test]
 fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
-    // The teacher-forced render resolves its whole span in ONE forward. That is only sound if
-    // it is the same function as the recurrent path it replaces — including the two things
-    // this wiring could get wrong and the model-level parity test cannot see: which real
-    // ticks are fed as inputs, and which clock position each one is paired with.
-    //
-    // The clock is ENABLED here on purpose: with it off, an off-by-one in the pairing would
-    // pass unnoticed. The chunk length is 2 on purpose too: the 2 start latents and 5 input
-    // ticks are then 4 chunks, the last one padded, so the span crosses chunk boundaries.
+    // Verify that `chunked_span` matches recurrent `prime` and `step` at every tick.
+    // Enable the clock to catch off-by-one timing mismatches, and use `chunk_len = 2` so
+    // the 2 start latents plus 5 input ticks cross 4 chunks with padding.
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let model_cfg = IoArConfig::new(
@@ -404,8 +366,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         &device,
     );
 
-    // the recurrent path the rollout used to run: prime for tick 0, then one step per tick
-    // carrying that tick's clock position.
+    // Run the recurrent path: prime for tick 0, then step each tick with its clock position.
     let mut caches = model.layers.zero_caches(1, &device);
     let mut cursors = ClassCursors::stream();
     let width = LANES * io.io_dim();
@@ -413,7 +374,7 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         let stepped: Tensor<2> = if t == 0 {
             let (out, c) = model.prime(1, caches, &mut cursors);
             caches = c;
-            out.expect("the start latents answer tick 0").0
+            out.expect("Start latents must answer tick 0.").0
         } else {
             let clock = crate::song::clock::clock_signals(
                 &config.model.clock.periods,
@@ -434,17 +395,15 @@ fn a_chunked_span_answers_every_tick_exactly_as_stepping_would() {
         let diff = (stepped - want).abs().max().into_scalar::<f32>();
         assert!(
             diff < 1e-4,
-            "tick {t}: the chunked span and the recurrent path disagree by {diff}"
+            "Tick {t}: chunked span and recurrent path differ by {diff}."
         );
     }
 }
 
 #[test]
 fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
-    // `--lane-diag`'s free-run half reads the rollout from the INSIDE rather than re-running
-    // the loop, so the dump cannot disagree with `generation-*.mid` about timing, cleaning or
-    // the per-lane freeze. That only holds if the capture is inert: same rng draws, same
-    // bytes. Run the identical rollout twice — once plain, once capturing — and compare.
+    // Verify that `RolloutCapture` records the free-run rollout without changing RNG draws or
+    // output MIDI bytes. Run identical inputs with and without capture and compare outputs.
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let model_cfg = IoArConfig::new(
@@ -469,10 +428,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         .with_batch_size(1)
         .with_items(1);
 
-    // Each tick strikes ONE new lane, keeping the earlier ones sounding — a stream whose
-    // every named change really changes something, as the grid's own output is.
-    // Each tick establishes ONE more lane, exactly as the opening lead-in does — a stream
-    // whose every named change really changes something, as the grid's own output is.
+    // Establish one lane per tick so every named change produces a valid grid tick.
     let seed: Vec<Tensor<3>> = [
         (true, 0usize, vec![0usize]),
         (true, 1, vec![0, 1]),
@@ -500,7 +456,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
                 outputs: &outputs,
             },
             out,
-            // the SAME seed both times: a capture that drew from the rng would diverge here
+            // Use the same RNG seed to prove capture draws no random numbers.
             &mut ChaCha8Rng::seed_from_u64(7),
             cap,
         );
@@ -509,8 +465,7 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
     run(&plain, None);
     run(&captured, Some(&mut capture));
 
-    // `items` defaults to 10 and the rollout loops over it, so a capture on a multi-song
-    // config would silently concatenate the trajectories. It must refuse instead.
+    // Reject `items > 1` when capturing so multiple songs do not concatenate into one buffer.
     let many = GenerationConfig::new(
         config.model.clone(),
         config.note_sequence_config.clone(),
@@ -536,27 +491,27 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
             Some(&mut two),
         );
     }));
-    assert!(caught.is_err(), "a captured rollout must reject items > 1");
+    assert!(caught.is_err(), "Captured rollout must reject items > 1.");
 
     let a = std::fs::read(plain.join("generation-0-0.mid")).unwrap();
     let b = std::fs::read(captured.join("generation-0-0.mid")).unwrap();
-    assert_eq!(a, b, "capturing changed the render");
+    assert_eq!(a, b, "Capture changed the render.");
 
     let width = LANES * io.io_dim();
     assert_eq!(total, capture.predicted.len());
     assert_eq!(total * width, capture.logits.len());
     assert_eq!(total * width, capture.decoded.len());
-    // the seed is emitted as truth, everything past it is the model's own
+    // Emit the teacher-forced prefix as `0.0` and model predictions as `1.0`.
     let want: Vec<f32> = (0..total)
         .map(|t| if t < seed.len() { 0.0 } else { 1.0 })
         .collect();
     assert_eq!(want, capture.predicted);
-    // `decoded` is CLEANED io — hard 0/1 values, never logits.
+    // Verify `decoded` holds hard 0/1 io values rather than raw logits.
     assert!(
         capture.decoded.iter().all(|v| *v == 0.0 || *v == 1.0),
-        "the decoded stream must be hard io"
+        "Decoded stream must hold hard io."
     );
-    // and over the teacher-forced seed it is exactly the ticks that were fed in
+    // Verify the teacher-forced prefix reproduces the input ticks verbatim.
     for (t, tick) in seed.iter().enumerate() {
         let want: Vec<f32> = tick
             .clone()
@@ -567,32 +522,26 @@ fn the_rollout_capture_records_every_tick_without_perturbing_the_render() {
         assert_eq!(
             want,
             capture.decoded[t * width..(t + 1) * width].to_vec(),
-            "seed tick {t} was not reproduced in the capture"
+            "Capture missed prefix tick {t}."
         );
     }
 
-    // THE claim of the serialized grammar, checked on the free run rather than on the grid:
-    // every committed tick moves at most one lane. It holds by construction — the acting head
-    // is one draw over the 16 lanes plus "nothing moves", and the rollout copies every lane it
-    // does not name — so a spurious event can only DISPLACE a real one, never ride alongside
-    // it. If the freeze or the draw ever stopped being exclusive this is where it would show.
+    // Verify that every committed tick moves at most one lane under the serialized grammar.
+    // The acting output head selects at most one lane, and frozen lanes keep stored io.
     let io_dim = io.io_dim();
     let acting_at = io_dim - io.change_bins() - io.acting_width();
     for t in 0..total {
         let actors: Vec<usize> = (0..LANES)
             .filter(|&l| capture.decoded[t * width + l * io_dim + acting_at] > 0.5)
             .collect();
-        assert!(actors.len() <= 1, "tick {t} moved {actors:?}");
+        assert!(actors.len() <= 1, "Tick {t} moved multiple lanes: {actors:?}.");
     }
 }
 
 #[test]
 fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
-    // The guard replaces ONE column of the io. It used to rebuild the io as
-    // `prefix ++ forced`, which was the whole io back when the stack bit was last — with
-    // `acting` and `change` after it that silently returned an io 10 floats short, and the
-    // failure surfaced far away, as a width mismatch inside the cleaning stage. So this pins
-    // the two things that matter: the width survives, and only the stack column moves.
+    // Pin the runaway guard: keep the io width and replace only the stack column.
+    // Preserving columns after `stack` avoids dropping `acting` and `change`.
     let device = Device::default();
     let io = IoConfig::new().with_note_on_fingers(2);
     let io_dim = io.io_dim();
@@ -614,16 +563,16 @@ fn the_runaway_guard_touches_the_stack_column_and_nothing_else() {
     assert_eq!(
         [rows, 1, io_dim],
         after.dims(),
-        "the io must keep its width"
+        "Io must keep its width."
     );
     let got: Vec<f32> = after.into_data().iter::<f32>().collect();
     for (r, &forced) in force.iter().enumerate() {
         for c in 0..io_dim {
             let i = r * io_dim + c;
             if c == stack_idx && forced > 0.5 {
-                assert_eq!(-30.0, got[i], "row {r} must be forced settled");
+                assert_eq!(-30.0, got[i], "Row {r} must settle.");
             } else {
-                assert_eq!(host[i], got[i], "row {r} column {c} must be untouched");
+                assert_eq!(host[i], got[i], "Row {r} column {c} must stay unchanged.");
             }
         }
     }
