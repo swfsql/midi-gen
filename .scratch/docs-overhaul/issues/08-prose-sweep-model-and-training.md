@@ -43,3 +43,62 @@ This ticket is the second of three sweep tickets (07 to 09). The headers of
   0005, 0011).
 - The "Output heads and metrics" and "Training windows and the run harness" seams of
   `docs/agents/testing.md`.
+
+## Comments
+
+- **The batches.** Three writer agents run one at a time, with one brief:
+  1. `auto_regressive/mod.rs` and `model/mod.rs` (2.4k lines), commit `0e8a331`.
+  2. `model/regression.rs` and `model/tests.rs` (2.8k lines), commit `41574d5`.
+  3. `train/` (2.5k lines). This batch is in progress.
+- **The hard STE violations** (`ste-lint.py --enable history`), before at `21b0c82`:
+
+  | File                    | Docs and comments | Messages |
+  | ----------------------- | ----------------- | -------- |
+  | `model/mod.rs`          | 156 → 0           | 6 → 0    |
+  | `model/regression.rs`   | 56 → 0            | 0 → 0    |
+  | `model/tests.rs`        | 46 → 0            | 1 → 0    |
+  | `train/trainer.rs`      | 44 → open         | 10 → open |
+  | `train/aligned/mod.rs`  | 22 → open         | 0 → open |
+  | `train/mod.rs`          | 17 → open         | 0 → open |
+  | `train/aligned/tests.rs`| 12 → open         | 0 → open |
+  | `train/tests.rs`        | 4 → open          | 0 → open |
+  | `auto_regressive/mod.rs`| 0 → 0             | 0 → 0    |
+
+- **The missing docs.** The area had 43 public items with no doc (25 in
+  `model/mod.rs`, 15 in `model/regression.rs`, 3 in `train/mod.rs`). Batches 1
+  and 2 gave a doc to the 40 items of `model/`.
+- **No logic change.** A token compare of batches 1 and 2, with the comments
+  removed, shows only changes of string literals. No test matches a changed
+  part.
+- **Open question for the user: the settled mask.** `joint_metrics`
+  (`model/regression.rs`, the `settled` block) marks tick `t` as settled when
+  the target stack bit of tick `t + 1` is 0. The stack bit is a look-ahead bit:
+  it is 1 when more ticks of the musical step follow
+  (`song/note_sequence/mod.rs`, `stack_bit`). Then a tick is settled when its
+  OWN bit is 0. The `stacked` mask of the same function uses the own bit.
+
+  If the code is wrong, the `joint/*/settled` charts read the wrong population.
+  The doc describes the code. A code ticket can fix it.
+- **The docs that disagreed with the code** now follow the code. The main
+  ones:
+  - The rim gates have `fingers + 4` column groups. The header said
+    `fingers + 2`.
+  - The copy floor of a chained key is `e^β/(e^β+n−1)`.
+  - The MLP has about 10.6M parameters, not ~13M.
+  - The experiment config sets `RotationKind::Complex2D`, not the model.
+  - The finger block is `1+pc+octave+drum` wide, not 129.
+  - `tiny_io` has an `io_dim` of 28, not 24.
+
+  The full lists are in the batch reports of `tmp/t08/`.
+- **Check the intent:** `apply_chain_cond` gives a resting finger with a held
+  key a non-zero octave correction. Only a finger before its first strike has
+  an all-zero selector.
+- **Removed run history** that `BACKLOG.md` does not hold:
+  - the multiplicative silence gate that the optimizer pinned open
+  - the HAR-034 octave decode (53% from the raw scores, 100% conditioned)
+  - the HAR-036 named-slot misses (88 of 248)
+
+  The numbers stay in the docs, with no run name.
+- **New terms** that `GLOSSARY.md` does not have: column group
+  (`rim_gate_slots`), coordinate columns (`finger_coord_dim`), state rim,
+  content prefix (`content_width`), settled collection, tail fill.
