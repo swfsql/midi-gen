@@ -1,14 +1,15 @@
-//! The **loss/metric units of the output heads** and their composition, [`regression_loss`].
+//! The **loss and metric units of the output heads**, and their sum, [`regression_loss`].
 //!
-//! Each output head (note-gate×key note-on, restrike, stack bit, instrument) is one small
-//! unit: `(autodiff loss term, output-head struct)`. The struct carries the output head's
-//! logged metrics and an **inner-backend copy of its unweighted loss term**; the autodiff term
-//! feeds the weighted total. The frontier joint metric across the output heads
-//! ([`JointMetrics`]) is its own metric-only unit.
+//! Each output head (the note gate and key, the restrike, the stack bit, the instrument, the
+//! scheduler) is one small unit. A unit returns `(autodiff loss term, output-head struct)`.
+//! The struct holds the logged metrics of the output head and an **inner-backend copy of its
+//! unweighted loss term**. The autodiff term goes into the weighted total. The frontier joint
+//! metric over the output heads ([`JointMetrics`]) is a separate metric-only unit.
 //!
-//! Everything here is written against `[batch, sequence, *]` and is per-(batch, tick), so
-//! the 16 lanes are scored by **folding the lane axis into the batch axis**
-//! ([`super::fold_lanes`]) — one call, no per-lane loop, and no output head needs a change.
+//! Each function here takes `[batch, sequence, *]` and works on each (batch, tick) pair. To
+//! score the 16 lanes, the caller **folds the lane axis into the batch axis**
+//! ([`super::fold_lanes`]). Thus one call scores all lanes, with no loop over the lanes and no
+//! change to an output head.
 //!
 //! **The loss.** `bce(ℓ, b) = (1−b)·ℓ − log σ(ℓ)`. Each term is a weighted mean,
 //! `wmean[w](v) = Σ w·v / Σ w`, so a weight moves the shares of the elements, not the scale.
@@ -78,207 +79,244 @@
 //! an exact dot product. It reads the melodic lanes only. The masks feed only this metric
 //! (ADR-0008).
 //!
-//! **The plain/autodiff split is local to each unit** (see the Code rules of `CLAUDE.md`):
-//! a unit's parameters say which side they are on — `logits` are autodiff in
-//! training and feed only the loss term (the `targets` beside them are plain constants), the
-//! `*_m` twins are plain copies, taken down once, and feed only metrics — and the unit's
-//! single `inner()` is the logged copy of its own loss term. `joint_metrics` takes only
-//! `*_m` inputs and so cannot touch autodiff by construction.
+//! **Each unit keeps its own plain/autodiff split** (see the Code rules of `CLAUDE.md`). The
+//! parameters of a unit tell which side they are on:
 //!
-//! **Adding an output head** (velocity, pitch-bend, CC — see the `song::io` TODOs) is
-//! mechanical. Extend [`IoConfig::split`], and write one
-//! `fn *_head(...) -> (Tensor<1>, NewHead)` that follows the parameter convention above. Then
-//! add the term to the total and the struct to [`RegressionOutputIo`].
+//! - `logits` are autodiff in training and feed only the loss term. The `targets` beside them
+//!   are plain constants.
+//! - The `*_m` copies are plain. Each is unwrapped one time, and they feed only metrics.
+//! - The one `inner()` call of a unit gives the logged copy of its own loss term.
+//!
+//! `joint_metrics` takes only `*_m` inputs, so it cannot touch autodiff.
+//!
+//! **To add an output head** (velocity, pitch bend or CC, see the TODO in `song::io`):
+//! extend [`IoConfig::split`], and write one `fn *_head(...) -> (Tensor<1>, NewHead)` that
+//! follows the parameter rule above. Then add the term to the total and the struct to
+//! [`RegressionOutputIo`].
 
 use crate::loss;
 use crate::song::io::IoConfig;
 use crate::utils::sanity::sanity as san;
 use burn::prelude::*;
 
-/// Note-gate×key note-on head output: logged loss + the soft metrics.
+/// The output of the note-gate and key unit: the logged loss and the soft metrics.
 pub struct NoteOnHead {
-    /// Inner-backend copy of the unweighted note-gate BCE + masked key NLL term.
+    /// The inner-backend copy of the unweighted term: the note-gate BCE plus the masked key
+    /// NLL.
     pub loss: Tensor<1>,
-    /// `on*`: the which-note heads' confidence on the true key, averaged over the *active*
-    /// fingers — the chained `P(pc) · P(octave | pc)` on melodic lanes and the flat
-    /// `P(drum key)` on the drum lane, undiluted by the note-gate / rest slots. See
-    /// [`loss::note_gate_key::key_acc_active`].
+    /// `on*`: the confidence of the key output heads on the true key, as a mean over the
+    /// *active* fingers. On a melodic lane it is the chained `P(pc) · P(octave | pc)`. On the
+    /// drum lane it is the flat `P(drum key)`. The note gate and the rest fingers do not
+    /// dilute it. See [`loss::note_gate_key::key_acc_active`].
     pub active_acc: Tensor<1>,
-    /// The same accuracy split per chain factor: `(pitch class, octave, drum key)`, each with
-    /// its own population count (`0` ⇒ skip logging). A high pitch class against a low octave
-    /// is "right note, wrong register" — see [`loss::note_gate_key::key_factor_acc`].
+    /// The same accuracy for each chain factor: `(pitch class, octave, drum key)`, each with
+    /// its own population count (`0` ⇒ skip the log). A high pitch class with a low octave
+    /// means "right note, wrong register". See [`loss::note_gate_key::key_factor_acc`].
     pub factor_acc: [(Tensor<1>, Tensor<1>); 3],
-    /// Number of active fingers the accuracy above was averaged over. `0` means the metric
-    /// is undefined for this batch (all-rest) — callers skip logging it rather than read it
-    /// as 0%.
+    /// The number of active fingers in the mean of [`active_acc`](Self::active_acc). `0`
+    /// means that the batch has no active finger and the metric has no value. A caller then
+    /// skips the log. It does not read the value as 0%.
     pub active_count: Tensor<1>,
-    /// `sil*`: the **note-gate specificity** — `E[1 − σ(note gate)]` over the *rest* fingers
-    /// (note gate correctly off on silence). See [`loss::note_gate_key::note_gate_specificity`].
+    /// `sil*`: the **note-gate specificity**, `E[1 − σ(note gate)]` over the *rest* fingers
+    /// (the note gate is off on a rest, as it must be). See
+    /// [`loss::note_gate_key::note_gate_specificity`].
     pub rest_acc: Tensor<1>,
-    /// Number of rest fingers averaged over (`0` ⇒ skip logging).
+    /// The number of rest fingers in the mean (`0` ⇒ skip the log).
     pub rest_count: Tensor<1>,
-    /// The note gate's silence metric on the rows that **sound somewhere in this window**, and
-    /// on the rows that are **silent throughout** — the split
-    /// [`rest_acc`](Self::rest_acc) averages away.
+    /// The silence metric of the note gate on the **voiced lanes** of this window. With
+    /// [`silence_muted`](Self::silence_muted), it splits what
+    /// [`rest_acc`](Self::rest_acc) averages.
     ///
-    /// A muted lane's rest fingers carry `1/10`–`1/40` of a sounding lane's loss weight
-    /// (`active_channel_loss_weight` × `changed_tick_loss_weight`) while a sounding finger's
-    /// note gate additionally carries `note_gate_pos_weight`, so the two populations are trained
-    /// on opposite ends of a ~320× tilt and cannot be read as one number. See
-    /// [`loss::note_gate_key::NoteGateSilence`] for why the raw mass is kept rather than a
-    /// percentage.
+    /// The two populations train at different weights. On a voiced lane, a lane tick gets the
+    /// factor `active_channel_loss_weight` when it sounds. The note gate of a sounding finger
+    /// also gets `note_gate_pos_weight`. A muted lane gets neither factor. Thus one number
+    /// cannot describe the two populations. See [`loss::note_gate_key::NoteGateSilence`] for
+    /// the reason that it keeps the raw mass and not a percentage.
     pub silence_voiced: loss::note_gate_key::NoteGateSilence,
+    /// The silence metric of the note gate on the **muted lanes** of this window. See
+    /// [`silence_voiced`](Self::silence_voiced).
     pub silence_muted: loss::note_gate_key::NoteGateSilence,
-    /// **Note-gate recall**: `E[σ(note gate)]` over the *active* fingers (did the note gate
-    /// fire for the fingers that should sound). The omission-detection signal — low recall is
-    /// missed notes, the part that drags the joint `act` half while the key head reads high.
+    /// **Note-gate recall**: `E[σ(note gate)]` over the *active* fingers. It tells whether
+    /// the note gate opens for the fingers that must sound. It finds omissions: a low recall
+    /// means missed notes. These pull down the joint rate of the note-bearing ticks while the
+    /// key output heads read high.
     pub note_gate_recall: Tensor<1>,
+    /// The number of active fingers in the mean of
+    /// [`note_gate_recall`](Self::note_gate_recall) (`0` ⇒ skip the log).
     pub note_gate_recall_count: Tensor<1>,
-    /// **In-mask probability mass** (metric ONLY — the reference masks touch neither io nor
-    /// the loss, per the V3 io principle): over active fingers on ticks that carry a
-    /// settled-collection mask, the key softmax's total mass on keys whose pitch class is in
-    /// the mask. Measures whether the model DISCOVERED the running scale by itself. A random
-    /// 128-key spread reads the mask's coverage (~9/12 ≈ 75% at K=9). `in_mask_count == 0`
-    /// (no masks provided, or an all-rest window) ⇒ skip logging.
+    /// **In-mask probability mass**. It is a metric only: the reference masks touch neither
+    /// the io nor the loss (ADR-0008). It is the mass of the pitch-class softmax on the
+    /// classes in the mask. It reads the active fingers of a melodic lane, on the ticks that
+    /// have a settled-collection mask. It shows whether the model finds the running scale by
+    /// itself. A uniform pitch-class softmax reads the coverage of the mask (`K/12`, thus
+    /// about 75% at `K = 9`).
     pub in_mask_mass: Tensor<1>,
+    /// The number of fingers in the mean of [`in_mask_mass`](Self::in_mask_mass). `0` (no
+    /// masks, or no active melodic finger) ⇒ skip the log.
     pub in_mask_count: Tensor<1>,
 }
 
-/// Frontier **joint** correctness across the output heads (note-on fingers AND the chained
-/// instrument, per tick),
-/// split into its note-bearing/silent populations, their settled-tick variants, and the
-/// changed-tick populations. Metric-only and entirely on the inner backend.
+/// The frontier **joint** correctness over the output heads, for each tick: each note-on
+/// finger and the chained instrument. It splits into the note-bearing and silent populations,
+/// their settled variants, and the changed populations. It is a metric only, and all of it
+/// is on the inner backend.
 pub struct JointMetrics {
-    /// Per-tick **joint** correctness over the **note-bearing** ticks (≥1 active finger):
-    /// fraction where every note-on finger AND the instrument are argmax-correct
-    /// (≈ `p^fingers`). Vacuously `1.0` on an all-silent batch.
+    /// The **joint** correctness over the **note-bearing** ticks (one or more active
+    /// fingers). It is the fraction of ticks in which each note-on finger and the instrument
+    /// are correct under argmax (≈ `p^fingers`). It reads `1.0` on a batch with no note.
     pub active_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`active_acc`](Self::active_acc).
     pub active_count: Tensor<1>,
-    /// Per-tick **joint** correctness over the **silent** ticks (all fingers at rest).
-    /// Catches bad silence — the F-way accumulation (90% per-finger ⇒ ~45% clean rest ticks)
-    /// that a product of per-finger means hides. Vacuously `1.0` on a fully-active batch.
+    /// The **joint** correctness over the **silent** ticks (all fingers at rest). It finds a
+    /// bad silence. The errors of `F` fingers add up (90% for each finger ⇒ about 45% clean
+    /// rest ticks). A product of the means for each finger hides that. It reads `1.0` on
+    /// a batch with no silent tick.
     pub silent_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`silent_acc`](Self::silent_acc).
     pub silent_count: Tensor<1>,
-    /// Per-tick joint correctness over **settled** note-bearing ticks (the last tick of each
-    /// clock run = one musical step, the only tick that renders) — the per-musical-step
-    /// rate, comparable across representations.
+    /// The joint correctness over the **settled** note-bearing ticks (the module header gives
+    /// the mask). Only a settled tick renders. Thus this is the rate for each musical step,
+    /// and it compares across io layouts.
     pub active_settled_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`active_settled_acc`](Self::active_settled_acc).
     pub active_settled_count: Tensor<1>,
-    /// The analog for silence.
+    /// The joint correctness over the **settled** silent ticks.
     pub silent_settled_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`silent_settled_acc`](Self::silent_settled_acc).
     pub silent_settled_count: Tensor<1>,
-    /// Per-tick joint correctness over **changed** ticks (the target differs from the
-    /// previous tick; window tick 0 counts as changed). **This is the honest rate**: under
-    /// the rim copy every hold is right for free, so the populations above are
-    /// hold-inflated. The curriculum reads the two splits below, never those.
+    /// The joint correctness over the **changed** ticks. The content of a changed target is
+    /// not equal to the content of the previous tick. Tick 0 of a window counts as changed.
+    /// **Read this rate.** The rim copy predicts each hold for free, so the rates above are
+    /// high because of the holds (ADR-0002). The curriculum reads only the two splits below.
     pub changed_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`changed_acc`](Self::changed_acc).
     pub changed_count: Tensor<1>,
-    /// The changed population's **stack-conditioned split**: changed ticks inside a
-    /// multi-tick stack (own OR previous tick's target stack bit set). The dense-rapid-change
-    /// hard case — long runs of ticks each needing a distinct genuine command.
+    /// The **stacked** changed ticks: the target stack bit of the tick or of the previous
+    /// tick is 1. This is the hard case of dense changes: many ticks in sequence, and each
+    /// tick must apply a different change.
     pub changed_stacked_acc: Tensor<1>,
+    /// The number of ticks in the mean of
+    /// [`changed_stacked_acc`](Self::changed_stacked_acc).
     pub changed_stacked_count: Tensor<1>,
-    /// The complement: changed ticks that are whole musical steps on their own.
+    /// The **isolated** changed ticks: each of them is a full musical step by itself.
     pub changed_isolated_acc: Tensor<1>,
+    /// The number of ticks in the mean of
+    /// [`changed_isolated_acc`](Self::changed_isolated_acc).
     pub changed_isolated_count: Tensor<1>,
-    /// The changed ticks the caller **withheld** from the three populations above via
-    /// `frontier_mask` — in practice the opening lead-in (see [`IoConfig::opening_lead_in`]).
-    /// Reported so nothing is hidden. It is the one place the frontier deliberately stops
-    /// looking. It reads how much of the opening arrangement the model has pinned down.
-    /// Expect it LOW under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) —
-    /// that is the point. See [`regression_loss`]'s `frontier_mask_m`.
+    /// The changed ticks that the caller **withholds** from the three populations above with
+    /// `frontier_mask`. The trainer withholds the lead-in (see [`IoConfig::opening_lead_in`]).
+    /// The metric reports these ticks, so that no tick is hidden.
+    ///
+    /// It is the only population that the frontier does not read on purpose. It shows how
+    /// much of the opening arrangement the model predicts. Expect it to be low under
+    /// [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) (ADR-0011). See
+    /// `frontier_mask_m` of [`regression_loss`].
     pub lead_in_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`lead_in_acc`](Self::lead_in_acc).
     pub lead_in_count: Tensor<1>,
 }
 
-/// Output of a per-something sigmoid-bit output head — shared by the **restrike** and
-/// **stack** output heads, whose loss (pos-weighted masked BCE, [`loss::restrike`]) and
-/// metrics have identical shapes. What the bit *means* per output head is documented on
-/// [`RegressionOutputIo::restrike`] / [`RegressionOutputIo::stack`].
+/// The output of a sigmoid-bit output head. The **restrike** and **stack** output heads share
+/// it, because their loss (a masked BCE with a positive weight, [`loss::restrike`]) and their
+/// metrics have the same shapes. [`RegressionOutputIo::restrike`] and
+/// [`RegressionOutputIo::stack`] tell what each bit means.
 pub struct BitHead {
-    /// Inner-backend copy of the unweighted pos-weighted masked BCE term.
+    /// The inner-backend copy of the unweighted masked BCE term, with its positive weight.
     pub loss: Tensor<1>,
-    /// **Recall**: mean predicted prob over supervised positions whose target bit is 1 — the
-    /// honest guard against the all-zero collapse. `recall_count == 0` ⇒ skip logging.
+    /// **Recall**: the mean predicted probability over the supervised positions whose target
+    /// bit is 1. It is the guard against a collapse to all zeros. `recall_count == 0` ⇒ skip
+    /// the log.
     pub recall: Tensor<1>,
+    /// The number of positions in the mean of [`recall`](Self::recall).
     pub recall_count: Tensor<1>,
-    /// **Specificity**: mean predicted `1 − prob` over supervised positions whose target bit
-    /// is 0.
+    /// **Specificity**: the mean predicted `1 − prob` over the supervised positions whose
+    /// target bit is 0.
     pub specificity: Tensor<1>,
+    /// The number of positions in the mean of [`specificity`](Self::specificity).
     pub specificity_count: Tensor<1>,
 }
 
-/// Chained instrument head output (`P(group) · P(member | group)`).
+/// The output of the chained instrument output heads (`P(group) · P(member | group)`).
 pub struct InstrumentHead {
-    /// Inner-backend copy of the group NLL + masked member NLL term.
+    /// The inner-backend copy of the term: the group NLL plus the masked member NLL.
     pub loss: Tensor<1>,
-    /// **Joint** argmax accuracy: the group is right AND, where the target names one, so is
-    /// the member. A `none` target needs only the group, since no member is emitted there.
+    /// The **joint** argmax accuracy: the group is correct and, if the target names a
+    /// member, the member is correct. A `none` target needs only the group, because the io
+    /// has no member under it.
     pub acc: Tensor<1>,
-    /// Group-only argmax accuracy (all ticks) — the first link of the chain.
+    /// The argmax accuracy of the group alone, over all ticks. The group is the first link of
+    /// the chain.
     pub group_acc: Tensor<1>,
-    /// Member argmax accuracy over the ticks that HAVE a member (target group ≠ none).
-    /// `member_count == 0` ⇒ skip logging.
+    /// The argmax accuracy of the member over the ticks that have a member (target group ≠
+    /// `none`). `member_count == 0` ⇒ skip the log.
     pub member_acc: Tensor<1>,
+    /// The number of ticks in the mean of [`member_acc`](Self::member_acc).
     pub member_count: Tensor<1>,
 }
 
-/// Regression output, one nested struct per output head. Every field except [`Self::loss`] is
-/// gradient-free and on the inner backend.
+/// The output of [`regression_loss`], with one nested struct for each output head. Each field
+/// except [`Self::loss`] is gradient-free and on the inner backend.
 pub struct RegressionOutputIo {
-    /// The total loss (autodiff in training — the one tensor that feeds `.backward()`).
+    /// The total loss. In training it is autodiff, and it is the one tensor that feeds
+    /// `.backward()`.
     pub loss: Tensor<1>,
-    /// Note-gate×key note-on head. See [`loss::note_gate_key`].
+    /// The note gate and the key output heads. See [`loss::note_gate_key`].
     pub note_on: NoteOnHead,
-    /// Frontier joint metric across the output heads (note-on × instrument, settled via the
-    /// stack bit).
+    /// The frontier joint metric over the output heads (the note-on fingers and the
+    /// instrument, with the settled ticks from the stack bit).
     pub joint: JointMetrics,
-    /// Per-finger restrike bit ("the note in this finger is re-articulated now"), supervised
-    /// on ACTIVE fingers only. `recall` = of true re-strikes, the fraction predicted;
-    /// `specificity` = sustains/onsets correctly left un-restruck.
+    /// The restrike bit of each finger ("the finger strikes its key again now"). Only the
+    /// active fingers are supervised. `recall` is the fraction of the true restrikes that the
+    /// model predicts. `specificity` is the fraction of holds and onsets that it correctly
+    /// predicts with no restrike.
     pub restrike: BitHead,
-    /// Per-tick stack bit (1 = more stack ticks follow), supervised on every tick.
-    /// `recall` = mean predicted σ over true stack ticks (the collapse guard).
+    /// The stack bit of each tick (1 = more ticks of the stack follow). Each tick is
+    /// supervised. `recall` is the mean predicted σ over the true stack ticks (the guard
+    /// against a collapse).
     pub stack: BitHead,
-    /// Instrument one-hot output head.
+    /// The chained instrument output heads.
     pub instrument: InstrumentHead,
-    /// The serialized grammar's **scheduler**: which lane moves at this tick, and which of
-    /// its slots. See [`SchedulerHead`].
+    /// The **scheduler** of the grid: the acting lane of this tick and its named slot. See
+    /// [`SchedulerHead`].
     pub schedule: SchedulerHead,
-    /// Diagnostic rim-gate means `[2]` = `[mean g_tmp, mean g_rim_copy]`. Set by the forward
-    /// wrapper; `None` when the rim copy is off. Tracks how much the output rim uses the rim copy.
+    /// The diagnostic rim-gate means `[2]` = `[mean g_tmp, mean g_rim_copy]`. The forward
+    /// wrapper sets it. It is `None` when the rim copy is off. It shows how much the output
+    /// rim uses the rim copy.
     pub rim_gate_means: Option<Tensor<1>>,
 }
 
-/// The scheduler's output: the acting-lane categorical and the chained change slot.
+/// The output of the scheduler: the acting-lane categorical and the chained change slot.
 ///
-/// The **acting** rate is reported twice on purpose. Most musical steps change nothing
-/// anywhere, so `acting_acc` over every tick is dominated by the `none` class and reads high
-/// for free — `acting_acc_moving`, restricted to the ticks where some lane really does move,
-/// is the honest one, and it is the number to watch: it is what decides who is allowed to
-/// change at generation, so a miss there is not a wrong column, it is the tick handed to the
-/// wrong lane.
+/// The unit reports the **acting** rate two times, on purpose. Most musical steps change
+/// nothing, so the `none` class is the majority of the ticks, and `acting_acc` over all ticks
+/// reads high for free. `acting_acc_moving` reads only the ticks in which a lane moves.
+/// **Watch that rate.** At generation, the acting lane decides which lane can change. Thus a
+/// miss there gives the tick to the wrong lane, which is worse than one wrong column.
 pub struct SchedulerHead {
-    /// Inner-backend copy of the unweighted `acting + change` term.
+    /// The inner-backend copy of the unweighted `acting + change` term.
     pub loss: Tensor<1>,
-    /// Argmax accuracy of the `LANES + 1`-way acting categorical over **every** tick.
+    /// The argmax accuracy of the `LANES + 1`-way acting categorical over **all** ticks.
     pub acting_acc: Tensor<1>,
-    /// The same, restricted to ticks where some lane moves (`none` excluded).
+    /// The same accuracy over only the ticks in which a lane moves (no `none` target).
     pub acting_acc_moving: Tensor<1>,
-    /// How many ticks that population held (`0` ⇒ skip logging).
+    /// The number of ticks in that population (`0` ⇒ skip the log).
     pub acting_moving_count: Tensor<1>,
-    /// Argmax accuracy of the change slot over the acting lane-ticks.
+    /// The argmax accuracy of the change slot over the lane ticks of the acting lane.
     pub change_acc: Tensor<1>,
+    /// The number of lane ticks in the mean of [`change_acc`](Self::change_acc).
     pub change_count: Tensor<1>,
 }
 
-/// Note-gate×key note-on head.
+/// The note gate and key output heads of the note-on fingers.
 ///
-/// Notes are modelled as a small set of polyphonic "fingers". Each finger's 129 logits are
-/// read as a **note-gate×key split**: a sigmoid note gate ("this finger is on") + a 128-way key
-/// softmax ("which key", supervised only on active fingers). Finger *i* is supervised
-/// against target finger *i* (the moving-hand layout keeps that pairing stable across
-/// ticks).
+/// Each finger has a block of `1 + pc + octave + drum key` logits
+/// ([`IoConfig::note_on_finger_width`]). The unit reads the block as a sigmoid note gate
+/// ("this finger sounds") and a chained key. On a melodic lane the key is a pitch-class
+/// softmax and an octave softmax. On the drum lane it is one drum-key softmax. Only the active
+/// fingers supervise the key.
+///
+/// The unit supervises finger *i* against target finger *i*. The
+/// finger layout keeps that pair stable from tick to tick.
 #[allow(clippy::too_many_arguments)]
 fn note_on_head(
     logits: Tensor<3>,
@@ -286,11 +324,12 @@ fn note_on_head(
     logits_m: Tensor<3>,
     targets_m: Tensor<3>,
     tick_weight: Option<Tensor<3>>,
-    // Settled-collection pc masks `[b, seq, 12]` (inner backend, metric-only) for the
-    // in-mask-mass metric; `None` ⇒ the metric is skipped (count 0).
+    // The pitch-class masks of the settled collection, `[b, seq, 12]` (inner backend, metric
+    // only), for the in-mask metric. `None` ⇒ the unit skips the metric (count 0).
     collection_m: Option<Tensor<3>>,
     valid_m: Option<Tensor<2>>,
-    // Drum-lane flag per batch row, twice: the loss term's constant and the metrics' copy.
+    // The drum-lane flag of each lane of the folded batch, two times: the constant of the
+    // loss term and the copy of the metrics.
     drum_mask: Option<Tensor<2>>,
     drum_mask_m: Option<Tensor<2>>,
     config: &IoConfig,
@@ -322,10 +361,10 @@ fn note_on_head(
         drum_mask_m,
         config,
     );
-    // Silence, split by lane kind. The mask is derived from the targets themselves rather
-    // than plumbed in: "silent for this whole window" is exactly what the note-on target
-    // already says, and deriving it here keeps the split from drifting off the population
-    // the specificity above is measured on.
+    // The silence metric, split into voiced and muted lanes. The unit makes the mask from the
+    // targets and does not take it as an argument. The note-on target already tells whether
+    // a lane is muted for the whole window. A mask from the same targets keeps the split on
+    // the same population as the specificity above.
     let voiced_rows = loss::note_gate_key::voiced_row_mask(
         targets_m.clone(),
         config.note_on_fingers,
@@ -377,7 +416,8 @@ fn note_on_head(
     (term, output_head)
 }
 
-/// The per-finger block layout the note output heads slice by, read off the io config.
+/// The layout of the block of each finger, from the io config. The note output heads cut
+/// their segments with it.
 fn key_layout(config: &IoConfig) -> loss::note_gate_key::KeyLayout {
     loss::note_gate_key::KeyLayout {
         fingers: config.note_on_fingers,
@@ -387,15 +427,21 @@ fn key_layout(config: &IoConfig) -> loss::note_gate_key::KeyLayout {
     }
 }
 
-/// **In-mask probability mass** (metric-only, inner backend — see [`NoteOnHead::in_mask_mass`]):
-/// per ACTIVE finger of a MELODIC lane, the pitch-class softmax's total mass on the classes
-/// set in the tick's settled-collection mask. Weighted mean over those fingers ×
-/// mask-carrying ticks (an all-zero mask = "no reference here", excluded) × the validity
-/// mask; empty population ⇒ vacuous `(1.0, 0)`.
+/// **In-mask probability mass** (a metric only, on the inner backend, see
+/// [`NoteOnHead::in_mask_mass`]). It reads each active finger of a melodic lane. There, it is
+/// the total mass of the pitch-class softmax on the classes of the settled-collection mask.
+/// The result is a weighted mean over these fingers. The weight is the product of three
+/// masks:
 ///
-/// The factored layout makes this **exact**: the mask's axis and the output head's axis are the
-/// same 12 pitch classes, so the metric is a dot product rather than the old sum over the
-/// 128 keys sharing an in-mask class. The drum lane is excluded — it has no pitch classes.
+/// - the active fingers,
+/// - the ticks that have a mask (an all-zero mask means "no reference here"),
+/// - the valid ticks.
+///
+/// An empty population gives `(1.0, 0)`.
+///
+/// The metric is **exact**, because the mask and the output head use the same axis of 12
+/// pitch classes. Thus it is a dot product. The drum lane has no pitch classes, so the
+/// metric does not read it.
 pub(super) fn in_mask_mass_metric(
     logits_m: Tensor<3>,
     targets_m: Tensor<3>,
@@ -413,7 +459,7 @@ pub(super) fn in_mask_mass_metric(
     let width = config.note_on_finger_width();
     let pc_bins = config.key_pc_bins;
     assert_eq!([batch_size, sequence_len, pc_bins], mask_btp.dims());
-    // pitch-class softmax per finger (the sub-segment right after the note-gate column).
+    // The pitch-class softmax of each finger (the sub-segment after the note-gate column).
     let logits_btfp = logits_m
         .narrow(2, 0, fingers * width)
         .reshape([batch_size, sequence_len, fingers, width])
@@ -425,7 +471,7 @@ pub(super) fn in_mask_mass_metric(
             .reshape([batch_size, sequence_len, 1, pc_bins]))
     .sum_dim(3)
     .reshape([batch_size, sequence_len, fingers]);
-    // weights: active fingers, on ticks that actually carry a mask, minus the tail fill.
+    // The weights: the active fingers, on the ticks that have a mask, without the tail fill.
     let rest_btf = targets_m
         .narrow(2, 0, fingers * width)
         .reshape([batch_size, sequence_len, fingers, width])
@@ -435,8 +481,9 @@ pub(super) fn in_mask_mass_metric(
     if let Some(d) = &drum_mask_m {
         active_btf = active_btf * (d.clone().reshape([batch_size, 1, 1]).neg() + 1.);
     }
-    // all-zero mask = no settled collection at this tick (empty lanes / defensive) —
-    // excluded. All tensors here are already inner, so comparison → .float() is safe.
+    // An all-zero mask means no settled collection at this tick (an empty lane, or a guard).
+    // The metric skips it. All tensors here are inner, so a comparison and then `.float()`
+    // is safe.
     let present_bt1 =
         mask_btp
             .sum_dim(2)
@@ -454,28 +501,32 @@ pub(super) fn in_mask_mass_metric(
     (mean, count)
 }
 
-/// Per-tick "changed from the previous tick in the window" mask `[b, seq]`: `1.0` where the
-/// tick's io content differs from the previous tick in ANY output head (onset / release /
-/// restrike / stack sub-change / instrument change), `0.0` on holds. Window tick 0 counts as
-/// changed (no previous tick to compare — also where the detached SSM state is coldest).
-/// Shared by the changed-tick loss weight (on the loss device) and the changed-tick joint
-/// populations (on the inner backend) so the two definitions can never drift.
-/// The io's **content** prefix — everything before the scheduler tail, i.e. `note_on |
-/// restrike | group | member`.
+/// The width of the **content** prefix of the io: all columns before the scheduler columns,
+/// thus `note_on | restrike | group | member`.
 ///
-/// This is what "did this tick change?" has to be asked of. The tail's three columns move on
-/// *every* lane at *every* tick by construction: the acting one-hot follows whichever lane
-/// is taking its turn, its `change` slot moves with it, and the global stack bit counts down
-/// the musical step. Comparing the whole io would therefore mark every lane tick as changed.
-/// That would quietly flatten both the changed-tick loss weight and the frontier's `changed`
-/// populations into no-ops. The musical content — onset, release, relocation, restrike,
-/// instrument change — is the thing those two are about, and it lives entirely in this prefix.
+/// A test for a changed tick must read only this prefix. The three scheduler columns move on
+/// each lane at each tick:
+///
+/// - the acting one-hot follows the lane of the current turn,
+/// - the change slot moves with it,
+/// - the global stack bit counts the ticks of the musical step.
+///
+/// A comparison of the whole io thus marks each lane tick as changed. Then the changed-tick
+/// loss weight and the `changed` populations of the frontier have no effect. These two are
+/// about the musical content (onset, release, relocation, restrike, instrument change), and
+/// all of it is in this prefix.
 pub(super) fn content_width(config: &IoConfig) -> usize {
     config.io_dim() - config.stack_width() - config.acting_width() - config.change_bins()
 }
 
-/// Per-tick "the target differs from the previous tick" mask, `[b, seq]`. Pass the
-/// [`content_width`] prefix, not the whole io.
+/// The mask of the changed ticks, `[b, seq]`: `1.0` where the target is not equal to the
+/// previous tick of the window, `0.0` on a hold. Tick 0 of a window counts as changed. It
+/// has no previous tick to compare, and the detached state is least trained there.
+///
+/// Pass the [`content_width`] prefix, not the whole io. Then a change is a change of the
+/// fingers, the restrikes or the instrument. Two users call this function: the changed-tick
+/// loss weight (on the loss device) and the changed populations of the frontier (on the
+/// inner backend). Thus the two definitions stay the same.
 pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
     let [batch_size, sequence_len, _] = t.dims();
     if sequence_len > 1 {
@@ -494,24 +545,25 @@ pub(super) fn changed_tick_mask(t: Tensor<3>) -> Tensor<2> {
     }
 }
 
-/// Per-tick JOINT correctness, split into its populations (see [`JointMetrics`]).
+/// The JOINT correctness of each tick, split into its populations (see [`JointMetrics`]).
 ///
-/// A single all-ticks mean is dominated by whichever population is larger: silence is
-/// abundant, so a model that nails silence but MISSES every (rare) note reads ~98% even
-/// though `on*` ≈ 0. An empty population is vacuously 1.0 (nothing to get wrong), so on a
-/// pure-silence window only `silent` counts, and the window never stalls on `active`.
+/// One mean over all ticks follows the larger population. Silence is frequent. Thus a model
+/// that is correct on each silence but misses each (rare) note reads about 98%, while `on*`
+/// is about 0. An empty population reads 1.0 (it has nothing to get wrong). Thus on a window
+/// with only silence, only `silent` counts, and `active` does not stop the window.
 ///
 /// `frontier_m` `[b, seq]` (`1.0` = counts) withholds ticks from the three **changed**
-/// populations — the curriculum's decision variable — reporting them as `lead_in` instead.
-/// See [`regression_loss`]'s `frontier_mask_m` for why the frontier must not read the opening
-/// lead-in.
+/// populations, which the curriculum reads. The function reports these ticks as `lead_in`.
+/// See `frontier_mask_m` of [`regression_loss`] for the reason that the frontier does not
+/// read the lead-in.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn joint_metrics(
     notes_on_m: Tensor<3>,
     tgt_on_m: Tensor<3>,
     instr_ok: Tensor<2>,
     tgt_stack_m: Tensor<3>,
-    // Per-tick changed mask `[b, seq]` ([`changed_tick_mask`] of the full inner io).
+    // The changed mask of each tick, `[b, seq]` ([`changed_tick_mask`] of the content prefix
+    // of the inner io).
     changed_m: Tensor<2>,
     valid_m: Option<Tensor<2>>,
     frontier_m: Option<Tensor<2>>,
@@ -520,7 +572,7 @@ pub(super) fn joint_metrics(
 ) -> JointMetrics {
     let [batch_size, sequence_len, _] = tgt_stack_m.dims();
     let fingers = layout.fingers;
-    let stack = tgt_stack_m.reshape([batch_size, sequence_len]); // target stack bit
+    let stack = tgt_stack_m.reshape([batch_size, sequence_len]); // the target stack bit
     let fingers_ok = loss::note_gate_key::all_correct_per_tick(
         notes_on_m,
         tgt_on_m.clone(),
@@ -529,15 +581,14 @@ pub(super) fn joint_metrics(
     );
     let active = loss::fingers::active_tick_mask(tgt_on_m, fingers); // 1.0 on note-bearing ticks
     let silent = active.clone().neg() + 1.; // 1.0 on all-rest ticks
-    // Drop the tail fill from BOTH frontier populations (the loss is already
-    // masked via `tick_weight`), so the rates stay honest on a final partial window.
+    // Remove the tail fill from BOTH populations (`tick_weight` already masks the loss).
+    // Thus the rates stay correct on a last window that the song does not fill.
     let (active, silent) = match &valid_m {
         Some(vm) => (active * vm.clone(), silent * vm.clone()),
         None => (active, silent),
     };
-    // SETTLED-tick mask: the last tick of each clock run (= one musical step, the only tick
-    // that renders). A tick is settled iff the NEXT tick does not freeze the clock (its stack
-    // bit is 0), or it is the last tick.
+    // The SETTLED-tick mask. This code marks a tick as settled when the target stack bit of
+    // the NEXT tick is 0. It also marks the last tick of the window as settled.
     let settled = {
         let next_stack = if sequence_len > 1 {
             let shifted = stack.clone().narrow(1, 1, sequence_len - 1); // ticks 1..seq
@@ -550,18 +601,21 @@ pub(super) fn joint_metrics(
     };
     let active_settled = active.clone() * settled.clone();
     let silent_settled = silent.clone() * settled;
-    // CHANGED-tick populations: `changed` restricts the joint rate to ticks whose target
-    // differs from the previous tick, where a correct answer is genuine work regardless of how
-    // much the model leans on the rim copy (holds are free under the rim copy). A changed tick
-    // is `stacked` iff it sits inside a multi-tick stack — own stack bit 1 (mid-stack) OR the
-    // previous tick's bit 1 (the settled tick of a stack); window tick 0's previous bit is
-    // unknown ⇒ treated 0. `isolated` is the complement.
+    // The CHANGED-tick populations. `changed` keeps only the ticks whose target is not equal
+    // to the previous tick. There, a correct answer is real work, however much the model uses
+    // the rim copy (the rim copy predicts each hold for free). A changed tick is `stacked` if
+    // and only if it is in a stack of two or more ticks. That is, one of these is true:
+    // - its own stack bit is 1 (a tick before the end of the stack).
+    // - the bit of the previous tick is 1 (the settled tick of a stack).
+    // The previous bit of tick 0 of a window is not known, so the code uses 0. `isolated` is
+    // the complement.
     let changed_all = match &valid_m {
         Some(vm) => changed_m * vm.clone(),
         None => changed_m,
     };
-    // Ticks the caller withholds from the frontier (the opening lead-in). Still scored, just on
-    // their own series, so the frontier never reads irreducible entropy.
+    // The ticks that the caller withholds from the frontier (the lead-in). The function still
+    // scores them, in their own series. Thus the frontier never reads targets that the model
+    // cannot predict.
     let (changed, lead_in) = match &frontier_m {
         Some(fm) => (
             changed_all.clone() * fm.clone(),
@@ -586,9 +640,9 @@ pub(super) fn joint_metrics(
     let changed_stacked = changed.clone() * stacked.clone();
     let changed_isolated = changed.clone() * (stacked.neg() + 1.);
     let full_ok = fingers_ok * instr_ok; // [b, seq], 1.0 where the whole tick is exact
-    // masked mean over each population; empty population → vacuous 1.0 (the `clamp_min(1)`
-    // only guards the dead `has == 0` branch's divide). The count is returned too so callers
-    // can print "--"/skip the vacuous 1.0 instead of polluting the trend with spurious 100%s.
+    // The masked mean over each population. An empty population gives 1.0. The `clamp_min(1)`
+    // only guards the division of the unused `has == 0` branch. The closure also returns the
+    // count. A caller then prints "--" or skips the 1.0, and the trend shows no false 100%.
     let masked_mean = |full: Tensor<2>, mask: Tensor<2>| {
         let count = mask.clone().sum(); // [1]
         let has = count.clone().greater_elem(0.5).float();
@@ -626,11 +680,11 @@ pub(super) fn joint_metrics(
     }
 }
 
-/// Restrike head: one sigmoid bit per note-on finger ("the note in this finger is
-/// re-articulated now"). Supervised by a masked, positive-weighted BCE over the ACTIVE
-/// fingers only — the restrike bit is meaningless on rest fingers. The active mask is the
-/// one-hot note-on target's non-rest mass per finger; `restrike_pos_weight` fights the
-/// all-zero collapse, and the masked positive recall is the honest guard.
+/// The restrike output head: one sigmoid bit for each note-on finger ("the finger strikes its
+/// key again now"). A masked BCE with a positive weight supervises it, over only the ACTIVE
+/// fingers. The restrike bit has no meaning on a rest finger. The active mask of a finger is
+/// `1 − (rest column)` of its note-on target. `restrike_pos_weight` works against a collapse
+/// to all zeros, and the masked recall of the positives is the guard.
 #[allow(clippy::too_many_arguments)]
 fn restrike_head(
     logits: Tensor<3>,
@@ -643,16 +697,16 @@ fn restrike_head(
     config: &IoConfig,
 ) -> (Tensor<1>, BitHead) {
     let [batch_size, sequence_len, _] = logits_m.dims();
-    // Active mask for the restrike LOSS (autodiff device, from the loss targets). The
-    // per-tick weight folds into the mask (the loss is a weighted mean over `mask`, so the
-    // normalization keeps the scale).
+    // The active mask of the restrike LOSS (on the loss device, from the loss targets). The
+    // weight of each tick goes into the mask. The loss is a weighted mean over `mask`, so the
+    // normalization keeps the scale.
     let active_mask = {
         let f = config.note_on_fingers;
         let width = config.note_on_finger_width();
         let rest = targets_notes_on
             .reshape([batch_size, sequence_len, f, width])
             .narrow(3, 0, 1)
-            .reshape([batch_size, sequence_len, f]); // 1.0 where finger is rest
+            .reshape([batch_size, sequence_len, f]); // 1.0 where the finger rests
         let active = rest.neg() + 1.;
         match &tick_weight {
             Some(w) => active * w.clone().expand([batch_size, sequence_len, f]),
@@ -665,8 +719,8 @@ fn restrike_head(
         active_mask,
         config.restrike_pos_weight,
     );
-    // Recall/specificity METRIC — all plain: the plain logit + target copies, and a plain
-    // active mask rebuilt from the plain note-on target.
+    // The recall and specificity METRIC. All of it is plain: the plain copies of the logits
+    // and the targets, and a plain active mask from the plain note-on target.
     let (recall, recall_count, specificity, specificity_count) = {
         let active_mask_m = {
             let f = config.note_on_fingers;
@@ -689,10 +743,11 @@ fn restrike_head(
     (term, output_head)
 }
 
-/// Stack-bit head: one sigmoid bit per tick (1 = more stack ticks follow). Positives are
-/// rare (only ticks `2..c` of each `c ≥ 2` musical step), so a pos-weighted BCE fights the
-/// all-zero collapse — reuse the restrike helpers with an all-ones mask (the bit is
-/// meaningful on every tick, unlike restrike's active-only mask).
+/// The stack-bit output head: one sigmoid bit for each tick (1 = more ticks of the stack
+/// follow). The positives are rare: only the first `c − 1` ticks of a musical step of
+/// `c ≥ 2` ticks. Thus a BCE with a positive weight works against a collapse to all zeros.
+/// The unit uses the restrike functions with an all-ones mask, because the stack bit has a
+/// meaning on each tick. The restrike mask keeps only the active fingers.
 fn stack_head(
     logits: Tensor<3>,
     targets: Tensor<3>,
@@ -726,12 +781,14 @@ fn stack_head(
     (term, output_head)
 }
 
-/// Per-tick instrument correctness under the chained argmax decode, `[b, seq]`, plus the
-/// "this tick names a member at all" mask (target group ≠ no-instrument).
+/// The instrument correctness of each tick under the chained argmax decode, `[b, seq]`.
+/// Returns `(ok, group_ok, member_ok)`. `member_ok` is the member correctness masked to the
+/// ticks that name a member (target group ≠ no instrument).
 ///
-/// A `none` target is correct on the group alone — there is no member to emit under it, and
-/// the io leaves that segment zero. Shared by [`instrument_head`] and [`joint_metrics`]
-/// so the logged instrument accuracy and the frontier can never disagree.
+/// A `none` target is correct on the group alone. It has no member, and the io leaves that
+/// segment zero. [`instrument_head`] returns `ok`, and [`regression_loss`] gives the same
+/// tensor to [`joint_metrics`]. Thus the logged instrument accuracy and the frontier always
+/// agree.
 fn instrument_correct_per_tick(
     groups_m: Tensor<3>,
     tgt_group_m: Tensor<3>,
@@ -741,19 +798,19 @@ fn instrument_correct_per_tick(
     let [batch_size, sequence_len, _] = tgt_group_m.dims();
     let group_ok = loss::categorical::correct_per_tick(groups_m, tgt_group_m.clone());
     let member_ok = loss::categorical::correct_per_tick(members_m, tgt_member_m);
-    // group class 0 is no-instrument, so `1 − mass(class 0)` flags a real group.
+    // Group class 0 is "no instrument", so `1 − mass(class 0)` marks a real group.
     let has_member = (tgt_group_m.narrow(2, 0, 1).neg() + 1.).reshape([batch_size, sequence_len]);
     let ok = group_ok.clone()
         * (member_ok.clone() * has_member.clone() + (has_member.clone().neg() + 1.));
     (ok, group_ok, has_member * member_ok)
 }
 
-/// Chained instrument head: group NLL + member NLL conditioned on the group, and the joint
-/// argmax accuracy.
+/// The chained instrument output heads: the group NLL plus the member NLL given the group,
+/// and the joint argmax accuracy.
 ///
-/// The member term is **masked to the ticks that have a member**. Not masking it would train
-/// the member output head to predict member 0 under `none` — and `none` is the single most
-/// common state in the corpus, since a lane that never sounds holds it for the whole song.
+/// The member term is **masked to the ticks that have a member**. With no mask, the member
+/// output head learns to predict member 0 under `none`. `none` is the most frequent state in
+/// the corpus, because a lane that never sounds keeps it for the whole song.
 #[allow(clippy::too_many_arguments)]
 fn instrument_head(
     group_logits: Tensor<3>,
@@ -780,9 +837,9 @@ fn instrument_head(
     let member_count = (tgt_group_m.narrow(2, 0, 1).neg() + 1.).sum();
     let member_acc = member_ok_masked.sum() / member_count.clone().clamp_min(1.);
 
-    // group NLL over every tick; the per-tick weight rides the masked variant (mask = the
-    // weight broadcast over classes ⇒ a weighted mean over ticks, identical to `nll_loss`
-    // at weight 1.0).
+    // The group NLL over each tick. The weight of each tick goes through the masked variant.
+    // The mask is the weight, broadcast over the classes. Thus it is a weighted mean over the
+    // ticks, equal to `nll_loss` at weight 1.0.
     let tick_w = tick_weight.unwrap_or_else(|| {
         Tensor::<3>::ones([batch_size, sequence_len, 1], &group_logits.device())
     });
@@ -791,7 +848,7 @@ fn instrument_head(
         group_targets.clone(),
         tick_w.clone().expand([batch_size, sequence_len, groups]),
     );
-    // member NLL only where a member exists, folded into the same per-tick weight.
+    // The member NLL only where a member exists, multiplied into the same tick weight.
     let member_w = (group_targets.narrow(2, 0, 1).neg() + 1.) * tick_w;
     let member_term = loss::categorical::nll_loss_masked(
         member_logits,
@@ -809,25 +866,27 @@ fn instrument_head(
     (term, output_head, ok)
 }
 
-/// The **scheduler**: which lane changes at this tick, and which of its slots.
+/// The **scheduler**: the acting lane of this tick, and its named slot.
 ///
-/// Its acting output head is the one output head that is NOT per-lane. `acting` is a single io
-/// column, but the 16 lanes' copies of it are one categorical: at most one lane may move per
-/// tick, so the distribution has `LANES + 1` outcomes (each lane, or "nothing moves"). Reading
-/// them as 16 independent bits would put the whole point of serializing the lanes back where it
-/// was — a sampled tick could fire two lanes at once, and a cross-lane leak could ride alongside
-/// a real event instead of having to displace it.
+/// Its acting output head is the only output head that does NOT work on each lane alone.
+/// `acting` is one io column, but its 16 copies over the lanes are one categorical. At most
+/// one lane moves at a tick, so the distribution has `LANES + 1` outcomes (each lane, or "no
+/// lane moves"). If the unit read them as 16 independent bits, it would undo the
+/// serialization of the lanes. A sampled tick could then move two lanes at once. A leak into
+/// another lane could then occur next to a real change, and it would not have to replace it.
 ///
-/// The 17th logit is a **constant `0`**, not a parameter. `lane_out`'s bias on the acting
-/// column is shared across the lanes, so shifting all 16 logits together is already
-/// expressible; a learnable reference would be exactly that degree of freedom twice.
+/// The 17th logit is a **constant `0`**, not a parameter. All lanes share the bias of
+/// `lane_out` on the acting column, so the model can already move all 16 logits together. A
+/// learnable reference would add the same degree of freedom a second time.
 ///
-/// `change` chains off it — `P(which lane) · P(which slot | that lane)` — and is masked to
-/// the acting lane, the same way the member NLL is masked where the group is `none`: a lane
-/// that is not moving names no slot, and its io leaves the segment all-zero.
+/// `change` is chained on the acting lane: `P(which lane) · P(which change slot | that lane)`.
+/// Its loss is masked to the acting lane, as the member NLL is masked where the group is
+/// `none`. A lane that does not move names no change slot, and its io leaves the segment
+/// all-zero.
 ///
-/// Both `logits`/`targets` pairs arrive in the **lane-folded** view (`batch = b · LANES`,
-/// laid out batch-major then lane, per [`super::fold_lanes`]); the acting term unfolds back.
+/// Both `logits`/`targets` pairs come in the **lane-folded** view (`batch = b · LANES`, in
+/// batch-major order and then lane order, see [`super::fold_lanes`]). The acting term unfolds
+/// them.
 #[allow(clippy::too_many_arguments)]
 fn scheduler_head(
     acting_logits: Tensor<3>,
@@ -848,8 +907,8 @@ fn scheduler_head(
     let change_bins = change_targets.dims()[2];
     let device = acting_logits.device();
 
-    // `[b·lanes, seq, 1] → [b, seq, lanes]`, then the 17th "nothing moves" outcome: a
-    // constant-0 logit, and a target column that is 1 exactly when no lane's is.
+    // `[b·lanes, seq, 1] → [b, seq, lanes]`. Then add the 17th outcome, "no lane moves". Its
+    // logit is a constant 0. Its target column is 1 when and only when no lane column is 1.
     let across = |x: Tensor<3>| -> Tensor<3> {
         x.reshape([batch, lanes, sequence_len]).swap_dims(1, 2)
     };
@@ -861,8 +920,9 @@ fn scheduler_head(
     let acting_l17 = with_none(acting_l, zeros(&device));
     let acting_t17 = with_none(acting_t, none_t.clone());
 
-    // Per-TICK weight for a per-tick output head: the lane-mean of the per-lane-tick weight. The
-    // tail fill is zero on every lane, so a tail-fill tick still drops out entirely.
+    // The weight of each TICK, for an output head that works on the tick: the mean over the
+    // lanes of the lane-tick weights. The tail fill is zero on each lane, so the loss still
+    // skips a tick of the tail fill fully.
     let tick_w = tick_weight.unwrap_or_else(|| Tensor::<3>::ones([rows, sequence_len, 1], &device));
     let acting_w = across(tick_w.clone()).mean_dim(2);
     let acting_term = loss::categorical::nll_loss_masked(
@@ -870,7 +930,7 @@ fn scheduler_head(
         acting_t17.clone(),
         acting_w.expand([batch, sequence_len, lanes + 1]),
     );
-    // The slot, only where a lane actually moves.
+    // The change slot, only where a lane moves.
     let change_term = loss::categorical::nll_loss_masked(
         change_logits,
         change_targets,
@@ -887,8 +947,9 @@ fn scheduler_head(
         with_none(t, none)
     };
     let acting_ok = loss::categorical::correct_per_tick(acting_m17, tgt_m17.clone());
-    // The `none` class is the majority (most musical steps change nothing anywhere), so the
-    // aggregate rate is not readable on its own — split out the ticks that actually move.
+    // The `none` class is the majority (most musical steps change nothing), so the rate over
+    // all ticks tells little by itself. Thus the unit also scores the ticks in which a lane
+    // moves.
     let moving = (tgt_m17.narrow(2, lanes, 1).neg() + 1.).reshape([batch, sequence_len]);
     let moving_count = moving.clone().sum();
     let acting_acc_moving = (acting_ok.clone() * moving).sum() / moving_count.clone().clamp_min(1.);
@@ -907,42 +968,50 @@ fn scheduler_head(
     (term, output_head)
 }
 
-/// Loss + metrics for one batch of **lane-ticks**, `[batch, sequence, io_dim]` — call it on
-/// the lane-folded view ([`super::fold_lanes`]), so `batch = b · 16`.
+/// The loss and the metrics of one batch of **lane ticks**, `[batch, sequence, io_dim]`.
+/// Call it on the lane-folded view ([`super::fold_lanes`]), so `batch = b · 16`.
 ///
-/// `targets` are the hard 0/1 io of the ticks being predicted; `logits` the model's output
-/// for the same ticks. The preamble builds what every output head shares — the 4-way io splits
-/// twice (for the loss terms: the logits, autodiff in training, beside the plain targets; and
-/// the `_m` plain copies for the metrics) and the per-tick weight — then each output head is
-/// one unit fn
-/// and the weighted total is composed at the end.
+/// `targets_io` is the hard 0/1 io of the predicted ticks. `logits` is the output of the
+/// model for the same ticks. The first part of the function makes what all output heads
+/// share:
 ///
-/// - `valid_mask` `[b, seq, 1]`: `1.0` real / `0.0` on a tail-fill tick of a window. Folded
-///   into the per-tick weight (the tail fill drops out of every output head) **and** into the
-///   frontier
-///   populations. `None` ⇒ every tick valid.
-/// - `loss_weight` `[b, seq, 1]`: any extra non-negative per-tick weight (the trainer's
-///   active-channel weighting). Loss only — metrics stay unweighted so they remain readable
-///   rates.
-/// - `collection_m` `[b, seq, 12]`: settled-collection pc masks for the in-mask metric,
-///   already on the INNER backend (metric-only by the V3 io principle: never conditions the
-///   model, never enters the loss).
-/// - `frontier_mask_m` `[b, seq, 1]`: `1.0` on ticks the frontier reads, `0.0` on
-///   ticks withheld from the three **changed** populations and reported as `lead_in` instead.
-///   **Metric-only, INNER backend** — like `collection_m`, and for the same reason: it decides
-///   what a rate *means*, never what the model learns.
+/// - the 7-way io split ([`IoConfig::split`]) for the loss terms: the logits (autodiff in
+///   training) beside the plain targets,
+/// - the same split of the plain `_m` copies, for the metrics,
+/// - the weight of each lane tick.
 ///
-///   Its one caller withholds the **opening lead-in**, where each lane first names its
-///   instrument. Under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random) the
-///   channel→lane permutation is redrawn per parse, so those targets are a fresh draw from
-///   the song's instrument multiset every epoch — irreducible entropy, not a model failure.
-///   A lane settles its lead-in tick with its stack bit still set, so the reveals land almost
-///   entirely in `changed_stacked` (bar lane 0, which settles at tick 0 and lands in
-///   `changed_isolated`) and cap both rates under `frontier_threshold`. Since the curriculum
-///   resets its window cap to 1 every epoch and every window 0 carries the whole lead-in, a
-///   frontier that reads them deadlocks every song at window 0. They stay fully weighted in
-///   the LOSS — learning the instrument marginal is real work — but the frontier does not
-///   read them.
+/// Then each output head is one unit function, and the weighted total comes at the end.
+///
+/// - `valid_mask` `[b, seq, 1]`: `1.0` on a real tick, `0.0` on a tick of the tail fill of a
+///   window. It goes into the tick weight (no output head reads the tail fill) **and** into
+///   the frontier populations. `None` ⇒ each tick is valid.
+/// - `loss_weight` `[b, seq, 1]`: an optional extra non-negative weight for each lane tick
+///   (`active_channel_loss_weight` of the trainer). It applies to the loss only. The metrics stay
+///   unweighted, so that they stay readable rates.
+/// - `collection_m` `[b, seq, 12]`: the pitch-class masks of the settled collection, for the
+///   in-mask metric. They are already on the INNER backend. They are a metric only
+///   (ADR-0008): they never condition the model and never go into the loss.
+/// - `frontier_mask_m` `[b, seq, 1]`: `1.0` on the ticks that the frontier reads, `0.0` on
+///   the ticks that the function withholds from the three **changed** populations and
+///   reports as `lead_in`. It is a **metric only, on the INNER backend**, as `collection_m`
+///   is. The reason is the same: it decides what a rate *means*, never what the model
+///   learns.
+///
+///   Its one caller withholds the **lead-in**, where each lane first names its instrument.
+///   Under [`LaneOrder::Random`](crate::song::corpus::LaneOrder::Random), each parse draws a
+///   new lane for each channel. Thus each epoch, these targets are a new draw from the
+///   instruments of the song. The model cannot predict them, and this is not a failure of
+///   the model.
+///
+///   A lane settles its lead-in tick with its stack bit still set. Thus almost all
+///   of these ticks go into `changed_stacked` (but lane 0 settles at tick 0 and goes into
+///   `changed_isolated`). They keep both rates below `frontier_threshold`.
+///
+///   The curriculum
+///   sets the window cap of each epoch back to 1, and each window 0 holds the whole lead-in.
+///   Thus a frontier that reads these ticks stops each song at window 0 (ADR-0011). The LOSS
+///   keeps their full weight, because to learn the distribution of the instruments is real
+///   work. Only the frontier does not read them.
 #[allow(clippy::too_many_arguments)]
 pub fn regression_loss(
     targets_io: Tensor<3>,
@@ -962,16 +1031,17 @@ pub fn regression_loss(
     assert_eq!([batch_size, sequence_len, input_dim], logits.dims());
     san(&logits);
 
-    // In training the logits are autodiff; on a plain model (`model.valid()`, or a model built
-    // on a plain device) everything here is plain. Metrics are gradient-free work, so they
-    // run on plain copies: an untracked op on autodiff still registers a graph step that only
-    // a backward frees. The forward tensors are taken down ONCE (`inner()`, which leaves a
-    // plain tensor as it is) and every metric derives from the `_m` copies.
-    // Changed ticks are asked of the musical content only — see `content_width`.
+    // In training the logits are autodiff. On a plain model (`model.valid()`, or a model on a
+    // plain device) all of this is plain. Metrics are gradient-free work, so they run on plain
+    // copies. An untracked op on autodiff still records a graph step that only a backward
+    // frees. The function unwraps each forward tensor ONE time (`inner()`, which leaves a
+    // plain tensor as it is), and each metric comes from the `_m` copies.
+    // The test for a changed tick reads only the musical content (see `content_width`).
     let content_w = content_width(config);
 
-    // Targets for the LOSS: plain constants (the caller builds a window's constants plain), so
-    // a loss term that mixes them with the autodiff logits treats them as constants.
+    // The targets of the LOSS are plain constants (the caller builds the constants of a
+    // window plain). Thus a loss term that mixes them with the autodiff logits treats them
+    // as constants.
     let [
         targets_notes_on,
         targets_restrike,
@@ -991,33 +1061,35 @@ pub fn regression_loss(
         change_logits,
     ] = config.split(logits.clone());
 
-    // Per-tick **changed-tick weight** `[b, seq, 1]`: a tick whose io content differs from the
-    // previous tick weighs `changed_tick_loss_weight`, a hold tick weighs 1.0 — most ticks are
-    // holds the rim copy reproduces for free, so this re-concentrates the gradient on the
-    // rare events that actually move the model. A loss-only constant, derived from the targets.
+    // The **changed-tick weight** `[b, seq, 1]`. A changed tick weighs
+    // `changed_tick_loss_weight`, and a hold weighs 1.0. Most ticks are holds, and the rim copy
+    // predicts them for free. Thus this weight puts the gradient back on the rare changes. It
+    // is a constant of the loss only, made from the targets.
     let changed_tick_weight: Option<Tensor<3>> = (config.changed_tick_loss_weight != 1.0).then(|| {
         let changed = changed_tick_mask(targets_io.clone().narrow(2, 0, content_w)); // [b, seq]
         let w = changed * (config.changed_tick_loss_weight - 1.) + 1.;
         san(&w);
         w.reshape([batch_size, sequence_len, 1])
     });
-    // Fold in the tail-fill validity mask and the caller's extra weighting; both are
-    // loss-only constants (like the targets).
+    // Multiply in the validity mask of the tail fill and the extra weight of the caller. Both
+    // are constants of the loss only (as the targets are).
     let tick_weight: Option<Tensor<3>> = [changed_tick_weight, valid_mask.clone(), loss_weight]
         .into_iter()
         .flatten()
         .reduce(|a, b| a * b);
-    // Plain `[b, seq]` copy of the validity mask for the frontier populations.
+    // A plain `[b, seq]` copy of the validity mask, for the frontier populations.
     let valid_m: Option<Tensor<2>> =
         valid_mask.map(|v| v.inner().reshape([batch_size, sequence_len]));
-    // Already plain (metric-only, like `collection_m`).
+    // It is already plain (a metric only, as `collection_m` is).
     let frontier_m: Option<Tensor<2>> =
         frontier_mask_m.map(|f| f.reshape([batch_size, sequence_len]));
 
-    // The drum-lane flag twice: the loss terms' constant, and the metrics' plain copy.
+    // The drum-lane flag, two times: the constant of the loss terms, and the plain copy of
+    // the metrics.
     let drum_mask_m = drum_mask.clone().map(|d| d.inner());
 
-    // Plain copies for ALL metrics — each forward tensor taken down once, then split.
+    // The plain copies of ALL metrics. The function unwraps each forward tensor one time,
+    // and then splits it.
     let [
         notes_on_m,
         restrike_m,
@@ -1028,9 +1100,9 @@ pub fn regression_loss(
         change_m,
     ] = config.split(logits.inner());
     let targets_m = targets_io.inner();
-    // Plain changed mask for the changed-tick joint populations (the same helper as the
-    // loss weight, on the metric copy; computed unconditionally — the metric exists even
-    // at `changed_tick_loss_weight` 1.0).
+    // The plain changed mask of the changed joint populations. It uses the same function as
+    // the loss weight, on the metric copy. The function always computes it, because the
+    // metric also exists at `changed_tick_loss_weight` 1.0.
     let changed_m = changed_tick_mask(targets_m.clone().narrow(2, 0, content_w));
     let [
         tgt_on_m,
@@ -1069,8 +1141,8 @@ pub fn regression_loss(
     let joint = joint_metrics(
         notes_on_m,
         tgt_on_m.clone(),
-        // the very tensor the instrument head scored itself with, so the frontier and
-        // the `instrument/acc` chart can never disagree.
+        // The same tensor that the instrument unit scores itself with. Thus the frontier and
+        // the `instrument/acc` chart always agree.
         instr_ok,
         tgt_stack_m.clone(),
         changed_m,
@@ -1111,8 +1183,8 @@ pub fn regression_loss(
         config,
     );
 
-    // total loss: the output heads logged their unweighted terms; the weights live here (the
-    // scheduler carries its own two, since it composes two terms).
+    // The total loss. The output heads log their unweighted terms, and the weights apply
+    // here. The scheduler applies its own two weights, because it adds two terms.
     let loss: Tensor<1> = notes_on_term * note_loss_scale
         + restrike_term * config.restrike_loss_weight
         + instrument_term
