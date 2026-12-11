@@ -37,6 +37,13 @@ pub struct TrainingConfig {
     #[config(default = 512)]
     pub max_window_slices: usize,
 
+    /// Optional cap on consecutive windows trained per song per epoch (`None` trains full songs).
+    ///
+    /// Setting `Some(1)` trains only the opening `max_window_slices` of each song for fast
+    /// architecture checks.
+    #[config(default = "None")]
+    pub max_windows_per_song: Option<usize>,
+
     /// Number of initial real slices fed as a seed prefix for the seeded checkpoint render.
     #[config(default = 32)]
     pub sample_seed_slices: usize,

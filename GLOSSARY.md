@@ -53,6 +53,11 @@ One of the 16 General MIDI melodic families (`0..16`).
 The deterministic 128-pitch binary vector of melodic pitches sounding right
 before a slice, computed from earlier emitted notes.
 
+**Causal slice context**:
+The deterministic feature vector computed at `t_m` from slices `< m`: active
+harmony (`128`), active plus seen melodic instruments (`228`), and sinusoidal
+beat phase (`16`). It feeds both the slice encoder and the slice decoder.
+
 ### The model
 
 **Event embedding**:

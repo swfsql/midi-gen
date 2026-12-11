@@ -16,7 +16,7 @@ use crate::slice_ar::generation::{
 use crate::slice_ar::model::batch::SliceBatch;
 use crate::slice_ar::model::loss::{HeadMetrics, SliceLossOutput};
 use crate::slice_ar::model::{SliceAr, SliceArConfig};
-use crate::song::slice::{PITCH_BINS, Slice, SliceSong};
+use crate::song::slice::{SLICE_CONTEXT_DIM, Slice, SliceSong};
 use crate::train_harness::{self, EpochOutcome};
 use burn::optim::ModuleOptimizer;
 use burn::prelude::*;
@@ -29,6 +29,7 @@ use burn_mamba::burn_stack::modules::cache_detach;
 use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
 use log::info;
+use rand::seq::IndexedRandom;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
@@ -196,23 +197,38 @@ impl StepMetrics {
     }
 }
 
-/// Build length-bucketed mini-batches of song indices for one shuffled corpus pass.
+/// Build uniform-size length-bucketed mini-batches of song indices for one corpus pass.
 fn build_epoch_batches(
     songs: &[SliceSong],
     batch_size: usize,
+    eff_len_cap: Option<usize>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<Vec<usize>> {
-    let batch_size = batch_size.max(1);
+    let batch_size = batch_size.max(1).min(songs.len().max(1));
     let mut order: Vec<usize> = (0..songs.len()).collect();
     order.shuffle(rng);
+
+    let eff_len = |idx: usize| -> usize {
+        let len = songs[idx].len();
+        eff_len_cap.map_or(len, |cap| len.min(cap))
+    };
 
     // Sort within megabatches of `16 * batch_size` songs so paired songs have similar lengths.
     let mega = batch_size * 16;
     let mut batches: Vec<Vec<usize>> = Vec::with_capacity(songs.len().div_ceil(batch_size));
     for chunk in order.chunks_mut(mega) {
-        chunk.sort_by_key(|&idx| songs[idx].len());
+        chunk.sort_by_key(|&idx| eff_len(idx));
         for group in chunk.chunks(batch_size) {
-            batches.push(group.to_vec());
+            let mut batch = group.to_vec();
+            // Fill any short trailing batch from this megabatch so cubecl sees a uniform batch size.
+            while batch.len() < batch_size {
+                if let Some(&extra) = chunk.choose(rng) {
+                    batch.push(extra);
+                } else {
+                    break;
+                }
+            }
+            batches.push(batch);
         }
     }
     batches.shuffle(rng);
@@ -271,13 +287,13 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// Run one full corpus pass (one epoch) over `songs` and their precomputed harmonies.
+    /// Run one full corpus pass (one epoch) over `songs` and their precomputed contexts.
     fn run_epoch(
         &self,
         st: &mut TrainerState,
         mut model: SliceAr,
         songs: &[SliceSong],
-        harmonies: &[Vec<[f32; PITCH_BINS]>],
+        contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
     ) -> (SliceAr, EpochOutcome) {
         st.epoch += 1;
         if st.epoch > self.config.run.num_epochs {
@@ -285,7 +301,11 @@ impl<'a> Env<'a> {
             return (model, EpochOutcome::Completed);
         }
 
-        let batches = build_epoch_batches(songs, self.config.run.batch_size, &mut st.rng);
+        let eff_len_cap = self
+            .config
+            .max_windows_per_song
+            .map(|w| w.saturating_mul(self.config.max_window_slices));
+        let batches = build_epoch_batches(songs, self.config.run.batch_size, eff_len_cap, &mut st.rng);
         let mut first_step_of_epoch = true;
 
         for batch_indices in batches {
@@ -293,7 +313,7 @@ impl<'a> Env<'a> {
                 st,
                 model,
                 songs,
-                harmonies,
+                contexts,
                 &batch_indices,
                 &mut first_step_of_epoch,
             );
@@ -306,13 +326,13 @@ impl<'a> Env<'a> {
         (model, EpochOutcome::Continue)
     }
 
-    /// Train one mini-batch of full songs, splitting only when `max_len > max_window_slices`.
+    /// Train one mini-batch of songs across windows up to `max_windows_per_song`.
     fn train_song_batch(
         &self,
         st: &mut TrainerState,
         mut model: SliceAr,
         songs: &[SliceSong],
-        harmonies: &[Vec<[f32; PITCH_BINS]>],
+        contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
         batch_indices: &[usize],
         first_step_of_epoch: &mut bool,
     ) -> (SliceAr, bool) {
@@ -330,6 +350,13 @@ impl<'a> Env<'a> {
         let mut cursors = ClassCursors::new(max_len.max(self.config.max_window_slices));
 
         for win_idx in 0.. {
+            if self
+                .config
+                .max_windows_per_song
+                .is_some_and(|cap| win_idx >= cap)
+            {
+                break;
+            }
             let start = self.config.window_start(win_idx);
             if start + 2 > max_len {
                 break;
@@ -347,12 +374,12 @@ impl<'a> Env<'a> {
                     }
                 })
                 .collect();
-            let harm_refs: Vec<&[[f32; PITCH_BINS]]> = batch_indices
+            let ctx_refs: Vec<&[[f32; SLICE_CONTEXT_DIM]]> = batch_indices
                 .iter()
                 .map(|&idx| {
-                    let h = &harmonies[idx];
-                    if start < h.len() {
-                        &h[start..h.len().min(end)]
+                    let c = &contexts[idx];
+                    if start < c.len() {
+                        &c[start..c.len().min(end)]
                     } else {
                         &[]
                     }
@@ -367,7 +394,7 @@ impl<'a> Env<'a> {
 
             let batch = SliceBatch::from_windows_padded(
                 &slice_refs,
-                &harm_refs,
+                &ctx_refs,
                 self.config.slice.max_events_per_slice,
                 self.config.max_window_slices,
                 &self.plain_device,
@@ -610,13 +637,13 @@ pub(super) fn run_training(
     let mut model: SliceAr = app_args.load_or_save_model(model_config, &env.train_device);
     info!("Model parameter count: {}.", model.num_params());
 
-    let harmonies: Vec<Vec<[f32; PITCH_BINS]>> =
-        songs.iter().map(|s| s.active_harmony()).collect();
+    let contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>> =
+        songs.iter().map(|s| s.causal_context()).collect();
     let mut st = env.init_state(log_dir, rng, sample_song);
 
     info!("Start training loop.");
     loop {
-        let (next_model, outcome) = env.run_epoch(&mut st, model, &songs, &harmonies);
+        let (next_model, outcome) = env.run_epoch(&mut st, model, &songs, &contexts);
         model = next_model;
         match outcome {
             EpochOutcome::Continue => {}

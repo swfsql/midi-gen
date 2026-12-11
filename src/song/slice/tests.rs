@@ -189,7 +189,7 @@ fn overflow_slice_splits_with_zero_delta_and_drops_no_notes() {
 }
 
 #[test]
-fn active_harmony_tracks_sounding_pitches_causally() {
+fn causal_context_tracks_harmony_instruments_and_beat_phase() {
     let song = SliceSong {
         song_id: 0,
         slices: vec![
@@ -204,7 +204,7 @@ fn active_harmony_tracks_sounding_pitches_causally() {
             Slice {
                 delta: 12,
                 events: vec![Event::Melodic {
-                    instrument: 1,
+                    instrument: 5,
                     pitch: 64,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -220,20 +220,39 @@ fn active_harmony_tracks_sounding_pitches_causally() {
         ],
     };
 
-    let harmony = song.active_harmony();
-    assert_eq!(4, harmony.len());
-    // Before slice 0 (t=0): nothing rings.
-    assert_eq!(0.0, harmony[0][60]);
-    assert_eq!(0.0, harmony[0][64]);
-    // Before slice 1 (t=12): pitch 60 rings until t=24.
-    assert_eq!(1.0, harmony[1][60]);
-    assert_eq!(0.0, harmony[1][64]);
-    // Before slice 2 (t=24): pitch 60 ended at 24, pitch 64 rings until t=36.
-    assert_eq!(0.0, harmony[2][60]);
-    assert_eq!(1.0, harmony[2][64]);
-    // Before slice 3 (t=36): both ended.
-    assert_eq!(0.0, harmony[3][60]);
-    assert_eq!(0.0, harmony[3][64]);
+    let ctx = song.causal_context();
+    assert_eq!(4, ctx.len());
+
+    let seen_off = CTX_INSTR_OFFSET + NUM_MELODIC_INSTRUMENTS;
+    // Before slice 0 (t=0): nothing sounding or seen. Beat phase cos(0) = 1.
+    assert_eq!(0.0, ctx[0][CTX_HARMONY_OFFSET + 60]);
+    assert_eq!(0.0, ctx[0][CTX_INSTR_OFFSET]);
+    assert_eq!(0.0, ctx[0][seen_off]);
+    assert!((ctx[0][CTX_BEAT_OFFSET + 1] - 1.0).abs() < 1e-6);
+
+    // Before slice 1 (t=12): pitch 60 and instrument 0 ring until t=24. Instrument 5 is unseen.
+    assert_eq!(1.0, ctx[1][CTX_HARMONY_OFFSET + 60]);
+    assert_eq!(0.0, ctx[1][CTX_HARMONY_OFFSET + 64]);
+    assert_eq!(1.0, ctx[1][CTX_INSTR_OFFSET]);
+    assert_eq!(1.0, ctx[1][seen_off]);
+    assert_eq!(0.0, ctx[1][seen_off + 5]);
+    // Quarter-note period (24) at t=12 -> half turn -> cos(pi) = -1.
+    assert!((ctx[1][CTX_BEAT_OFFSET + 3] + 1.0).abs() < 1e-5);
+
+    // Before slice 2 (t=24): pitch 60 and instr 0 ended, pitch 64 and instr 5 ring. Both seen.
+    assert_eq!(0.0, ctx[2][CTX_HARMONY_OFFSET + 60]);
+    assert_eq!(1.0, ctx[2][CTX_HARMONY_OFFSET + 64]);
+    assert_eq!(0.0, ctx[2][CTX_INSTR_OFFSET]);
+    assert_eq!(1.0, ctx[2][CTX_INSTR_OFFSET + 5]);
+    assert_eq!(1.0, ctx[2][seen_off]);
+    assert_eq!(1.0, ctx[2][seen_off + 5]);
+
+    // Before slice 3 (t=36): nothing sounding, both instruments still marked seen.
+    assert_eq!(0.0, ctx[3][CTX_HARMONY_OFFSET + 60]);
+    assert_eq!(0.0, ctx[3][CTX_HARMONY_OFFSET + 64]);
+    assert_eq!(0.0, ctx[3][CTX_INSTR_OFFSET + 5]);
+    assert_eq!(1.0, ctx[3][seen_off]);
+    assert_eq!(1.0, ctx[3][seen_off + 5]);
 }
 
 #[test]

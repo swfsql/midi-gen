@@ -228,7 +228,7 @@ commit. See `docs/agents/code-review.md`.
 A tensor name ends with a suffix that gives its shape (`delta_bmc`, `kind_nlc`, `ev_kind_bmk`),
 and an `assert_eq!` on `.dims()` backs it. The batch and slice axes are `b` (songs), `m`
 (slices), and `n` (flattened `b * m`). The event and feature axes are `k` (`max_events`), `l`
-(`k + 1`), `d` (feature width), `p` (128 pitches), and `c` (classes). Burn's `Tensor<N>` has
+(`k + 1`), `d` (feature width), `s` (causal context), and `c` (classes). Burn's `Tensor<N>` has
 only a rank, because of the Dispatch backend.
 
 A name that ends with `_m` (`count_m`, `nll_m`) is a plain copy that feeds only metrics.
@@ -244,7 +244,7 @@ src/
 ├─ main.rs               the binary: `--stage ar` (training, inference) or `sanity` (slice census)
 ├─ _main/config/         the experiment configs, binary-only: `auto_regressive/a.rs`, `generation/a.rs`
 ├─ song/                 the MIDI data, from a `.mid` file to beat-relative `SliceSong`
-│  ├─ slice/             `SliceConfig`, `SliceSong`, `ActiveHarmonyTracker`, `parse_smf`, `to_smf`
+│  ├─ slice/             `SliceConfig`, `SliceSong`, `SliceContextTracker`, `parse_smf`, `to_smf`
 │  ├─ instruments/       program ↔ class tables, `MELODIC_GROUPS`, `DRUM_KEYS`, `DRUM_LANE`
 │  └─ corpus/            load `*.mid` files from a corpus directory into `SliceSong`
 ├─ slice_ar/             the slice autoregressor: model, training and generation

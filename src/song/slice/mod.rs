@@ -31,6 +31,29 @@ pub const DELTA_BINS: usize = MAX_DELTA_TICKS as usize + 1;
 /// The number of MIDI pitch classes (`0..128`).
 pub const PITCH_BINS: usize = 128;
 
+/// Beat-relative periods (in beat ticks at `PPQ = 24`) for sinusoidal beat-phase features.
+///
+/// Covers 8th, quarter, half, 3/4 bar, 4/4 bar, two 3/4 bars, two 4/4 bars, and a 4-bar phrase.
+pub const BEAT_PHASE_PERIODS: [f64; 8] = [12.0, 24.0, 48.0, 72.0, 96.0, 144.0, 192.0, 384.0];
+
+/// Number of sinusoidal beat-phase features (`2 * BEAT_PHASE_PERIODS.len()`).
+pub const BEAT_PHASE_DIM: usize = BEAT_PHASE_PERIODS.len() * 2;
+
+/// Number of melodic instrument context features: active sounding plus seen-in-song.
+pub const INSTRUMENT_CONTEXT_DIM: usize = NUM_MELODIC_INSTRUMENTS * 2;
+
+/// Total width of the packed causal slice context vector (`harmony | instr_ctx | beat_phase`).
+pub const SLICE_CONTEXT_DIM: usize = PITCH_BINS + INSTRUMENT_CONTEXT_DIM + BEAT_PHASE_DIM;
+
+/// Start offset of the active-harmony segment inside [`SLICE_CONTEXT_DIM`].
+pub const CTX_HARMONY_OFFSET: usize = 0;
+
+/// Start offset of the melodic instrument context segment inside [`SLICE_CONTEXT_DIM`].
+pub const CTX_INSTR_OFFSET: usize = PITCH_BINS;
+
+/// Start offset of the beat-phase segment inside [`SLICE_CONTEXT_DIM`].
+pub const CTX_BEAT_OFFSET: usize = PITCH_BINS + INSTRUMENT_CONTEXT_DIM;
+
 /// The number of chromatic pitch classes (`0..12`).
 pub const PITCH_CLASS_BINS: usize = 12;
 
@@ -203,12 +226,12 @@ impl SliceSong {
             .count()
     }
 
-    /// Compute the deterministic 128-pitch active-harmony vector before each slice.
+    /// Compute the deterministic causal musical context vector before each slice.
     ///
-    /// Entry `m` records which melodic pitches (`0..128`) remain sounding at the beat tick of
-    /// slice `m`, from notes started in strictly earlier slices.
-    pub fn active_harmony(&self) -> Vec<[f32; PITCH_BINS]> {
-        let mut tracker = ActiveHarmonyTracker::new();
+    /// Entry `m` packs active melodic pitches (`128`), active plus seen melodic instruments
+    /// (`228`), and sinusoidal beat phase (`16`) at beat tick `t_m`, using only slices `< m`.
+    pub fn causal_context(&self) -> Vec<[f32; SLICE_CONTEXT_DIM]> {
+        let mut tracker = SliceContextTracker::new();
         let mut out = Vec::with_capacity(self.slices.len());
         for slice in &self.slices {
             tracker.advance(slice.delta as u64);
@@ -219,59 +242,87 @@ impl SliceSong {
     }
 }
 
-/// Causal tracker of sounding melodic pitches across slices.
+/// Causal tracker of sounding pitches, active and seen melodic instruments, and beat phase.
 ///
-/// Training and generation both call this tracker so active-harmony inputs match tick for tick.
+/// Training and generation both call this tracker so encoder and decoder contexts match tick for
+/// tick without leaking current-slice events.
 #[derive(Clone, Debug)]
-pub struct ActiveHarmonyTracker {
+pub struct SliceContextTracker {
     now_tick: u64,
-    /// Exclusive end beat tick of the longest active note on each MIDI pitch.
-    max_end_tick: [u64; PITCH_BINS],
+    /// Exclusive end beat tick of the longest active melodic note on each MIDI pitch.
+    pitch_end_tick: [u64; PITCH_BINS],
+    /// Exclusive end beat tick of the longest active melodic note on each instrument.
+    instr_end_tick: [u64; NUM_MELODIC_INSTRUMENTS],
+    /// Whether each melodic instrument has played at least once in earlier slices.
+    instr_seen: [bool; NUM_MELODIC_INSTRUMENTS],
 }
 
-impl Default for ActiveHarmonyTracker {
+impl Default for SliceContextTracker {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ActiveHarmonyTracker {
+impl SliceContextTracker {
     /// Create an empty tracker at beat tick `0`.
     pub fn new() -> Self {
         Self {
             now_tick: 0,
-            max_end_tick: [0; PITCH_BINS],
+            pitch_end_tick: [0; PITCH_BINS],
+            instr_end_tick: [0; NUM_MELODIC_INSTRUMENTS],
+            instr_seen: [false; NUM_MELODIC_INSTRUMENTS],
         }
     }
 
-    /// Advance the current beat tick by `delta` ticks.
+    /// Advance the cumulative beat tick by `delta` ticks.
     pub fn advance(&mut self, delta: u64) {
         self.now_tick = self.now_tick.saturating_add(delta);
     }
 
-    /// Return a `128`-element binary snapshot of melodic pitches still sounding at `now_tick`.
-    pub fn snapshot(&self) -> [f32; PITCH_BINS] {
-        let mut out = [0.0f32; PITCH_BINS];
-        for (p, slot) in out.iter_mut().enumerate() {
-            if self.max_end_tick[p] > self.now_tick {
-                *slot = 1.0;
+    /// Return the packed [`SLICE_CONTEXT_DIM`] snapshot at `now_tick` before current-slice events.
+    pub fn snapshot(&self) -> [f32; SLICE_CONTEXT_DIM] {
+        let mut out = [0.0f32; SLICE_CONTEXT_DIM];
+        for p in 0..PITCH_BINS {
+            if self.pitch_end_tick[p] > self.now_tick {
+                out[CTX_HARMONY_OFFSET + p] = 1.0;
             }
+        }
+        for i in 0..NUM_MELODIC_INSTRUMENTS {
+            if self.instr_end_tick[i] > self.now_tick {
+                out[CTX_INSTR_OFFSET + i] = 1.0;
+            }
+            if self.instr_seen[i] {
+                out[CTX_INSTR_OFFSET + NUM_MELODIC_INSTRUMENTS + i] = 1.0;
+            }
+        }
+        let t = self.now_tick as f64;
+        for (idx, &period) in BEAT_PHASE_PERIODS.iter().enumerate() {
+            let angle = std::f64::consts::TAU * (t / period);
+            out[CTX_BEAT_OFFSET + 2 * idx] = angle.sin() as f32;
+            out[CTX_BEAT_OFFSET + 2 * idx + 1] = angle.cos() as f32;
         }
         out
     }
 
-    /// Record the melodic notes of the current slice into the sounding pitch state.
+    /// Record the melodic notes of the current slice into the sounding and seen state.
     pub fn apply_events(&mut self, events: &[Event]) {
         for &ev in events {
             if let Event::Melodic {
-                pitch, duration, ..
+                instrument,
+                pitch,
+                duration,
             } = ev
             {
+                let end = self.now_tick + duration_bin_to_ticks(duration) as u64;
                 let p = pitch as usize;
-                if p < PITCH_BINS {
-                    let end = self.now_tick + duration_bin_to_ticks(duration) as u64;
-                    if end > self.max_end_tick[p] {
-                        self.max_end_tick[p] = end;
+                if p < PITCH_BINS && end > self.pitch_end_tick[p] {
+                    self.pitch_end_tick[p] = end;
+                }
+                let instr = instrument as usize;
+                if instr < NUM_MELODIC_INSTRUMENTS {
+                    self.instr_seen[instr] = true;
+                    if end > self.instr_end_tick[instr] {
+                        self.instr_end_tick[instr] = end;
                     }
                 }
             }

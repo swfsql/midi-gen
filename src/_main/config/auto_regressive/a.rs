@@ -93,8 +93,10 @@ pub fn model_config() -> SliceArConfig {
         .with_n_dec_layers(2)
         .with_inner_n_heads(4)
         .with_inner_mlp_dim(512)
-        // Deterministic 128-pitch active-harmony summary fed into the slice encoder.
+        // Deterministic causal musical context fed into both slice encoder and decoder.
         .with_active_harmony(true)
+        .with_active_instruments(true)
+        .with_beat_phase(true)
         // Four learnable start latents for seedless song generation.
         .with_start_latents(4)
         // SwiGLU feed-forward sub-block in each Mamba-3 layer.
@@ -103,20 +105,20 @@ pub fn model_config() -> SliceArConfig {
         .with_multi_gate_streams(4)
 }
 
-/// Default production [`TrainingConfig`] for fixed-window full-song training.
+/// Default production [`TrainingConfig`] for fixed-window training.
 pub fn training_config() -> TrainingConfig {
     let lr = Lr::CosineAnnealing(
-        CosineAnnealingLr::new(200_000)
-            .with_max_lr(2e-4)
-            .with_min_lr(2e-5)
+        CosineAnnealingLr::new(100_000)
+            .with_max_lr(3e-4)
+            .with_min_lr(3e-5)
             .with_warmup_training_steps(200),
     );
 
     TrainingConfig::new(slice(), adam_w())
         .with_run(
             RunConfig::new()
-                .with_num_epochs(250)
-                .with_batch_size(1)
+                .with_num_epochs(500)
+                .with_batch_size(2)
                 .with_lr(lr)
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(1200)
@@ -124,6 +126,7 @@ pub fn training_config() -> TrainingConfig {
                 .with_sample_song_file(Some("runescape-harmony.mid".into())),
         )
         .with_max_window_slices(512)
+        .with_max_windows_per_song(Some(1))
         .with_sample_seed_slices(32)
         .with_sample_max_slices(128)
         .with_sample_temperature(1.0)

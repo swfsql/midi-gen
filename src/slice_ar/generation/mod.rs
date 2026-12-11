@@ -6,7 +6,7 @@ use crate::cli::AppArgs;
 use crate::slice_ar::model::batch::SliceBatch;
 use crate::slice_ar::model::{SliceAr, SliceArConfig};
 use crate::song::slice::{
-    ActiveHarmonyTracker, Event, EventKind, PITCH_BINS, Slice, SliceConfig, SliceSong, to_smf,
+    Event, EventKind, SLICE_CONTEXT_DIM, Slice, SliceConfig, SliceContextTracker, SliceSong, to_smf,
 };
 use burn::prelude::*;
 use burn::tensor::DType;
@@ -129,14 +129,17 @@ pub fn pick_from_logits<R: Rng + ?Sized>(logits: &[f32], mode: DecodeMode, rng: 
 
 /// Decode one complete [`Slice`] autoregressively from temporal context `h_1d` (`[1, d_model]`).
 ///
+/// Advances `tracker` by the drawn `delta`, takes the causal context snapshot for decoder
+/// conditioning, emits events, applies them to `tracker`, and returns `(slice, context_snapshot)`.
 /// When `force_zero_delta` is `true` (slice 0), `delta` is fixed to `0`.
 pub fn decode_one_slice<R: Rng + ?Sized>(
     model: &SliceAr,
     h_1d: &Tensor<2>,
     force_zero_delta: bool,
+    tracker: &mut SliceContextTracker,
     mode: DecodeMode,
     rng: &mut R,
-) -> Slice {
+) -> (Slice, [f32; SLICE_CONTEXT_DIM]) {
     assert!(!h_1d.is_autodiff(), "generation must run on model.valid()");
     let device = h_1d.device();
 
@@ -147,11 +150,14 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
         pick_from_logits(&delta_logits, mode, rng) as u8
     };
 
+    tracker.advance(delta as u64);
+    let ctx_snap = tracker.snapshot();
+
     let mut events: Vec<Event> = Vec::new();
     let mut prev_embs: Option<Tensor<3>> = None;
 
     for _slot in 0..model.max_events_per_slice {
-        let u_1d = model.decode_slot_hidden(h_1d, &[delta], prev_embs.as_ref());
+        let u_1d = model.decode_slot_hidden(h_1d, &[delta], &[ctx_snap], prev_embs.as_ref());
         let kind_logits = read_logits_1d(model.heads.kind_logits_2d(&u_1d));
         let kind_idx = pick_from_logits(&kind_logits, mode, rng);
         let kind = EventKind::from_index(kind_idx).unwrap_or(EventKind::End);
@@ -210,7 +216,8 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
         });
     }
 
-    Slice { delta, events }
+    tracker.apply_events(&events);
+    (Slice { delta, events }, ctx_snap)
 }
 
 /// Generate one song by priming start latents, optionally teacher-forcing a seed prefix, and
@@ -228,7 +235,7 @@ pub fn rollout_song<R: Rng + ?Sized>(
     let mut cursors = ClassCursors::stream();
     let (h_init, mut caches) = model.prime(1, caches, &mut cursors);
 
-    let mut tracker = ActiveHarmonyTracker::new();
+    let mut tracker = SliceContextTracker::new();
     let mut out_slices: Vec<Slice> = Vec::new();
     let mut h_opt = h_init;
 
@@ -236,24 +243,24 @@ pub fn rollout_song<R: Rng + ?Sized>(
     let total_slices = seed_slices.len() + max_generated_slices;
 
     for idx in 0..total_slices {
-        let slice = if idx < seed_slices.len() {
-            seed_slices[idx].clone()
+        let (slice, ctx_snap) = if idx < seed_slices.len() {
+            let s = seed_slices[idx].clone();
+            tracker.advance(s.delta as u64);
+            let snap = tracker.snapshot();
+            tracker.apply_events(&s.events);
+            (s, snap)
         } else {
             let h_1d = h_opt
                 .as_ref()
                 .expect("start latents or a non-empty seed must supply the first context");
-            decode_one_slice(model, h_1d, idx == 0, mode, rng)
+            decode_one_slice(model, h_1d, idx == 0, &mut tracker, mode, rng)
         };
 
-        tracker.advance(slice.delta as u64);
-        let harm = tracker.snapshot();
-        tracker.apply_events(&slice.events);
-
         let single_slice = std::slice::from_ref(&slice);
-        let single_harm: &[[f32; PITCH_BINS]] = std::slice::from_ref(&harm);
+        let single_ctx: &[[f32; SLICE_CONTEXT_DIM]] = std::slice::from_ref(&ctx_snap);
         let batch = SliceBatch::from_windows(
             &[single_slice],
-            &[single_harm],
+            &[single_ctx],
             model.max_events_per_slice,
             device,
         );
@@ -306,14 +313,24 @@ pub fn render_teacher_forced_song<R: Rng + ?Sized>(
     let n_pred = h_bmd.dims()[1];
     let start_offset = limit - n_pred;
 
+    let mut tf_tracker = SliceContextTracker::new();
     let mut out_slices: Vec<Slice> = Vec::with_capacity(limit);
     for t in 0..start_offset {
-        out_slices.push(truncated.slices[t].clone());
+        let real = &truncated.slices[t];
+        tf_tracker.advance(real.delta as u64);
+        tf_tracker.apply_events(&real.events);
+        out_slices.push(real.clone());
     }
     for j in 0..n_pred {
         let h_1d = h_bmd.clone().narrow(1, j, 1).reshape([1, d_model]);
         let target_idx = start_offset + j;
-        out_slices.push(decode_one_slice(model, &h_1d, target_idx == 0, mode, rng));
+        let mut probe = tf_tracker.clone();
+        let (pred_slice, _) = decode_one_slice(model, &h_1d, target_idx == 0, &mut probe, mode, rng);
+        out_slices.push(pred_slice);
+
+        let real = &truncated.slices[target_idx];
+        tf_tracker.advance(real.delta as u64);
+        tf_tracker.apply_events(&real.events);
     }
 
     SliceSong {

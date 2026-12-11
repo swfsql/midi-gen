@@ -2,7 +2,7 @@ use super::*;
 use crate::song::slice::{Slice, SliceSong, bpm_to_tempo_bin, ticks_to_duration_bin};
 use burn::tensor::DType;
 
-fn tiny_config(active_harmony: bool) -> SliceArConfig {
+fn tiny_config(causal_ctx: bool) -> SliceArConfig {
     let block = Mamba3Config::new(32)
         .with_state_rank(16)
         .with_expand(1)
@@ -39,7 +39,9 @@ fn tiny_config(active_harmony: bool) -> SliceArConfig {
         .with_inner_n_heads(2)
         .with_inner_mlp_dim(32)
         .with_max_events_per_slice(4)
-        .with_active_harmony(active_harmony)
+        .with_active_harmony(causal_ctx)
+        .with_active_instruments(causal_ctx)
+        .with_beat_phase(causal_ctx)
         .with_start_latents(2)
         .with_mlp_dim(Some(48))
         .with_multi_gate_streams(2)
@@ -199,14 +201,15 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
     let (h_bmd, _) = model.forward_temporal(&inputs, caches, &mut cursors);
     let par = model.decode_teacher_forced(h_bmd.clone(), &batch);
 
-    // Check slice 0 (3 events: Tempo, DrumKit, Melodic -> 4 decoder slots including End).
-    let slice = &song.slices[0];
-    let h0_bd = h_bmd.narrow(1, 0, 1).reshape([1, cfg.mamba_block.d_model]);
+    // Check slice 1 (has non-zero active harmony, seen instruments, and beat phase from slice 0).
+    let ctx_all = song.causal_context();
+    let slice = &song.slices[1];
+    let h1_bd = h_bmd.narrow(1, 1, 1).reshape([1, cfg.mamba_block.d_model]);
     let mut prev_embs: Option<Tensor<3>> = None;
     for slot in 0..=slice.events.len() {
-        let u_bd = model.decode_slot_hidden(&h0_bd, &[slice.delta], prev_embs.as_ref());
+        let u_bd = model.decode_slot_hidden(&h1_bd, &[slice.delta], &[ctx_all[1]], prev_embs.as_ref());
         let kind_seq = to_f32_vec(model.heads.kind_logits_2d(&u_bd));
-        let kind_par = to_f32_vec(par.kind_nlc.clone().narrow(0, 0, 1).narrow(1, slot, 1));
+        let kind_par = to_f32_vec(par.kind_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
         assert!(
             max_abs_diff(&kind_seq, &kind_par) < 1e-4,
             "kind logits mismatch at slot {slot}"
@@ -219,17 +222,17 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
             {
                 let instr_seq = to_f32_vec(model.heads.instr_logits_2d(&u_bd));
                 let instr_par =
-                    to_f32_vec(par.instr_nlc.clone().narrow(0, 0, 1).narrow(1, slot, 1));
+                    to_f32_vec(par.instr_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
                 assert!(max_abs_diff(&instr_seq, &instr_par) < 1e-4);
 
                 let (pitch_t, u_p) =
                     model.heads.pitch_logits_2d(&u_bd, &[instrument], &model.event_embed);
                 let pitch_par =
-                    to_f32_vec(par.pitch_nlc.clone().narrow(0, 0, 1).narrow(1, slot, 1));
+                    to_f32_vec(par.pitch_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
                 assert!(max_abs_diff(&to_f32_vec(pitch_t), &pitch_par) < 1e-4);
 
                 let dur_t = model.heads.dur_logits_2d(&u_p, &[pitch], &model.event_embed);
-                let dur_par = to_f32_vec(par.dur_nlc.clone().narrow(0, 0, 1).narrow(1, slot, 1));
+                let dur_par = to_f32_vec(par.dur_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
                 assert!(max_abs_diff(&to_f32_vec(dur_t), &dur_par) < 1e-4);
             }
             let e_b1d = model.event_embed.embed_events_batch(&[ev], &device);
@@ -299,24 +302,26 @@ fn autodiff_step_produces_finite_loss_and_gradients_across_all_parts() {
     assert!(model.heads.kind_head.weight.grad(&grads).is_some());
     assert!(model.heads.pitch_head.weight.grad(&grads).is_some());
     assert!(model.heads.drum_dur_head.weight.grad(&grads).is_some());
-    assert!(
-        model
-            .harmony_proj
-            .as_ref()
-            .unwrap()
-            .weight
-            .grad(&grads)
-            .is_some()
-    );
+    assert!(model.enc_ctx.harmony.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.enc_ctx.instruments.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.enc_ctx.beat_phase.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.dec_ctx.harmony.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.dec_ctx.instruments.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.dec_ctx.beat_phase.as_ref().unwrap().weight.grad(&grads).is_some());
 }
 
 #[test]
-fn active_harmony_off_control_runs_cleanly() {
+fn causal_context_off_control_runs_cleanly() {
     let device = Device::default();
     device.seed(3);
     let cfg = tiny_config(false);
     let model = cfg.init(&device);
-    assert!(model.harmony_proj.is_none());
+    assert!(model.enc_ctx.harmony.is_none());
+    assert!(model.enc_ctx.instruments.is_none());
+    assert!(model.enc_ctx.beat_phase.is_none());
+    assert!(model.dec_ctx.harmony.is_none());
+    assert!(model.dec_ctx.instruments.is_none());
+    assert!(model.dec_ctx.beat_phase.is_none());
 
     let song = sample_song_a();
     let batch = SliceBatch::from_songs(&[&song], cfg.max_events_per_slice, &device);
@@ -334,11 +339,11 @@ fn fixed_window_right_padding_preserves_exact_loss() {
     let cfg = tiny_config(true);
     let model = cfg.init(&device);
     let song = sample_song_b();
-    let harm = song.active_harmony();
+    let ctx = song.causal_context();
 
     let unpadded = SliceBatch::from_windows(
         &[song.slices.as_slice()],
-        &[harm.as_slice()],
+        &[ctx.as_slice()],
         cfg.max_events_per_slice,
         &device,
     );
@@ -350,7 +355,7 @@ fn fixed_window_right_padding_preserves_exact_loss() {
 
     let padded = SliceBatch::from_windows_padded(
         &[song.slices.as_slice()],
-        &[harm.as_slice()],
+        &[ctx.as_slice()],
         cfg.max_events_per_slice,
         8,
         &device,

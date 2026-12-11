@@ -23,8 +23,9 @@ use crate::song::instruments::{
     MELODIC_GROUPS, NUM_DRUM_KEYS, NUM_DRUM_KITS, NUM_MELODIC_GROUPS, NUM_MELODIC_INSTRUMENTS,
 };
 use crate::song::slice::{
-    DELTA_BINS, DURATION_BINS, EVENT_KIND_BINS, Event, EventKind, OCTAVE_BINS, PITCH_BINS,
-    PITCH_CLASS_BINS, SliceConfig, TEMPO_BINS,
+    BEAT_PHASE_DIM, CTX_BEAT_OFFSET, CTX_HARMONY_OFFSET, CTX_INSTR_OFFSET, DELTA_BINS,
+    DURATION_BINS, EVENT_KIND_BINS, Event, EventKind, INSTRUMENT_CONTEXT_DIM, OCTAVE_BINS,
+    PITCH_BINS, PITCH_CLASS_BINS, SLICE_CONTEXT_DIM, SliceConfig, TEMPO_BINS,
 };
 use crate::utils::sanity::sanity as san;
 use attention::{TransformerBlock, TransformerBlockConfig};
@@ -73,9 +74,15 @@ pub struct SliceArConfig {
     /// Maximum number of events per slice, copied from [`SliceConfig::max_events_per_slice`].
     #[config(default = 16)]
     pub max_events_per_slice: usize,
-    /// Project the deterministic 128-pitch active-harmony snapshot into the slice encoder.
+    /// Project the deterministic 128-pitch active-harmony snapshot into encoder and decoder.
     #[config(default = true)]
     pub active_harmony: bool,
+    /// Project active and seen melodic instruments (`228`-d) into encoder and decoder.
+    #[config(default = true)]
+    pub active_instruments: bool,
+    /// Project sinusoidal beat-phase features (`16`-d) into encoder and decoder.
+    #[config(default = true)]
+    pub beat_phase: bool,
     /// Number of learnable start latents (`ClassLatent::Start`) prepended to each song.
     #[config(default = 4)]
     pub start_latents: usize,
@@ -219,15 +226,29 @@ impl SliceArConfig {
                 .init(device),
         };
 
-        SliceAr {
-            event_embed,
-            delta_embed: make_emb(DELTA_BINS),
-            cls_token: emb_init().init([d_inner], device),
-            harmony_proj: self.active_harmony.then(|| {
+        let make_ctx_proj = || ContextProj {
+            harmony: self.active_harmony.then(|| {
                 LinearConfig::new(PITCH_BINS, d_inner)
                     .with_bias(false)
                     .init(device)
             }),
+            instruments: self.active_instruments.then(|| {
+                LinearConfig::new(INSTRUMENT_CONTEXT_DIM, d_inner)
+                    .with_bias(false)
+                    .init(device)
+            }),
+            beat_phase: self.beat_phase.then(|| {
+                LinearConfig::new(BEAT_PHASE_DIM, d_inner)
+                    .with_bias(false)
+                    .init(device)
+            }),
+        };
+
+        SliceAr {
+            event_embed,
+            delta_embed: make_emb(DELTA_BINS),
+            cls_token: emb_init().init([d_inner], device),
+            enc_ctx: make_ctx_proj(),
             enc_layers,
             enc_norm: RmsNormConfig::new(d_inner).init(device),
             enc_to_model: LinearConfig::new(d_inner, d_model)
@@ -241,6 +262,7 @@ impl SliceArConfig {
             model_to_dec: LinearConfig::new(d_model, d_inner)
                 .with_bias(true)
                 .init(device),
+            dec_ctx: make_ctx_proj(),
             dec_pos_embed: emb_init().init([self.max_events_per_slice + 1, d_inner], device),
             dec_layers,
             dec_norm: RmsNormConfig::new(d_inner).init(device),
@@ -574,6 +596,46 @@ impl EventHeads {
     }
 }
 
+/// Optional projections of the deterministic causal musical context into `d_inner`.
+#[derive(Module, Debug)]
+pub struct ContextProj {
+    /// Active 128-pitch harmony projection (`128 -> d_inner`).
+    pub harmony: Option<Linear>,
+    /// Active plus seen melodic instrument projection (`228 -> d_inner`).
+    pub instruments: Option<Linear>,
+    /// Sinusoidal beat-phase projection (`16 -> d_inner`).
+    pub beat_phase: Option<Linear>,
+}
+
+impl ContextProj {
+    /// Project enabled segments of `ctx_ns` (`[n, SLICE_CONTEXT_DIM]`) into `[n, 1, d_inner]`.
+    pub fn forward(&self, ctx_ns: &Tensor<2>, d_inner: usize) -> Option<Tensor<3>> {
+        let [n, s] = ctx_ns.dims();
+        assert_eq!(SLICE_CONTEXT_DIM, s);
+        let mut acc: Option<Tensor<2>> = None;
+        let mut add_part = |part: Tensor<2>| {
+            acc = Some(match acc.take() {
+                Some(prev) => prev + part,
+                None => part,
+            });
+        };
+        if let Some(proj) = &self.harmony {
+            add_part(proj.forward(ctx_ns.clone().narrow(1, CTX_HARMONY_OFFSET, PITCH_BINS)));
+        }
+        if let Some(proj) = &self.instruments {
+            add_part(proj.forward(ctx_ns.clone().narrow(
+                1,
+                CTX_INSTR_OFFSET,
+                INSTRUMENT_CONTEXT_DIM,
+            )));
+        }
+        if let Some(proj) = &self.beat_phase {
+            add_part(proj.forward(ctx_ns.clone().narrow(1, CTX_BEAT_OFFSET, BEAT_PHASE_DIM)));
+        }
+        acc.map(|t| t.reshape([n, 1, d_inner]))
+    }
+}
+
 /// The complete beat-relative slice autoregressor.
 #[derive(Module, Debug)]
 pub struct SliceAr {
@@ -583,8 +645,8 @@ pub struct SliceAr {
     pub delta_embed: Embedding,
     /// Learned summary token for the bidirectional slice encoder (`[d_inner]`).
     pub cls_token: Param<Tensor<1>>,
-    /// Optional projection of the deterministic 128-pitch active-harmony vector.
-    pub harmony_proj: Option<Linear>,
+    /// Optional causal musical context projections for the slice encoder.
+    pub enc_ctx: ContextProj,
     /// Bidirectional intra-slice encoder blocks.
     pub enc_layers: Vec<TransformerBlock>,
     /// Final RMSNorm of the slice encoder.
@@ -599,6 +661,8 @@ pub struct SliceAr {
     pub delta_head: Linear,
     /// Projection from Mamba-3 context `d_model` to decoder width `d_inner`.
     pub model_to_dec: Linear,
+    /// Optional causal musical context projections for the slice decoder.
+    pub dec_ctx: ContextProj,
     /// Learned slot positional embeddings for the causal slice decoder (`[K + 1, d_inner]`).
     pub dec_pos_embed: Param<Tensor<2>>,
     /// Causal intra-slice decoder blocks.
@@ -676,11 +740,9 @@ impl SliceAr {
             .expand([n, 1, d]);
         let mut summary_n1d = cls_n1d + delta_n1d;
 
-        if let Some(proj) = &self.harmony_proj {
-            let harm_n1d = proj
-                .forward(batch.active_harmony_bmp.clone().reshape([n, PITCH_BINS]))
-                .reshape([n, 1, d]);
-            summary_n1d = summary_n1d + harm_n1d;
+        let ctx_ns = batch.context_bms.clone().reshape([n, SLICE_CONTEXT_DIM]);
+        if let Some(ctx_n1d) = self.enc_ctx.forward(&ctx_ns, d) {
+            summary_n1d = summary_n1d + ctx_n1d;
         }
 
         let mut x_nld = Tensor::cat(vec![summary_n1d, ev_nkd], 1);
@@ -833,7 +895,11 @@ impl SliceAr {
         let delta_n1d = self
             .delta_embed
             .forward(targets.delta_bm.clone().reshape([n, 1]));
-        let ctx_n1d = h_dec_n1d + delta_n1d;
+        let mut ctx_n1d = h_dec_n1d + delta_n1d;
+        let dec_ctx_ns = targets.context_bms.clone().reshape([n, SLICE_CONTEXT_DIM]);
+        if let Some(extra_n1d) = self.dec_ctx.forward(&dec_ctx_ns, d) {
+            ctx_n1d = ctx_n1d + extra_n1d;
+        }
 
         let ev_nkd = ev_bmkd.reshape([n, k, d]);
 
@@ -898,23 +964,39 @@ impl SliceAr {
 
     /// Compute the causal decoder hidden state `[b, d_inner]` for slot `prefix_len` during generation.
     ///
-    /// `h_bd` has shape `[b, d_model]`, and `delta_b` holds one drawn delta per row.
-    /// `prev_embs_bjd` holds the `j` emitted event embeddings (`None` at slot `0`).
+    /// `h_bd` has shape `[b, d_model]`, `delta_b` holds one drawn delta per row, and `context_bs`
+    /// holds the causal musical context snapshots at `t_m`. `prev_embs_bjd` holds the `j` emitted
+    /// event embeddings (`None` at slot `0`).
     pub fn decode_slot_hidden(
         &self,
         h_bd: &Tensor<2>,
         delta_b: &[u8],
+        context_bs: &[[f32; SLICE_CONTEXT_DIM]],
         prev_embs_bjd: Option<&Tensor<3>>,
     ) -> Tensor<2> {
         let [b, _d_model] = h_bd.dims();
         assert_eq!(b, delta_b.len());
+        assert_eq!(b, context_bs.len());
         let d = self.d_inner;
         let plain = h_bd.device().inner();
 
         let delta_i: Vec<i32> = delta_b.iter().map(|&x| x as i32).collect();
         let delta_b1 = Tensor::<2, Int>::from_data(TensorData::new(delta_i, [b, 1]), &plain);
-        let ctx_b1d = self.model_to_dec.forward(h_bd.clone()).reshape([b, 1, d])
+        let mut ctx_b1d = self.model_to_dec.forward(h_bd.clone()).reshape([b, 1, d])
             + self.delta_embed.forward(delta_b1);
+
+        let mut ctx_flat = Vec::with_capacity(b * SLICE_CONTEXT_DIM);
+        for row in context_bs {
+            ctx_flat.extend_from_slice(row);
+        }
+        let ctx_t_bs = Tensor::<2>::from_data(
+            TensorData::new(ctx_flat, [b, SLICE_CONTEXT_DIM]),
+            &plain,
+        )
+        .cast(crate::PRECISION_D_TYPE);
+        if let Some(extra_b1d) = self.dec_ctx.forward(&ctx_t_bs, d) {
+            ctx_b1d = ctx_b1d + extra_b1d;
+        }
 
         let seq_bjd = match prev_embs_bjd {
             Some(prev) => Tensor::cat(vec![ctx_b1d, prev.clone()], 1),

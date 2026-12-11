@@ -6,15 +6,15 @@
 
 use crate::song::instruments::MELODIC_GROUPS;
 use crate::song::slice::{
-    Event, EventKind, PITCH_BINS, PITCH_CLASS_BINS, Slice, SliceSong,
+    Event, EventKind, PITCH_CLASS_BINS, SLICE_CONTEXT_DIM, Slice, SliceSong,
 };
 use burn::prelude::*;
 use burn::tensor::TensorData;
 
 /// A batch of slice windows on a plain device.
 ///
-/// Tensor shape suffixes: `b` batch, `m` slices, `k` event slots (`max_events`), `p` MIDI
-/// pitches (`128`).
+/// Tensor shape suffixes: `b` batch, `m` slices, `k` event slots (`max_events`), `s` causal
+/// musical context width ([`SLICE_CONTEXT_DIM`]).
 #[derive(Clone, Debug)]
 pub struct SliceBatch {
     /// Number of songs in the batch.
@@ -49,8 +49,8 @@ pub struct SliceBatch {
     pub ev_tempo_bmk: Tensor<3, Int>,
     /// Drum kit index (`0..NUM_DRUM_KITS`), `[b, m, k]`.
     pub ev_kit_bmk: Tensor<3, Int>,
-    /// Deterministic active-harmony snapshot before each slice, `[b, m, 128]`.
-    pub active_harmony_bmp: Tensor<3>,
+    /// Deterministic causal context snapshot before each slice, `[b, m, SLICE_CONTEXT_DIM]`.
+    pub context_bms: Tensor<3>,
 }
 
 impl SliceBatch {
@@ -59,11 +59,11 @@ impl SliceBatch {
     /// `device` must be a plain device (`!device.is_autodiff()`).
     pub fn from_windows(
         slices_per_row: &[&[Slice]],
-        harmony_per_row: &[&[[f32; PITCH_BINS]]],
+        context_per_row: &[&[[f32; SLICE_CONTEXT_DIM]]],
         max_events: usize,
         device: &Device,
     ) -> Self {
-        Self::from_windows_padded(slices_per_row, harmony_per_row, max_events, 0, device)
+        Self::from_windows_padded(slices_per_row, context_per_row, max_events, 0, device)
     }
 
     /// Pack slice windows into one right-padded [`SliceBatch`] of length at least `min_seq_len`.
@@ -72,13 +72,13 @@ impl SliceBatch {
     /// so the GPU memory pool avoids allocator fragmentation across variable-length songs.
     pub fn from_windows_padded(
         slices_per_row: &[&[Slice]],
-        harmony_per_row: &[&[[f32; PITCH_BINS]]],
+        context_per_row: &[&[[f32; SLICE_CONTEXT_DIM]]],
         max_events: usize,
         min_seq_len: usize,
         device: &Device,
     ) -> Self {
         assert!(!slices_per_row.is_empty(), "batch must hold at least one row");
-        assert_eq!(slices_per_row.len(), harmony_per_row.len());
+        assert_eq!(slices_per_row.len(), context_per_row.len());
         assert!(max_events > 0, "max_events must be positive");
         assert!(
             !device.is_autodiff(),
@@ -111,19 +111,19 @@ impl SliceBatch {
         let mut dur_host = vec![0i32; bmk];
         let mut tempo_host = vec![0i32; bmk];
         let mut kit_host = vec![0i32; bmk];
-        let mut harmony_host = vec![0.0f32; bm * PITCH_BINS];
+        let mut context_host = vec![0.0f32; bm * SLICE_CONTEXT_DIM];
 
         for row in 0..b {
             let slices = slices_per_row[row];
-            let harmony = harmony_per_row[row];
-            assert_eq!(slices.len(), harmony.len());
+            let context = context_per_row[row];
+            assert_eq!(slices.len(), context.len());
             for (t, slice) in slices.iter().enumerate() {
                 let bm_idx = row * m + t;
                 pad_host[bm_idx] = false;
                 delta_host[bm_idx] = slice.delta as i32;
 
-                let h_off = bm_idx * PITCH_BINS;
-                harmony_host[h_off..h_off + PITCH_BINS].copy_from_slice(&harmony[t]);
+                let c_off = bm_idx * SLICE_CONTEXT_DIM;
+                context_host[c_off..c_off + SLICE_CONTEXT_DIM].copy_from_slice(&context[t]);
 
                 for (slot, &ev) in slice.events.iter().take(k).enumerate() {
                     let idx = bm_idx * k + slot;
@@ -182,8 +182,8 @@ impl SliceBatch {
             ev_dur_bmk: make_i3(dur_host),
             ev_tempo_bmk: make_i3(tempo_host),
             ev_kit_bmk: make_i3(kit_host),
-            active_harmony_bmp: Tensor::<3>::from_data(
-                TensorData::new(harmony_host, [b, m, PITCH_BINS]),
+            context_bms: Tensor::<3>::from_data(
+                TensorData::new(context_host, [b, m, SLICE_CONTEXT_DIM]),
                 device,
             )
             .cast(crate::PRECISION_D_TYPE),
@@ -192,12 +192,12 @@ impl SliceBatch {
 
     /// Pack whole [`SliceSong`] values into one right-padded [`SliceBatch`].
     pub fn from_songs(songs: &[&SliceSong], max_events: usize, device: &Device) -> Self {
-        let harmonies: Vec<Vec<[f32; PITCH_BINS]>> =
-            songs.iter().map(|s| s.active_harmony()).collect();
+        let contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>> =
+            songs.iter().map(|s| s.causal_context()).collect();
         let slice_refs: Vec<&[Slice]> = songs.iter().map(|s| s.slices.as_slice()).collect();
-        let harm_refs: Vec<&[[f32; PITCH_BINS]]> =
-            harmonies.iter().map(|h| h.as_slice()).collect();
-        Self::from_windows(&slice_refs, &harm_refs, max_events, device)
+        let ctx_refs: Vec<&[[f32; SLICE_CONTEXT_DIM]]> =
+            contexts.iter().map(|c| c.as_slice()).collect();
+        Self::from_windows(&slice_refs, &ctx_refs, max_events, device)
     }
 
     /// Return a slice sub-window along the sequence axis (`start..start + len`).
@@ -219,7 +219,7 @@ impl SliceBatch {
             ev_dur_bmk: self.ev_dur_bmk.clone().narrow(1, start, len),
             ev_tempo_bmk: self.ev_tempo_bmk.clone().narrow(1, start, len),
             ev_kit_bmk: self.ev_kit_bmk.clone().narrow(1, start, len),
-            active_harmony_bmp: self.active_harmony_bmp.clone().narrow(1, start, len),
+            context_bms: self.context_bms.clone().narrow(1, start, len),
         }
     }
 

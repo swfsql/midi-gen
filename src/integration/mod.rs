@@ -130,7 +130,7 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
     let mut optim = AdamWConfig::new().init();
 
     let song = synthetic_song();
-    let harmony = song.active_harmony();
+    let context = song.causal_context();
 
     // Train over two overlapping 3-slice windows (0..3 and 2..5) carrying detached caches.
     let mut caches = model.layers.zero_caches(1, &train_dev);
@@ -138,7 +138,7 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
     for (start, end) in [(0usize, 3usize), (2usize, 5usize)] {
         let batch = SliceBatch::from_windows(
             &[&song.slices[start..end]],
-            &[&harmony[start..end]],
+            &[&context[start..end]],
             cfg.max_events_per_slice,
             &plain,
         );
