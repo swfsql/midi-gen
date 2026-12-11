@@ -1,8 +1,9 @@
 # Coding standards
 
 Review standards for `midi-gen`. Mechanical checks (warnings across flex,
-`dev-f16` and CUDA feature sets, doc links, host paths, STE-100 lint and flex
-tests) run in `scripts/check.sh`.
+`dev-f16` and CUDA feature sets, doc links, host paths, banned APIs
+(`Tensor::from_inner`, `try_to_vec`), STE-100 lint and flex tests) run in
+`scripts/check.sh`.
 
 ## Code
 

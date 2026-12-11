@@ -101,6 +101,15 @@ if git grep --untracked -n -I -E "(^|[^[:alnum:]_./-])($repo_root|$home_root)(/|
 fi
 check_prose
 
+if git grep -n -E 'Tensor::from_inner\(' -- src/; then
+    echo "error: never call Tensor::from_inner in src/ (see CODING_STANDARDS.md)." >&2
+    exit 1
+fi
+if git grep -n -E '\.try_to_vec\(' -- src/; then
+    echo "error: use try_into_vec_as instead of try_to_vec in src/." >&2
+    exit 1
+fi
+
 # Steps 2 to 6.
 no_warnings cargo check --lib --tests --bins --features "check-inf,check-nan"
 no_warnings cargo check --lib --bins --features dev-f16
