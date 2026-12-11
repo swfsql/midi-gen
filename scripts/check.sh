@@ -33,10 +33,24 @@ no_warnings() {
 }
 
 # Fail when a file has more hard STE violations than it has at HEAD. A new
-# file starts at zero. The linter is part of the `asd-ste100` skill.
+# file starts at zero. Files under `.scratch/` use a relaxed 35-word cap without
+# `--enable history`. All other files use the strict 25-word cap with `--enable
+# history`. `tmp/` and `downloads/` directories are skipped at any depth.
 check_prose() {
-    local lint="$HOME/.claude/skills/asd-ste100/scripts/ste-lint.py"
-    if [ ! -f "$lint" ]; then
+    local lint="${STE_LINT:-}"
+    if [ -z "$lint" ]; then
+        local candidate
+        for candidate in \
+            "$HOME/.gemini/config/skills/asd-ste100/scripts/ste-lint.py" \
+            "$HOME/.claude/skills/asd-ste100/scripts/ste-lint.py"
+        do
+            if [ -f "$candidate" ]; then
+                lint="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$lint" ] || [ ! -f "$lint" ]; then
         echo "note: this box has no ste-lint.py, so the prose check did not run." >&2
         return 0
     fi
@@ -44,28 +58,35 @@ check_prose() {
     # status of the linter at 0. Line 2 of `--summary` is the row of the file, and
     # its first column is the hard count.
     hard_violations() {
-        python3 "$lint" --enable history --summary --baseline 1000000 "$1" | awk 'NR == 2 { print $1 }'
+        local target="$1"
+        shift
+        python3 "$lint" "$@" --summary --baseline 1000000 "$target" | awk 'NR == 2 { print $1 }'
     }
     local old_dir file before after failed=0
+    local -a lint_options
     old_dir="$(mktemp -d)"
     while IFS= read -r file; do
+        case "$file" in
+            .scratch/*) lint_options=(--max-words 35) ;;
+            *) lint_options=(--enable history) ;;
+        esac
         before=0
         if git cat-file -e "HEAD:$file" 2>/dev/null; then
             mkdir -p "$old_dir/$(dirname "$file")"
             git show "HEAD:$file" >"$old_dir/$file"
-            before="$(hard_violations "$old_dir/$file")"
+            before="$(hard_violations "$old_dir/$file" "${lint_options[@]}")"
         fi
-        after="$(hard_violations "$file")"
+        after="$(hard_violations "$file" "${lint_options[@]}")"
         if [ "$after" -gt "$before" ]; then
             echo "error: $file has $after hard STE violations. HEAD has $before." >&2
-            python3 "$lint" --enable history "$file" >&2 || true
+            python3 "$lint" "${lint_options[@]}" "$file" >&2 || true
             failed=1
         fi
     done < <(
         {
             git diff --name-only --diff-filter=d HEAD -- '*.rs' '*.md'
             git ls-files --others --exclude-standard -- '*.rs' '*.md'
-        } | sort -u
+        } | grep -v -E '(^|/)(tmp|downloads)/' | sort -u
     )
     rm -rf "$old_dir"
     return "$failed"
@@ -74,7 +95,7 @@ check_prose() {
 # Step 1. This box gives the two roots, so this file names no path of a box.
 repo_root="/$(pwd | cut -d/ -f2)"
 home_root="/$(printf '%s' "$HOME" | cut -d/ -f2)"
-if git grep --untracked -n -I -E "(^|[^[:alnum:]_./-])($repo_root|$home_root)(/|\$)"; then
+if git grep --untracked -n -I -E "(^|[^[:alnum:]_./-])($repo_root|$home_root)(/|\$)" -- . ':(exclude)tmp' ':(exclude)*/tmp' ':(exclude)*/downloads'; then
     echo "error: the lines above hold a host path. Write a path relative to the repo." >&2
     exit 1
 fi

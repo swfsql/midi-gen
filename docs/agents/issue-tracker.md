@@ -5,9 +5,11 @@ Issues and specs for this repo are markdown files in `.scratch/`.
 ## Conventions
 
 - Each feature has one directory: `.scratch/<feature-slug>/`.
-- The spec is `.scratch/<feature-slug>/spec.md`.
+- The spec is `.scratch/<feature-slug>/spec.md`. It has no `Status:` line.
 - Each implementation ticket is one file: `.scratch/<feature-slug>/issues/<NN>-<slug>.md`. The numbers start at `01`. Never put all the tickets in one combined file.
 - A `Status:` line near the top of each issue file records the triage state. `triage-labels.md` gives the role strings.
+- Every `ready-for-agent` ticket (from `/to-tickets` or `/triage`) includes the applicable sections of `docs/agents/agent-brief.md`.
+- Large third-party research clones live in `tmp/<feature-slug>/` with a `.discard` tag. Keep only small cited artifacts in `.scratch/<feature-slug>/downloads/`.
 - Comments and conversation history go at the bottom of the file, under a `## Comments` heading.
 
 ## Relation to `BACKLOG.md`
@@ -38,7 +40,7 @@ The `burn` and `burn-pack` lines must give the same burn as the active `burn` li
 
 Pin only a pushed commit. The working trees of `../burn-mamba` and `../burn-stack` can hold the unpushed work of another session. While the burn-mamba part is in progress, use one of these:
 
-- **No active burn-mamba session or parallel agent** (`ListAgents` shows them): enable the commented `path` line of `burn-mamba` in `Cargo.toml`. The build then uses the working tree of `../burn-mamba`.
+- **No active burn-mamba session or parallel agent:** enable the commented `path` line of `burn-mamba` in `Cargo.toml`. The build then uses the working tree of `../burn-mamba`.
 - **An active burn-mamba session or parallel agent**: it can change that working tree. Wait for its push, then move the pin to the pushed commit.
 
 Each commit of this repo builds against a pushed pin. Before you commit in this repo:

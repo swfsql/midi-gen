@@ -8,7 +8,7 @@ How the engineering skills read the domain documentation of this repo when they 
 - **`../burn-mamba/GLOSSARY.md`**: it defines the terms of the blocks (plant, head, SSD path, rotation, …).
 - **`../burn-stack/GLOSSARY.md`**: it defines the terms of the containers and the calls (block, layer, cache, step, prime, class latent, residual stream, …).
 - **`docs/adr/`**: read the ADRs that touch the area of your work.
-- **The module headers** describe the system as it is now. **`CLAUDE.md`** gives the rules and the File Map. **`BACKLOG.md`** holds the open work, the measured evidence behind the decisions, and (§History) the decoder ring for old commits and memory files. Read the parts that touch your work, as you read the ADRs.
+- **The module headers** describe the system as it is now. **`AGENTS.md`**, **`CODING_STANDARDS.md`** and **`docs/file-map.md`** give the rules and the file map. **`BACKLOG.md`** holds the open work, the measured evidence behind the decisions, and (§History) the decoder ring for old commits and memory files. Read the parts that touch your work, as you read the ADRs.
 
 If `GLOSSARY.md` or `docs/adr/` does not exist, **continue silently**. Do not report that it is missing. Do not propose to create it in advance. The `/mattpocock-skills:domain-modeling` skill (through `/mattpocock-skills:grill-with-docs` and `/mattpocock-skills:improve-codebase-architecture`) creates these files when a term or a decision is resolved.
 
@@ -20,7 +20,7 @@ The two sibling glossaries describe the HEAD of their repos. The burn-mamba rev 
 
 ## Before you write autodiff code
 
-Read the Code rules of `CLAUDE.md` and `../burn-stack/docs/burn/autodiff-semantics.md` before you take down, cast or detach a tensor, carry a cache, or freeze a parameter. The first gives the rules of this repo. The second gives the burn semantics under them.
+Read `CODING_STANDARDS.md` and `../burn-stack/docs/burn/autodiff-semantics.md` before you strip, cast or detach a tensor, carry a cache, or freeze a parameter. The first gives the rules of this repo. The second gives the burn semantics under them.
 
 ## File structure
 

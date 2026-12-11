@@ -1,266 +1,88 @@
 # AGENTS.md
 
-## What This Project Is
+midi-gen generates polyphonic multi-instrument MIDI songs with a beat-relative
+Mamba-3 slice autoregressor (`SliceAr`). Each song parses into beat-relative
+simultaneity slices (`PPQ = 24`). A bidirectional slice encoder embeds each
+slice, a `burn-mamba` `Layers<Mamba3>` stack models temporal progression with
+`O(1)` recurrent state, and a causal slice decoder emits the next slice.
+[`burn-mamba`](../burn-mamba) re-exports [`burn-stack`](../burn-stack).
 
-midi-gen generates polyphonic multi-instrument MIDI songs with a beat-relative Mamba-3 slice
-autoregressor (`SliceAr`). Each song parses into beat-relative simultaneity slices (`PPQ = 24`).
-A bidirectional slice encoder embeds each slice. A `burn-mamba` `Layers<Mamba3>` stack models
-temporal progression with `O(1)` recurrent state. A causal slice decoder emits the delta time
-and canonical event sequence of the next slice. [`burn-mamba`](../burn-mamba) re-exports
-[`burn-stack`](../burn-stack): the layer stack, the caches and the class latents.
-
-## Build & Test Commands
+## Build and test
 
 ```bash
-scripts/check.sh   # the check before each commit (its header lists the six steps)
-cargo check        # a debug session, on flex (the CPU default)
+scripts/check.sh   # check before each commit (its header lists all six steps)
+cargo check        # debug session on flex (CPU default)
 cargo test --lib --features "check-inf,check-nan" <test name> -- --test-threads=1
-bash -n run.sh     # the only check of run.sh that an agent runs
+bash -n run.sh     # only check of run.sh that an agent runs
 # the user runs these, not you, on CUDA:
 ./run.sh <artifacts>/<name>--NNN <corpus-dir>
 cargo run --release --features "backend-cuda,fusion" -- --inference --artifacts-path <artifacts>/<name>--NNN
 cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <corpus-dir>
 ```
 
-- **The restart loop.** `run.sh` builds the CUDA binary once, then runs `--stage ar --training`
-  in a `while` loop. Training stops by itself after `max_runtime_secs` (about 2h, right after a
-  checkpoint), and the loop starts it again from the records on disk. A long run leaks host RAM
-  for an unknown cause. Each restart frees that RAM, but it does not fix the leak. So all
-  volatile state must survive a restart. The loop stops at a non-zero exit, or at `ar-COMPLETE`, which training writes only
-  after all `num_epochs`.
-- **The VRAM limit.** The GPU is an RTX 2060 with 6GB. Keep the training peak at or below
-  ~4.6GB. Above it, an out-of-memory in burn can give no error and corrupt memory.
+Operational constraints for runs (the user runs all training and CUDA runs):
+
+- **Restart loop (`run.sh`):** stops after `max_runtime_secs` (~2 h) to free a
+  host RAM leak and resumes from records on disk until `ar-COMPLETE`. Every
+  piece of volatile training state must survive a restart.
+- **VRAM cap:** RTX 2060 (6 GB). Keep training peak at or below ~4.6 GB.
   `cubecl.toml` pins `max_streams = 1` against a VRAM leak.
-- **`--stage`.** `ar` (the default) takes `--training` or `--inference`. `sanity` parses the
-  corpus and prints a beat-relative slice census (see `src/main.rs`).
-- **The run directory** `<artifacts>/<name>--NNN` holds the `ar-` files of one run: the configs,
-  the `.bpk` records, `ar-tensorboard/`, the renders and `ar-COMPLETE`. The first launch writes
-  the experiment config (`src/_main/config/auto_regressive/a.rs`) there.
-
-## Rules
-
-### Code
-
-- A commit is correct by itself: its code, its tests and its docs agree. `scripts/check.sh`
-  passes before each commit, with zero warnings on the flex, `dev-f16` and CUDA feature sets.
-- Port a test. Never delete one. A test of a deleted item goes with the item, and the commit
-  message names it.
-- Set each upstream value explicitly, with a comment that says what it does or why. The
-  experiment config sets each `Mamba3Config` field. The model sets each `LayersBuilder` knob
-  that it does not use to off.
-- **Config fields.** Burn's `Config` derive drops the field attributes, so each field is
-  mandatory in the persisted JSON. `#[config(default = …)]` feeds only the builder. The default
-  of a new field is the new behavior. Each new mechanism is its own A/B knob, and the
-  experiment config sets its control when you measure against it.
-- `TrainingConfig::slice` is the source of truth for the slice layout. `ar_launch` copies it.
-- **Gradient-free work runs on plain tensors.** The terms are those of
-  `../burn-stack/docs/burn/autodiff-semantics.md`. Read it before you write autodiff code.
-  - Only the model forward, the loss terms of `backward` and the cache carry are autodiff (with
-    `Balanced` checkpointing). Metrics, logged copies and sanity checks read the plain copy
-    that `inner()` gives.
-  - Build the constants of a training window plain. Carry the caches from one window to the
-    next with burn-stack's `cache_detach`.
-  - Run forward-only work (the renders, the rollouts) on `model.valid()`. The trainer keeps its
-    training model, because `valid()` then `train()` lifts each parameter with `Disabled`.
-    `Tensor::from_inner` does the same, so never call it.
-  - Apply `inner()` before an `argmax`, or before a comparison that a cast to float follows.
-    Int and bool tensors carry the autodiff context.
-  - Register only plain tensors in a `Transaction`. It unwraps each tensor as the kind of its
-    first tensor.
-- Document each new public item.
-- Tests run on flex. Never add a `backend-*` feature to a test run, and never start training
-  from a test. `docs/agents/testing.md` gives the seams. The header of `src/integration/mod.rs`
-  gives the builders and the test hints.
-
-### Docs
-
-- **Always load the `asd-ste100` skill** before you write code comments, rustdoc or markdown.
-  Write all of them in its style. Panic, log and error strings are Strict.
-- Write each path in a repo file, a commit message or a ticket relative to the repo, or as a
-  placeholder (`<artifacts>/<name>--NNN`). `scripts/check.sh` finds a path of the box.
-- Use the terms of the three glossaries (see [Where to look](#where-to-look)). `_Avoid_`
-  applies to our own words. A doc can use a source word in quotes or backticks when it cites
-  that source.
-- Keep the docs small. They describe the code as it is now. A doc is never a changelog: it has
-  no old state of the code, no "verified by", no dates and no PR history. When you find
-  changelog prose, delete it. `BACKLOG.md` is the one exception: it is the evidence log.
-- A change that adds, deletes or renames a file updates its [File Map](#file-map) line in the
-  same change.
-- A new term goes to `GLOSSARY.md` (through `/mattpocock-skills:domain-modeling`). A new
-  decision with a trade-off goes to an ADR in `docs/adr/`. A mechanism and its math go to the
-  module header of its file, so that they change in the same diff as the code. A measurement
-  goes to `BACKLOG.md` §Measured evidence.
-- A name and its docs change in the same change. A rename of an identifier updates every doc
-  that names it or its concept: comments, messages, `GLOSSARY.md`, the ADRs, `docs/agents/`,
-  `BACKLOG.md` and the script headers. A change of a term in the docs also renames each
-  identifier that uses the term in that sense. The TensorBoard tags, the CLI flags and the
-  artifact file names stay frozen, so that new runs compare with old runs.
-
-### Runs and metrics
-
-- **The temporal stack is stateful.** `SliceAr` encodes each slice with a bidirectional
-  Transformer and advances `Layers<Mamba3>` with `O(1)` recurrent state. A causal Transformer
-  and factored conditional heads then decode the next slice.
-- **Read exact NLL and per-head planes.** Training optimizes exact unweighted NLL per valid
-  decoder slot (`loss/total`). Track `loss/song` (`per_slice`, `per_note`), `loss/head`, and
-  `acc/head` across all nine categorical heads (`delta`, `kind`, `instr`, `pitch`, `dur`,
-  `drum`, `drum_dur`, `tempo`, `kit`).
-- **The metrics decode by argmax, and generation samples.** Check both `sampled` and `greedy`
-  checkpoint renders alongside `teacher-forced` and `ground-truth.mid`.
-- **The user runs all training and all CUDA runs.** An agent only builds and checks. A claim
-  about training quality waits for a run of the user (`docs/agents/testing.md`).
-- **A fresh run directory.** A change of a persisted config field or of the param set stops the
-  old run directories from loading. The next run then needs a fresh `<artifacts>/<name>--NNN`.
-  The ticket and the commit message say so.
-
-### Custom Commands
-
-- **Access is an allowlist. It holds for every agent and every command, read-only commands
-  included.**
-  - Read and write: this repo and the auto-memory.
-  - Read: `../{burn-mamba,burn-stack,burn,cubecl,cubek,burn-mamba-example}/`, the corpus
-    directory, the artifacts root of the runs, the cargo registry, git checkouts and installed
-    tools, the rustup toolchains and `~/{.claude,.gemini}/`.
-  - Write a ticket only: `../burn-mamba/.scratch/` and `../burn-stack/.scratch/`.
-  - `/tmp`: read tool output, and move discarded work into it.
-  - Any other path: a local hook refuses it. Ask the user, name the exact path, and give the
-    command that approves it, which only the user runs:
-    `! echo <path> >> .claude/access-approved.txt`. To revoke it, the user deletes that line.
-  - Reach an allowed sibling by its exact path, not by a listing or search of the parent
-    directory.
-- **`../burn-mamba/` and `../burn-stack/` have other users.** A change to one of them starts as
-  a ticket in its own tracker (`docs/agents/issue-tracker.md`).
-- **Always** edit the content of a file with the Edit/Write tools. This rule also applies when
-  a harness or auto-mode reminder says to change files through Bash. That reminder does not
-  apply here.
-  - No `python - <<'PY'`, no `sed -i`, no `cat > file <<'EOF'`.
-  - Use Bash to read and inspect (`cat`, `sed -n`, `rg`, `grep`), to move and copy files
-    (`mv`, `cp`), and to write throwaway files in `tmp/`.
-- `rg` is available. Do not use `cargo fmt`: the user runs it.
-- A dangerous-command-guard hook (`dcg`) checks each Bash command. It blocks a `>` redirect to
-  a path that holds a variable: use a literal path, or a script file. It also blocks
-  `git commit --amend`, so write the whole commit message before you commit.
-- **Waiting**: a build, a run, a chain of runs or one part of a chain can take more than ~1
-  min. Run each such command or wait in the background. Watch it with a `Monitor` (preferred),
-  a background waiter script or `run_in_background`, then return the turn to the user. The
-  watch also reports each failure state (for example, a crash). Do not hold the turn with a
-  foreground loop (`until`, `while`), a `sleep` or a long `timeout`.
-- **Agents**: run one agent at a time, even if a skill or a ticket asks for parallel agents. A
-  usage limit makes each active agent pay for a cold cache.
-- **Agent size**: a rough estimate only: about 2-3k lines of reads per agent. State the
-  batches first.
-- **Temporary work**: create it in the `tmp/` of the repo, because a power loss clears `/tmp`.
-  `/tmp` is only for deletion.
-  - The work files of one ticket go in its ticket directory `tmp/<ticket>/` (for example
-    `tmp/t06/`): its logs, scripts and agent reports.
-  - A tag file `<name>.discard` beside an item of `tmp/` marks it as discardable, and states
-    when. A ticket directory has one tag.
-  - When a ticket or session ends, move each tagged item whose condition holds, with its tag,
-    to `/tmp`. This applies only to items in `tmp/`.
-- **Memory**: ask the user before you write to the auto-memory. Show the change that you
-  propose, and write it only after the user approves it.
-- **Commits**: a run starts from a clean working tree. Commit complete work to the current
-  branch when `scripts/check.sh` passes, with no wait for a "go". A commit message has a title
-  line and a short body, and it ends with the `Co-Authored-By:` trailer.
-  - A breaking change bumps the minor version of this crate in its first breaking commit. It
-    changes a persisted config or record field, or the CLI. A pin move of a dependency to a
-    new minor version is also a breaking change.
-  - A skill that writes or changes ticket files in `.scratch/` commits them at its end, with
-    no question to the user. That commit holds only those files.
-- **Pushes**: do not push. The user pushes.
+- **Run directory (`<artifacts>/<name>--NNN`):** holds `ar-` configs, `.bpk`
+  records, `ar-tensorboard/`, renders (`sampled`, `greedy`, `teacher-forced`,
+  `ground-truth.mid`) and `ar-COMPLETE`. Training optimizes exact unweighted NLL
+  (`loss/total`) across all nine categorical heads.
 
 ## Where to look
 
-- `GLOSSARY.md`: the terms of this repo. `../burn-mamba/GLOSSARY.md`: the terms of the block.
-  `../burn-stack/GLOSSARY.md`: the terms of the containers and the calls.
-- `docs/adr/`: the decisions with a trade-off. Read the ADRs of an area before you change it.
-- The module header of each file: its mechanism, its math and its non-obvious choices. The
-  headers of `src/slice_ar/model/mod.rs` (the forward) and `src/slice_ar/model/loss.rs` (the
-  loss and the metrics) are the math reference. `src/slice_ar/mod.rs` gives the pipeline.
-  `.scratch/slice-ar/spec.md` gives the full architecture spec.
-- `BACKLOG.md`: the priority list of the open work, and the measured evidence behind the
-  decisions. Its §History decodes old commits, old run configs and memory files. Read it
-  before you trust an old memory file or commit message.
-- `README.md`: the doc for users. `scripts/README.md`: the scripts that read a run.
-- `docs/agents/`: the configuration of the engineering skills (see below).
-- `../burn-mamba/` and `../burn-stack/`: the block and the containers. Start from their
-  `AGENTS.md`. The revs of `Cargo.lock` win over their HEAD.
-  `../burn-stack/docs/burn/autodiff-semantics.md`: the rules of Burn 0.22.1 for devices,
-  autodiff, gradients, parameters and caches, with their traps. `../burn/`: Burn.
-- `docs/box.tsv`: the directories next to this repo that the docs name.
-  `../burn-stack/scripts/setup-box.sh` creates the missing ones on a new box.
+- `CODING_STANDARDS.md`: code, autodiff, doc and prose standards (read before
+  writing or reviewing code).
+- `GLOSSARY.md`, `../burn-mamba/GLOSSARY.md` and `../burn-stack/GLOSSARY.md`:
+  domain terms. `docs/adr/`: architectural decisions.
+- `docs/notation.md`: tensor shape suffixes. `docs/file-map.md`: directory and
+  module map. `src/integration/mod.rs` header: test builders and hints.
+- `src/slice_ar/mod.rs`, `src/slice_ar/model/mod.rs` and
+  `src/slice_ar/model/loss.rs` headers: pipeline and math reference.
+  `.scratch/slice-ar/spec.md`: full architecture spec.
+- `BACKLOG.md`: priority list, measured evidence and §History decoder for old
+  commits and configs. `README.md` and `scripts/README.md`: user and reader
+  scripts docs.
+- `docs/agents/`: skill wiring (`issue-tracker.md`, `triage-labels.md`,
+  `domain.md`, `testing.md`, `agent-brief.md`, `code-review.md`).
+- `../burn-mamba/` and `../burn-stack/`: start from their `AGENTS.md` (the revs
+  in `Cargo.lock` win over HEAD).
+  `../burn-stack/docs/burn/autodiff-semantics.md`: Burn 0.22.1 autodiff rules.
+- `docs/box.tsv`: sibling directories (`../burn-stack/scripts/setup-box.sh`
+  creates missing ones).
 
-## Agent skills
+## Workspace rules
 
-### Issue tracker
-
-Local markdown files under `.scratch/<feature-slug>/`. `BACKLOG.md` stays the priority list.
-See `docs/agents/issue-tracker.md`. It also covers a change that needs burn-mamba or
-burn-stack, and the burn-mamba pin.
-
-### Triage labels
-
-The five default role strings plus `resolved`, as the `Status:` line of an issue file. See
-`docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. The skills also read the
-glossaries of burn-mamba and burn-stack. See `docs/agents/domain.md`.
-
-### Test seams
-
-The seams to propose for `/mattpocock-skills:to-spec` and `/mattpocock-skills:tdd`, and the
-run gates of a ticket. See `docs/agents/testing.md`.
-
-### Agent briefs
-
-The sections that a brief adds to the template of `/mattpocock-skills:triage`, for an
-implementer who starts cold. See `docs/agents/agent-brief.md`.
-
-### Code review
-
-What each `/mattpocock-skills:code-review` agent receives, and how to review before the last
-commit. See `docs/agents/code-review.md`.
-
-## Notation
-
-A tensor name ends with a suffix that gives its shape (`delta_bmc`, `kind_nlc`, `ev_kind_bmk`),
-and an `assert_eq!` on `.dims()` backs it. The batch and slice axes are `b` (songs), `m`
-(slices), and `n` (flattened `b * m`). The event and feature axes are `k` (`max_events`), `l`
-(`k + 1`), `d` (feature width), `s` (causal context), and `c` (classes). Burn's `Tensor<N>` has
-only a rank, because of the Dispatch backend.
-
-A name that ends with `_m` (`count_m`, `nll_m`) is a plain copy that feeds only metrics.
-
-## File Map
-
-One line for each directory, and one line for each file whose name does not tell what it
-holds. A module with tests is `name/mod.rs` with a sibling `name/tests.rs`.
-
-```text
-src/
-├─ lib.rs                the crate root: `Error`, `Precision`, the `DENY_NAN`/`DENY_INF` flags
-├─ main.rs               the binary: `--stage ar` (training, inference) or `sanity` (slice census)
-├─ _main/config/         the experiment configs, binary-only: `auto_regressive/a.rs`, `generation/a.rs`
-├─ song/                 the MIDI data, from a `.mid` file to beat-relative `SliceSong`
-│  ├─ slice/             `SliceConfig`, `SliceSong`, `SliceContextTracker`, `parse_smf`, `to_smf`
-│  ├─ instruments/       program ↔ class tables, `MELODIC_GROUPS`, `DRUM_KEYS`, `DRUM_LANE`
-│  └─ corpus/            load `*.mid` files from a corpus directory into `SliceSong`
-├─ slice_ar/             the slice autoregressor: model, training and generation
-│  ├─ model/             `SliceAr`, `EventEmbed`, `EventHeads`. `attention.rs`, `batch.rs`, `loss.rs`
-│  ├─ train/             `TrainingConfig` and `trainer.rs` (length-bucketed full-song loop)
-│  └─ generation/        `DecodeMode`, `rollout_song`, `render_teacher_forced_song`, MIDI export
-├─ cli/                  `AppArgs`, the load and save of configs and records, the checkpoint prune
-├─ train_harness/        the run lifecycle: `RunConfig`, resume, checkpoint, sentinel, runtime cap
-├─ utils/                `get_sub_dir`, `create_artifact_sub_dir`
-│  ├─ cache/             `broadcast_batch` and `blend_caches` over burn-stack's cache traversal
-│  ├─ device/            the runtime dtype (`dev-f16`). Its tests pin the burn autodiff behaviour
-│  └─ sanity.rs          the finite guards (`san`)
-└─ integration/          end-to-end integration tests on tiny `SliceAr` models
-scripts/                 `check.sh`, and the Python readers of a run (`scripts/README.md`)
-docs/                    `adr/`, `agents/`, `box.tsv`
-run.sh                   the training restart loop that the user runs
-cubecl.toml              `max_streams = 1`, against a VRAM leak
-.scratch/                the issue tracker and design specs (`slice-ar/spec.md`)
-```
+- **Access allowlist** (applies to every agent and command):
+  - Read and write: this repo and auto-memory.
+  - Read: `../{burn-mamba,burn-stack,burn,cubecl,cubek,burn-mamba-example}/`,
+    corpus and artifacts roots, cargo registry, toolchains and
+    `~/{.claude,.gemini}/`.
+  - Write tickets only: `../burn-mamba/.scratch/` and `../burn-stack/.scratch/`.
+    Changes in those repos start as tickets in their own trackers.
+  - `/tmp`: read tool output and move discarded work into it.
+  - Reach allowed siblings by exact path, not by listing the parent directory.
+    Ask the user before touching any other path.
+- **File edits:** always use Edit/Write tools (no `sed -i`, heredoc writes or
+  Python writes). Use the shell to read, inspect (`rg`, `cat`), move or copy
+  whole files (`mv`, `cp`), and write throwaway scripts in `tmp/`. Never run
+  `cargo fmt`.
+- **Dangerous-command guard (`dcg`):** blocks `git add -A`, `git commit --amend`
+  and `>` redirects with variable paths. Use explicit paths and write complete
+  commit messages upfront.
+- **Background work:** run commands longer than ~1 min in the background and
+  return the turn rather than polling with foreground loops or `sleep`.
+- **Agents:** on Claude, run one agent at a time to avoid cold prompt caches.
+  Keep each agent batch around 2–3k lines of reads and state the batches first.
+- **Temporary work:** store in `tmp/<ticket>/` with a sibling `<name>.discard`
+  tag (restarts clear `/tmp`). Move expired tagged items to `/tmp` at session
+  end.
+- **Memory:** ask the user before writing to auto-memory.
+- **Commits and pushes:** commit complete work when `scripts/check.sh` passes,
+  with a title, short body and `Co-Authored-By:` trailer. Bump the minor version
+  on the first breaking commit (persisted config/record field, CLI, or minor
+  dependency pin bump). Skills that change `.scratch/` ticket files commit only
+  those files automatically. Do not push (the user pushes).
