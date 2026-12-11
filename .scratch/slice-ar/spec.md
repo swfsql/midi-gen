@@ -56,12 +56,16 @@ When a timestamp exceeds `max_events_per_slice` (default `16`), it splits into c
 Each continuation slice carries `delta = 0`.
 No notes drop.
 
-### Deterministic Active-Harmony Input
+### Deterministic Causal Slice Context
 
-Before slice `m` at beat tick `t_m`, every earlier melodic note with `start < t_m < start + duration` is still sounding.
-A 128-element binary vector records which melodic pitches sound at `t_m`.
-When `active_harmony` is on, the slice encoder projects this vector and adds it to the slice summary token.
-This vector derives deterministically from past emitted events in both training and generation.
+Before slice `m` at beat tick `t_m = sum_{j<=m} delta_j`, `SliceContextTracker` builds a deterministic `372`-element context vector from slices `< m`:
+
+- **Active harmony** (`128` floats): melodic pitches with `start < t_m < start + duration`.
+- **Active and seen instruments** (`114 + 114` floats): melodic instruments sounding at `t_m`, plus melodic instruments played at least once in slices `< m`.
+- **Beat phase** (`16` floats): `sin` and `cos` of `t_m` at beat periods `12, 24, 48, 72, 96, 144, 192, 384` ticks.
+
+Independent A/B config knobs (`active_harmony`, `active_instruments`, `beat_phase`) project enabled segments into both encoder `cls` and decoder `ctx_m` (after `delta_m` is known).
+Every segment derives deterministically from past emitted events in both training and generation.
 It adds no output head and cannot drift.
 
 ### MIDI Export
@@ -112,7 +116,7 @@ Default production stack settings:
 From temporal context `h_m` (`[B, M, d_model]`):
 
 1. `delta_logits = W_delta(h_m)` (`49`-way categorical).
-2. `ctx_m = proj_h(h_m) + E_delta(delta_m)` (`d_inner`).
+2. `ctx_m = proj_h(h_m) + E_delta(delta_m) + dec_ctx(context_m)` (`d_inner`).
 3. Build decoder sequence of length `1 + K`: `[ctx_m, EventEmbed(e_{m,0}), ..., EventEmbed(e_{m,K-1})]` plus learned slot positional embeddings.
 4. Run `n_dec_layers` (default `2`) Pre-LN causal multi-head self-attention + SwiGLU blocks, then `RmsNorm`, giving `u_{m,j}` for `j = 0..=K`.
 5. Factored conditional output heads at each slot `j`:
