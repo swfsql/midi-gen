@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## What This Project Is
 
@@ -120,7 +120,7 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
   - Read and write: this repo and the auto-memory.
   - Read: `../{burn-mamba,burn-stack,burn,cubecl,cubek,burn-mamba-example}/`, the corpus
     directory, the artifacts root of the runs, the cargo registry, git checkouts and installed
-    tools, the rustup toolchains and `~/.claude/`.
+    tools, the rustup toolchains and `~/{.claude,.gemini}/`.
   - Write a ticket only: `../burn-mamba/.scratch/` and `../burn-stack/.scratch/`.
   - `/tmp`: read tool output, and move discarded work into it.
   - Any other path: a local hook refuses it. Ask the user, name the exact path, and give the
@@ -184,7 +184,7 @@ cargo run --release -- --stage sanity --artifacts-path <artifacts> --corpus <cor
 - `README.md`: the doc for users. `scripts/README.md`: the scripts that read a run.
 - `docs/agents/`: the configuration of the engineering skills (see below).
 - `../burn-mamba/` and `../burn-stack/`: the block and the containers. Start from their
-  `CLAUDE.md`. The revs of `Cargo.lock` win over their HEAD.
+  `AGENTS.md`. The revs of `Cargo.lock` win over their HEAD.
   `../burn-stack/docs/burn/autodiff-semantics.md`: the rules of Burn 0.22.1 for devices,
   autodiff, gradients, parameters and caches, with their traps. `../burn/`: Burn.
 - `docs/box.tsv`: the directories next to this repo that the docs name.
