@@ -2,6 +2,7 @@
 
 Measured runs and open experiment ideas on branch `neon`.
 Architecture and data details live in [spec.md](spec.md).
+The design handoff after `SLICE-003` is [slice-003-handoff.md](slice-003-handoff.md). The census below predates commit `fb1ef38`.
 
 ## Corpus Census (`--stage sanity`)
 
