@@ -49,9 +49,11 @@ Within one timestamp, events sort deterministically:
 1. `Tempo` (at most one).
 2. `DrumKit` (at most one).
 3. `Drum` sorted by `drum_key`.
-4. `Melodic` sorted by `(instrument, pitch, duration)`.
+4. `Melodic` sorted by `(instrument, pitch)`.
 
-Duplicate identical events at the same timestamp collapse to one event.
+Duplicate drum keys at the same timestamp collapse to one event. Melodic copies of one `(instrument, pitch)` at the same timestamp collapse to the longest copy. Export plays all copies on one channel, so only one copy can sound.
+
+Generation masks every decoder head with this order (`canonical_after`), so a generated slice holds no duplicate and no out-of-order event.
 When a timestamp exceeds `max_events_per_slice` (default `16`), it splits into consecutive slices.
 Each continuation slice carries `delta = 0`.
 No notes drop.

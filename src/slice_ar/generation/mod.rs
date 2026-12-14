@@ -5,8 +5,10 @@
 use crate::cli::AppArgs;
 use crate::slice_ar::model::batch::SliceBatch;
 use crate::slice_ar::model::{SliceAr, SliceArConfig};
+use crate::song::instruments::{NUM_DRUM_KEYS, NUM_MELODIC_INSTRUMENTS};
 use crate::song::slice::{
-    Event, EventKind, SLICE_CONTEXT_DIM, Slice, SliceConfig, SliceContextTracker, SliceSong, to_smf,
+    EVENT_KIND_BINS, Event, EventKind, PITCH_BINS, SLICE_CONTEXT_DIM, Slice, SliceConfig,
+    SliceContextTracker, SliceSong, canonical_after, to_smf,
 };
 use burn::prelude::*;
 use burn::tensor::DType;
@@ -64,6 +66,17 @@ fn read_logits_1d(logits_1c: Tensor<2>) -> Vec<f32> {
         .into_data()
         .iter::<f32>()
         .collect()
+}
+
+/// Set the logit of every class with `ok[i] == false` to negative infinity.
+fn masked(mut logits: Vec<f32>, ok: &[bool]) -> Vec<f32> {
+    assert_eq!(logits.len(), ok.len(), "mask width must match the logit width");
+    for (v, &keep) in logits.iter_mut().zip(ok) {
+        if !keep {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+    logits
 }
 
 /// Pick one class index from raw logits under `mode`.
@@ -131,11 +144,15 @@ pub fn pick_from_logits<R: Rng + ?Sized>(logits: &[f32], mode: DecodeMode, rng: 
 ///
 /// Advances `tracker` by the drawn `delta`, takes the causal context snapshot for decoder
 /// conditioning, emits events, applies them to `tracker`, and returns `(slice, context_snapshot)`.
-/// When `force_zero_delta` is `true` (slice 0), `delta` is fixed to `0`.
+/// When `forced_delta` is `Some(d)`, `delta` is fixed to `d`: `0` for slice 0, or the real delta
+/// in a teacher-forced render, which matches the decoder conditioning of training.
+///
+/// Every head is masked with [`canonical_after`], so the slice keeps canonical order and holds
+/// no duplicate drum key or melodic `(instrument, pitch)`.
 pub fn decode_one_slice<R: Rng + ?Sized>(
     model: &SliceAr,
     h_1d: &Tensor<2>,
-    force_zero_delta: bool,
+    forced_delta: Option<u8>,
     tracker: &mut SliceContextTracker,
     mode: DecodeMode,
     rng: &mut R,
@@ -143,11 +160,12 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
     assert!(!h_1d.is_autodiff(), "generation must run on model.valid()");
     let device = h_1d.device();
 
-    let delta = if force_zero_delta {
-        0u8
-    } else {
-        let delta_logits = read_logits_1d(model.delta_logits_step(h_1d));
-        pick_from_logits(&delta_logits, mode, rng) as u8
+    let delta = match forced_delta {
+        Some(d) => d,
+        None => {
+            let delta_logits = read_logits_1d(model.delta_logits_step(h_1d));
+            pick_from_logits(&delta_logits, mode, rng) as u8
+        }
     };
 
     tracker.advance(delta as u64);
@@ -157,21 +175,47 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
     let mut prev_embs: Option<Tensor<3>> = None;
 
     for _slot in 0..model.max_events_per_slice {
+        let prev = events.last().copied();
+        let allowed = |ev: Event| canonical_after(prev, ev);
+        let melodic = |instrument: usize, pitch: usize| Event::Melodic {
+            instrument: instrument as u8,
+            pitch: pitch as u8,
+            duration: 0,
+        };
+        let pitch_ok =
+            |i: usize| -> Vec<bool> { (0..PITCH_BINS).map(|p| allowed(melodic(i, p))).collect() };
+        let instr_ok: Vec<bool> = (0..NUM_MELODIC_INSTRUMENTS)
+            .map(|i| pitch_ok(i).into_iter().any(|ok| ok))
+            .collect();
+        let drum_ok: Vec<bool> = (0..NUM_DRUM_KEYS)
+            .map(|k| allowed(Event::Drum { key: k as u8 }))
+            .collect();
+        let kind_ok: Vec<bool> = (0..EVENT_KIND_BINS)
+            .map(|k| match EventKind::from_index(k) {
+                Some(EventKind::Melodic) => instr_ok.iter().any(|&ok| ok),
+                Some(EventKind::Drum) => drum_ok.iter().any(|&ok| ok),
+                Some(EventKind::Tempo) => allowed(Event::Tempo { bin: 0 }),
+                Some(EventKind::DrumKit) => allowed(Event::DrumKit { kit: 0 }),
+                Some(EventKind::End) | None => true,
+            })
+            .collect();
+
         let u_1d = model.decode_slot_hidden(h_1d, &[delta], &[ctx_snap], prev_embs.as_ref());
-        let kind_logits = read_logits_1d(model.heads.kind_logits_2d(&u_1d));
+        let kind_logits = masked(read_logits_1d(model.heads.kind_logits_2d(&u_1d)), &kind_ok);
         let kind_idx = pick_from_logits(&kind_logits, mode, rng);
         let kind = EventKind::from_index(kind_idx).unwrap_or(EventKind::End);
 
         let ev = match kind {
             EventKind::End => break,
             EventKind::Melodic => {
-                let instr_logits = read_logits_1d(model.heads.instr_logits_2d(&u_1d));
+                let instr_logits =
+                    masked(read_logits_1d(model.heads.instr_logits_2d(&u_1d)), &instr_ok);
                 let instr = pick_from_logits(&instr_logits, mode, rng) as u8;
                 let (pitch_t, u_p) =
                     model
                         .heads
                         .pitch_logits_2d(&u_1d, &[instr], &model.event_embed);
-                let pitch_logits = read_logits_1d(pitch_t);
+                let pitch_logits = masked(read_logits_1d(pitch_t), &pitch_ok(instr as usize));
                 let pitch = pick_from_logits(&pitch_logits, mode, rng) as u8;
                 let dur_logits = read_logits_1d(
                     model
@@ -186,7 +230,8 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
                 }
             }
             EventKind::Drum => {
-                let drum_logits = read_logits_1d(model.heads.drum_logits_2d(&u_1d));
+                let drum_logits =
+                    masked(read_logits_1d(model.heads.drum_logits_2d(&u_1d)), &drum_ok);
                 let key = pick_from_logits(&drum_logits, mode, rng) as u8;
                 Event::Drum { key }
             }
@@ -247,7 +292,8 @@ pub fn rollout_song<R: Rng + ?Sized>(
             let h_1d = h_opt
                 .as_ref()
                 .expect("start latents or a non-empty seed must supply the first context");
-            decode_one_slice(model, h_1d, idx == 0, &mut tracker, mode, rng)
+            let forced_delta = (idx == 0).then_some(0);
+            decode_one_slice(model, h_1d, forced_delta, &mut tracker, mode, rng)
         };
 
         let single_slice = std::slice::from_ref(&slice);
@@ -276,7 +322,8 @@ pub fn rollout_song<R: Rng + ?Sized>(
 /// Teacher-forced diagnostic render over a real song prefix.
 ///
 /// Runs one chunked temporal forward pass over `song[0..limit]` and decodes each slice from its
-/// teacher-forced temporal context `h_m`.
+/// teacher-forced temporal context `h_m`. Each slice uses the real delta, as in training, so the
+/// render keeps the real timing and shows only the event predictions.
 pub fn render_teacher_forced_song<R: Rng + ?Sized>(
     model: &SliceAr,
     device: &Device,
@@ -318,11 +365,12 @@ pub fn render_teacher_forced_song<R: Rng + ?Sized>(
     for j in 0..n_pred {
         let h_1d = h_bmd.clone().narrow(1, j, 1).reshape([1, d_model]);
         let target_idx = start_offset + j;
+        let real = &truncated.slices[target_idx];
         let mut probe = tf_tracker.clone();
-        let (pred_slice, _) = decode_one_slice(model, &h_1d, target_idx == 0, &mut probe, mode, rng);
+        let (pred_slice, _) =
+            decode_one_slice(model, &h_1d, Some(real.delta), &mut probe, mode, rng);
         out_slices.push(pred_slice);
 
-        let real = &truncated.slices[target_idx];
         tf_tracker.advance(real.delta as u64);
         tf_tracker.apply_events(&real.events);
     }

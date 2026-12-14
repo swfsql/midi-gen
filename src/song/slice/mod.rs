@@ -599,6 +599,21 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
     for (tick, mut events) in by_tick {
         events.sort();
         events.dedup();
+        // Keep one melodic note per (instrument, pitch): the longest, which sorts last.
+        // Export plays both copies on one channel, so only one copy can sound.
+        events.dedup_by(|cur, prev| {
+            let same = matches!(
+                (*prev, *cur),
+                (
+                    Event::Melodic { instrument: i0, pitch: p0, .. },
+                    Event::Melodic { instrument: i1, pitch: p1, .. },
+                ) if i0 == i1 && p0 == p1
+            );
+            if same {
+                *prev = *cur;
+            }
+            same
+        });
 
         let mut gap = tick.saturating_sub(prev_tick);
         while gap > MAX_DELTA_TICKS as u64 {
@@ -889,6 +904,39 @@ pub fn to_smf(song: &SliceSong, config: &SliceConfig) -> Smf<'static> {
     let mut smf = Smf::new(header);
     smf.tracks.push(track);
     smf
+}
+
+/// Return `true` when `next` can follow `prev` inside one slice in canonical order.
+///
+/// The order is `Tempo`, `DrumKit`, `Drum`, then `Melodic`, with at most one `Tempo` and one
+/// `DrumKit`. Drum keys increase strictly. Melodic `(instrument, pitch)` pairs increase strictly.
+/// [`parse_smf`] writes every slice in this order, and generation masks with this rule.
+pub fn canonical_after(prev: Option<Event>, next: Event) -> bool {
+    let rank = |ev: Event| match ev {
+        Event::Tempo { .. } => 0u8,
+        Event::DrumKit { .. } => 1,
+        Event::Drum { .. } => 2,
+        Event::Melodic { .. } => 3,
+    };
+    let Some(prev) = prev else {
+        return true;
+    };
+    match (prev, next) {
+        (Event::Drum { key: k0 }, Event::Drum { key: k1 }) => k1 > k0,
+        (
+            Event::Melodic {
+                instrument: i0,
+                pitch: p0,
+                ..
+            },
+            Event::Melodic {
+                instrument: i1,
+                pitch: p1,
+                ..
+            },
+        ) => (i1, p1) > (i0, p0),
+        _ => rank(next) > rank(prev),
+    }
 }
 
 /// Check that an event carries only in-range vocabulary indices.

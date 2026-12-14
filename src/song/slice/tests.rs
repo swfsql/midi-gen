@@ -340,3 +340,126 @@ fn drum_velocity_zero_note_on_ends_hit_without_phantom_hit() {
     assert_eq!(expected, song.slices);
     assert_eq!(2, song.note_count());
 }
+
+/// Two copies of one melodic `(instrument, pitch)` at one tick merge into the longest copy.
+///
+/// One case uses two channels with the same program. The other case is a same-tick retrigger
+/// on one channel, which closes the first copy after one tick.
+#[test]
+fn duplicate_melodic_instrument_pitch_keeps_the_longest_copy() {
+    let config = SliceConfig::new();
+    let mut smf = Smf::new(Header::new(
+        Format::SingleTrack,
+        Timing::Metrical(u15::new(24)),
+    ));
+    let midi = |delta: u32, channel: u8, message: MidiMessage| TrackEvent {
+        delta: u28::new(delta),
+        kind: TrackEventKind::Midi {
+            channel: u4::new(channel),
+            message,
+        },
+    };
+    let on = |key: u8| MidiMessage::NoteOn {
+        key: u7::new(key),
+        vel: u7::new(90),
+    };
+    let off = |key: u8| MidiMessage::NoteOff {
+        key: u7::new(key),
+        vel: u7::new(0),
+    };
+    let track = vec![
+        // Channels 0 and 1 both keep program 0. Both play pitch 60: 12 and 24 ticks.
+        midi(0, 0, on(60)),
+        midi(0, 1, on(60)),
+        // Channel 2 retriggers pitch 64 at tick 0, then holds it for 6 ticks.
+        midi(0, 2, on(64)),
+        midi(0, 2, on(64)),
+        midi(6, 2, off(64)),
+        midi(6, 0, off(60)),
+        midi(12, 1, off(60)),
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        },
+    ];
+    smf.tracks.push(track);
+
+    let song = parse_smf(&smf, &config);
+    assert_eq!(1, song.slices.len());
+    let melodic: Vec<Event> = song.slices[0]
+        .events
+        .iter()
+        .copied()
+        .filter(|e| e.kind() == EventKind::Melodic)
+        .collect();
+    assert_eq!(
+        vec![
+            Event::Melodic {
+                instrument: 0,
+                pitch: 60,
+                duration: ticks_to_duration_bin(24),
+            },
+            Event::Melodic {
+                instrument: 0,
+                pitch: 64,
+                duration: ticks_to_duration_bin(6),
+            },
+        ],
+        melodic
+    );
+}
+
+#[test]
+fn canonical_after_orders_kinds_and_rejects_repeats() {
+    let mel = |instrument: u8, pitch: u8| Event::Melodic {
+        instrument,
+        pitch,
+        duration: 3,
+    };
+    let tempo = Event::Tempo { bin: 1 };
+    let kit = Event::DrumKit { kit: 0 };
+    assert!(canonical_after(None, mel(5, 60)));
+    assert!(canonical_after(Some(tempo), kit));
+    assert!(!canonical_after(Some(tempo), tempo));
+    assert!(!canonical_after(Some(kit), tempo));
+    assert!(canonical_after(Some(kit), Event::Drum { key: 0 }));
+    assert!(canonical_after(Some(Event::Drum { key: 3 }), Event::Drum { key: 4 }));
+    assert!(!canonical_after(Some(Event::Drum { key: 3 }), Event::Drum { key: 3 }));
+    assert!(canonical_after(Some(Event::Drum { key: 64 }), mel(0, 0)));
+    assert!(!canonical_after(Some(mel(0, 0)), Event::Drum { key: 0 }));
+    assert!(canonical_after(Some(mel(5, 60)), mel(5, 61)));
+    assert!(canonical_after(Some(mel(5, 60)), mel(6, 10)));
+    assert!(!canonical_after(Some(mel(5, 60)), mel(5, 60)));
+    assert!(!canonical_after(Some(mel(5, 60)), mel(4, 70)));
+}
+
+/// Every slice that [`parse_smf`] writes passes the [`canonical_after`] rule of the decode mask.
+#[test]
+fn parsed_slices_pass_the_canonical_order_rule() {
+    let config = SliceConfig::new().with_max_events_per_slice(4);
+    let mut events = vec![Event::Tempo { bin: 7 }, Event::DrumKit { kit: 2 }];
+    for key in [9u8, 2, 5] {
+        events.push(Event::Drum { key });
+    }
+    for (instrument, pitch) in [(3u8, 70u8), (0, 64), (3, 60), (0, 60), (7, 40)] {
+        events.push(Event::Melodic {
+            instrument,
+            pitch,
+            duration: ticks_to_duration_bin(12),
+        });
+    }
+    events.sort();
+    let song = SliceSong {
+        song_id: 0,
+        slices: vec![Slice { delta: 0, events }],
+    };
+    let reparsed = parse_smf(&to_smf(&song, &config), &config);
+    assert_eq!(10, reparsed.event_count());
+    for slice in &reparsed.slices {
+        let mut prev = None;
+        for &ev in &slice.events {
+            assert!(canonical_after(prev, ev), "{ev:?} breaks canonical order after {prev:?}");
+            prev = Some(ev);
+        }
+    }
+}
