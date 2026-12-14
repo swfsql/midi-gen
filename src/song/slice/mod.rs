@@ -393,10 +393,11 @@ fn parse_priority(kind: &TrackEventKind<'_>) -> u8 {
             message: MidiMessage::NoteOff { .. },
             ..
         } => 2,
+        // MIDI 1.0 defines a NoteOn with velocity 0 as a NoteOff on every channel, drums included.
         TrackEventKind::Midi {
-            channel,
             message: MidiMessage::NoteOn { vel, .. },
-        } if channel.as_int() as usize != DRUM_LANE && vel.as_int() == 0 => 2,
+            ..
+        } if vel.as_int() == 0 => 2,
         TrackEventKind::Midi {
             message: MidiMessage::NoteOn { .. },
             ..
@@ -496,7 +497,9 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
                     }
                     MidiMessage::NoteOn { key, vel } => {
                         let k = key.as_int();
-                        if !is_drum && vel.as_int() == 0 {
+                        // A velocity-0 NoteOn is a NoteOff on every channel (MIDI 1.0), drums
+                        // included. It never starts a drum hit.
+                        if vel.as_int() == 0 {
                             if let Some(idx) = active_notes.remove(&(ch, k)) {
                                 let dur = beat.saturating_sub(raw_notes[idx].start_beat).max(1);
                                 raw_notes[idx].duration_beat = dur;

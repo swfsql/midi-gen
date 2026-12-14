@@ -289,3 +289,66 @@ fn channel_allocator_handles_more_than_15_instruments_without_touching_drums() {
     assert_eq!(song.note_count(), reparsed.note_count());
     let _ = (NON_DRUM_PROGRAMS[0], DRUM_PROGRAMS[0], DRUM_KEYS[0]);
 }
+
+/// A velocity-0 NoteOn on the drum channel ends the open hit and never starts a new hit.
+#[test]
+fn drum_velocity_zero_note_on_ends_hit_without_phantom_hit() {
+    let config = SliceConfig::new();
+    let mut smf = Smf::new(Header::new(
+        Format::SingleTrack,
+        Timing::Metrical(u15::new(24)),
+    ));
+    let drum_on = |delta: u32, key: u8, vel: u8| TrackEvent {
+        delta: u28::new(delta),
+        kind: TrackEventKind::Midi {
+            channel: u4::new(DRUM_LANE as u8),
+            message: MidiMessage::NoteOn {
+                key: u7::new(key),
+                vel: u7::new(vel),
+            },
+        },
+    };
+    let track = vec![
+        // Hit at tick 0.
+        drum_on(0, 36, 100),
+        // Tick 24: the track writes the next hit before the end of the first hit.
+        drum_on(24, 36, 100),
+        drum_on(0, 36, 0),
+        // Tick 30: end the second hit.
+        drum_on(6, 36, 0),
+        // Tick 40: a velocity-0 NoteOn without an open note has no effect.
+        drum_on(10, 38, 0),
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        },
+    ];
+    smf.tracks.push(track);
+
+    let song = parse_smf(&smf, &config);
+    let key = drum_key_index(36).expect("key 36 is a drum key") as u8;
+    let expected = vec![
+        Slice {
+            delta: 0,
+            events: vec![
+                Event::Tempo {
+                    bin: bpm_to_tempo_bin(DEFAULT_TEMPO_BPM),
+                },
+                Event::DrumKit { kit: 0 },
+                Event::Drum {
+                    key,
+                    duration: ticks_to_duration_bin(24),
+                },
+            ],
+        },
+        Slice {
+            delta: 24,
+            events: vec![Event::Drum {
+                key,
+                duration: ticks_to_duration_bin(6),
+            }],
+        },
+    ];
+    assert_eq!(expected, song.slices);
+    assert_eq!(2, song.note_count());
+}
