@@ -583,6 +583,22 @@ impl<'a> Env<'a> {
                     &sample_dir.join("teacher-forced-sampled.mid"),
                 )
                 .expect("failed to write teacher-forced sampled render");
+
+                // The greedy render shows the model choices without sampling noise.
+                let tf_g = render_teacher_forced_song(
+                    &valid,
+                    &self.plain_device,
+                    seed_song,
+                    tf_limit,
+                    DecodeMode::Greedy,
+                    &mut st.rng,
+                );
+                write_song_mid(
+                    &tf_g,
+                    &self.config.slice,
+                    &sample_dir.join("teacher-forced-greedy.mid"),
+                )
+                .expect("failed to write teacher-forced greedy render");
             }
 
             if !st.emitted_reference {

@@ -14,7 +14,9 @@ Three commits on `neon` landed after the run. `SLICE-003` weights do not load on
 | `328c53b` (v0.9.0) | `Event::Drum` holds only `key`. The `drum_dur` head is gone (eight heads). `to_smf` ends each drum hit after `DRUM_EXPORT_TICKS = 48` or at the next hit on the same key. | Drum duration is not audible (Appendix C). The user decided to drop it. |
 | `d4d1cf3` | `decode_one_slice` masks every head with `canonical_after`. `parse_smf` keeps the longest copy of a melodic `(instrument, pitch)` at one tick. The teacher-forced render uses the real delta. | Generated slices hold no duplicates and no out-of-order events. The data loses `7,769` copies (`0.55%` of melodic notes). Teacher-forced renders stay on the real grid. |
 
-**`SLICE-004`** is a re-baseline. It uses the `SLICE-003` config on the fixed data (`max_windows_per_song = 1`, window `512`, `batch_size = 2`, same LR schedule, `runescape-harmony.mid` as the sample song, about `9.6k` steps). Compare every new direction against `SLICE-004`, not `SLICE-003`. Its `loss/total` does not compare with `SLICE-003`, because the easy phantom targets are gone. Its log line "Loaded 415 songs" must show about `513k` slices, minus the dedup.
+Each checkpoint also writes `teacher-forced-greedy.mid` next to `teacher-forced-sampled.mid`, so the user hears model choices without `T = 1.0` sampling noise.
+
+**`SLICE-004`** is a re-baseline. The first run of a new direction is `SLICE-005`. It uses the `SLICE-003` config on the fixed data (`max_windows_per_song = 1`, window `512`, `batch_size = 2`, same LR schedule, `runescape-harmony.mid` as the sample song, about `9.6k` steps). Compare every new direction against `SLICE-004`, not `SLICE-003`. Its `loss/total` does not compare with `SLICE-003`, because the easy phantom targets are gone. Its log line "Loaded 415 songs" must show about `513k` slices, minus the dedup.
 
 ## The model limit is voice binding, and the representation causes it
 
@@ -38,7 +40,9 @@ Costs list the user's time and GPU time. The agent's implementation time is minu
 ### Direction A (earlier recommendation): voice slots, roster header and per-voice context
 
 1. **Voice = `(channel, program)`.** Measured max is `16` per song, and no song is above `16`. `137` songs play one program on 2+ channels, and the current form merges them. Number the slots in first-onset order in each song.
-2. **Roster header.** Slice 0 declares slot to program for every voice, including voices that enter late (about 7 programs per song first play after onset group 32). Seedless generation picks the ensemble first. Seeded generation can pin it. This replaces the `instr_seen` latch.
+2. **Roster header.** A dedicated header step before musical slice 0 declares slot to program for every voice, including voices that enter late (about 7 programs per song first play after onset group 32). Do not put the roster into slice 0. Voices per song reach p90 `14` and max `16`, above `max_events_per_slice = 12`, so slice 0 would overflow before its first note.
+
+   Seedless generation picks the ensemble first. Seeded generation can pin it. This replaces the `instr_seen` latch.
 3. **Voice pointer.** The 114-way instrument head becomes a 16-way slot head, masked to the declared roster. Canonical order inside a slice becomes `(slot, pitch)`, and `canonical_after` follows.
 4. **Per-voice context tokens** replace `active_harmony`, `active_instruments` and `instr_seen`. One token per voice holds the program embedding, the projection of that voice's held pitches, and ticks since its last onset. The slice encoder and decoder attend over these tokens.
 5. **A kept measurement script in `scripts/`** for the wrong-voice rate and the time to leave the seed song. Run it on `SLICE-004` first. The kill criterion needs this baseline.
@@ -63,9 +67,7 @@ Use the voice slots of A. Fold up to 16 voices into the batch dimension, with a 
 ### Cheap probes
 
 - **`instr_seen` pinning:** pin `instr_seen` to the true roster of `harmony` during `seeded-greedy`. If the jump to `baroque` stops, the latch drives the jump.
-- **`teacher-forced-greedy.mid`:** a greedy teacher-forced render next to the sampled one, so the user hears model choices without `T = 1.0` sampling noise.
-
-These do not gate A. Run them next to it if they help.
+This probe does not gate A. Run it next to A if it helps.
 
 ## Decisions by the user
 

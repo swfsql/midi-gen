@@ -1,5 +1,7 @@
 use super::*;
-use crate::song::slice::{Event, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, parse_smf};
+use crate::song::slice::{
+    Event, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, canonical_after, parse_smf,
+};
 use burn_mamba::prelude::*;
 
 fn tiny_model_config() -> SliceArConfig {
@@ -124,4 +126,35 @@ fn teacher_forced_render_produces_expected_length() {
 
     let rendered = render_teacher_forced_song(&model, &device, &seed, 3, DecodeMode::Greedy, &mut rng);
     assert_eq!(3, rendered.len());
+    let real: Vec<u8> = seed.slices.iter().map(|s| s.delta).collect();
+    let got: Vec<u8> = rendered.slices.iter().map(|s| s.delta).collect();
+    assert_eq!(real, got, "a teacher-forced render must keep the real deltas");
+}
+
+/// Every decoded slice keeps canonical order, even from an untrained model at a high temperature.
+#[test]
+fn decoded_slices_obey_canonical_order() {
+    let device = Device::default();
+    device.seed(11);
+    let cfg = tiny_model_config();
+    let model = cfg.init(&device).valid();
+    let mut rng = ChaCha8Rng::seed_from_u64(2024);
+    let mode = DecodeMode::Sampled {
+        temperature: 3.0,
+        top_p: 1.0,
+    };
+
+    let mut events_seen = 0usize;
+    for _ in 0..4 {
+        let song = rollout_song(&model, &device, None, 12, mode, &mut rng);
+        for slice in &song.slices {
+            let mut prev = None;
+            for &ev in &slice.events {
+                assert!(canonical_after(prev, ev), "{ev:?} breaks canonical order after {prev:?}");
+                prev = Some(ev);
+                events_seen += 1;
+            }
+        }
+    }
+    assert!(events_seen > 0, "the untrained model must emit events for the test to mean anything");
 }
