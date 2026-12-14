@@ -83,7 +83,6 @@ struct StepMetrics {
     pitch: HeadSnapshot,
     dur: HeadSnapshot,
     drum: HeadSnapshot,
-    drum_dur: HeadSnapshot,
     tempo: HeadSnapshot,
     kit: HeadSnapshot,
 }
@@ -97,14 +96,13 @@ impl StepMetrics {
             .register(out.slice_count.clone())
             .register(out.note_count.clone());
 
-        let heads: [&HeadMetrics; 9] = [
+        let heads: [&HeadMetrics; 8] = [
             &out.delta,
             &out.kind,
             &out.instr,
             &out.pitch,
             &out.dur,
             &out.drum,
-            &out.drum_dur,
             &out.tempo,
             &out.kit,
         ];
@@ -148,7 +146,6 @@ impl StepMetrics {
             pitch: read_head(),
             dur: read_head(),
             drum: read_head(),
-            drum_dur: read_head(),
             tempo: read_head(),
             kit: read_head(),
         }
@@ -162,7 +159,6 @@ impl StepMetrics {
             ("pitch", self.pitch),
             ("dur", self.dur),
             ("drum", self.drum),
-            ("drum_dur", self.drum_dur),
             ("tempo", self.tempo),
             ("kit", self.kit),
         ];

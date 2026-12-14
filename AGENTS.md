@@ -30,7 +30,7 @@ Operational constraints for runs (the user runs all training and CUDA runs):
 - **Run directory (`<artifacts>/<name>--NNN`):** holds `ar-` configs, `.bpk`
   records, `ar-tensorboard/`, renders (`sampled`, `greedy`, `teacher-forced`,
   `ground-truth.mid`) and `ar-COMPLETE`. Training optimizes exact unweighted NLL
-  (`loss/total`) across all nine categorical heads.
+  (`loss/total`) across all eight categorical heads.
 
 ## Where to look
 

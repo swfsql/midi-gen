@@ -68,10 +68,7 @@ fn sample_song_a() -> SliceSong {
             Slice {
                 delta: 12,
                 events: vec![
-                    Event::Drum {
-                        key: 8,
-                        duration: ticks_to_duration_bin(6),
-                    },
+                    Event::Drum { key: 8 },
                     Event::Melodic {
                         instrument: 5,
                         pitch: 64,
@@ -93,10 +90,7 @@ fn sample_song_a() -> SliceSong {
             },
             Slice {
                 delta: 12,
-                events: vec![Event::Drum {
-                    key: 10,
-                    duration: ticks_to_duration_bin(3),
-                }],
+                events: vec![Event::Drum { key: 10 }],
             },
         ],
     }
@@ -301,7 +295,7 @@ fn autodiff_step_produces_finite_loss_and_gradients_across_all_parts() {
     assert!(model.delta_head.weight.grad(&grads).is_some());
     assert!(model.heads.kind_head.weight.grad(&grads).is_some());
     assert!(model.heads.pitch_head.weight.grad(&grads).is_some());
-    assert!(model.heads.drum_dur_head.weight.grad(&grads).is_some());
+    assert!(model.heads.drum_head.weight.grad(&grads).is_some());
     assert!(model.enc_ctx.harmony.as_ref().unwrap().weight.grad(&grads).is_some());
     assert!(model.enc_ctx.instruments.as_ref().unwrap().weight.grad(&grads).is_some());
     assert!(model.enc_ctx.beat_phase.as_ref().unwrap().weight.grad(&grads).is_some());

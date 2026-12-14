@@ -188,13 +188,7 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
             EventKind::Drum => {
                 let drum_logits = read_logits_1d(model.heads.drum_logits_2d(&u_1d));
                 let key = pick_from_logits(&drum_logits, mode, rng) as u8;
-                let dur_logits = read_logits_1d(
-                    model
-                        .heads
-                        .drum_dur_logits_2d(&u_1d, &[key], &model.event_embed),
-                );
-                let dur = pick_from_logits(&dur_logits, mode, rng) as u8;
-                Event::Drum { key, duration: dur }
+                Event::Drum { key }
             }
             EventKind::Tempo => {
                 let tempo_logits = read_logits_1d(model.heads.tempo_logits_2d(&u_1d));

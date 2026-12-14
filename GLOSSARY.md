@@ -83,8 +83,7 @@ _Avoid_: seed, start token
 
 **Output head**:
 One categorical factor of the next slice distribution, with its exact NLL loss.
-Examples: `delta`, `kind`, `instr`, `pitch`, `dur`, `drum`, `drum_dur`,
-`tempo`, `kit`.
+Examples: `delta`, `kind`, `instr`, `pitch`, `dur`, `drum`, `tempo`, `kit`.
 _Avoid_: head (alone)
 
 ### Training and generation

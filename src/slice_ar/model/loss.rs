@@ -26,8 +26,6 @@ pub struct SliceLogits {
     pub dur_nlc: Tensor<3>,
     /// Drum key logits, `[n, l, NUM_DRUM_KEYS]`.
     pub drum_nlc: Tensor<3>,
-    /// Drum duration logits conditioned on drum key, `[n, l, DURATION_BINS]`.
-    pub drum_dur_nlc: Tensor<3>,
     /// Tempo bin logits, `[n, l, TEMPO_BINS]`.
     pub tempo_nlc: Tensor<3>,
     /// Drum kit logits, `[n, l, NUM_DRUM_KITS]`.
@@ -68,8 +66,6 @@ pub struct SliceLossOutput {
     pub dur: HeadMetrics,
     /// Drum key head metrics.
     pub drum: HeadMetrics,
-    /// Drum duration head metrics.
-    pub drum_dur: HeadMetrics,
     /// Tempo head metrics.
     pub tempo: HeadMetrics,
     /// Drum kit head metrics.
@@ -190,11 +186,6 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
         targets.drum_bml.clone().reshape([nl]),
         drum_mask.clone(),
     );
-    let (drum_dur_sum, drum_dur) = head_nll_sum(
-        logits.drum_dur_nlc.reshape([nl, dur_c]),
-        targets.dur_bml.clone().reshape([nl]),
-        drum_mask.clone(),
-    );
     let (tempo_sum, tempo) = head_nll_sum(
         logits.tempo_nlc.reshape([nl, tempo_c]),
         targets.tempo_bml.clone().reshape([nl]),
@@ -212,7 +203,6 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
         + pitch_sum
         + dur_sum
         + drum_sum
-        + drum_dur_sum
         + tempo_sum
         + kit_sum;
 
@@ -240,7 +230,6 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
         pitch,
         dur,
         drum,
-        drum_dur,
         tempo,
         kit,
     }

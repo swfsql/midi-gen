@@ -211,13 +211,6 @@ impl SliceArConfig {
             drum_head: LinearConfig::new(d_inner, NUM_DRUM_KEYS)
                 .with_bias(true)
                 .init(device),
-            cond_drum: LinearConfig::new(d_inner, d_inner)
-                .with_bias(false)
-                .init(device),
-            drum_dur_norm: RmsNormConfig::new(d_inner).init(device),
-            drum_dur_head: LinearConfig::new(d_inner, DURATION_BINS)
-                .with_bias(true)
-                .init(device),
             tempo_head: LinearConfig::new(d_inner, TEMPO_BINS)
                 .with_bias(true)
                 .init(device),
@@ -339,8 +332,8 @@ impl EventEmbed {
             + self.pitch.forward(pitch_nl)
             + self.pc.forward(pc_nl)
             + self.oct.forward(oct_nl)
-            + e_dur.clone();
-        let e_drum = self.drum.forward(drum_nl) + e_dur;
+            + e_dur;
+        let e_drum = self.drum.forward(drum_nl);
         let e_tempo = self.tempo.forward(tempo_nl);
         let e_kit = self.kit.forward(kit_nl);
 
@@ -377,9 +370,8 @@ impl EventEmbed {
                     oct[row] = (p as usize / PITCH_CLASS_BINS) as i32;
                     dur[row] = duration as i32;
                 }
-                Event::Drum { key, duration } => {
+                Event::Drum { key } => {
                     drum[row] = key as i32;
-                    dur[row] = duration as i32;
                 }
                 Event::Tempo { bin } => {
                     tempo[row] = bin as i32;
@@ -451,12 +443,6 @@ pub struct EventHeads {
     pub dur_head: Linear,
     /// Drum key projection (`d_inner -> 65`).
     pub drum_head: Linear,
-    /// Drum key conditioning map into the drum duration head (`d_inner -> d_inner`).
-    pub cond_drum: Linear,
-    /// RMSNorm before the drum duration head.
-    pub drum_dur_norm: RmsNorm,
-    /// Drum duration projection (`d_inner -> 40`).
-    pub drum_dur_head: Linear,
     /// Tempo bin projection (`d_inner -> 48`).
     pub tempo_head: Linear,
     /// Drum kit projection (`d_inner -> 7`).
@@ -563,26 +549,6 @@ impl EventHeads {
     /// Compute single-slot drum key logits `[b, 65]`.
     pub fn drum_logits_2d(&self, u_bd: &Tensor<2>) -> Tensor<2> {
         self.drum_head.forward(u_bd.clone())
-    }
-
-    /// Compute single-slot drum duration logits `[b, 40]` conditioned on `drum_b`.
-    pub fn drum_dur_logits_2d(
-        &self,
-        u_bd: &Tensor<2>,
-        drum_b: &[u8],
-        embed: &EventEmbed,
-    ) -> Tensor<2> {
-        let [b, d] = u_bd.dims();
-        let plain = u_bd.device().inner();
-        let drum_i: Vec<i32> = drum_b.iter().map(|&k| k as i32).collect();
-        let drum_b1 = Tensor::<2, Int>::from_data(TensorData::new(drum_i, [b, 1]), &plain);
-        let e_b1d = embed.drum.forward(drum_b1);
-        let u_dd_b1d = self
-            .drum_dur_norm
-            .forward(u_bd.clone().reshape([b, 1, d]) + self.cond_drum.forward(e_b1d));
-        self.drum_dur_head
-            .forward(u_dd_b1d)
-            .reshape([b, DURATION_BINS])
     }
 
     /// Compute single-slot tempo logits `[b, 48]`.
@@ -936,15 +902,6 @@ impl SliceAr {
         let dur_nlc = self.heads.dur_head.forward(u_dur_nld);
 
         let drum_nlc = self.heads.drum_head.forward(u_nld.clone());
-        let e_drum_nld = self
-            .event_embed
-            .drum
-            .forward(dec_targets.drum_bml.clone().reshape([n, l]));
-        let u_drum_dur_nld = self
-            .heads
-            .drum_dur_norm
-            .forward(u_nld.clone() + self.heads.cond_drum.forward(e_drum_nld));
-        let drum_dur_nlc = self.heads.drum_dur_head.forward(u_drum_dur_nld);
 
         let tempo_nlc = self.heads.tempo_head.forward(u_nld.clone());
         let kit_nlc = self.heads.kit_head.forward(u_nld);
@@ -956,7 +913,6 @@ impl SliceAr {
             pitch_nlc,
             dur_nlc,
             drum_nlc,
-            drum_dur_nlc,
             tempo_nlc,
             kit_nlc,
         }

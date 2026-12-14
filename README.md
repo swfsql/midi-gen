@@ -10,7 +10,7 @@ The Mamba-3 temporal stack comes from
 Each MIDI file parses into beat-relative simultaneity **slices** at `PPQ = 24`
 ticks per quarter note. Each slice holds a delta time (`0..=48` ticks) and a
 canonically sorted list of events (`Tempo`, `DrumKit`, `Drum`, and `Melodic`).
-Both melodic notes and drum hits carry quantized durations.
+Melodic notes carry quantized durations. Drum hits carry no duration.
 
 The model separates intra-slice structure from temporal progression:
 

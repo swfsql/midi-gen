@@ -32,7 +32,7 @@ Each event belongs to one of five kinds (`EventKind`):
 
 - `0` (`End`): ends the event list of a slice.
 - `1` (`Melodic`): `(instrument: 0..114, pitch: 0..128, duration: 0..40)`.
-- `2` (`Drum`): `(drum_key: 0..65, duration: 0..40)`.
+- `2` (`Drum`): `(drum_key: 0..65)`. General MIDI drum sounds are one-shot samples, so a drum hit has no duration.
 - `3` (`Tempo`): `(tempo_bin: 0..48)`.
 - `4` (`DrumKit`): `(kit: 0..7)`.
 
@@ -48,7 +48,7 @@ Within one timestamp, events sort deterministically:
 
 1. `Tempo` (at most one).
 2. `DrumKit` (at most one).
-3. `Drum` sorted by `(drum_key, duration)`.
+3. `Drum` sorted by `drum_key`.
 4. `Melodic` sorted by `(instrument, pitch, duration)`.
 
 Duplicate identical events at the same timestamp collapse to one event.
@@ -82,7 +82,7 @@ An overlapping onset on the same `(channel, key)` closes the earlier note first.
 Each event maps to `d_inner` (default `256`):
 
 - `Melodic`: `E_kind(1) + E_instr(i) + E_group(group(i)) + E_pc(p % 12) + E_oct(p / 12) + E_pitch(p) + E_dur(d)`.
-- `Drum`: `E_kind(2) + E_drum(k) + E_dur(d)`.
+- `Drum`: `E_kind(2) + E_drum(k)`.
 - `Tempo`: `E_kind(3) + E_tempo(b)`.
 - `DrumKit`: `E_kind(4) + E_kit(c)`.
 - `End` / pad: `E_kind(0)`.
@@ -126,8 +126,7 @@ From temporal context `h_m` (`[B, M, d_model]`):
      - `pitch | instr`: `u_p = norm(u + W_ci(E_instr + E_group))`, then `128`-way softmax from `W_pitch(u_p) + broadcast_pc(W_pc(u_p)) + broadcast_oct(W_oct(u_p))`.
      - `dur | instr, pitch`: `u_d = norm(u_p + W_cp(E_pc + E_oct + E_pitch))`, then `40`-way softmax from `W_dur(u_d)`.
    - `Drum`:
-     - `drum_key`: `65`-way softmax from `W_drum(u)`.
-     - `drum_dur | drum_key`: `u_dd = norm(u + W_cd(E_drum))`, then `40`-way softmax from `W_drum_dur(u_dd)`.
+     - `drum_key`: `65`-way softmax from `W_drum(u)`. A drum hit has no duration.
    - `Tempo`: `48`-way softmax from `W_tempo(u)`.
    - `DrumKit`: `7`-way softmax from `W_kit(u)`.
 
@@ -152,7 +151,7 @@ Metrics log per-head NLL, per-head argmax accuracy, NLL per slice, and NLL per n
 
 ## Checks
 
-1. **MIDI round-trip**: parse synthetic and multi-tempo MIDI to `SliceSong` and export back to `.mid`. Check timing, tempo changes, drums with durations, and overflow splitting.
+1. **MIDI round-trip**: parse synthetic and multi-tempo MIDI to `SliceSong` and export back to `.mid`. Check timing, tempo changes, drums, and overflow splitting.
 2. **Forward-step parity**: tiny `SliceAr` `forward_temporal` matches `prime` + `step` slice by slice across chunk boundaries. Sequential slot decoding matches parallel teacher-forced decoding.
 3. **Batch independence**: right-padded batch outputs match single-song outputs for every row.
 4. **Autodiff and finite guards**: one training step produces finite loss and gradients on encoder, Mamba-3, and decoder parameters. Inference on `model.valid()` stays off autodiff.

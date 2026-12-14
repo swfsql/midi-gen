@@ -81,10 +81,7 @@ fn synthetic_song() -> SliceSong {
                 delta: 12,
                 events: vec![
                     Event::DrumKit { kit: 0 },
-                    Event::Drum {
-                        key: 8,
-                        duration: ticks_to_duration_bin(6),
-                    },
+                    Event::Drum { key: 8 },
                     Event::Melodic {
                         instrument: 0,
                         pitch: 64,

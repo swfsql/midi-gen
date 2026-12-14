@@ -143,9 +143,8 @@ impl SliceBatch {
                             oct_host[idx] = (p_usize / PITCH_CLASS_BINS) as i32;
                             dur_host[idx] = duration as i32;
                         }
-                        Event::Drum { key, duration } => {
+                        Event::Drum { key } => {
                             drum_host[idx] = key as i32;
-                            dur_host[idx] = duration as i32;
                         }
                         Event::Tempo { bin } => {
                             tempo_host[idx] = bin as i32;

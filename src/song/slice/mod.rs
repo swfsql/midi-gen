@@ -5,7 +5,9 @@
 //! Each slice holds a delta time (`0..=48` ticks) and a canonically sorted list of [`Event`]
 //! values that start at that beat tick.
 //!
-//! Both melodic notes and drum hits carry a quantized duration bin from [`DURATION_TICKS`].
+//! Melodic notes carry a quantized duration bin from [`DURATION_TICKS`].
+//! Drum hits carry no duration, because General MIDI drum sounds are one-shot samples.
+//! [`to_smf`] ends each drum hit after [`DRUM_EXPORT_TICKS`] or at the next hit on the same key.
 //! Melodic voices identify directly by their instrument index in [`NON_DRUM_PROGRAMS`].
 //! MIDI export assigns active instruments to channels `0..15` while keeping channel `9` for
 //! drums.
@@ -78,6 +80,12 @@ pub const DEFAULT_TEMPO_BPM: f64 = 120.0;
 /// The default velocity written by [`to_smf`].
 const EXPORT_VELOCITY: u8 = 96;
 
+/// The drum hit length written by [`to_smf`], in beat ticks (two quarter notes).
+///
+/// A General MIDI synth plays a drum sample to its end, so this length is not audible there.
+/// A synth that stops drum samples at note-off lets cymbals ring for this time.
+pub const DRUM_EXPORT_TICKS: u32 = 48;
+
 /// The tick multiplier used by [`to_smf`] (`24 * 20 = 480` TPQN).
 const EXPORT_TICK_SCALE: u32 = 20;
 
@@ -115,7 +123,7 @@ pub enum EventKind {
     End = 0,
     /// A melodic note onset with instrument, pitch, and duration.
     Melodic = 1,
-    /// A drum hit with drum key and duration.
+    /// A drum hit with a drum key.
     Drum = 2,
     /// A tempo setting or tempo change.
     Tempo = 3,
@@ -153,12 +161,10 @@ pub enum Event {
         /// Index in [`DRUM_PROGRAMS`].
         kit: u8,
     },
-    /// Strike a percussion sound with a quantized duration.
+    /// Strike a one-shot percussion sound.
     Drum {
         /// Index in [`DRUM_KEYS`].
         key: u8,
-        /// Index in [`DURATION_TICKS`].
-        duration: u8,
     },
     /// Strike a melodic note with a quantized duration.
     Melodic {
@@ -576,10 +582,7 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
     for note in raw_notes {
         let dur_bin = ticks_to_duration_bin(note.duration_beat.min(u32::MAX as u64) as u32);
         let event = if note.is_drum {
-            Event::Drum {
-                key: note.key,
-                duration: dur_bin,
-            }
+            Event::Drum { key: note.key }
         } else {
             Event::Melodic {
                 instrument: note.instrument,
@@ -746,12 +749,11 @@ pub fn to_smf(song: &SliceSong, config: &SliceConfig) -> Smf<'static> {
                     });
                     order += 1;
                 }
-                Event::Drum { key, duration } => {
+                Event::Drum { key } => {
                     let Some(&midi_key) = DRUM_KEYS.get(key as usize) else {
                         continue;
                     };
-                    let dur_ticks = duration_bin_to_ticks(duration) as u64 * EXPORT_TICK_SCALE as u64;
-                    let end_tick = start_tick + dur_ticks.max(1);
+                    let end_tick = start_tick + DRUM_EXPORT_TICKS as u64 * EXPORT_TICK_SCALE as u64;
                     let ch = DRUM_LANE as u8;
                     if let Some(&prev_off_idx) = pending_offs.get(&(ch, midi_key))
                         && events[prev_off_idx].tick > start_tick
@@ -894,9 +896,7 @@ pub fn is_valid_event(ev: Event) -> bool {
     match ev {
         Event::Tempo { bin } => (bin as usize) < TEMPO_BINS,
         Event::DrumKit { kit } => (kit as usize) < NUM_DRUM_KITS,
-        Event::Drum { key, duration } => {
-            (key as usize) < NUM_DRUM_KEYS && (duration as usize) < DURATION_BINS
-        }
+        Event::Drum { key } => (key as usize) < NUM_DRUM_KEYS,
         Event::Melodic {
             instrument,
             pitch,

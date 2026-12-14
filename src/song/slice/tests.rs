@@ -32,10 +32,7 @@ fn parse_and_export_round_trip_preserves_tempo_drums_and_melody() {
                         bin: bpm_to_tempo_bin(100.0),
                     },
                     Event::DrumKit { kit: 1 },
-                    Event::Drum {
-                        key: 8,
-                        duration: ticks_to_duration_bin(6),
-                    },
+                    Event::Drum { key: 8 },
                     Event::Melodic {
                         instrument: 0,
                         pitch: 60,
@@ -269,10 +266,7 @@ fn channel_allocator_handles_more_than_15_instruments_without_touching_drums() {
         slices.push(Slice {
             delta: 24,
             events: vec![
-                Event::Drum {
-                    key: 0,
-                    duration: ticks_to_duration_bin(6),
-                },
+                Event::Drum { key: 0 },
                 Event::Melodic {
                     instrument: instr,
                     pitch: 60,
@@ -290,7 +284,7 @@ fn channel_allocator_handles_more_than_15_instruments_without_touching_drums() {
     let _ = (NON_DRUM_PROGRAMS[0], DRUM_PROGRAMS[0], DRUM_KEYS[0]);
 }
 
-/// A velocity-0 NoteOn on the drum channel ends the open hit and never starts a new hit.
+/// A velocity-0 NoteOn on the drum channel is a note-off and never starts a new hit.
 #[test]
 fn drum_velocity_zero_note_on_ends_hit_without_phantom_hit() {
     let config = SliceConfig::new();
@@ -335,18 +329,12 @@ fn drum_velocity_zero_note_on_ends_hit_without_phantom_hit() {
                     bin: bpm_to_tempo_bin(DEFAULT_TEMPO_BPM),
                 },
                 Event::DrumKit { kit: 0 },
-                Event::Drum {
-                    key,
-                    duration: ticks_to_duration_bin(24),
-                },
+                Event::Drum { key },
             ],
         },
         Slice {
             delta: 24,
-            events: vec![Event::Drum {
-                key,
-                duration: ticks_to_duration_bin(6),
-            }],
+            events: vec![Event::Drum { key }],
         },
     ];
     assert_eq!(expected, song.slices);
