@@ -2,7 +2,7 @@
 
 The overhaul works end to end. `loss/total` fell from `12.5` to `0.41` on a smooth log-linear line, and every head except `tempo` passed 90% accuracy. Teacher-forced recall on the sample song climbs over the whole run.
 
-This handoff is for the next design session. The user runs `SLICE-004` in parallel (see [Status](#status-after-slice-003)). Appendix A labels where every number comes from. Re-measure any number before you build on it.
+This handoff is for the next design session. The session builds Direction A, and `SLICE-004` is the first run of Direction A (see [Status](#status-after-slice-003)). Appendix A labels where every number comes from. Re-measure any number before you build on it.
 
 ## Status after SLICE-003
 
@@ -16,7 +16,9 @@ Three commits on `neon` landed after the run. `SLICE-003` weights do not load on
 
 Each checkpoint also writes `teacher-forced-greedy.mid` next to `teacher-forced-sampled.mid`, so the user hears model choices without `T = 1.0` sampling noise.
 
-**`SLICE-004`** is a re-baseline. The first run of a new direction is `SLICE-005`. It uses the `SLICE-003` config on the fixed data (`max_windows_per_song = 1`, window `512`, `batch_size = 2`, same LR schedule, `runescape-harmony.mid` as the sample song, about `9.6k` steps). Compare every new direction against `SLICE-004`, not `SLICE-003`. Its `loss/total` does not compare with `SLICE-003`, because the easy phantom targets are gone. Its log line "Loaded 415 songs" must show about `513k` slices, minus the dedup.
+**No training run uses these three commits alone.** The user decided to build Direction A on top of them and train it as `SLICE-004`. Keep the `SLICE-003` scope: `max_windows_per_song = 1`, window `512`, `batch_size = 2`, the same LR schedule, `runescape-harmony.mid` as the sample song, about `9.6k` steps, and VRAM at or below `4.6 GB`.
+
+`SLICE-003` is the baseline for `SLICE-004`. A difference between the two includes the three commits as well as Direction A. The `loss/total` of `SLICE-004` does not compare with `SLICE-003`, because the easy phantom targets are gone. Compare on `harmony` renders. The log line "Loaded 415 songs" of `SLICE-004` must show about `513k` slices, minus the dedup.
 
 ## The model limit is voice binding, and the representation causes it
 
@@ -45,7 +47,7 @@ Costs list the user's time and GPU time. The agent's implementation time is minu
    Seedless generation picks the ensemble first. Seeded generation can pin it. This replaces the `instr_seen` latch.
 3. **Voice pointer.** The 114-way instrument head becomes a 16-way slot head, masked to the declared roster. Canonical order inside a slice becomes `(slot, pitch)`, and `canonical_after` follows.
 4. **Per-voice context tokens** replace `active_harmony`, `active_instruments` and `instr_seen`. One token per voice holds the program embedding, the projection of that voice's held pitches, and ticks since its last onset. The slice encoder and decoder attend over these tokens.
-5. **A kept measurement script in `scripts/`** for the wrong-voice rate and the time to leave the seed song. Run it on `SLICE-004` first. The kill criterion needs this baseline.
+5. **A kept measurement script in `scripts/`** for the wrong-voice rate and the time to leave the seed song. Run it on the `SLICE-003` renders first. The kill criterion needs this baseline. Those renders come from the old decoder (no mask, and the teacher-forced render used the predicted delta), so align notes by onset order, not by exact tick.
 
 - **Kill criterion:** at about `e47` on `harmony`, the in-ensemble wrong-voice rate under teacher forcing stays at or above `10%`, or `seeded-greedy` still leaves the song within about 10 slices.
 - **Cost:** about 1 h of user review and launch, then about 7 h of unattended GPU.
@@ -80,7 +82,7 @@ This probe does not gate A. Run it next to A if it helps.
 | Source | Numbers | Status |
 | --- | --- | --- |
 | `SLICE-003` TensorBoard and `train.log` | loss curve, head accuracies, `733,049` slices | Exact. The slice count predates `fb1ef38`. |
-| Earlier sessions (scripts discarded, three metrics: aligned onset groups, in-order LCS, exact tick) | `61.7 / 13.6 / 4.0 / 20.7%`, the jump to `baroque`, 2–6 slices | Not re-measured. Re-measure on `SLICE-004`. |
+| Earlier sessions (scripts discarded, three metrics: aligned onset groups, in-order LCS, exact tick) | `61.7 / 13.6 / 4.0 / 20.7%`, the jump to `baroque`, 2–6 slices | Not re-measured. Re-measure on the `SLICE-003` renders with the kept script of Direction A. |
 | Earlier sessions, never confirmed | seedless delta collapse (median `3` ticks, `99.9 → 112` BPM), a duplicate at slice 43 | Unverified. The duplicate class is now impossible (`d4d1cf3`). |
 | This session (`tools/`, Appendix D) | Appendices B and C | Measured. Approximate, because the Python parse is not the Rust parse. |
 
