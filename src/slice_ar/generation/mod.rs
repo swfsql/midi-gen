@@ -1,14 +1,18 @@
 //! Autoregressive song generation, teacher-forced diagnostic renders, and MIDI file export.
 //!
 //! All generation runs on `model.valid()` on a plain device so no autodiff graph steps accumulate.
+//!
+//! A free run first fixes the [`Roster`]. A seeded run pins the roster of the seed song. A
+//! seedless run decodes it from the start latents. Every slice decode then masks the voice head to
+//! the active voices, so a free run cannot add an instrument after the roster step.
 
 use crate::cli::AppArgs;
-use crate::slice_ar::model::batch::SliceBatch;
-use crate::slice_ar::model::{SliceAr, SliceArConfig};
-use crate::song::instruments::{NUM_DRUM_KEYS, NUM_MELODIC_INSTRUMENTS};
+use crate::slice_ar::model::batch::{BatchRow, ROSTER_END_CLASS, SliceBatch};
+use crate::slice_ar::model::{SliceAr, SliceArConfig, roster_tensors};
+use crate::song::instruments::NUM_DRUM_KEYS;
 use crate::song::slice::{
-    EVENT_KIND_BINS, Event, EventKind, PITCH_BINS, SLICE_CONTEXT_DIM, Slice, SliceConfig,
-    SliceContextTracker, SliceSong, canonical_after, to_smf,
+    EVENT_KIND_BINS, Event, EventKind, MAX_VOICES, PITCH_BINS, Roster, SLICE_CONTEXT_DIM, Slice,
+    SliceConfig, SliceContextTracker, SliceSong, canonical_after, to_smf,
 };
 use burn::prelude::*;
 use burn::tensor::DType;
@@ -140,6 +144,61 @@ pub fn pick_from_logits<R: Rng + ?Sized>(logits: &[f32], mode: DecodeMode, rng: 
     }
 }
 
+/// A [`Roster`] with its voice keys, computed once for each decode.
+pub struct RosterKeys {
+    /// The roster of the song.
+    pub roster: Roster,
+    /// The voice keys of the roster, `[1, MAX_VOICES, d_inner]`.
+    keys_1vd: Tensor<3>,
+    /// `true` on each active voice, `[1, MAX_VOICES]`.
+    active_1v: Tensor<2, Bool>,
+}
+
+impl RosterKeys {
+    /// Compute the voice keys of `roster` with the event embeddings of `model`.
+    pub fn new(model: &SliceAr, roster: &Roster, device: &Device) -> Self {
+        let (instr_1v, group_1v, active_1v) = roster_tensors(roster, device);
+        Self {
+            roster: *roster,
+            keys_1vd: model.event_embed.roster_keys(instr_1v, group_1v),
+            active_1v,
+        }
+    }
+}
+
+/// Decode a [`Roster`] autoregressively from the temporal context `h_1d` before the roster step.
+///
+/// Position `j` picks the instrument of voice `j` or `End`. The decode stops at `End` or after
+/// [`MAX_VOICES`] voices.
+pub fn decode_roster<R: Rng + ?Sized>(
+    model: &SliceAr,
+    h_1d: &Tensor<2>,
+    mode: DecodeMode,
+    rng: &mut R,
+) -> Roster {
+    assert!(!h_1d.is_autodiff(), "generation must run on model.valid()");
+    let device = h_1d.device();
+    let mut programs: Vec<u8> = Vec::new();
+    let mut prefix: Option<Tensor<3>> = None;
+    while programs.len() < MAX_VOICES {
+        let u_1jd = model.roster_decoder_hidden(h_1d, prefix.clone());
+        let len = u_1jd.dims()[1];
+        let d = u_1jd.dims()[2];
+        let u_1d = u_1jd.narrow(1, len - 1, 1).reshape([1, d]);
+        let logits = read_logits_1d(model.heads.roster_logits_2d(&u_1d));
+        let class = pick_from_logits(&logits, mode, rng);
+        if class == ROSTER_END_CLASS {
+            break;
+        }
+        programs.push(class as u8);
+        if programs.len() < MAX_VOICES {
+            let keys = RosterKeys::new(model, &Roster::from_programs(&programs), &device);
+            prefix = Some(keys.keys_1vd.narrow(1, 0, programs.len()));
+        }
+    }
+    Roster::from_programs(&programs)
+}
+
 /// Decode one complete [`Slice`] autoregressively from temporal context `h_1d` (`[1, d_model]`).
 ///
 /// Advances `tracker` by the drawn `delta`, takes the causal context snapshot for decoder
@@ -148,12 +207,15 @@ pub fn pick_from_logits<R: Rng + ?Sized>(logits: &[f32], mode: DecodeMode, rng: 
 /// in a teacher-forced render, which matches the decoder conditioning of training.
 ///
 /// Every head is masked with [`canonical_after`], so the slice keeps canonical order and holds
-/// no duplicate drum key or melodic `(instrument, pitch)`.
+/// no duplicate drum key or melodic `(voice, pitch)`. The voice head is also masked to the active
+/// voices of `roster`.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_one_slice<R: Rng + ?Sized>(
     model: &SliceAr,
     h_1d: &Tensor<2>,
     forced_delta: Option<u8>,
     tracker: &mut SliceContextTracker,
+    roster: &RosterKeys,
     mode: DecodeMode,
     rng: &mut R,
 ) -> (Slice, [f32; SLICE_CONTEXT_DIM]) {
@@ -177,22 +239,24 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
     for _slot in 0..model.max_events_per_slice {
         let prev = events.last().copied();
         let allowed = |ev: Event| canonical_after(prev, ev);
-        let melodic = |instrument: usize, pitch: usize| Event::Melodic {
-            instrument: instrument as u8,
+        let melodic = |voice: usize, pitch: usize| Event::Melodic {
+            voice: voice as u8,
             pitch: pitch as u8,
             duration: 0,
         };
         let pitch_ok =
-            |i: usize| -> Vec<bool> { (0..PITCH_BINS).map(|p| allowed(melodic(i, p))).collect() };
-        let instr_ok: Vec<bool> = (0..NUM_MELODIC_INSTRUMENTS)
-            .map(|i| pitch_ok(i).into_iter().any(|ok| ok))
+            |v: usize| -> Vec<bool> { (0..PITCH_BINS).map(|p| allowed(melodic(v, p))).collect() };
+        let voice_ok: Vec<bool> = (0..MAX_VOICES)
+            .map(|v| {
+                roster.roster.is_active(v as u8) && pitch_ok(v).into_iter().any(|ok| ok)
+            })
             .collect();
         let drum_ok: Vec<bool> = (0..NUM_DRUM_KEYS)
             .map(|k| allowed(Event::Drum { key: k as u8 }))
             .collect();
         let kind_ok: Vec<bool> = (0..EVENT_KIND_BINS)
             .map(|k| match EventKind::from_index(k) {
-                Some(EventKind::Melodic) => instr_ok.iter().any(|&ok| ok),
+                Some(EventKind::Melodic) => voice_ok.iter().any(|&ok| ok),
                 Some(EventKind::Drum) => drum_ok.iter().any(|&ok| ok),
                 Some(EventKind::Tempo) => allowed(Event::Tempo { bin: 0 }),
                 Some(EventKind::DrumKit) => allowed(Event::DrumKit { kit: 0 }),
@@ -208,14 +272,22 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
         let ev = match kind {
             EventKind::End => break,
             EventKind::Melodic => {
-                let instr_logits =
-                    masked(read_logits_1d(model.heads.instr_logits_2d(&u_1d)), &instr_ok);
-                let instr = pick_from_logits(&instr_logits, mode, rng) as u8;
-                let (pitch_t, u_p) =
-                    model
-                        .heads
-                        .pitch_logits_2d(&u_1d, &[instr], &model.event_embed);
-                let pitch_logits = masked(read_logits_1d(pitch_t), &pitch_ok(instr as usize));
+                let voice_logits = masked(
+                    read_logits_1d(model.heads.voice_logits_2d(
+                        &u_1d,
+                        &roster.keys_1vd,
+                        &roster.active_1v,
+                    )),
+                    &voice_ok,
+                );
+                let voice = pick_from_logits(&voice_logits, mode, rng) as u8;
+                let (pitch_t, u_p) = model.heads.pitch_logits_2d(
+                    &u_1d,
+                    &[voice],
+                    &roster.roster,
+                    &model.event_embed,
+                );
+                let pitch_logits = masked(read_logits_1d(pitch_t), &pitch_ok(voice as usize));
                 let pitch = pick_from_logits(&pitch_logits, mode, rng) as u8;
                 let dur_logits = read_logits_1d(
                     model
@@ -224,7 +296,7 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
                 );
                 let dur = pick_from_logits(&dur_logits, mode, rng) as u8;
                 Event::Melodic {
-                    instrument: instr,
+                    voice,
                     pitch,
                     duration: dur,
                 }
@@ -248,7 +320,9 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
         };
 
         events.push(ev);
-        let emb_11d = model.event_embed.embed_events_batch(&[ev], &device);
+        let emb_11d = model
+            .event_embed
+            .embed_events_batch(&[ev], &roster.roster, &device);
         prev_embs = Some(match prev_embs {
             Some(prev) => Tensor::cat(vec![prev, emb_11d], 1),
             None => emb_11d,
@@ -259,24 +333,53 @@ pub fn decode_one_slice<R: Rng + ?Sized>(
     (Slice { delta, events }, ctx_snap)
 }
 
-/// Generate one song by priming start latents, optionally teacher-forcing a seed prefix, and
-/// free-running for `max_generated_slices` slices.
+/// Generate one song: prime the start latents, fix the roster, optionally teacher-force a seed
+/// prefix, and free-run for `max_generated_slices` slices.
+///
+/// With `roster = Some(r)` the roster step pins `r`. With `None` the model decodes the roster
+/// from the start latents under `mode`. A seed needs a pinned roster, because its melodic events
+/// name the voices of that roster.
 pub fn rollout_song<R: Rng + ?Sized>(
     model: &SliceAr,
     device: &Device,
+    roster: Option<&Roster>,
     seed: Option<&[Slice]>,
     max_generated_slices: usize,
     mode: DecodeMode,
     rng: &mut R,
 ) -> SliceSong {
     assert!(!device.is_autodiff(), "generation must run on a plain device");
+    assert!(
+        seed.is_none() || roster.is_some(),
+        "a seeded rollout needs the roster of the seed song"
+    );
     let caches = model.layers.zero_caches(1, device);
     let mut cursors = ClassCursors::stream();
-    let (h_init, mut caches) = model.prime(1, caches, &mut cursors);
+    let (h_init, caches) = model.prime(1, caches, &mut cursors);
+
+    let roster = match roster {
+        Some(r) => *r,
+        None => {
+            let h_1d = h_init
+                .as_ref()
+                .expect("a seedless rollout needs start latents to decode the roster");
+            decode_roster(model, h_1d, mode, rng)
+        }
+    };
+    let keys = RosterKeys::new(model, &roster, device);
+
+    // The roster step supplies the context that predicts slice 0.
+    let roster_row = BatchRow {
+        roster: &roster,
+        slices: &[],
+        context: &[],
+    };
+    let roster_batch = SliceBatch::from_rows(&[roster_row], true, model.max_events_per_slice, device);
+    let (h_first, mut caches) = model.step(&roster_batch, caches, &mut cursors);
+    let mut h_1d = h_first;
 
     let mut tracker = SliceContextTracker::new();
     let mut out_slices: Vec<Slice> = Vec::new();
-    let mut h_opt = h_init;
 
     let seed_slices = seed.unwrap_or(&[]);
     let total_slices = seed_slices.len() + max_generated_slices;
@@ -289,41 +392,37 @@ pub fn rollout_song<R: Rng + ?Sized>(
             tracker.apply_events(&s.events);
             (s, snap)
         } else {
-            let h_1d = h_opt
-                .as_ref()
-                .expect("start latents or a non-empty seed must supply the first context");
             let forced_delta = (idx == 0).then_some(0);
-            decode_one_slice(model, h_1d, forced_delta, &mut tracker, mode, rng)
+            decode_one_slice(model, &h_1d, forced_delta, &mut tracker, &keys, mode, rng)
         };
 
-        let single_slice = std::slice::from_ref(&slice);
-        let single_ctx: &[[f32; SLICE_CONTEXT_DIM]] = std::slice::from_ref(&ctx_snap);
-        let batch = SliceBatch::from_windows(
-            &[single_slice],
-            &[single_ctx],
-            model.max_events_per_slice,
-            device,
-        );
-        out_slices.push(slice);
-
         if idx + 1 < total_slices {
+            let row = BatchRow {
+                roster: &roster,
+                slices: std::slice::from_ref(&slice),
+                context: std::slice::from_ref(&ctx_snap),
+            };
+            let batch = SliceBatch::from_rows(&[row], false, model.max_events_per_slice, device);
             let (next_h, next_caches) = model.step(&batch, caches, &mut cursors);
-            h_opt = Some(next_h);
+            h_1d = next_h;
             caches = next_caches;
         }
+        out_slices.push(slice);
     }
 
     SliceSong {
         song_id: 0,
+        roster,
         slices: out_slices,
     }
 }
 
 /// Teacher-forced diagnostic render over a real song prefix.
 ///
-/// Runs one chunked temporal forward pass over `song[0..limit]` and decodes each slice from its
-/// teacher-forced temporal context `h_m`. Each slice uses the real delta, as in training, so the
-/// render keeps the real timing and shows only the event predictions.
+/// Runs one chunked temporal forward pass over the roster step and `song[0..limit]`, and decodes
+/// each slice from its teacher-forced temporal context `h_m`. The render keeps the real roster.
+/// Each slice uses the real delta, as in training, so the render keeps the real timing and shows
+/// only the event predictions.
 pub fn render_teacher_forced_song<R: Rng + ?Sized>(
     model: &SliceAr,
     device: &Device,
@@ -334,41 +433,33 @@ pub fn render_teacher_forced_song<R: Rng + ?Sized>(
 ) -> SliceSong {
     assert!(!device.is_autodiff(), "generation must run on a plain device");
     let limit = song.len().min(max_slices);
-    if limit < 2 {
-        return SliceSong {
-            song_id: song.song_id,
-            slices: song.slices[..limit].to_vec(),
-        };
-    }
-
     let truncated = SliceSong {
         song_id: song.song_id,
+        roster: song.roster,
         slices: song.slices[..limit].to_vec(),
     };
+    if limit < 2 {
+        return truncated;
+    }
+
+    // Steps 0..limit: the roster step and slices 0..limit - 1.
     let batch = SliceBatch::from_songs(&[&truncated], model.max_events_per_slice, device);
-    let inputs = batch.narrow_slices(0, limit - 1);
+    let inputs = batch.narrow_slices(0, limit);
     let caches = model.layers.zero_caches(1, device);
-    let mut cursors = ClassCursors::new(limit);
+    let mut cursors = ClassCursors::new(limit + 1);
     let (h_bmd, _) = model.forward_temporal(&inputs, caches, &mut cursors);
     let d_model = h_bmd.dims()[2];
-    let n_pred = h_bmd.dims()[1];
-    let start_offset = limit - n_pred;
+    // With start latents, h[0] predicts the roster step and h[t + 1] predicts slice t.
+    let primed = h_bmd.dims()[1] - limit;
+    let keys = RosterKeys::new(model, &truncated.roster, device);
 
     let mut tf_tracker = SliceContextTracker::new();
     let mut out_slices: Vec<Slice> = Vec::with_capacity(limit);
-    for t in 0..start_offset {
-        let real = &truncated.slices[t];
-        tf_tracker.advance(real.delta as u64);
-        tf_tracker.apply_events(&real.events);
-        out_slices.push(real.clone());
-    }
-    for j in 0..n_pred {
-        let h_1d = h_bmd.clone().narrow(1, j, 1).reshape([1, d_model]);
-        let target_idx = start_offset + j;
-        let real = &truncated.slices[target_idx];
+    for (t, real) in truncated.slices.iter().enumerate() {
+        let h_1d = h_bmd.clone().narrow(1, t + primed, 1).reshape([1, d_model]);
         let mut probe = tf_tracker.clone();
         let (pred_slice, _) =
-            decode_one_slice(model, &h_1d, Some(real.delta), &mut probe, mode, rng);
+            decode_one_slice(model, &h_1d, Some(real.delta), &mut probe, &keys, mode, rng);
         out_slices.push(pred_slice);
 
         tf_tracker.advance(real.delta as u64);
@@ -377,6 +468,7 @@ pub fn render_teacher_forced_song<R: Rng + ?Sized>(
 
     SliceSong {
         song_id: 0,
+        roster: truncated.roster,
         slices: out_slices,
     }
 }
@@ -416,7 +508,7 @@ pub async fn generate(
     let sampled_mode = DecodeMode::Sampled { temperature, top_p };
 
     for i in 0..items {
-        let song = rollout_song(&valid, &device, None, max_slices, sampled_mode, &mut rng);
+        let song = rollout_song(&valid, &device, None, None, max_slices, sampled_mode, &mut rng);
         let path = out_dir.join(format!("song-{i:03}.mid"));
         write_song_mid(&song, &slice_config, &path)?;
         info!(
@@ -426,7 +518,15 @@ pub async fn generate(
         );
     }
 
-    let greedy = rollout_song(&valid, &device, None, max_slices, DecodeMode::Greedy, &mut rng);
+    let greedy = rollout_song(
+        &valid,
+        &device,
+        None,
+        None,
+        max_slices,
+        DecodeMode::Greedy,
+        &mut rng,
+    );
     let greedy_path = out_dir.join("song-greedy.mid");
     write_song_mid(&greedy, &slice_config, &greedy_path)?;
     info!(

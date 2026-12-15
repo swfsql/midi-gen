@@ -8,14 +8,18 @@
 //! Melodic notes carry a quantized duration bin from [`DURATION_TICKS`].
 //! Drum hits carry no duration, because General MIDI drum sounds are one-shot samples.
 //! [`to_smf`] ends each drum hit after [`DRUM_EXPORT_TICKS`] or at the next hit on the same key.
-//! Melodic voices identify directly by their instrument index in [`NON_DRUM_PROGRAMS`].
-//! MIDI export assigns active instruments to channels `0..15` while keeping channel `9` for
-//! drums.
+//!
+//! Each song has a [`Roster`]: the instrument of each melodic voice. A voice is one
+//! `(channel, instrument)` pair of the source file, and [`parse_smf`] numbers the voices in
+//! first-onset order. A melodic event names its voice, not its instrument, so a slice cannot add
+//! an instrument that the roster does not declare. MIDI export assigns voices to channels `0..15`
+//! while keeping channel `9` for drums.
 
 use crate::song::instruments::{
     DRUM_KEYS, DRUM_LANE, DRUM_PROGRAMS, NON_DRUM_PROGRAMS, NUM_DRUM_KEYS, NUM_DRUM_KITS,
     NUM_MELODIC_INSTRUMENTS, drum_key_index, drum_kit_index, melodic_instrument_index,
 };
+use log::warn;
 use burn::config::Config;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -41,20 +45,25 @@ pub const BEAT_PHASE_PERIODS: [f64; 8] = [12.0, 24.0, 48.0, 72.0, 96.0, 144.0, 1
 /// Number of sinusoidal beat-phase features (`2 * BEAT_PHASE_PERIODS.len()`).
 pub const BEAT_PHASE_DIM: usize = BEAT_PHASE_PERIODS.len() * 2;
 
-/// Number of melodic instrument context features: active sounding plus seen-in-song.
-pub const INSTRUMENT_CONTEXT_DIM: usize = NUM_MELODIC_INSTRUMENTS * 2;
+/// The maximum number of melodic voices in one [`Roster`].
+///
+/// The RuneScape corpus has at most `16` voices in one song (p50 `11`, p90 `14`).
+pub const MAX_VOICES: usize = 16;
 
-/// Total width of the packed causal slice context vector (`harmony | instr_ctx | beat_phase`).
-pub const SLICE_CONTEXT_DIM: usize = PITCH_BINS + INSTRUMENT_CONTEXT_DIM + BEAT_PHASE_DIM;
+/// Number of active-voice context features: one flag for each voice that sounds.
+pub const VOICE_CONTEXT_DIM: usize = MAX_VOICES;
+
+/// Total width of the packed causal slice context vector (`harmony | voices | beat_phase`).
+pub const SLICE_CONTEXT_DIM: usize = PITCH_BINS + VOICE_CONTEXT_DIM + BEAT_PHASE_DIM;
 
 /// Start offset of the active-harmony segment inside [`SLICE_CONTEXT_DIM`].
 pub const CTX_HARMONY_OFFSET: usize = 0;
 
-/// Start offset of the melodic instrument context segment inside [`SLICE_CONTEXT_DIM`].
-pub const CTX_INSTR_OFFSET: usize = PITCH_BINS;
+/// Start offset of the active-voice segment inside [`SLICE_CONTEXT_DIM`].
+pub const CTX_VOICE_OFFSET: usize = PITCH_BINS;
 
 /// Start offset of the beat-phase segment inside [`SLICE_CONTEXT_DIM`].
-pub const CTX_BEAT_OFFSET: usize = PITCH_BINS + INSTRUMENT_CONTEXT_DIM;
+pub const CTX_BEAT_OFFSET: usize = PITCH_BINS + VOICE_CONTEXT_DIM;
 
 /// The number of chromatic pitch classes (`0..12`).
 pub const PITCH_CLASS_BINS: usize = 12;
@@ -121,7 +130,7 @@ pub struct SliceConfig {
 pub enum EventKind {
     /// Ends the event list of a slice, or marks a padded slot.
     End = 0,
-    /// A melodic note onset with instrument, pitch, and duration.
+    /// A melodic note onset with voice, pitch, and duration.
     Melodic = 1,
     /// A drum hit with a drum key.
     Drum = 2,
@@ -168,8 +177,8 @@ pub enum Event {
     },
     /// Strike a melodic note with a quantized duration.
     Melodic {
-        /// Index in [`NON_DRUM_PROGRAMS`].
-        instrument: u8,
+        /// Voice index in `0..MAX_VOICES`. The song [`Roster`] gives its instrument.
+        voice: u8,
         /// MIDI pitch in `0..128`.
         pitch: u8,
         /// Index in [`DURATION_TICKS`].
@@ -198,11 +207,68 @@ pub struct Slice {
     pub events: Vec<Event>,
 }
 
-/// One song encoded as a sequence of [`Slice`] records.
+/// The melodic ensemble of a song: the instrument of each voice.
+///
+/// Entry `v` holds the instrument index (in [`NON_DRUM_PROGRAMS`]) of voice `v`, or `None` when
+/// voice `v` is inactive. [`parse_smf`] writes the active voices as a prefix `0..n` in
+/// first-onset order. The model reads and writes only such prefix rosters
+/// ([`Roster::is_prefix`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Roster {
+    /// The instrument index of each voice, or `None` for an inactive voice.
+    pub programs: [Option<u8>; MAX_VOICES],
+}
+
+impl Roster {
+    /// Build a prefix roster that declares `programs[v]` for voice `v`.
+    ///
+    /// Panics when `programs` holds more than [`MAX_VOICES`] entries or an index outside
+    /// [`NON_DRUM_PROGRAMS`].
+    pub fn from_programs(programs: &[u8]) -> Self {
+        assert!(
+            programs.len() <= MAX_VOICES,
+            "a roster holds at most MAX_VOICES voices"
+        );
+        let mut out = Self::default();
+        for (v, &p) in programs.iter().enumerate() {
+            assert!(
+                (p as usize) < NUM_MELODIC_INSTRUMENTS,
+                "a roster instrument index must be in NON_DRUM_PROGRAMS"
+            );
+            out.programs[v] = Some(p);
+        }
+        out
+    }
+
+    /// Return the instrument index of `voice`, or `None` when the voice is inactive.
+    pub fn program(&self, voice: u8) -> Option<u8> {
+        self.programs.get(voice as usize).copied().flatten()
+    }
+
+    /// Return `true` when `voice` holds an instrument.
+    pub fn is_active(&self, voice: u8) -> bool {
+        self.program(voice).is_some()
+    }
+
+    /// Return the number of active voices.
+    pub fn active_count(&self) -> usize {
+        self.programs.iter().filter(|p| p.is_some()).count()
+    }
+
+    /// Return `true` when the active voices form a prefix `0..active_count()`.
+    pub fn is_prefix(&self) -> bool {
+        let n = self.active_count();
+        self.programs[..n].iter().all(Option::is_some)
+    }
+}
+
+/// One song encoded as a [`Roster`] and a sequence of [`Slice`] records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceSong {
     /// Stable hash of the source file name (`0` for synthetic or generated songs).
     pub song_id: u64,
+    /// The instrument of each melodic voice.
+    pub roster: Roster,
     /// Ordered slices of the song.
     pub slices: Vec<Slice>,
 }
@@ -234,8 +300,8 @@ impl SliceSong {
 
     /// Compute the deterministic causal musical context vector before each slice.
     ///
-    /// Entry `m` packs active melodic pitches (`128`), active plus seen melodic instruments
-    /// (`228`), and sinusoidal beat phase (`16`) at beat tick `t_m`, using only slices `< m`.
+    /// Entry `m` packs active melodic pitches (`128`), active voices (`16`), and sinusoidal beat
+    /// phase (`16`) at beat tick `t_m`, using only slices `< m`.
     pub fn causal_context(&self) -> Vec<[f32; SLICE_CONTEXT_DIM]> {
         let mut tracker = SliceContextTracker::new();
         let mut out = Vec::with_capacity(self.slices.len());
@@ -248,19 +314,18 @@ impl SliceSong {
     }
 }
 
-/// Causal tracker of sounding pitches, active and seen melodic instruments, and beat phase.
+/// Causal tracker of sounding pitches, sounding voices, and beat phase.
 ///
 /// Training and generation both call this tracker so encoder and decoder contexts match tick for
-/// tick without leaking current-slice events.
+/// tick without leaking current-slice events. The tracker keeps no latch: a voice flag is set only
+/// while a note of that voice sounds.
 #[derive(Clone, Debug)]
 pub struct SliceContextTracker {
     now_tick: u64,
     /// Exclusive end beat tick of the longest active melodic note on each MIDI pitch.
     pitch_end_tick: [u64; PITCH_BINS],
-    /// Exclusive end beat tick of the longest active melodic note on each instrument.
-    instr_end_tick: [u64; NUM_MELODIC_INSTRUMENTS],
-    /// Whether each melodic instrument has played at least once in earlier slices.
-    instr_seen: [bool; NUM_MELODIC_INSTRUMENTS],
+    /// Exclusive end beat tick of the longest active melodic note on each voice.
+    voice_end_tick: [u64; MAX_VOICES],
 }
 
 impl Default for SliceContextTracker {
@@ -275,8 +340,7 @@ impl SliceContextTracker {
         Self {
             now_tick: 0,
             pitch_end_tick: [0; PITCH_BINS],
-            instr_end_tick: [0; NUM_MELODIC_INSTRUMENTS],
-            instr_seen: [false; NUM_MELODIC_INSTRUMENTS],
+            voice_end_tick: [0; MAX_VOICES],
         }
     }
 
@@ -293,12 +357,9 @@ impl SliceContextTracker {
                 out[CTX_HARMONY_OFFSET + p] = 1.0;
             }
         }
-        for i in 0..NUM_MELODIC_INSTRUMENTS {
-            if self.instr_end_tick[i] > self.now_tick {
-                out[CTX_INSTR_OFFSET + i] = 1.0;
-            }
-            if self.instr_seen[i] {
-                out[CTX_INSTR_OFFSET + NUM_MELODIC_INSTRUMENTS + i] = 1.0;
+        for v in 0..MAX_VOICES {
+            if self.voice_end_tick[v] > self.now_tick {
+                out[CTX_VOICE_OFFSET + v] = 1.0;
             }
         }
         let t = self.now_tick as f64;
@@ -310,11 +371,11 @@ impl SliceContextTracker {
         out
     }
 
-    /// Record the melodic notes of the current slice into the sounding and seen state.
+    /// Record the melodic notes of the current slice into the sounding state.
     pub fn apply_events(&mut self, events: &[Event]) {
         for &ev in events {
             if let Event::Melodic {
-                instrument,
+                voice,
                 pitch,
                 duration,
             } = ev
@@ -324,12 +385,9 @@ impl SliceContextTracker {
                 if p < PITCH_BINS && end > self.pitch_end_tick[p] {
                     self.pitch_end_tick[p] = end;
                 }
-                let instr = instrument as usize;
-                if instr < NUM_MELODIC_INSTRUMENTS {
-                    self.instr_seen[instr] = true;
-                    if end > self.instr_end_tick[instr] {
-                        self.instr_end_tick[instr] = end;
-                    }
+                let v = voice as usize;
+                if v < MAX_VOICES && end > self.voice_end_tick[v] {
+                    self.voice_end_tick[v] = end;
                 }
             }
         }
@@ -424,11 +482,45 @@ struct RawNote {
     start_beat: u64,
     duration_beat: u64,
     is_drum: bool,
-    instrument: u8,
+    voice: u8,
     key: u8,
 }
 
+/// The first-onset voice numbering of [`parse_smf`].
+#[derive(Default)]
+struct VoiceTable {
+    /// The voice of each `(channel, instrument)` pair.
+    by_key: HashMap<(u8, u8), u8>,
+    /// The instrument of each voice, in first-onset order.
+    programs: Vec<u8>,
+    /// The number of notes dropped because the song has more than [`MAX_VOICES`] voices.
+    dropped: usize,
+}
+
+impl VoiceTable {
+    /// Return the voice of `(channel, instrument)`, and add a new voice at its first onset.
+    ///
+    /// When all [`MAX_VOICES`] voices are taken, a new pair uses the first voice with the same
+    /// instrument. When no voice has that instrument, it returns `None` and the note drops.
+    fn voice(&mut self, channel: u8, instrument: u8) -> Option<u8> {
+        if let Some(&v) = self.by_key.get(&(channel, instrument)) {
+            return Some(v);
+        }
+        let v = if self.programs.len() < MAX_VOICES {
+            self.programs.push(instrument);
+            (self.programs.len() - 1) as u8
+        } else {
+            self.programs.iter().position(|&p| p == instrument)? as u8
+        };
+        self.by_key.insert((channel, instrument), v);
+        Some(v)
+    }
+}
+
 /// Parse a `midly` [`Smf`] into a beat-relative [`SliceSong`].
+///
+/// Each melodic `(channel, instrument)` pair becomes one voice of the [`Roster`], numbered in
+/// first-onset order.
 pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
     assert!(config.ppq > 0, "ppq must be positive");
     assert!(
@@ -470,6 +562,7 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
     let mut active_notes: HashMap<(u8, u8), usize> = HashMap::new();
     let mut raw_notes: Vec<RawNote> = Vec::new();
     let mut melodic_program: [u8; 16] = [0; 16];
+    let mut voices = VoiceTable::default();
     let mut current_drum_kit: u8 = 0;
     let mut emitted_drum_kit: Option<u8> = None;
 
@@ -528,7 +621,7 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
                                 start_beat: beat,
                                 duration_beat: 1,
                                 is_drum: true,
-                                instrument: 0,
+                                voice: 0,
                                 key: drum_idx as u8,
                             });
                             active_notes.insert((ch, k), idx);
@@ -538,12 +631,17 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
                                     beat.saturating_sub(raw_notes[prev_idx].start_beat).max(1);
                                 raw_notes[prev_idx].duration_beat = dur;
                             }
+                            let Some(voice) = voices.voice(ch, melodic_program[ch as usize])
+                            else {
+                                voices.dropped += 1;
+                                continue;
+                            };
                             let idx = raw_notes.len();
                             raw_notes.push(RawNote {
                                 start_beat: beat,
                                 duration_beat: 1,
                                 is_drum: false,
-                                instrument: melodic_program[ch as usize],
+                                voice,
                                 key: k,
                             });
                             active_notes.insert((ch, k), idx);
@@ -585,7 +683,7 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
             Event::Drum { key: note.key }
         } else {
             Event::Melodic {
-                instrument: note.instrument,
+                voice: note.voice,
                 pitch: note.key,
                 duration: dur_bin,
             }
@@ -599,15 +697,15 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
     for (tick, mut events) in by_tick {
         events.sort();
         events.dedup();
-        // Keep one melodic note per (instrument, pitch): the longest, which sorts last.
+        // Keep one melodic note per (voice, pitch): the longest, which sorts last.
         // Export plays both copies on one channel, so only one copy can sound.
         events.dedup_by(|cur, prev| {
             let same = matches!(
                 (*prev, *cur),
                 (
-                    Event::Melodic { instrument: i0, pitch: p0, .. },
-                    Event::Melodic { instrument: i1, pitch: p1, .. },
-                ) if i0 == i1 && p0 == p1
+                    Event::Melodic { voice: v0, pitch: p0, .. },
+                    Event::Melodic { voice: v1, pitch: p1, .. },
+                ) if v0 == v1 && p0 == p1
             );
             if same {
                 *prev = *cur;
@@ -636,30 +734,41 @@ pub fn parse_smf(smf: &Smf<'_>, config: &SliceConfig) -> SliceSong {
         prev_tick = tick;
     }
 
-    SliceSong { song_id: 0, slices }
+    if voices.dropped > 0 {
+        warn!(
+            "Dropped {} melodic notes of voices past MAX_VOICES ({MAX_VOICES}).",
+            voices.dropped
+        );
+    }
+    SliceSong {
+        song_id: 0,
+        roster: Roster::from_programs(&voices.programs),
+        slices,
+    }
 }
 
-/// Dynamic MIDI channel allocator for melodic instruments during [`to_smf`].
+/// Dynamic MIDI channel allocator for melodic voices during [`to_smf`].
 ///
-/// Channels `0..=8` and `10..=15` carry melodic instruments. Channel `9` stays reserved for drums.
+/// Channels `0..=8` and `10..=15` carry melodic voices. Channel `9` stays reserved for drums.
+/// A song with 16 voices shares one channel between two voices with a new `ProgramChange`.
 struct ChannelAllocator {
-    /// Current instrument assigned to each melodic channel slot (`0..15`).
-    slot_instrument: [Option<u8>; 15],
-    /// Last activity tick for LRU replacement when more than 15 instruments appear.
+    /// Current voice assigned to each melodic channel slot (`0..15`).
+    slot_voice: [Option<u8>; 15],
+    /// Last activity tick for LRU replacement when more than 15 voices appear.
     slot_last_used: [u64; 15],
     /// Latest scheduled note-off tick for each melodic channel slot.
     slot_busy_until: [u64; 15],
-    /// Reverse lookup from instrument index to melodic slot (`0..15`).
-    instrument_to_slot: HashMap<u8, usize>,
+    /// Reverse lookup from voice index to melodic slot (`0..15`).
+    voice_to_slot: HashMap<u8, usize>,
 }
 
 impl ChannelAllocator {
     fn new() -> Self {
         Self {
-            slot_instrument: [None; 15],
+            slot_voice: [None; 15],
             slot_last_used: [0; 15],
             slot_busy_until: [0; 15],
-            instrument_to_slot: HashMap::new(),
+            voice_to_slot: HashMap::new(),
         }
     }
 
@@ -672,9 +781,9 @@ impl ChannelAllocator {
         }
     }
 
-    /// Return `(midi_channel, program_change_needed)` for `instrument` at `tick`.
-    fn allocate(&mut self, instrument: u8, tick: u64, end_tick: u64) -> (u8, bool) {
-        if let Some(&slot) = self.instrument_to_slot.get(&instrument) {
+    /// Return `(midi_channel, program_change_needed)` for `voice` at `tick`.
+    fn allocate(&mut self, voice: u8, tick: u64, end_tick: u64) -> (u8, bool) {
+        if let Some(&slot) = self.voice_to_slot.get(&voice) {
             self.slot_last_used[slot] = tick;
             if end_tick > self.slot_busy_until[slot] {
                 self.slot_busy_until[slot] = end_tick;
@@ -683,7 +792,7 @@ impl ChannelAllocator {
         }
 
         // First look for an unused slot.
-        let slot = if let Some(free) = self.slot_instrument.iter().position(|s| s.is_none()) {
+        let slot = if let Some(free) = self.slot_voice.iter().position(|s| s.is_none()) {
             free
         } else {
             // Prefer an idle slot (no sounding notes) with the oldest last-used tick.
@@ -697,13 +806,13 @@ impl ChannelAllocator {
             })
         };
 
-        if let Some(old_instr) = self.slot_instrument[slot] {
-            self.instrument_to_slot.remove(&old_instr);
+        if let Some(old_voice) = self.slot_voice[slot] {
+            self.voice_to_slot.remove(&old_voice);
         }
-        self.slot_instrument[slot] = Some(instrument);
+        self.slot_voice[slot] = Some(voice);
         self.slot_last_used[slot] = tick;
         self.slot_busy_until[slot] = end_tick;
-        self.instrument_to_slot.insert(instrument, slot);
+        self.voice_to_slot.insert(voice, slot);
         (Self::slot_to_channel(slot), true)
     }
 }
@@ -805,10 +914,13 @@ pub fn to_smf(song: &SliceSong, config: &SliceConfig) -> Smf<'static> {
                     pending_offs.insert((ch, midi_key), off_idx);
                 }
                 Event::Melodic {
-                    instrument,
+                    voice,
                     pitch,
                     duration,
                 } => {
+                    let Some(instrument) = song.roster.program(voice) else {
+                        continue;
+                    };
                     if (instrument as usize) >= NUM_MELODIC_INSTRUMENTS
                         || (pitch as usize) >= PITCH_BINS
                     {
@@ -817,7 +929,7 @@ pub fn to_smf(song: &SliceSong, config: &SliceConfig) -> Smf<'static> {
                     let dur_ticks =
                         duration_bin_to_ticks(duration) as u64 * EXPORT_TICK_SCALE as u64;
                     let end_tick = start_tick + dur_ticks.max(1);
-                    let (ch, needs_prog) = allocator.allocate(instrument, start_tick, end_tick);
+                    let (ch, needs_prog) = allocator.allocate(voice, start_tick, end_tick);
                     if needs_prog {
                         let prog = NON_DRUM_PROGRAMS[instrument as usize];
                         events.push(ExportEvent {
@@ -909,7 +1021,7 @@ pub fn to_smf(song: &SliceSong, config: &SliceConfig) -> Smf<'static> {
 /// Return `true` when `next` can follow `prev` inside one slice in canonical order.
 ///
 /// The order is `Tempo`, `DrumKit`, `Drum`, then `Melodic`, with at most one `Tempo` and one
-/// `DrumKit`. Drum keys increase strictly. Melodic `(instrument, pitch)` pairs increase strictly.
+/// `DrumKit`. Drum keys increase strictly. Melodic `(voice, pitch)` pairs increase strictly.
 /// [`parse_smf`] writes every slice in this order, and generation masks with this rule.
 pub fn canonical_after(prev: Option<Event>, next: Event) -> bool {
     let rank = |ev: Event| match ev {
@@ -925,16 +1037,16 @@ pub fn canonical_after(prev: Option<Event>, next: Event) -> bool {
         (Event::Drum { key: k0 }, Event::Drum { key: k1 }) => k1 > k0,
         (
             Event::Melodic {
-                instrument: i0,
+                voice: v0,
                 pitch: p0,
                 ..
             },
             Event::Melodic {
-                instrument: i1,
+                voice: v1,
                 pitch: p1,
                 ..
             },
-        ) => (i1, p1) > (i0, p0),
+        ) => (v1, p1) > (v0, p0),
         _ => rank(next) > rank(prev),
     }
 }
@@ -946,11 +1058,11 @@ pub fn is_valid_event(ev: Event) -> bool {
         Event::DrumKit { kit } => (kit as usize) < NUM_DRUM_KITS,
         Event::Drum { key } => (key as usize) < NUM_DRUM_KEYS,
         Event::Melodic {
-            instrument,
+            voice,
             pitch,
             duration,
         } => {
-            (instrument as usize) < NUM_MELODIC_INSTRUMENTS
+            (voice as usize) < MAX_VOICES
                 && (pitch as usize) < PITCH_BINS
                 && (duration as usize) < DURATION_BINS
         }

@@ -2,7 +2,9 @@
 
 The overhaul works end to end. `loss/total` fell from `12.5` to `0.41` on a smooth log-linear line, and every head except `tempo` passed 90% accuracy. Teacher-forced recall on the sample song climbs over the whole run.
 
-This handoff is for the next design session. The session builds Direction A, and `SLICE-004` is the first run of Direction A (see [Status](#status-after-slice-003)). Appendix A labels where every number comes from. Re-measure any number before you build on it.
+**Status:** `SLICE-004` ran on `d9aeb4d` without Direction A. It is the post-fix baseline (the three commits below). `SLICE-005` is the first Direction A run (roster step and voice pointer head, v0.10.0).
+
+This handoff is for the next design session. The session builds Direction A (see [Status](#status-after-slice-003)). Appendix A labels where every number comes from. Re-measure any number before you build on it.
 
 ## Status after SLICE-003
 

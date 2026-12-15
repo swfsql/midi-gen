@@ -1,5 +1,5 @@
 use super::*;
-use crate::song::slice::{Event, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, to_smf};
+use crate::song::slice::{Event, Roster, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, to_smf};
 
 #[test]
 fn song_hash_is_stable_and_distinguishes_names() {
@@ -13,6 +13,7 @@ fn load_corpus_reads_mid_files_and_skips_subdirs() {
     let cfg = SliceConfig::new();
     let song = SliceSong {
         song_id: 0,
+        roster: Roster::from_programs(&[0]),
         slices: vec![Slice {
             delta: 0,
             events: vec![
@@ -20,7 +21,7 @@ fn load_corpus_reads_mid_files_and_skips_subdirs() {
                     bin: bpm_to_tempo_bin(120.0),
                 },
                 Event::Melodic {
-                    instrument: 0,
+                    voice: 0,
                     pitch: 60,
                     duration: 10,
                 },
@@ -40,4 +41,5 @@ fn load_corpus_reads_mid_files_and_skips_subdirs() {
     assert_eq!("a.mid", loaded[0].0);
     assert_eq!(song_hash("a.mid"), loaded[0].1.song_id);
     assert_eq!(song.slices, loaded[0].1.slices);
+    assert_eq!(song.roster, loaded[0].1.roster);
 }

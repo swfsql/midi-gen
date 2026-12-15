@@ -18,11 +18,11 @@ pub struct SliceLogits {
     pub delta_bmc: Tensor<3>,
     /// Event kind logits, `[n, l, EVENT_KIND_BINS]`.
     pub kind_nlc: Tensor<3>,
-    /// Melodic instrument logits, `[n, l, NUM_MELODIC_INSTRUMENTS]`.
-    pub instr_nlc: Tensor<3>,
-    /// Melodic pitch logits conditioned on instrument, `[n, l, PITCH_BINS]`.
+    /// Melodic voice pointer logits (inactive voices masked), `[n, l, MAX_VOICES]`.
+    pub voice_nlc: Tensor<3>,
+    /// Melodic pitch logits conditioned on the voice, `[n, l, PITCH_BINS]`.
     pub pitch_nlc: Tensor<3>,
-    /// Melodic duration logits conditioned on instrument and pitch, `[n, l, DURATION_BINS]`.
+    /// Melodic duration logits conditioned on voice and pitch, `[n, l, DURATION_BINS]`.
     pub dur_nlc: Tensor<3>,
     /// Drum key logits, `[n, l, NUM_DRUM_KEYS]`.
     pub drum_nlc: Tensor<3>,
@@ -30,6 +30,9 @@ pub struct SliceLogits {
     pub tempo_nlc: Tensor<3>,
     /// Drum kit logits, `[n, l, NUM_DRUM_KITS]`.
     pub kit_nlc: Tensor<3>,
+    /// Roster decoder logits, `[b, MAX_VOICES, ROSTER_CLASSES]`, when the targets hold the roster
+    /// step.
+    pub roster_bvc: Option<Tensor<3>>,
 }
 
 /// Logged metrics for one categorical output head, all plain `f32` `[1]` tensors.
@@ -58,8 +61,8 @@ pub struct SliceLossOutput {
     pub delta: HeadMetrics,
     /// Event-kind head metrics.
     pub kind: HeadMetrics,
-    /// Melodic instrument head metrics.
-    pub instr: HeadMetrics,
+    /// Melodic voice head metrics.
+    pub voice: HeadMetrics,
     /// Melodic pitch head metrics.
     pub pitch: HeadMetrics,
     /// Melodic duration head metrics.
@@ -70,6 +73,8 @@ pub struct SliceLossOutput {
     pub tempo: HeadMetrics,
     /// Drum kit head metrics.
     pub kit: HeadMetrics,
+    /// Roster head metrics (`count = 0` when the targets hold no roster step).
+    pub roster: HeadMetrics,
 }
 
 /// Masked categorical NLL sum (autodiff `f32`) plus plain `(nll_mean, acc, count)`.
@@ -159,16 +164,16 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
     let tempo_mask = kind_mask(EventKind::Tempo);
     let kit_mask = kind_mask(EventKind::DrumKit);
 
-    let instr_c = logits.instr_nlc.dims()[2];
+    let voice_c = logits.voice_nlc.dims()[2];
     let pitch_c = logits.pitch_nlc.dims()[2];
     let dur_c = logits.dur_nlc.dims()[2];
     let drum_c = logits.drum_nlc.dims()[2];
     let tempo_c = logits.tempo_nlc.dims()[2];
     let kit_c = logits.kit_nlc.dims()[2];
 
-    let (instr_sum, instr) = head_nll_sum(
-        logits.instr_nlc.reshape([nl, instr_c]),
-        targets.instr_bml.clone().reshape([nl]),
+    let (voice_sum, voice) = head_nll_sum(
+        logits.voice_nlc.reshape([nl, voice_c]),
+        targets.voice_bml.clone().reshape([nl]),
         mel_mask.clone(),
     );
     let (pitch_sum, pitch) = head_nll_sum(
@@ -197,17 +202,46 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
         kit_mask,
     );
 
-    let total_sum = delta_sum
+    // Roster head over the supervised roster decoder positions, when the roster step is a target.
+    let device = slot_mask_nl.device();
+    let (roster_sum, roster, roster_count_f32) = match (logits.roster_bvc, &targets.roster) {
+        (Some(roster_bvc), Some(rt)) => {
+            let [rb, rv, rc] = roster_bvc.dims();
+            let mask = rt.valid_bv.clone().reshape([rb * rv]).float().cast(DType::F32);
+            let count = mask.clone().inner().sum();
+            let (sum, metrics) = head_nll_sum(
+                roster_bvc.reshape([rb * rv, rc]),
+                rt.target_bv.clone().reshape([rb * rv]),
+                mask,
+            );
+            (Some(sum), metrics, count)
+        }
+        (None, None) => {
+            let zero = || Tensor::<1>::zeros([1], &device).cast(DType::F32).inner();
+            let metrics = HeadMetrics {
+                nll: zero(),
+                acc: zero(),
+                count: zero(),
+            };
+            (None, metrics, zero())
+        }
+        _ => panic!("roster logits and roster targets must both exist or both be absent"),
+    };
+
+    let mut total_sum = delta_sum
         + kind_sum
-        + instr_sum
+        + voice_sum
         + pitch_sum
         + dur_sum
         + drum_sum
         + tempo_sum
         + kit_sum;
+    if let Some(sum) = roster_sum {
+        total_sum = total_sum + sum;
+    }
 
-    // Normalize the exact joint NLL by the number of valid decoder slots.
-    let slot_count_f32 = slot_mask_nl.inner().sum();
+    // Normalize the exact joint NLL by the number of valid decoder slots and roster positions.
+    let slot_count_f32 = slot_mask_nl.inner().sum() + roster_count_f32;
     let slice_count_f32 = slice_mask_n.inner().sum();
     let note_count_f32 = (mel_mask.inner() + drum_mask.inner()).sum();
 
@@ -226,11 +260,12 @@ pub fn slice_loss(logits: SliceLogits, targets: &DecoderTargets) -> SliceLossOut
         note_count: note_count_f32,
         delta,
         kind,
-        instr,
+        voice,
         pitch,
         dur,
         drum,
         tempo,
         kit,
+        roster,
     }
 }

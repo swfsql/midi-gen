@@ -44,7 +44,23 @@ A continuation slice with `delta = 0` created when one beat tick has more than
 
 **Event**:
 One discrete musical action inside a slice: `Tempo`, `DrumKit`, `Drum`, or
-`Melodic`. Both melodic notes and drum hits carry a quantized duration bin.
+`Melodic`. A melodic note names its voice and carries a quantized duration bin.
+A drum hit has no duration.
+
+**Voice**:
+One melodic `(channel, instrument)` pair of a song. Voices are numbered in
+first-onset order, up to 16 for each song. Two channels that play one
+instrument are two voices.
+_Avoid_: slot, lane, track (for a voice)
+
+**Roster**:
+The instrument of each voice of a song: the melodic ensemble that the song
+declares before its first slice. A slice can only play a voice of the roster.
+_Avoid_: ensemble (as a data term), instrument set
+
+**Roster step**:
+The step before slice 0 that declares the roster. It is not a slice and holds
+no event.
 
 **Instrument group**:
 One of the 16 General MIDI melodic families (`0..16`).
@@ -54,9 +70,10 @@ The deterministic 128-pitch binary vector of melodic pitches sounding right
 before a slice, computed from earlier emitted notes.
 
 **Causal slice context**:
-The deterministic feature vector computed at `t_m` from slices `< m`: active
-harmony (`128`), active plus seen melodic instruments (`228`), and sinusoidal
-beat phase (`16`). It feeds both the slice encoder and the slice decoder.
+The deterministic feature vector computed at `t_m` from slices `< m`. It holds
+active harmony (`128`), active voices (`16`, the voices that sound right before
+the slice), and sinusoidal beat phase (`16`). It feeds both the slice encoder
+and the slice decoder.
 
 ### The model
 
@@ -83,7 +100,8 @@ _Avoid_: seed, start token
 
 **Output head**:
 One categorical factor of the next slice distribution, with its exact NLL loss.
-Examples: `delta`, `kind`, `instr`, `pitch`, `dur`, `drum`, `tempo`, `kit`.
+Examples: `delta`, `kind`, `voice`, `pitch`, `dur`, `drum`, `tempo`, `kit`,
+`roster`.
 _Avoid_: head (alone)
 
 ### Training and generation

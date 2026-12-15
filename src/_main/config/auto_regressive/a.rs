@@ -95,7 +95,7 @@ pub fn model_config() -> SliceArConfig {
         .with_inner_mlp_dim(512)
         // Deterministic causal musical context fed into both slice encoder and decoder.
         .with_active_harmony(true)
-        .with_active_instruments(true)
+        .with_active_voices(true)
         .with_beat_phase(true)
         // Four learnable start latents for seedless song generation.
         .with_start_latents(4)

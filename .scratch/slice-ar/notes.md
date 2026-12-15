@@ -39,6 +39,19 @@ Run on the 415-song RuneScape corpus (`ppq = 24`):
 - Hardware: `midi-gen` VRAM peaks at `4,776 MiB` (`3,706 MiB` trough), `98%` GPU util, ~`2.50 s/step`, `208` steps/epoch (~`8.6 min/epoch`).
 - Watch item: `4,776 MiB` sits just above the `4.6 GB` target. If it shows VRAM instability, drop `"max_window_slices"` to `384` in `ar-training_config.json` (no weight shape change, ~`25%` less activation VRAM, ~`6.5 min/epoch`).
 
+### `<artifacts>/SLICE-004` (commit `d9aeb4d`, post-fix baseline)
+
+- Config: the `SLICE-003` scope (`max_windows_per_song = 1`, window `512`, `batch_size = 2`, same LR schedule) on the three post-`SLICE-003` commits (phantom drum fix, no drum duration, canonical decode mask). No Direction A.
+- Learning curve matches `SLICE-003` step for step on the harder data (`loss/song/per_note` `1.107` vs `1.149` at step 6.9k).
+- `scripts/slice_eval.py`, `harmony`, `teacher-forced-greedy` exact `(program, pitch)`: `73.1–92.4%` from `e37` to `e54`, with in-ensemble wrong-voice `3.9–8.4%`.
+- Free run: seedless renders use `15–30` programs in `40–75` beats (corpus p50 `5–7`, max `12–13`). `seeded-greedy` puts `13–56%` of post-seed notes outside the `harmony` ensemble, and it copies `runescape-baroque.mid` between `e37` and `e43`. The `instr_seen` latch keeps every stray instrument draw in the context.
+
+### `SLICE-005` (v0.10.0, first Direction A run)
+
+- Each song opens with a roster step that declares up to 16 `(channel, instrument)` voices. A 16-way voice pointer head replaces the 114-way instrument head, masked to the roster. The context drops `instr_seen` and the 228-float instrument block for 16 active-voice flags (`SLICE_CONTEXT_DIM = 160`). No extra attention tokens.
+- Scope: same as `SLICE-004`. Needs a fresh run directory (persisted config and record layout changed).
+- Target at ~7k–9k steps: `teacher-forced-greedy` exact on `harmony` `>= 75%` by ~7k and `>= 80%` by ~9k, seedless rosters near the corpus (p90 `8` programs sound in the first 40 beats), and no off-ensemble cascade in `seeded-greedy`.
+
 ## Open Ideas and Next Steps
 
 1. **Evaluate `SLICE-003` over epochs 10–50**: track `loss/head/instr`, `loss/head/pitch`, `loss/song/per_note`, and listen to `seeded-sampled.mid` / `seedless-sampled.mid` vs `SLICE-002`.

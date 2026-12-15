@@ -4,19 +4,21 @@
 //! slice count inside each megabatch to limit right-padding waste. Each megabatch splits into
 //! mini-batches of `batch_size`, and the mini-batches shuffle again.
 //!
-//! Songs up to [`TrainingConfig::max_window_slices`] run in a single full-song forward and
-//! backward pass. Longer batches split into consecutive windows with a 1-slice overlap and carry
-//! Mamba-3 caches through `cache_detach`.
+//! A song is a sequence of steps: the roster step, then its slices (see
+//! [`crate::slice_ar::model::batch`]). Songs up to [`TrainingConfig::max_window_slices`] steps
+//! run in a single full-song forward and backward pass. Longer batches split into consecutive
+//! windows with a 1-step overlap and carry Mamba-3 caches through `cache_detach`. Only window 0
+//! holds the roster step.
 
 use super::TrainingConfig;
 use crate::cli::AppArgs;
 use crate::slice_ar::generation::{
     DecodeMode, render_teacher_forced_song, rollout_song, write_song_mid,
 };
-use crate::slice_ar::model::batch::SliceBatch;
+use crate::slice_ar::model::batch::{BatchRow, SliceBatch};
 use crate::slice_ar::model::loss::{HeadMetrics, SliceLossOutput};
 use crate::slice_ar::model::{SliceAr, SliceArConfig};
-use crate::song::slice::{SLICE_CONTEXT_DIM, Slice, SliceSong};
+use crate::song::slice::{SLICE_CONTEXT_DIM, SliceSong};
 use crate::train_harness::{self, EpochOutcome};
 use burn::optim::ModuleOptimizer;
 use burn::prelude::*;
@@ -79,12 +81,13 @@ struct StepMetrics {
     note_count: f32,
     delta: HeadSnapshot,
     kind: HeadSnapshot,
-    instr: HeadSnapshot,
+    voice: HeadSnapshot,
     pitch: HeadSnapshot,
     dur: HeadSnapshot,
     drum: HeadSnapshot,
     tempo: HeadSnapshot,
     kit: HeadSnapshot,
+    roster: HeadSnapshot,
 }
 
 impl StepMetrics {
@@ -96,15 +99,16 @@ impl StepMetrics {
             .register(out.slice_count.clone())
             .register(out.note_count.clone());
 
-        let heads: [&HeadMetrics; 8] = [
+        let heads: [&HeadMetrics; 9] = [
             &out.delta,
             &out.kind,
-            &out.instr,
+            &out.voice,
             &out.pitch,
             &out.dur,
             &out.drum,
             &out.tempo,
             &out.kit,
+            &out.roster,
         ];
         for h in heads {
             tx = tx
@@ -142,12 +146,13 @@ impl StepMetrics {
             note_count,
             delta: read_head(),
             kind: read_head(),
-            instr: read_head(),
+            voice: read_head(),
             pitch: read_head(),
             dur: read_head(),
             drum: read_head(),
             tempo: read_head(),
             kit: read_head(),
+            roster: read_head(),
         }
     }
 
@@ -155,12 +160,13 @@ impl StepMetrics {
         let named_heads = [
             ("delta", self.delta),
             ("kind", self.kind),
-            ("instr", self.instr),
+            ("voice", self.voice),
             ("pitch", self.pitch),
             ("dur", self.dur),
             ("drum", self.drum),
             ("tempo", self.tempo),
             ("kit", self.kit),
+            ("roster", self.roster),
         ];
 
         let mut head_nll = HashMap::new();
@@ -204,8 +210,9 @@ fn build_epoch_batches(
     let mut order: Vec<usize> = (0..songs.len()).collect();
     order.shuffle(rng);
 
+    // Effective length in steps: the roster step plus the slices.
     let eff_len = |idx: usize| -> usize {
-        let len = songs[idx].len();
+        let len = songs[idx].len() + 1;
         eff_len_cap.map_or(len, |cap| len.min(cap))
     };
 
@@ -333,9 +340,10 @@ impl<'a> Env<'a> {
         first_step_of_epoch: &mut bool,
     ) -> (SliceAr, bool) {
         let b = batch_indices.len();
+        // Length in steps: the roster step plus the slices.
         let max_len = batch_indices
             .iter()
-            .map(|&idx| songs[idx].len())
+            .map(|&idx| songs[idx].len() + 1)
             .max()
             .unwrap_or(0);
         if max_len < 2 {
@@ -359,27 +367,9 @@ impl<'a> Env<'a> {
             }
             let end = max_len.min(start + self.config.max_window_slices);
 
-            let slice_refs: Vec<&[Slice]> = batch_indices
+            let rows: Vec<BatchRow<'_>> = batch_indices
                 .iter()
-                .map(|&idx| {
-                    let s = &songs[idx].slices;
-                    if start < s.len() {
-                        &s[start..s.len().min(end)]
-                    } else {
-                        &[]
-                    }
-                })
-                .collect();
-            let ctx_refs: Vec<&[[f32; SLICE_CONTEXT_DIM]]> = batch_indices
-                .iter()
-                .map(|&idx| {
-                    let c = &contexts[idx];
-                    if start < c.len() {
-                        &c[start..c.len().min(end)]
-                    } else {
-                        &[]
-                    }
-                })
+                .map(|&idx| BatchRow::window(&songs[idx], &contexts[idx], start, end))
                 .collect();
 
             if self.config.vram_cleanup_every > 0
@@ -388,9 +378,9 @@ impl<'a> Env<'a> {
                 self.plain_device.memory_cleanup();
             }
 
-            let batch = SliceBatch::from_windows_padded(
-                &slice_refs,
-                &ctx_refs,
+            let batch = SliceBatch::from_rows_padded(
+                &rows,
+                start == 0,
                 self.config.slice.max_events_per_slice,
                 self.config.max_window_slices,
                 &self.plain_device,
@@ -439,7 +429,7 @@ impl<'a> Env<'a> {
             };
             info!(
                 "e {}/{}, step {}, b {}, len {}, loss {:0>6.4} (sl {:0>5.2} nt {:0>5.2}), \
-                 acc dt {:0>4.1}% k {:0>4.1}% i {:0>4.1}% p {:0>4.1}% d {:0>4.1}% dr {:0>4.1}%, lr {:.2e}.",
+                 acc dt {:0>4.1}% k {:0>4.1}% v {:0>4.1}% p {:0>4.1}% d {:0>4.1}% dr {:0>4.1}%, lr {:.2e}.",
                 st.epoch,
                 self.config.run.num_epochs,
                 st.total_steps,
@@ -450,7 +440,7 @@ impl<'a> Env<'a> {
                 m.nll_per_note,
                 fmt_acc(m.delta),
                 fmt_acc(m.kind),
-                fmt_acc(m.instr),
+                fmt_acc(m.voice),
                 fmt_acc(m.pitch),
                 fmt_acc(m.dur),
                 fmt_acc(m.drum),
@@ -521,6 +511,7 @@ impl<'a> Env<'a> {
             &valid,
             &self.plain_device,
             None,
+            None,
             self.config.sample_max_slices,
             sampled_mode,
             &mut st.rng,
@@ -540,6 +531,7 @@ impl<'a> Env<'a> {
             let seeded_s = rollout_song(
                 &valid,
                 &self.plain_device,
+                Some(&seed_song.roster),
                 Some(seed_prefix),
                 self.config.sample_max_slices,
                 sampled_mode,
@@ -555,6 +547,7 @@ impl<'a> Env<'a> {
             let seeded_g = rollout_song(
                 &valid,
                 &self.plain_device,
+                Some(&seed_song.roster),
                 Some(seed_prefix),
                 self.config.sample_max_slices,
                 DecodeMode::Greedy,
@@ -604,6 +597,7 @@ impl<'a> Env<'a> {
             if !st.emitted_reference {
                 let gt = SliceSong {
                     song_id: seed_song.song_id,
+                    roster: seed_song.roster,
                     slices: seed_song.slices[..seed_song.len().min(tf_limit)].to_vec(),
                 };
                 write_song_mid(

@@ -1,5 +1,6 @@
 use super::*;
-use crate::song::slice::{Slice, SliceSong, bpm_to_tempo_bin, ticks_to_duration_bin};
+use crate::slice_ar::model::batch::BatchRow;
+use crate::song::slice::{Roster, Slice, SliceSong, bpm_to_tempo_bin, ticks_to_duration_bin};
 use burn::tensor::DType;
 
 fn tiny_config(causal_ctx: bool) -> SliceArConfig {
@@ -40,7 +41,7 @@ fn tiny_config(causal_ctx: bool) -> SliceArConfig {
         .with_inner_mlp_dim(32)
         .with_max_events_per_slice(4)
         .with_active_harmony(causal_ctx)
-        .with_active_instruments(causal_ctx)
+        .with_active_voices(causal_ctx)
         .with_beat_phase(causal_ctx)
         .with_start_latents(2)
         .with_mlp_dim(Some(48))
@@ -50,6 +51,7 @@ fn tiny_config(causal_ctx: bool) -> SliceArConfig {
 fn sample_song_a() -> SliceSong {
     SliceSong {
         song_id: 1,
+        roster: Roster::from_programs(&[0, 5]),
         slices: vec![
             Slice {
                 delta: 0,
@@ -59,7 +61,7 @@ fn sample_song_a() -> SliceSong {
                     },
                     Event::DrumKit { kit: 0 },
                     Event::Melodic {
-                        instrument: 0,
+                        voice: 0,
                         pitch: 60,
                         duration: ticks_to_duration_bin(24),
                     },
@@ -70,7 +72,7 @@ fn sample_song_a() -> SliceSong {
                 events: vec![
                     Event::Drum { key: 8 },
                     Event::Melodic {
-                        instrument: 5,
+                        voice: 1,
                         pitch: 64,
                         duration: ticks_to_duration_bin(12),
                     },
@@ -83,7 +85,7 @@ fn sample_song_a() -> SliceSong {
             Slice {
                 delta: 24,
                 events: vec![Event::Melodic {
-                    instrument: 0,
+                    voice: 0,
                     pitch: 67,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -99,6 +101,7 @@ fn sample_song_a() -> SliceSong {
 fn sample_song_b() -> SliceSong {
     SliceSong {
         song_id: 2,
+        roster: Roster::from_programs(&[12]),
         slices: vec![
             Slice {
                 delta: 0,
@@ -107,7 +110,7 @@ fn sample_song_b() -> SliceSong {
                         bin: bpm_to_tempo_bin(100.0),
                     },
                     Event::Melodic {
-                        instrument: 12,
+                        voice: 0,
                         pitch: 48,
                         duration: ticks_to_duration_bin(48),
                     },
@@ -116,7 +119,7 @@ fn sample_song_b() -> SliceSong {
             Slice {
                 delta: 24,
                 events: vec![Event::Melodic {
-                    instrument: 12,
+                    voice: 0,
                     pitch: 55,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -124,7 +127,7 @@ fn sample_song_b() -> SliceSong {
             Slice {
                 delta: 24,
                 events: vec![Event::Melodic {
-                    instrument: 12,
+                    voice: 0,
                     pitch: 52,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -148,6 +151,8 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+/// The recurrent path (prime, roster step, then one slice per step) matches the chunked forward
+/// over the same steps.
 #[test]
 fn prime_then_step_matches_chunked_forward_slice_by_slice() {
     let device = Device::default();
@@ -156,21 +161,24 @@ fn prime_then_step_matches_chunked_forward_slice_by_slice() {
     let model = cfg.init(&device);
     let song = sample_song_a();
     let batch = SliceBatch::from_songs(&[&song], cfg.max_events_per_slice, &device);
+    assert!(batch.roster_step);
+    assert_eq!(song.len() + 1, batch.seq_len);
 
-    // Chunked forward over inputs[0..seq-1] predicts slices[0..seq].
+    // Chunked forward over steps[0..seq-1] predicts the roster and slices[0..len].
     let inputs = batch.narrow_slices(0, batch.seq_len - 1);
     let caches = model.layers.zero_caches(1, &device);
-    let mut cursors = ClassCursors::new(song.len());
+    let mut cursors = ClassCursors::new(batch.seq_len);
     let (h_chunked, _c) = model.forward_temporal(&inputs, caches, &mut cursors);
     let chunked_vec = to_f32_vec(h_chunked);
 
-    // Recurrent prime + step over the exact same slices.
+    // Recurrent prime + step over the exact same steps. Step 0 is the roster step.
     let caches = model.layers.zero_caches(1, &device);
     let mut cursors = ClassCursors::stream();
     let (h0, mut caches) = model.prime(1, caches, &mut cursors);
     let mut step_vecs = to_f32_vec(h0.expect("start latents must emit h0"));
     for t in 0..(batch.seq_len - 1) {
         let single = batch.narrow_slices(t, 1);
+        assert_eq!(t == 0, single.roster_step);
         let (ht, next_caches) = model.step(&single, caches, &mut cursors);
         caches = next_caches;
         step_vecs.extend(to_f32_vec(ht));
@@ -180,6 +188,8 @@ fn prime_then_step_matches_chunked_forward_slice_by_slice() {
     assert!(diff < 1e-4, "prime+step vs chunked forward diff {diff} too large");
 }
 
+/// The sequential slot and roster decoders of generation match the parallel teacher-forced
+/// decoders.
 #[test]
 fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
     let device = Device::default();
@@ -191,45 +201,65 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
 
     let inputs = batch.narrow_slices(0, batch.seq_len - 1);
     let caches = model.layers.zero_caches(1, &device);
-    let mut cursors = ClassCursors::new(song.len());
+    let mut cursors = ClassCursors::new(batch.seq_len);
     let (h_bmd, _) = model.forward_temporal(&inputs, caches, &mut cursors);
     let par = model.decode_teacher_forced(h_bmd.clone(), &batch);
+    let d_model = cfg.mamba_block.d_model;
 
-    // Check slice 1 (has non-zero active harmony, seen instruments, and beat phase from slice 0).
+    // Roster decoder: position j predicts voice j or End.
+    let (instr_1v, group_1v, active_1v) = roster_tensors(&song.roster, &device);
+    let keys_1vd = model.event_embed.roster_keys(instr_1v, group_1v);
+    let roster_par = par.roster_bvc.clone().expect("the targets hold the roster step");
+    let h0_bd = h_bmd.clone().narrow(1, 0, 1).reshape([1, d_model]);
+    for j in 0..=song.roster.active_count() {
+        let prefix = (j > 0).then(|| keys_1vd.clone().narrow(1, 0, j));
+        let u_1jd = model.roster_decoder_hidden(&h0_bd, prefix);
+        let u_1d = u_1jd.narrow(1, j, 1).reshape([1, cfg.d_inner]);
+        let seq = to_f32_vec(model.heads.roster_logits_2d(&u_1d));
+        let par_j = to_f32_vec(roster_par.clone().narrow(1, j, 1));
+        assert!(max_abs_diff(&seq, &par_j) < 1e-4, "roster logits mismatch at position {j}");
+    }
+
+    // Slice 1 is step 2. It has non-zero active harmony, active voices, and beat phase.
     let ctx_all = song.causal_context();
     let slice = &song.slices[1];
-    let h1_bd = h_bmd.narrow(1, 1, 1).reshape([1, cfg.mamba_block.d_model]);
+    let step = 2;
+    let h1_bd = h_bmd.narrow(1, step, 1).reshape([1, d_model]);
     let mut prev_embs: Option<Tensor<3>> = None;
     for slot in 0..=slice.events.len() {
         let u_bd = model.decode_slot_hidden(&h1_bd, &[slice.delta], &[ctx_all[1]], prev_embs.as_ref());
         let kind_seq = to_f32_vec(model.heads.kind_logits_2d(&u_bd));
-        let kind_par = to_f32_vec(par.kind_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
+        let kind_par = to_f32_vec(par.kind_nlc.clone().narrow(0, step, 1).narrow(1, slot, 1));
         assert!(
             max_abs_diff(&kind_seq, &kind_par) < 1e-4,
             "kind logits mismatch at slot {slot}"
         );
 
         if let Some(&ev) = slice.events.get(slot) {
-            if let Event::Melodic {
-                instrument, pitch, ..
-            } = ev
-            {
-                let instr_seq = to_f32_vec(model.heads.instr_logits_2d(&u_bd));
-                let instr_par =
-                    to_f32_vec(par.instr_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
-                assert!(max_abs_diff(&instr_seq, &instr_par) < 1e-4);
+            if let Event::Melodic { voice, pitch, .. } = ev {
+                let voice_seq = to_f32_vec(model.heads.voice_logits_2d(&u_bd, &keys_1vd, &active_1v));
+                let voice_par =
+                    to_f32_vec(par.voice_nlc.clone().narrow(0, step, 1).narrow(1, slot, 1));
+                assert!(max_abs_diff(&voice_seq, &voice_par) < 1e-4);
+                // Only the two declared voices keep a finite score.
+                assert!(voice_seq[2..].iter().all(|&x| x <= INACTIVE_VOICE_LOGIT + 1.0));
 
                 let (pitch_t, u_p) =
-                    model.heads.pitch_logits_2d(&u_bd, &[instrument], &model.event_embed);
+                    model
+                        .heads
+                        .pitch_logits_2d(&u_bd, &[voice], &song.roster, &model.event_embed);
                 let pitch_par =
-                    to_f32_vec(par.pitch_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
+                    to_f32_vec(par.pitch_nlc.clone().narrow(0, step, 1).narrow(1, slot, 1));
                 assert!(max_abs_diff(&to_f32_vec(pitch_t), &pitch_par) < 1e-4);
 
                 let dur_t = model.heads.dur_logits_2d(&u_p, &[pitch], &model.event_embed);
-                let dur_par = to_f32_vec(par.dur_nlc.clone().narrow(0, 1, 1).narrow(1, slot, 1));
+                let dur_par =
+                    to_f32_vec(par.dur_nlc.clone().narrow(0, step, 1).narrow(1, slot, 1));
                 assert!(max_abs_diff(&to_f32_vec(dur_t), &dur_par) < 1e-4);
             }
-            let e_b1d = model.event_embed.embed_events_batch(&[ev], &device);
+            let e_b1d = model
+                .event_embed
+                .embed_events_batch(&[ev], &song.roster, &device);
             prev_embs = Some(match prev_embs {
                 Some(p) => Tensor::cat(vec![p, e_b1d], 1),
                 None => e_b1d,
@@ -238,6 +268,8 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
     }
 }
 
+/// A right-padded row with its own roster matches the same row alone, in the temporal stack, the
+/// voice head and the roster head.
 #[test]
 fn right_padded_batch_keeps_rows_independent() {
     let device = Device::default();
@@ -255,7 +287,7 @@ fn right_padded_batch_keeps_rows_independent() {
         &mut ClassCursors::new(batch_ab.seq_len),
     );
 
-    // Run row B alone (length 3, vs padded length 5 in batch_ab).
+    // Run row B alone (4 steps, vs padded length 6 in batch_ab).
     let batch_b = SliceBatch::from_songs(&[&b], cfg.max_events_per_slice, &device);
     let inputs_b = batch_b.narrow_slices(0, batch_b.seq_len - 1);
     let (h_b_alone, _) = model.forward_temporal(
@@ -264,9 +296,20 @@ fn right_padded_batch_keeps_rows_independent() {
         &mut ClassCursors::new(batch_b.seq_len),
     );
 
-    let h_b_from_batch = h_ab.narrow(0, 1, 1).narrow(1, 0, b.len());
-    let diff = max_abs_diff(&to_f32_vec(h_b_from_batch), &to_f32_vec(h_b_alone));
+    let steps_b = b.len() + 1;
+    let h_b_from_batch = h_ab.clone().narrow(0, 1, 1).narrow(1, 0, steps_b);
+    let diff = max_abs_diff(&to_f32_vec(h_b_from_batch), &to_f32_vec(h_b_alone.clone()));
     assert!(diff < 1e-4, "padded row drifted from solo row by {diff}");
+
+    let par_ab = model.decode_teacher_forced(h_ab, &batch_ab);
+    let par_b = model.decode_teacher_forced(h_b_alone, &batch_b);
+    let m_ab = batch_ab.seq_len;
+    let voice_ab = to_f32_vec(par_ab.voice_nlc.narrow(0, m_ab, steps_b));
+    let voice_b = to_f32_vec(par_b.voice_nlc);
+    assert!(max_abs_diff(&voice_ab, &voice_b) < 1e-4, "voice logits leak across rows");
+    let roster_ab = to_f32_vec(par_ab.roster_bvc.unwrap().narrow(0, 1, 1));
+    let roster_b = to_f32_vec(par_b.roster_bvc.unwrap());
+    assert!(max_abs_diff(&roster_ab, &roster_b) < 1e-4, "roster logits leak across rows");
 }
 
 #[test]
@@ -288,20 +331,56 @@ fn autodiff_step_produces_finite_loss_and_gradients_across_all_parts() {
     assert!(loss_val.is_finite() && loss_val > 0.0, "unexpected loss {loss_val}");
     assert!(!out.nll_per_slice.is_autodiff());
     assert!(!out.delta.nll.is_autodiff());
+    // Roster positions: 2 voices + End for song a, 1 voice + End for song b.
+    let roster_count = out.roster.count.clone().into_scalar::<f32>();
+    assert_eq!(5.0, roster_count);
+    // Every slice is supervised, and the roster step supervises no slice.
+    let slice_count = out.slice_count.clone().into_scalar::<f32>();
+    assert_eq!((a.len() + b.len()) as f32, slice_count);
 
     let grads = out.loss.backward();
-    // Gradients must reach encoder, Mamba-3 backbone, and decoder heads.
+    // Gradients must reach encoder, Mamba-3 backbone, decoder heads, and the roster path.
     assert!(model.enc_to_model.weight.grad(&grads).is_some());
     assert!(model.delta_head.weight.grad(&grads).is_some());
     assert!(model.heads.kind_head.weight.grad(&grads).is_some());
+    assert!(model.heads.voice_query.weight.grad(&grads).is_some());
+    assert!(model.heads.cond_voice.weight.grad(&grads).is_some());
     assert!(model.heads.pitch_head.weight.grad(&grads).is_some());
     assert!(model.heads.drum_head.weight.grad(&grads).is_some());
+    assert!(model.heads.roster_head.weight.grad(&grads).is_some());
+    assert!(model.event_embed.voice.weight.grad(&grads).is_some());
+    assert!(model.roster_token.val().grad(&grads).is_some());
+    assert!(model.roster_pos_embed.val().grad(&grads).is_some());
     assert!(model.enc_ctx.harmony.as_ref().unwrap().weight.grad(&grads).is_some());
-    assert!(model.enc_ctx.instruments.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.enc_ctx.voices.as_ref().unwrap().weight.grad(&grads).is_some());
     assert!(model.enc_ctx.beat_phase.as_ref().unwrap().weight.grad(&grads).is_some());
     assert!(model.dec_ctx.harmony.as_ref().unwrap().weight.grad(&grads).is_some());
-    assert!(model.dec_ctx.instruments.as_ref().unwrap().weight.grad(&grads).is_some());
+    assert!(model.dec_ctx.voices.as_ref().unwrap().weight.grad(&grads).is_some());
     assert!(model.dec_ctx.beat_phase.as_ref().unwrap().weight.grad(&grads).is_some());
+}
+
+/// A window that does not start at step 0 holds no roster step and no roster loss.
+#[test]
+fn later_window_has_no_roster_targets() {
+    let device = Device::default();
+    device.seed(23);
+    let cfg = tiny_config(true);
+    let model = cfg.init(&device);
+    let song = sample_song_a();
+    let ctx = song.causal_context();
+
+    let row = BatchRow::window(&song, &ctx, 3, 6);
+    assert_eq!(&song.slices[2..5], row.slices);
+    let batch = SliceBatch::from_rows(&[row], false, cfg.max_events_per_slice, &device);
+    assert!(!batch.roster_step);
+    assert!(batch.decoder_targets_with_end().roster.is_none());
+
+    // The cursors already passed the start latents, as in a later training window.
+    let mut cursors = ClassCursors::stream();
+    cursors.stack = model.start_latents() + 3;
+    let (out, _) = model.forward_regression(&batch, model.layers.zero_caches(1, &device), &mut cursors);
+    assert_eq!(0.0, out.roster.count.into_scalar::<f32>());
+    assert!(out.loss.cast(DType::F32).into_scalar::<f32>().is_finite());
 }
 
 #[test]
@@ -311,16 +390,16 @@ fn causal_context_off_control_runs_cleanly() {
     let cfg = tiny_config(false);
     let model = cfg.init(&device);
     assert!(model.enc_ctx.harmony.is_none());
-    assert!(model.enc_ctx.instruments.is_none());
+    assert!(model.enc_ctx.voices.is_none());
     assert!(model.enc_ctx.beat_phase.is_none());
     assert!(model.dec_ctx.harmony.is_none());
-    assert!(model.dec_ctx.instruments.is_none());
+    assert!(model.dec_ctx.voices.is_none());
     assert!(model.dec_ctx.beat_phase.is_none());
 
     let song = sample_song_a();
     let batch = SliceBatch::from_songs(&[&song], cfg.max_events_per_slice, &device);
     let caches = model.layers.zero_caches(1, &device);
-    let mut cursors = ClassCursors::new(song.len());
+    let mut cursors = ClassCursors::new(batch.seq_len);
     let (out, _) = model.forward_regression(&batch, caches, &mut cursors);
     let loss_val = out.loss.cast(DType::F32).into_scalar::<f32>();
     assert!(loss_val.is_finite() && loss_val > 0.0);
@@ -334,26 +413,16 @@ fn fixed_window_right_padding_preserves_exact_loss() {
     let model = cfg.init(&device);
     let song = sample_song_b();
     let ctx = song.causal_context();
+    let row = BatchRow::window(&song, &ctx, 0, song.len() + 1);
 
-    let unpadded = SliceBatch::from_windows(
-        &[song.slices.as_slice()],
-        &[ctx.as_slice()],
-        cfg.max_events_per_slice,
-        &device,
-    );
+    let unpadded = SliceBatch::from_rows(&[row], true, cfg.max_events_per_slice, &device);
     let (out_u, _) = model.forward_regression(
         &unpadded,
         model.layers.zero_caches(1, &device),
-        &mut ClassCursors::new(song.len()),
+        &mut ClassCursors::new(unpadded.seq_len),
     );
 
-    let padded = SliceBatch::from_windows_padded(
-        &[song.slices.as_slice()],
-        &[ctx.as_slice()],
-        cfg.max_events_per_slice,
-        8,
-        &device,
-    );
+    let padded = SliceBatch::from_rows_padded(&[row], true, cfg.max_events_per_slice, 8, &device);
     assert!(padded.has_padding);
     assert_eq!(8, padded.seq_len);
     let (out_p, _) = model.forward_regression(

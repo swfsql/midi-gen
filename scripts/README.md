@@ -17,6 +17,7 @@ This file is the index.
 
 | script | reads | reach for it when |
 |---|---|---|
+| `slice_eval.py` | `ar-sample-e*` renders, `ground-truth.mid`, optional corpus | Scoring each `SliceAr` checkpoint: teacher-forced voice errors, seeded off-ensemble share and copy matches, seedless ensemble size |
 | `midi_stat.py` | `*.mid` renders | Inspecting audible output (metrics decode by argmax, while a free run samples) |
 | `tb_read.py` | `ar-tensorboard/` | Reading a series value or trend without TensorBoard |
 | `bpk_read.py` | `ar-model.bpk` | Inspecting learned scalar parameters that loss curves hide |
@@ -26,6 +27,10 @@ This file is the index.
 ```bash
 ART=<artifacts>/<name>--NNN
 CORPUS=<corpus>
+
+# Score every SliceAr checkpoint of a run (~15 s with the corpus columns).
+scripts/slice_eval.py "$ART" --corpus "$CORPUS" --song "$CORPUS/runescape-harmony.mid"
+scripts/slice_eval.py "$ART" --last 4
 
 # Score renders against the ground truth. `spurious` counts onsets on channels that are muted in
 # the reference span. On a teacher-forced render those cannot be drift, so they measure the

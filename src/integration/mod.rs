@@ -4,11 +4,11 @@
 
 use crate::cli::AppArgs;
 use crate::slice_ar::generation::{DecodeMode, rollout_song, write_song_mid};
-use crate::slice_ar::model::batch::SliceBatch;
+use crate::slice_ar::model::batch::{BatchRow, SliceBatch};
 use crate::slice_ar::model::{SliceAr, SliceArConfig};
 use crate::song::slice::{
-    Event, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, parse_smf, ticks_to_duration_bin,
-    to_smf,
+    Event, Roster, Slice, SliceConfig, SliceSong, bpm_to_tempo_bin, parse_smf,
+    ticks_to_duration_bin, to_smf,
 };
 use burn::optim::AdamWConfig;
 use burn::prelude::*;
@@ -63,6 +63,7 @@ fn tiny_slice_ar_config() -> SliceArConfig {
 fn synthetic_song() -> SliceSong {
     SliceSong {
         song_id: 42,
+        roster: Roster::from_programs(&[0]),
         slices: vec![
             Slice {
                 delta: 0,
@@ -71,7 +72,7 @@ fn synthetic_song() -> SliceSong {
                         bin: bpm_to_tempo_bin(100.0),
                     },
                     Event::Melodic {
-                        instrument: 0,
+                        voice: 0,
                         pitch: 60,
                         duration: ticks_to_duration_bin(24),
                     },
@@ -83,7 +84,7 @@ fn synthetic_song() -> SliceSong {
                     Event::DrumKit { kit: 0 },
                     Event::Drum { key: 8 },
                     Event::Melodic {
-                        instrument: 0,
+                        voice: 0,
                         pitch: 64,
                         duration: ticks_to_duration_bin(12),
                     },
@@ -92,7 +93,7 @@ fn synthetic_song() -> SliceSong {
             Slice {
                 delta: 12,
                 events: vec![Event::Melodic {
-                    instrument: 0,
+                    voice: 0,
                     pitch: 67,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -100,7 +101,7 @@ fn synthetic_song() -> SliceSong {
             Slice {
                 delta: 24,
                 events: vec![Event::Melodic {
-                    instrument: 0,
+                    voice: 0,
                     pitch: 72,
                     duration: ticks_to_duration_bin(48),
                 }],
@@ -108,7 +109,7 @@ fn synthetic_song() -> SliceSong {
             Slice {
                 delta: 24,
                 events: vec![Event::Melodic {
-                    instrument: 0,
+                    voice: 0,
                     pitch: 60,
                     duration: ticks_to_duration_bin(24),
                 }],
@@ -129,16 +130,14 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
     let song = synthetic_song();
     let context = song.causal_context();
 
-    // Train over two overlapping 3-slice windows (0..3 and 2..5) carrying detached caches.
+    // Train over two overlapping 4-step windows (steps 0..4 and 3..6) carrying detached caches.
+    // Step 0 is the roster step, so the song has 6 steps.
     let mut caches = model.layers.zero_caches(1, &train_dev);
-    let mut cursors = ClassCursors::new(song.len());
-    for (start, end) in [(0usize, 3usize), (2usize, 5usize)] {
-        let batch = SliceBatch::from_windows(
-            &[&song.slices[start..end]],
-            &[&context[start..end]],
-            cfg.max_events_per_slice,
-            &plain,
-        );
+    let mut cursors = ClassCursors::new(song.len() + 1);
+    for (start, end) in [(0usize, 4usize), (3usize, 6usize)] {
+        let row = BatchRow::window(&song, &context, start, end);
+        let batch = SliceBatch::from_rows(&[row], start == 0, cfg.max_events_per_slice, &plain);
+        assert_eq!(end - start, batch.seq_len);
         let (out, next_caches) = model.forward_regression(&batch, caches, &mut cursors);
         caches = cache_detach(next_caches);
         let loss_val = out.loss.clone().inner().cast(DType::F32).into_scalar::<f32>();
@@ -165,6 +164,7 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
     let generated = rollout_song(
         &reloaded,
         &plain,
+        Some(&song.roster),
         Some(&song.slices[..2]),
         4,
         DecodeMode::Sampled {
@@ -185,5 +185,7 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
 
     // Reference round-trip check on synthetic_song.
     let ref_smf = to_smf(&song, &slice_cfg);
-    assert_eq!(song.slices, parse_smf(&ref_smf, &slice_cfg).slices);
+    let ref_song = parse_smf(&ref_smf, &slice_cfg);
+    assert_eq!(song.slices, ref_song.slices);
+    assert_eq!(song.roster, ref_song.roster);
 }

@@ -151,5 +151,16 @@ fn sanity(app_args: &AppArgs) -> anyhow::Result<()> {
         overflow_slices
     );
     println!("Total slices: {total_slices}, total events: {total_events}, total notes: {total_notes}");
+
+    let mut voices: Vec<usize> = songs.iter().map(|(_, s)| s.roster.active_count()).collect();
+    voices.sort_unstable();
+    let v_pct = |p: usize| voices[((n - 1) * p) / 100];
+    println!(
+        "Roster voices/song: min {}, p50 {}, p90 {}, max {}",
+        voices[0],
+        v_pct(50),
+        v_pct(90),
+        voices[n - 1]
+    );
     Ok(())
 }
