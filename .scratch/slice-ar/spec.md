@@ -136,7 +136,7 @@ From temporal context `h_m` (`[B, M, d_model]`):
 5. Factored conditional output heads at each slot `j`:
    - `kind`: `5`-way softmax from `u`.
    - `Melodic`:
-     - `voice`: `16`-way pointer softmax with logit `W_q(u) · key(v)` for each voice `v`. Inactive voices get logit `-1e4` in training and `-inf` in generation.
+     - `voice`: `16`-way pointer softmax with logit `W_q(u) · key(v) / sqrt(d_inner)` for each voice `v`. Inactive voices get logit `-1e4` in training and `-inf` in generation.
      - `pitch | voice`: `u_p = norm(u + W_cv(key(v)))`, then `128`-way softmax from `W_pitch(u_p) + broadcast_pc(W_pc(u_p)) + broadcast_oct(W_oct(u_p))`.
      - `dur | voice, pitch`: `u_d = norm(u_p + W_cp(E_pc + E_oct + E_pitch))`, then `40`-way softmax from `W_dur(u_d)`.
    - `Drum`:
@@ -153,7 +153,7 @@ From the temporal context `h_r` before the roster step (the last start latent):
 3. Run the slice decoder blocks (shared weights), then `RmsNorm`.
 4. `roster`: `115`-way softmax at position `j` from `W_roster(u_j)`: the instrument of voice `j`, or `End` (class `114`). The positions of the active voices and the one `End` position after them are supervised. A 16-voice roster has no `End` position.
 
-Generation decodes the roster autoregressively until `End` or 16 voices. A seeded render pins the roster of the seed song instead.
+Generation decodes the roster autoregressively until `End` or 16 voices. Position `0` masks `End`, so a generated roster declares at least one voice (the corpus minimum is `4`). A seeded render pins the roster of the seed song instead.
 
 ## Loss and Calibration
 

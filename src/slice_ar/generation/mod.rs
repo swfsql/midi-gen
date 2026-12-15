@@ -168,8 +168,9 @@ impl RosterKeys {
 
 /// Decode a [`Roster`] autoregressively from the temporal context `h_1d` before the roster step.
 ///
-/// Position `j` picks the instrument of voice `j` or `End`. The decode stops at `End` or after
-/// [`MAX_VOICES`] voices.
+/// Position `j` picks the instrument of voice `j` or `End`. Position `0` cannot pick `End`, so
+/// the roster declares at least one voice. The decode stops at `End` or after [`MAX_VOICES`]
+/// voices.
 pub fn decode_roster<R: Rng + ?Sized>(
     model: &SliceAr,
     h_1d: &Tensor<2>,
@@ -185,7 +186,11 @@ pub fn decode_roster<R: Rng + ?Sized>(
         let len = u_1jd.dims()[1];
         let d = u_1jd.dims()[2];
         let u_1d = u_1jd.narrow(1, len - 1, 1).reshape([1, d]);
-        let logits = read_logits_1d(model.heads.roster_logits_2d(&u_1d));
+        let mut logits = read_logits_1d(model.heads.roster_logits_2d(&u_1d));
+        // A roster declares at least one voice.
+        if programs.is_empty() {
+            logits[ROSTER_END_CLASS] = f32::NEG_INFINITY;
+        }
         let class = pick_from_logits(&logits, mode, rng);
         if class == ROSTER_END_CLASS {
             break;

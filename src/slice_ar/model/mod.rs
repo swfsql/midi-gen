@@ -26,10 +26,10 @@
 //! # Voice pointer head
 //!
 //! Each voice `v` of a row has the key `k_v = E_voice(v) + E_instr(roster[v]) +
-//! E_group(group(roster[v]))`. The voice head scores `W_q(u) · k_v` for each voice and masks the
-//! inactive voices, so a slice can only play a declared voice. The same key feeds the melodic
-//! event embedding and the `pitch | voice` conditioning. Thus every slice reads the instrument
-//! of each voice without a lookup through the temporal stack.
+//! E_group(group(roster[v]))`. The voice head scores `W_q(u) · k_v / sqrt(d_inner)` for each
+//! voice and masks the inactive voices, so a slice can only play a declared voice. The same key
+//! feeds the melodic event embedding and the `pitch | voice` conditioning. Thus every slice reads
+//! the instrument of each voice without a lookup through the temporal stack.
 
 pub mod attention;
 pub mod batch;
@@ -543,9 +543,11 @@ impl EventHeads {
         keys_bvd: &Tensor<3>,
         active_bv: &Tensor<2, Bool>,
     ) -> Tensor<3> {
-        let [b, j, _d] = u_bjd.dims();
+        let [b, j, d] = u_bjd.dims();
         let q_bjd = self.voice_query.forward(u_bjd.clone());
-        let logits_bjv = q_bjd.matmul(keys_bvd.clone().swap_dims(1, 2));
+        // Scale by 1/sqrt(d) so the dot products of width d stay in the softmax range in f16.
+        let logits_bjv =
+            q_bjd.matmul(keys_bvd.clone().swap_dims(1, 2)) * (1.0 / (d as f32).sqrt());
         let inactive_bjv = active_bv
             .clone()
             .bool_not()

@@ -206,7 +206,7 @@ fn seedless_rollout_decodes_a_prefix_roster() {
     for _ in 0..6 {
         let song = rollout_song(&model, &device, None, None, 3, mode, &mut rng);
         assert!(song.roster.is_prefix());
-        assert!(song.roster.active_count() <= MAX_VOICES);
+        assert!((1..=MAX_VOICES).contains(&song.roster.active_count()));
         assert!(melodic_voices_are_declared(&song));
         rosters.insert(song.roster);
     }
@@ -219,6 +219,29 @@ fn seedless_rollout_decodes_a_prefix_roster() {
     let a = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
     let b = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
     assert_eq!(a, b);
+}
+
+/// Position 0 of the roster decode cannot pick `End`, even when `End` dominates the roster head.
+#[test]
+fn roster_decode_declares_at_least_one_voice() {
+    let device = Device::default();
+    device.seed(19);
+    let cfg = tiny_model_config();
+    let mut model = cfg.init(&device);
+    let classes = crate::slice_ar::model::batch::ROSTER_CLASSES;
+    let mut bias = vec![0.0f32; classes];
+    bias[ROSTER_END_CLASS] = 100.0;
+    let bias_t = Tensor::<1>::from_data(TensorData::new(bias, [classes]), &device);
+    model.heads.roster_head.bias = Some(burn::module::Param::from_tensor(bias_t));
+    let model = model.valid();
+
+    let caches = model.layers.zero_caches(1, &device);
+    let mut cursors = ClassCursors::stream();
+    let (h, _) = model.prime(1, caches, &mut cursors);
+    let h = h.expect("the tiny model has start latents");
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    let roster = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
+    assert_eq!(1, roster.active_count(), "End must win at every position but the first");
 }
 
 /// Every decoded slice keeps canonical order, even from an untrained model at a high temperature.
