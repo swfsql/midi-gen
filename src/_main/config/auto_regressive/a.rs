@@ -103,9 +103,16 @@ pub fn model_config() -> SliceArConfig {
         .with_mlp_dim(Some(768))
         // Four-stream Multi-Gate Residuals across temporal depth.
         .with_multi_gate_streams(4)
+        // Residual dropout across inner Transformer blocks and temporal stack boundaries.
+        .with_dropout(0.1)
+        // Four popularity/style tiers (0=S, 1=A, 2=B, 3=C) plus unconditioned index 0.
+        .with_num_style_tiers(4)
+        // No virtual layer tying by default.
+        .with_n_virtual_layers(None)
+        .with_untied(Vec::new())
 }
 
-/// Default production [`TrainingConfig`] for fixed-window training.
+/// Default production [`TrainingConfig`] for full-song training with validation and augmentation.
 pub fn training_config() -> TrainingConfig {
     let lr = Lr::CosineAnnealing(
         CosineAnnealingLr::new(100_000)
@@ -123,14 +130,20 @@ pub fn training_config() -> TrainingConfig {
                 .with_randomize_seed(true)
                 .with_checkpoint_secs(1200)
                 .with_max_runtime_secs(Some(7200))
-                .with_sample_song_file(Some("runescape-harmony.mid".into())),
+                .with_sample_song_file(Some("runescape-garden.mid".into())),
         )
         .with_max_window_slices(512)
-        .with_max_windows_per_song(Some(1))
+        .with_max_windows_per_song(None)
         .with_sample_seed_slices(32)
         .with_sample_max_slices(128)
         .with_sample_temperature(1.0)
         .with_sample_top_p(0.95)
         .with_sample_teacher_forced(true)
         .with_vram_cleanup_every(8)
+        .with_transpose_semitones(5)
+        .with_permute_voices(false)
+        .with_style_dropout(0.15)
+        .with_max_steps(None)
+        .with_sample_long_slices(512)
+        .with_eval_val_at_checkpoints(true)
 }

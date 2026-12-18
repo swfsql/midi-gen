@@ -1,6 +1,6 @@
 [package]
 name = "midi-gen"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 
 [features]
@@ -83,7 +83,7 @@ features = ["std"]
 [dependencies.burn-mamba]
 # path = "../burn-mamba"
 git = "https://github.com/swfsql/burn-mamba.git"
-rev = "1ad0fba5a6c1ad960ee368d3ac7c7e2b3e235e98"
+rev = "e957f28f2355ab4af11fd238b386ee834a1e02d0"
 default-features = false
 # features = ["mamba3", "backend-flex", "check-inf", "check-nan"]
 features = ["mamba3", "backend-flex"]

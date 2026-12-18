@@ -103,14 +103,15 @@ fn greedy_and_sampled_rollouts_write_valid_midi() {
     let model = cfg.init(&device).valid();
     let mut rng = ChaCha8Rng::seed_from_u64(123);
 
-    let greedy_a = rollout_song(&model, &device, None, None, 6, DecodeMode::Greedy, &mut rng);
-    let greedy_b = rollout_song(&model, &device, None, None, 6, DecodeMode::Greedy, &mut rng);
+    let greedy_a = rollout_song(&model, &device, None, None, None, 6, DecodeMode::Greedy, &mut rng);
+    let greedy_b = rollout_song(&model, &device, None, None, None, 6, DecodeMode::Greedy, &mut rng);
     assert_eq!(6, greedy_a.len());
     assert_eq!(greedy_a, greedy_b, "greedy decode must be deterministic");
 
     let sampled = rollout_song(
         &model,
         &device,
+        None,
         None,
         None,
         6,
@@ -140,7 +141,8 @@ fn teacher_forced_render_produces_expected_length() {
     let mut rng = ChaCha8Rng::seed_from_u64(77);
 
     let seed = seed_song();
-    let rendered = render_teacher_forced_song(&model, &device, &seed, 3, DecodeMode::Greedy, &mut rng);
+    let rendered =
+        render_teacher_forced_song(&model, &device, &seed, None, 3, DecodeMode::Greedy, &mut rng);
     assert_eq!(3, rendered.len());
     let real: Vec<u8> = seed.slices.iter().map(|s| s.delta).collect();
     let got: Vec<u8> = rendered.slices.iter().map(|s| s.delta).collect();
@@ -171,6 +173,7 @@ fn seeded_rollout_stays_inside_the_pinned_roster() {
             &device,
             Some(&seed.roster),
             Some(&seed.slices[..1]),
+            None,
             12,
             mode,
             &mut rng,
@@ -204,7 +207,7 @@ fn seedless_rollout_decodes_a_prefix_roster() {
     };
     let mut rosters = std::collections::HashSet::new();
     for _ in 0..6 {
-        let song = rollout_song(&model, &device, None, None, 3, mode, &mut rng);
+        let song = rollout_song(&model, &device, None, None, None, 3, mode, &mut rng);
         assert!(song.roster.is_prefix());
         assert!((1..=MAX_VOICES).contains(&song.roster.active_count()));
         assert!(melodic_voices_are_declared(&song));
@@ -216,8 +219,8 @@ fn seedless_rollout_decodes_a_prefix_roster() {
     let mut cursors = ClassCursors::stream();
     let (h, _) = model.prime(1, caches, &mut cursors);
     let h = h.expect("the tiny model has start latents");
-    let a = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
-    let b = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
+    let a = decode_roster(&model, &h, None, DecodeMode::Greedy, &mut rng);
+    let b = decode_roster(&model, &h, None, DecodeMode::Greedy, &mut rng);
     assert_eq!(a, b);
 }
 
@@ -240,7 +243,7 @@ fn roster_decode_declares_at_least_one_voice() {
     let (h, _) = model.prime(1, caches, &mut cursors);
     let h = h.expect("the tiny model has start latents");
     let mut rng = ChaCha8Rng::seed_from_u64(3);
-    let roster = decode_roster(&model, &h, DecodeMode::Greedy, &mut rng);
+    let roster = decode_roster(&model, &h, None, DecodeMode::Greedy, &mut rng);
     assert_eq!(1, roster.active_count(), "End must win at every position but the first");
 }
 
@@ -259,7 +262,7 @@ fn decoded_slices_obey_canonical_order() {
 
     let mut events_seen = 0usize;
     for _ in 0..4 {
-        let song = rollout_song(&model, &device, None, None, 12, mode, &mut rng);
+        let song = rollout_song(&model, &device, None, None, None, 12, mode, &mut rng);
         assert!(melodic_voices_are_declared(&song));
         for slice in &song.slices {
             let mut prev = None;

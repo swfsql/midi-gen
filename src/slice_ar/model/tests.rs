@@ -213,7 +213,7 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
     let h0_bd = h_bmd.clone().narrow(1, 0, 1).reshape([1, d_model]);
     for j in 0..=song.roster.active_count() {
         let prefix = (j > 0).then(|| keys_1vd.clone().narrow(1, 0, j));
-        let u_1jd = model.roster_decoder_hidden(&h0_bd, prefix);
+        let u_1jd = model.roster_decoder_hidden(&h0_bd, prefix, None);
         let u_1d = u_1jd.narrow(1, j, 1).reshape([1, cfg.d_inner]);
         let seq = to_f32_vec(model.heads.roster_logits_2d(&u_1d));
         let par_j = to_f32_vec(roster_par.clone().narrow(1, j, 1));
@@ -227,7 +227,13 @@ fn sequential_slot_decoder_matches_parallel_teacher_forced_decoder() {
     let h1_bd = h_bmd.narrow(1, step, 1).reshape([1, d_model]);
     let mut prev_embs: Option<Tensor<3>> = None;
     for slot in 0..=slice.events.len() {
-        let u_bd = model.decode_slot_hidden(&h1_bd, &[slice.delta], &[ctx_all[1]], prev_embs.as_ref());
+        let u_bd = model.decode_slot_hidden(
+            &h1_bd,
+            &[slice.delta],
+            &[ctx_all[1]],
+            prev_embs.as_ref(),
+            None,
+        );
         let kind_seq = to_f32_vec(model.heads.kind_logits_2d(&u_bd));
         let kind_par = to_f32_vec(par.kind_nlc.clone().narrow(0, step, 1).narrow(1, slot, 1));
         assert!(
@@ -437,4 +443,86 @@ fn fixed_window_right_padding_preserves_exact_loss() {
         (lu - lp).abs() < 1e-4,
         "padded loss {lp} drifted from unpadded loss {lu}"
     );
+}
+
+/// Style conditioning keeps forward-step parity, batch independence, and finite gradients with
+/// dropout and fractional Quaternion4D rotation.
+#[test]
+fn style_tier_dropout_and_quaternion_parity() {
+    let plain = Device::default();
+    plain.seed(31);
+    let mut cfg = tiny_config(true)
+        .with_num_style_tiers(4)
+        .with_dropout(0.15);
+    cfg.mamba_block = cfg
+        .mamba_block
+        .with_rotation(RotationKind::Quaternion4D)
+        .with_rotation_fraction(0.25);
+
+    let train_dev = plain.clone().autodiff().gradient_checkpointing();
+    let train_model = cfg.init(&train_dev);
+    let a = sample_song_a();
+    let b = sample_song_b();
+    let batch = SliceBatch::from_songs_with_tiers(
+        &[(&a, Some(0)), (&b, Some(2))],
+        cfg.max_events_per_slice,
+        &plain,
+    );
+    let (out, _) = train_model.forward_regression(
+        &batch,
+        train_model.layers.zero_caches(2, &train_dev),
+        &mut ClassCursors::new(batch.seq_len),
+    );
+    let loss_val = out.loss.clone().inner().cast(DType::F32).into_scalar::<f32>();
+    assert!(loss_val.is_finite() && loss_val > 0.0);
+    let grads = out.loss.backward();
+    assert!(
+        train_model
+            .style_embed
+            .as_ref()
+            .unwrap()
+            .weight
+            .grad(&grads)
+            .is_some()
+    );
+
+    // Valid mode disables dropout and matches solo forward vs prime+step per row.
+    let valid = train_model.valid();
+    let batch_a = SliceBatch::from_songs_with_tiers(&[(&a, Some(0))], cfg.max_events_per_slice, &plain);
+    let inputs_a = batch_a.narrow_slices(0, batch_a.seq_len - 1);
+    let (h_fwd, _) = valid.forward_temporal(
+        &inputs_a,
+        valid.layers.zero_caches(1, &plain),
+        &mut ClassCursors::new(batch_a.seq_len),
+    );
+
+    let mut cursors = ClassCursors::stream();
+    let (h0, mut caches) = valid.prime(1, valid.layers.zero_caches(1, &plain), &mut cursors);
+    let mut step_vecs = to_f32_vec(h0.unwrap());
+    for t in 0..(batch_a.seq_len - 1) {
+        let single = batch_a.narrow_slices(t, 1);
+        let (ht, next_c) = valid.step(&single, caches, &mut cursors);
+        caches = next_c;
+        step_vecs.extend(to_f32_vec(ht));
+    }
+    let diff = max_abs_diff(&to_f32_vec(h_fwd), &step_vecs);
+    assert!(diff < 1e-4, "style+quat forward vs step diff {diff} too large");
+
+    // Batch independence across different style tiers.
+    let inputs_ab = batch.narrow_slices(0, batch.seq_len - 1);
+    let (h_ab, _) = valid.forward_temporal(
+        &inputs_ab,
+        valid.layers.zero_caches(2, &plain),
+        &mut ClassCursors::new(batch.seq_len),
+    );
+    let batch_b = SliceBatch::from_songs_with_tiers(&[(&b, Some(2))], cfg.max_events_per_slice, &plain);
+    let inputs_b = batch_b.narrow_slices(0, batch_b.seq_len - 1);
+    let (h_b_alone, _) = valid.forward_temporal(
+        &inputs_b,
+        valid.layers.zero_caches(1, &plain),
+        &mut ClassCursors::new(batch_b.seq_len),
+    );
+    let steps_b = b.len() + 1;
+    let h_b_batch = h_ab.narrow(0, 1, 1).narrow(1, 0, steps_b);
+    assert!(max_abs_diff(&to_f32_vec(h_b_batch), &to_f32_vec(h_b_alone)) < 1e-4);
 }

@@ -312,6 +312,128 @@ impl SliceSong {
         }
         out
     }
+
+    /// Return the safe melodic transposition range `(lo, hi)` within `±max_shift` semitones.
+    ///
+    /// Every melodic pitch stays inside `0..=127` for any shift in `lo..=hi`.
+    /// Songs with no melodic notes return `(0, 0)`.
+    pub fn safe_transpose_range(&self, max_shift: u8) -> (i8, i8) {
+        if max_shift == 0 {
+            return (0, 0);
+        }
+        let mut min_p = u8::MAX;
+        let mut max_p = u8::MIN;
+        let mut has_melodic = false;
+        for slice in &self.slices {
+            for ev in &slice.events {
+                if let Event::Melodic { pitch, .. } = *ev {
+                    has_melodic = true;
+                    min_p = min_p.min(pitch);
+                    max_p = max_p.max(pitch);
+                }
+            }
+        }
+        if !has_melodic {
+            return (0, 0);
+        }
+        let cap = max_shift.min(127) as i16;
+        let lo = (-(min_p as i16)).max(-cap) as i8;
+        let hi = (127 - max_p as i16).min(cap) as i8;
+        (lo, hi)
+    }
+
+    /// Return a copy of this song with every melodic pitch shifted by `semitones`.
+    ///
+    /// Drums, tempo, drum kit, and roster stay unchanged.
+    /// Shifted pitches clamp to `0..=127`.
+    pub fn transposed(&self, semitones: i8) -> Self {
+        if semitones == 0 {
+            return self.clone();
+        }
+        let shift = semitones as i16;
+        let slices = self
+            .slices
+            .iter()
+            .map(|sl| {
+                let events = sl
+                    .events
+                    .iter()
+                    .map(|&ev| match ev {
+                        Event::Melodic {
+                            voice,
+                            pitch,
+                            duration,
+                        } => Event::Melodic {
+                            voice,
+                            pitch: (pitch as i16 + shift).clamp(0, 127) as u8,
+                            duration,
+                        },
+                        other => other,
+                    })
+                    .collect();
+                Slice {
+                    delta: sl.delta,
+                    events,
+                }
+            })
+            .collect();
+        Self {
+            song_id: self.song_id,
+            roster: self.roster,
+            slices,
+        }
+    }
+
+    /// Return a copy of this song with active voice indices remapped by `perm`.
+    ///
+    /// `perm` maps each old active voice `v` (`0..active_count`) to its new voice index.
+    /// Every slice sorts its events back into canonical order.
+    pub fn permuted_voices(&self, perm: &[u8]) -> Self {
+        let count = self.roster.active_count();
+        assert_eq!(count, perm.len(), "perm length must match active voice count");
+        let mut new_programs = [None; MAX_VOICES];
+        for (old_v, &new_v) in perm.iter().enumerate() {
+            let dst = new_v as usize;
+            assert!(dst < count, "perm target must stay inside active voice count");
+            assert!(new_programs[dst].is_none(), "perm must be a bijection");
+            new_programs[dst] = self.roster.programs[old_v];
+        }
+        let roster = Roster {
+            programs: new_programs,
+        };
+        let slices = self
+            .slices
+            .iter()
+            .map(|sl| {
+                let mut events: Vec<Event> = sl
+                    .events
+                    .iter()
+                    .map(|&ev| match ev {
+                        Event::Melodic {
+                            voice,
+                            pitch,
+                            duration,
+                        } => Event::Melodic {
+                            voice: perm[voice as usize],
+                            pitch,
+                            duration,
+                        },
+                        other => other,
+                    })
+                    .collect();
+                events.sort();
+                Slice {
+                    delta: sl.delta,
+                    events,
+                }
+            })
+            .collect();
+        Self {
+            song_id: self.song_id,
+            roster,
+            slices,
+        }
+    }
 }
 
 /// Causal tracker of sounding pitches, sounding voices, and beat phase.

@@ -31,10 +31,13 @@ use burn_mamba::burn_stack::modules::cache_detach;
 use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
 use log::info;
+use rand::Rng;
 use rand::seq::IndexedRandom;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use tensorboard_rs::summary_writer::SummaryWriter;
 
@@ -60,8 +63,12 @@ struct TrainerState {
     loss_metric: LossMetric,
     iter_speed_metric: IterationSpeedMetric,
     metric_meta: MetricMetadata,
-    sample_song: Option<SliceSong>,
+    sample_song: Option<(SliceSong, Option<u8>)>,
+    val_songs: Vec<(SliceSong, Option<u8>)>,
+    val_contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>>,
     emitted_reference: bool,
+    last_train_loss: f32,
+    last_train_per_note: f32,
 }
 
 /// Plain host-side snapshot of one head's `(nll, acc, count)`.
@@ -199,9 +206,157 @@ impl StepMetrics {
     }
 }
 
+/// Accumulated exact validation totals across all validation songs.
+struct ValSummary {
+    loss_total: f64,
+    per_slice: f64,
+    per_note: f64,
+    slots: f64,
+    slices: f64,
+    notes: f64,
+    heads: [(&'static str, f64, f64, f64); 9],
+    tier_per_note: Vec<(u8, f64, f64)>,
+}
+
+/// Evaluate `valid_model` across every validation song (full-song multi-window).
+fn evaluate_validation(
+    valid_model: &SliceAr,
+    plain_device: &Device,
+    config: &TrainingConfig,
+    val_songs: &[(SliceSong, Option<u8>)],
+    val_contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
+) -> ValSummary {
+    let mut total_nll = 0.0f64;
+    let mut total_slots = 0.0f64;
+    let mut total_slices = 0.0f64;
+    let mut total_notes = 0.0f64;
+
+    let head_names: [&'static str; 9] = [
+        "delta", "kind", "voice", "pitch", "dur", "drum", "tempo", "kit", "roster",
+    ];
+    let mut head_nll = [0.0f64; 9];
+    let mut head_ok = [0.0f64; 9];
+    let mut head_cnt = [0.0f64; 9];
+    let mut tier_nll: HashMap<u8, (f64, f64)> = HashMap::new();
+
+    for ((song, tier), ctx) in val_songs.iter().zip(val_contexts.iter()) {
+        let max_len = song.len() + 1;
+        if max_len < 2 {
+            continue;
+        }
+        let mut caches = valid_model.layers.zero_caches(1, plain_device);
+        let mut cursors = ClassCursors::new(max_len);
+        let mut song_nll = 0.0f64;
+        let mut song_notes = 0.0f64;
+
+        for win_idx in 0.. {
+            let start = config.window_start(win_idx);
+            if start + 2 > max_len {
+                break;
+            }
+            let end = max_len.min(start + config.max_window_slices);
+            let row = BatchRow::window(song, ctx, start, end).with_style_tier(*tier);
+            let batch = SliceBatch::from_rows(
+                &[row],
+                start == 0,
+                config.slice.max_events_per_slice,
+                plain_device,
+            );
+            let (out, next_caches) = valid_model.forward_regression(&batch, caches, &mut cursors);
+            caches = next_caches;
+
+            let m = StepMetrics::read(&out);
+            let win_slots = (m.kind.count + m.roster.count) as f64;
+            let win_nll = (m.loss as f64) * win_slots;
+            total_nll += win_nll;
+            total_slots += win_slots;
+            total_slices += m.slice_count as f64;
+            total_notes += m.note_count as f64;
+            song_nll += win_nll;
+            song_notes += m.note_count as f64;
+
+            let snaps = [
+                m.delta, m.kind, m.voice, m.pitch, m.dur, m.drum, m.tempo, m.kit, m.roster,
+            ];
+            for (i, h) in snaps.iter().enumerate() {
+                if h.count >= 0.5 {
+                    let c = h.count as f64;
+                    head_nll[i] += (h.nll as f64) * c;
+                    head_ok[i] += (h.acc as f64) * c;
+                    head_cnt[i] += c;
+                }
+            }
+        }
+        if let Some(t) = *tier {
+            let entry = tier_nll.entry(t).or_insert((0.0, 0.0));
+            entry.0 += song_nll;
+            entry.1 += song_notes;
+        }
+    }
+
+    let mut heads = [("", 0.0, 0.0, 0.0); 9];
+    for i in 0..9 {
+        let c = head_cnt[i];
+        let denom = c.max(1.0);
+        heads[i] = (head_names[i], head_nll[i] / denom, (head_ok[i] / denom) * 100.0, c);
+    }
+
+    let mut tier_per_note: Vec<(u8, f64, f64)> = tier_nll
+        .into_iter()
+        .map(|(t, (nll, notes))| (t, nll / notes.max(1.0), notes))
+        .collect();
+    tier_per_note.sort_by_key(|&(t, _, _)| t);
+
+    ValSummary {
+        loss_total: total_nll / total_slots.max(1.0),
+        per_slice: total_nll / total_slices.max(1.0),
+        per_note: total_nll / total_notes.max(1.0),
+        slots: total_slots,
+        slices: total_slices,
+        notes: total_notes,
+        heads,
+        tier_per_note,
+    }
+}
+
+/// Build an epoch copy of one song with optional pitch transposition and voice permutation.
+fn augment_song(
+    song: &SliceSong,
+    tier: Option<u8>,
+    config: &TrainingConfig,
+    rng: &mut ChaCha8Rng,
+) -> (SliceSong, Option<u8>) {
+    let mut out = if config.transpose_semitones > 0 {
+        let (lo, hi) = song.safe_transpose_range(config.transpose_semitones);
+        let shift = if lo < hi {
+            rng.random_range(lo..=hi)
+        } else {
+            lo
+        };
+        song.transposed(shift)
+    } else {
+        song.clone()
+    };
+
+    if config.permute_voices {
+        let count = out.roster.active_count();
+        if count > 1 {
+            let mut perm: Vec<u8> = (0..count as u8).collect();
+            perm.shuffle(rng);
+            out = out.permuted_voices(&perm);
+        }
+    }
+
+    let eff_tier = match tier {
+        Some(_) if config.style_dropout > 0.0 && rng.random::<f64>() < config.style_dropout => None,
+        other => other,
+    };
+    (out, eff_tier)
+}
+
 /// Build uniform-size length-bucketed mini-batches of song indices for one corpus pass.
-fn build_epoch_batches(
-    songs: &[SliceSong],
+fn build_epoch_batches_refs(
+    songs: &[&SliceSong],
     batch_size: usize,
     eff_len_cap: Option<usize>,
     rng: &mut ChaCha8Rng,
@@ -253,7 +408,8 @@ impl<'a> Env<'a> {
         &self,
         log_dir: &Path,
         rng: ChaCha8Rng,
-        sample_song: Option<SliceSong>,
+        sample_song: Option<(SliceSong, Option<u8>)>,
+        val_songs: Vec<(SliceSong, Option<u8>)>,
     ) -> TrainerState {
         train_harness::clear_sentinel(self.app_args);
         let optim = self.app_args.load_or_save_optim(&self.config.optimizer);
@@ -271,6 +427,10 @@ impl<'a> Env<'a> {
             iteration: Some(resume.total_batch_iterations),
             lr: Some(self.config.run.lr.get_lr(resume.total_batch_iterations).into()),
         };
+        let val_contexts = val_songs
+            .iter()
+            .map(|(s, _)| s.causal_context())
+            .collect();
 
         TrainerState {
             optim,
@@ -286,43 +446,102 @@ impl<'a> Env<'a> {
             iter_speed_metric: IterationSpeedMetric::new(),
             metric_meta,
             sample_song,
+            val_songs,
+            val_contexts,
             emitted_reference: false,
+            last_train_loss: f32::NAN,
+            last_train_per_note: f32::NAN,
         }
     }
 
-    /// Run one full corpus pass (one epoch) over `songs` and their precomputed contexts.
+    /// Run one full corpus pass (one epoch) over `base_songs`, applying per-epoch augmentation.
     fn run_epoch(
         &self,
         st: &mut TrainerState,
         mut model: SliceAr,
-        songs: &[SliceSong],
-        contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
+        base_songs: &[(SliceSong, Option<u8>)],
+        base_contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
     ) -> (SliceAr, EpochOutcome) {
+        if self
+            .config
+            .max_steps
+            .is_some_and(|cap| st.total_steps >= cap)
+        {
+            train_harness::write_sentinel(self.app_args);
+            return (model, EpochOutcome::Completed);
+        }
+
         st.epoch += 1;
         if st.epoch > self.config.run.num_epochs {
             train_harness::write_sentinel(self.app_args);
             return (model, EpochOutcome::Completed);
         }
 
+        let need_aug = self.config.transpose_semitones > 0 || self.config.permute_voices;
+        let aug_storage: Vec<(SliceSong, Option<u8>)>;
+        let aug_contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>>;
+        let (songs, tiers, contexts): (
+            Vec<&SliceSong>,
+            Vec<Option<u8>>,
+            &[Vec<[f32; SLICE_CONTEXT_DIM]>],
+        ) = if need_aug {
+            aug_storage = base_songs
+                .iter()
+                .map(|(s, t)| augment_song(s, *t, self.config, &mut st.rng))
+                .collect();
+            aug_contexts = aug_storage.iter().map(|(s, _)| s.causal_context()).collect();
+            let s_refs = aug_storage.iter().map(|(s, _)| s).collect();
+            let t_vals = aug_storage.iter().map(|(_, t)| *t).collect();
+            (s_refs, t_vals, &aug_contexts)
+        } else {
+            let s_refs = base_songs.iter().map(|(s, _)| s).collect();
+            let t_vals = base_songs
+                .iter()
+                .map(|(_, t)| match *t {
+                    Some(_)
+                        if self.config.style_dropout > 0.0
+                            && st.rng.random::<f64>() < self.config.style_dropout =>
+                    {
+                        None
+                    }
+                    other => other,
+                })
+                .collect();
+            (s_refs, t_vals, base_contexts)
+        };
+
         let eff_len_cap = self
             .config
             .max_windows_per_song
             .map(|w| w.saturating_mul(self.config.max_window_slices));
-        let batches = build_epoch_batches(songs, self.config.run.batch_size, eff_len_cap, &mut st.rng);
+        let batches = build_epoch_batches_refs(
+            &songs,
+            self.config.run.batch_size,
+            eff_len_cap,
+            &mut st.rng,
+        );
         let mut first_step_of_epoch = true;
 
         for batch_indices in batches {
-            let (next_model, capped) = self.train_song_batch(
+            let (next_model, outcome) = self.train_song_batch(
                 st,
                 model,
-                songs,
+                &songs,
+                &tiers,
                 contexts,
                 &batch_indices,
                 &mut first_step_of_epoch,
             );
             model = next_model;
-            if capped {
-                return (model, EpochOutcome::RuntimeCapped);
+            match outcome {
+                EpochOutcome::Continue => {}
+                EpochOutcome::Completed => {
+                    train_harness::write_sentinel(self.app_args);
+                    return (model, EpochOutcome::Completed);
+                }
+                EpochOutcome::RuntimeCapped => {
+                    return (model, EpochOutcome::RuntimeCapped);
+                }
             }
         }
 
@@ -330,15 +549,17 @@ impl<'a> Env<'a> {
     }
 
     /// Train one mini-batch of songs across windows up to `max_windows_per_song`.
+    #[allow(clippy::too_many_arguments)]
     fn train_song_batch(
         &self,
         st: &mut TrainerState,
         mut model: SliceAr,
-        songs: &[SliceSong],
+        songs: &[&SliceSong],
+        tiers: &[Option<u8>],
         contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
         batch_indices: &[usize],
         first_step_of_epoch: &mut bool,
-    ) -> (SliceAr, bool) {
+    ) -> (SliceAr, EpochOutcome) {
         let b = batch_indices.len();
         // Length in steps: the roster step plus the slices.
         let max_len = batch_indices
@@ -347,7 +568,7 @@ impl<'a> Env<'a> {
             .max()
             .unwrap_or(0);
         if max_len < 2 {
-            return (model, false);
+            return (model, EpochOutcome::Continue);
         }
 
         let mut caches: Vec<Mamba3Cache> = model.layers.zero_caches(b, &self.train_device);
@@ -369,7 +590,10 @@ impl<'a> Env<'a> {
 
             let rows: Vec<BatchRow<'_>> = batch_indices
                 .iter()
-                .map(|&idx| BatchRow::window(&songs[idx], &contexts[idx], start, end))
+                .map(|&idx| {
+                    BatchRow::window(songs[idx], &contexts[idx], start, end)
+                        .with_style_tier(tiers[idx])
+                })
                 .collect();
 
             if self.config.vram_cleanup_every > 0
@@ -396,6 +620,8 @@ impl<'a> Env<'a> {
                 st.epoch,
                 st.total_steps
             );
+            st.last_train_loss = m.loss;
+            st.last_train_per_note = m.nll_per_note;
 
             let grads = loss.backward();
             let grads = burn::optim::GradientsParams::from_grads(grads, &model);
@@ -450,15 +676,21 @@ impl<'a> Env<'a> {
             model = st.optim.step(lr, model, grads);
             drop(loss);
 
+            let step_limit_hit = self
+                .config
+                .max_steps
+                .is_some_and(|cap| st.total_steps + 1 >= cap);
             let mut capped = false;
-            if train_harness::checkpoint_due(
-                st.epoch,
-                st.initial_epoch,
-                self.config.run.num_epochs,
-                self.config.run.checkpoint_secs,
-                &st.checkpoint_timing,
-                *first_step_of_epoch,
-            ) {
+            if step_limit_hit
+                || train_harness::checkpoint_due(
+                    st.epoch,
+                    st.initial_epoch,
+                    self.config.run.num_epochs,
+                    self.config.run.checkpoint_secs,
+                    &st.checkpoint_timing,
+                    *first_step_of_epoch,
+                )
+            {
                 let (next_model, is_capped) = self.run_checkpoint(st, model);
                 model = next_model;
                 capped = is_capped;
@@ -471,17 +703,21 @@ impl<'a> Env<'a> {
                 st.log_writer.flush();
             }
 
+            if step_limit_hit {
+                drop(caches);
+                return (model, EpochOutcome::Completed);
+            }
             if capped {
                 drop(caches);
-                return (model, true);
+                return (model, EpochOutcome::RuntimeCapped);
             }
         }
 
         drop(caches);
-        (model, false)
+        (model, EpochOutcome::Continue)
     }
 
-    /// Save model and optimizer checkpoints, render diagnostic `.mid` files, and check runtime cap.
+    /// Save checkpoints, run validation, render `.mid` samples, and check runtime cap.
     fn run_checkpoint(&self, st: &mut TrainerState, model: SliceAr) -> (SliceAr, bool) {
         let epoch = st.epoch;
         let step = st.total_steps;
@@ -501,17 +737,127 @@ impl<'a> Env<'a> {
             self.app_args.prefix()
         ));
         let valid = model.valid();
+
+        // 0. Validation evaluation across full songs.
+        if self.config.eval_val_at_checkpoints && !st.val_songs.is_empty() {
+            let val = evaluate_validation(
+                &valid,
+                &self.plain_device,
+                self.config,
+                &st.val_songs,
+                &st.val_contexts,
+            );
+            st.log_writer.add_scalars(
+                "val/loss",
+                &HashMap::from([("total".to_string(), val.loss_total as f32)]),
+                step,
+            );
+            st.log_writer.add_scalars(
+                "val/song",
+                &HashMap::from([
+                    ("per_slice".to_string(), val.per_slice as f32),
+                    ("per_note".to_string(), val.per_note as f32),
+                ]),
+                step,
+            );
+            let mut vh_nll = HashMap::new();
+            let mut vh_acc = HashMap::new();
+            for &(name, nll, acc, cnt) in &val.heads {
+                if cnt >= 0.5 {
+                    vh_nll.insert(name.to_string(), nll as f32);
+                    vh_acc.insert(name.to_string(), acc as f32);
+                }
+            }
+            st.log_writer.add_scalars("val/head", &vh_nll, step);
+            st.log_writer.add_scalars("val/acc", &vh_acc, step);
+
+            let mut tier_map = HashMap::new();
+            for &(t, pn, _) in &val.tier_per_note {
+                tier_map.insert(format!("tier_{t}_per_note"), pn as f32);
+            }
+            if !tier_map.is_empty() {
+                st.log_writer.add_scalars("val/tier", &tier_map, step);
+            }
+
+            let tier0_pn = val
+                .tier_per_note
+                .iter()
+                .find(|&&(t, _, _)| t == 0)
+                .map_or(f64::NAN, |&(_, pn, _)| pn);
+            info!(
+                "Val e {epoch} step {step}: loss {:.4} (sl {:.3} nt {:.3}, t0_nt {:.3}), \
+                 head dt {:.3} v {:.3} p {:.3} d {:.3} r {:.3} ({:.0} slots, {:.0} notes).",
+                val.loss_total,
+                val.per_slice,
+                val.per_note,
+                tier0_pn,
+                val.heads[0].1,
+                val.heads[2].1,
+                val.heads[3].1,
+                val.heads[4].1,
+                val.heads[8].1,
+                val.slots,
+                val.notes,
+            );
+
+            // Append one machine-readable JSON line for fast experiment comparison.
+            let metrics_path = self
+                .app_args
+                .artifacts_path
+                .join(format!("{}metrics.jsonl", self.app_args.prefix()));
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&metrics_path)
+            {
+                let heads_json: serde_json::Map<String, serde_json::Value> = val
+                    .heads
+                    .iter()
+                    .filter(|&&(_, _, _, c)| c >= 0.5)
+                    .map(|&(name, nll, acc, _)| {
+                        (
+                            name.to_string(),
+                            serde_json::json!({ "nll": nll, "acc": acc }),
+                        )
+                    })
+                    .collect();
+                let tiers_json: serde_json::Map<String, serde_json::Value> = val
+                    .tier_per_note
+                    .iter()
+                    .map(|&(t, pn, _)| (format!("tier_{t}"), serde_json::json!(pn)))
+                    .collect();
+                let rec = serde_json::json!({
+                    "epoch": epoch,
+                    "step": step,
+                    "elapsed_secs": st.train_start.elapsed().as_secs_f64(),
+                    "train_loss": st.last_train_loss,
+                    "train_per_note": st.last_train_per_note,
+                    "val_loss": val.loss_total,
+                    "val_per_slice": val.per_slice,
+                    "val_per_note": val.per_note,
+                    "val_slots": val.slots,
+                    "val_slices": val.slices,
+                    "val_notes": val.notes,
+                    "val_heads": heads_json,
+                    "val_tiers_per_note": tiers_json,
+                });
+                let _ = writeln!(f, "{rec}");
+            }
+        }
+
         let sampled_mode = DecodeMode::Sampled {
             temperature: self.config.sample_temperature,
             top_p: self.config.sample_top_p,
         };
+        let seedless_tier = valid.style_embed.as_ref().map(|_| 0u8);
 
-        // 1. Seedless free run (sampled).
+        // 1. Seedless free run (sampled, Tier 0 when style conditioning is active).
         let seedless_s = rollout_song(
             &valid,
             &self.plain_device,
             None,
             None,
+            seedless_tier,
             self.config.sample_max_slices,
             sampled_mode,
             &mut st.rng,
@@ -523,8 +869,48 @@ impl<'a> Env<'a> {
         )
         .expect("failed to write seedless sampled render");
 
+        // When style conditioning is active, also render an unconditioned seedless track.
+        if valid.style_embed.is_some() {
+            let seedless_u = rollout_song(
+                &valid,
+                &self.plain_device,
+                None,
+                None,
+                None,
+                self.config.sample_max_slices,
+                sampled_mode,
+                &mut st.rng,
+            );
+            write_song_mid(
+                &seedless_u,
+                &self.config.slice,
+                &sample_dir.join("seedless-uncond.mid"),
+            )
+            .expect("failed to write unconditioned seedless render");
+        }
+
+        // Optional longer seedless rollout for multi-minute listening checks.
+        if self.config.sample_long_slices > 0 {
+            let seedless_long = rollout_song(
+                &valid,
+                &self.plain_device,
+                None,
+                None,
+                seedless_tier,
+                self.config.sample_long_slices,
+                sampled_mode,
+                &mut st.rng,
+            );
+            write_song_mid(
+                &seedless_long,
+                &self.config.slice,
+                &sample_dir.join("seedless-long.mid"),
+            )
+            .expect("failed to write long seedless render");
+        }
+
         // 2. Seeded continuations and teacher-forced render on the fixed sample song.
-        if let Some(seed_song) = &st.sample_song {
+        if let Some((seed_song, seed_tier)) = &st.sample_song {
             let seed_len = self.config.sample_seed_slices.min(seed_song.len());
             let seed_prefix = &seed_song.slices[..seed_len];
 
@@ -533,6 +919,7 @@ impl<'a> Env<'a> {
                 &self.plain_device,
                 Some(&seed_song.roster),
                 Some(seed_prefix),
+                *seed_tier,
                 self.config.sample_max_slices,
                 sampled_mode,
                 &mut st.rng,
@@ -549,6 +936,7 @@ impl<'a> Env<'a> {
                 &self.plain_device,
                 Some(&seed_song.roster),
                 Some(seed_prefix),
+                *seed_tier,
                 self.config.sample_max_slices,
                 DecodeMode::Greedy,
                 &mut st.rng,
@@ -566,6 +954,7 @@ impl<'a> Env<'a> {
                     &valid,
                     &self.plain_device,
                     seed_song,
+                    *seed_tier,
                     tf_limit,
                     sampled_mode,
                     &mut st.rng,
@@ -582,6 +971,7 @@ impl<'a> Env<'a> {
                     &valid,
                     &self.plain_device,
                     seed_song,
+                    *seed_tier,
                     tf_limit,
                     DecodeMode::Greedy,
                     &mut st.rng,
@@ -627,7 +1017,7 @@ impl<'a> Env<'a> {
     }
 }
 
-/// Run the blocking training loop until `num_epochs` complete or `max_runtime_secs` expires.
+/// Run the blocking training loop until `num_epochs` complete, `max_steps` hits, or runtime caps.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_training(
     config: &TrainingConfig,
@@ -636,20 +1026,22 @@ pub(super) fn run_training(
     app_args: &AppArgs,
     log_dir: &Path,
     rng: ChaCha8Rng,
-    songs: Vec<SliceSong>,
-    sample_song: Option<SliceSong>,
+    train_songs: Vec<(SliceSong, Option<u8>)>,
+    val_songs: Vec<(SliceSong, Option<u8>)>,
+    sample_song: Option<(SliceSong, Option<u8>)>,
 ) {
     let env = Env::new(config, app_args, train_device);
     let mut model: SliceAr = app_args.load_or_save_model(model_config, &env.train_device);
     info!("Model parameter count: {}.", model.num_params());
 
-    let contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>> =
-        songs.iter().map(|s| s.causal_context()).collect();
-    let mut st = env.init_state(log_dir, rng, sample_song);
+    let base_contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>> =
+        train_songs.iter().map(|(s, _)| s.causal_context()).collect();
+    let mut st = env.init_state(log_dir, rng, sample_song, val_songs);
 
     info!("Start training loop.");
     loop {
-        let (next_model, outcome) = env.run_epoch(&mut st, model, &songs, &contexts);
+        let (next_model, outcome) =
+            env.run_epoch(&mut st, model, &train_songs, &base_contexts);
         model = next_model;
         match outcome {
             EpochOutcome::Continue => {}

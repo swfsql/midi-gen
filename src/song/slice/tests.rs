@@ -593,3 +593,92 @@ fn parsed_slices_pass_the_canonical_order_rule() {
         }
     }
 }
+
+/// Transposition shifts melodic pitches, keeps drums intact, and stays in canonical order.
+#[test]
+fn melodic_transposition_and_safe_range() {
+    let song = SliceSong {
+        song_id: 7,
+        roster: Roster::from_programs(&[0, 48]),
+        slices: vec![Slice {
+            delta: 0,
+            events: vec![
+                Event::Tempo { bin: 20 },
+                Event::Drum { key: 8 },
+                Event::Melodic {
+                    voice: 0,
+                    pitch: 3,
+                    duration: 10,
+                },
+                Event::Melodic {
+                    voice: 1,
+                    pitch: 125,
+                    duration: 10,
+                },
+            ],
+        }],
+    };
+    assert_eq!((-3, 2), song.safe_transpose_range(5));
+    let shifted = song.transposed(2);
+    assert_eq!(song.roster, shifted.roster);
+    assert_eq!(
+        vec![
+            Event::Tempo { bin: 20 },
+            Event::Drum { key: 8 },
+            Event::Melodic {
+                voice: 0,
+                pitch: 5,
+                duration: 10,
+            },
+            Event::Melodic {
+                voice: 1,
+                pitch: 127,
+                duration: 10,
+            },
+        ],
+        shifted.slices[0].events
+    );
+}
+
+/// Voice permutation remaps roster slots and melodic events, and keeps canonical order.
+#[test]
+fn voice_permutation_remaps_and_sorts() {
+    let song = SliceSong {
+        song_id: 9,
+        roster: Roster::from_programs(&[6, 45, 73]),
+        slices: vec![Slice {
+            delta: 0,
+            events: vec![
+                Event::Drum { key: 5 },
+                Event::Melodic {
+                    voice: 0,
+                    pitch: 60,
+                    duration: 12,
+                },
+                Event::Melodic {
+                    voice: 2,
+                    pitch: 72,
+                    duration: 12,
+                },
+            ],
+        }],
+    };
+    let perm = song.permuted_voices(&[2, 0, 1]);
+    assert_eq!(Roster::from_programs(&[45, 73, 6]), perm.roster);
+    assert_eq!(
+        vec![
+            Event::Drum { key: 5 },
+            Event::Melodic {
+                voice: 1,
+                pitch: 72,
+                duration: 12,
+            },
+            Event::Melodic {
+                voice: 2,
+                pitch: 60,
+                duration: 12,
+            },
+        ],
+        perm.slices[0].events
+    );
+}

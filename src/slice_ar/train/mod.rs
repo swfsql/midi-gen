@@ -16,6 +16,7 @@ use burn::prelude::*;
 use log::info;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use std::collections::{HashMap, HashSet};
 
 /// Persisted configuration for a [`SliceAr`](crate::slice_ar::model::SliceAr) training run.
 #[derive(Config, Debug)]
@@ -67,6 +68,38 @@ pub struct TrainingConfig {
     /// Call `Device::memory_cleanup()` every `N` training steps (`0` disables cleanup).
     #[config(default = 8)]
     pub vram_cleanup_every: usize,
+
+    /// File names of songs reserved from training for validation.
+    #[config(default = "Vec::new()")]
+    pub val_songs: Vec<String>,
+
+    /// Optional map from song file name to style tier index (`0..num_style_tiers`).
+    #[config(default = "HashMap::new()")]
+    pub song_tiers: HashMap<String, u8>,
+
+    /// Maximum melodic pitch shift in semitones per song per epoch (`0` disables transposition).
+    #[config(default = 0)]
+    pub transpose_semitones: u8,
+
+    /// Randomly permute active voice indices per song per epoch when `true`.
+    #[config(default = false)]
+    pub permute_voices: bool,
+
+    /// Probability of dropping a song's style tier to unconditioned during training.
+    #[config(default = 0.15)]
+    pub style_dropout: f64,
+
+    /// Optional hard limit on total training steps (`None` trains to `num_epochs`).
+    #[config(default = "None")]
+    pub max_steps: Option<usize>,
+
+    /// Optional slice count for a longer seedless checkpoint render (`0` disables it).
+    #[config(default = 0)]
+    pub sample_long_slices: usize,
+
+    /// Evaluate the reserved validation split at each checkpoint when `true`.
+    #[config(default = true)]
+    pub eval_val_at_checkpoints: bool,
 }
 
 impl TrainingConfig {
@@ -96,43 +129,64 @@ pub async fn train(
 
     let corpus_dir = app_args.corpus();
     let loaded = load_corpus(corpus_dir, &config.slice)?;
-    let songs: Vec<SliceSong> = loaded
-        .into_iter()
-        .filter_map(|(name, song)| {
-            if song.len() < 2 {
-                info!("Skip short song {name} ({} slices).", song.len());
-                None
-            } else {
-                Some(song)
-            }
-        })
-        .collect();
+    let val_set: HashSet<&str> = config.val_songs.iter().map(String::as_str).collect();
+    let tier_of = |name: &str| -> Option<u8> {
+        if model_config.num_style_tiers == 0 {
+            return None;
+        }
+        config
+            .song_tiers
+            .get(name)
+            .copied()
+            .filter(|&t| (t as usize) < model_config.num_style_tiers)
+    };
+
+    let mut train_songs: Vec<(SliceSong, Option<u8>)> = Vec::new();
+    let mut val_songs: Vec<(SliceSong, Option<u8>)> = Vec::new();
+    for (name, song) in loaded {
+        if song.len() < 2 {
+            info!("Skip short song {name} ({} slices).", song.len());
+            continue;
+        }
+        let tier = tier_of(&name);
+        if val_set.contains(name.as_str()) {
+            val_songs.push((song, tier));
+        } else {
+            train_songs.push((song, tier));
+        }
+    }
     assert!(
-        !songs.is_empty(),
-        "corpus directory {:?} contained no playable MIDI songs",
+        !train_songs.is_empty(),
+        "corpus directory {:?} contained no playable training MIDI songs",
         corpus_dir
     );
 
-    let total_slices: usize = songs.iter().map(|s| s.len()).sum();
-    let max_slices = songs.iter().map(|s| s.len()).max().unwrap_or(0);
+    let total_slices: usize = train_songs.iter().map(|(s, _)| s.len()).sum();
+    let max_slices = train_songs.iter().map(|(s, _)| s.len()).max().unwrap_or(0);
+    let val_slices: usize = val_songs.iter().map(|(s, _)| s.len()).sum();
     info!(
-        "Loaded {} songs ({total_slices} slices total, mean {:.1}, max {max_slices}).",
-        songs.len(),
-        total_slices as f64 / songs.len() as f64
+        "Loaded {} train songs ({total_slices} slices, mean {:.1}, max {max_slices}) and {} val songs ({val_slices} slices).",
+        train_songs.len(),
+        total_slices as f64 / train_songs.len() as f64,
+        val_songs.len()
     );
 
-    let sample_song: Option<SliceSong> = match &config.run.sample_song_file {
+    let sample_song: Option<(SliceSong, Option<u8>)> = match &config.run.sample_song_file {
         Some(file) => {
             let path = corpus_dir.join(file);
             let song = load_slice_song(&path, &config.slice)?;
+            let tier = tier_of(file);
             info!(
-                "Loaded sample song {file} ({} slices, {} notes).",
+                "Loaded sample song {file} ({} slices, {} notes, tier {tier:?}).",
                 song.len(),
                 song.note_count()
             );
-            Some(song)
+            Some((song, tier))
         }
-        None => songs.first().cloned(),
+        None => val_songs
+            .first()
+            .cloned()
+            .or_else(|| train_songs.first().cloned()),
     };
 
     let log_dir = app_args
@@ -148,7 +202,8 @@ pub async fn train(
             app_args,
             &log_dir,
             rng,
-            songs,
+            train_songs,
+            val_songs,
             sample_song,
         );
     });

@@ -166,6 +166,7 @@ fn consecutive_overlapping_windows_match_full_song_forward_and_train() {
         &plain,
         Some(&song.roster),
         Some(&song.slices[..2]),
+        None,
         4,
         DecodeMode::Sampled {
             temperature: 1.0,

@@ -856,8 +856,8 @@ dependencies = [
 
 [[package]]
 name = "burn-mamba"
-version = "0.90.0"
-source = "git+https://github.com/swfsql/burn-mamba.git?rev=1ad0fba5a6c1ad960ee368d3ac7c7e2b3e235e98#1ad0fba5a6c1ad960ee368d3ac7c7e2b3e235e98"
+version = "0.94.0"
+source = "git+https://github.com/swfsql/burn-mamba.git?rev=e957f28f2355ab4af11fd238b386ee834a1e02d0#e957f28f2355ab4af11fd238b386ee834a1e02d0"
 dependencies = [
  "burn",
  "burn-cubecl",
@@ -995,8 +995,8 @@ dependencies = [
 
 [[package]]
 name = "burn-stack"
-version = "0.46.0"
-source = "git+https://github.com/swfsql/burn-stack.git?rev=2f1fc06215ac4eebf2ff15ab347ac86d103849c2#2f1fc06215ac4eebf2ff15ab347ac86d103849c2"
+version = "0.51.0"
+source = "git+https://github.com/swfsql/burn-stack.git?rev=480da5306e8419f843c0906ed250ae62a8d2d305#480da5306e8419f843c0906ed250ae62a8d2d305"
 dependencies = [
  "burn",
  "burn-cubecl",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "midi-gen"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-channel",

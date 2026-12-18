@@ -23,7 +23,8 @@ pub const ROSTER_END_CLASS: usize = NUM_MELODIC_INSTRUMENTS;
 /// The number of roster output classes: every instrument index plus [`ROSTER_END_CLASS`].
 pub const ROSTER_CLASSES: usize = NUM_MELODIC_INSTRUMENTS + 1;
 
-/// One row of a [`SliceBatch`]: the roster of a song and a window of its slices.
+/// One row of a [`SliceBatch`]: the roster of a song, a window of its slices, and an optional
+/// style tier.
 #[derive(Clone, Copy, Debug)]
 pub struct BatchRow<'a> {
     /// The roster of the song.
@@ -32,6 +33,8 @@ pub struct BatchRow<'a> {
     pub slices: &'a [Slice],
     /// The causal context snapshot before each slice (`slices.len()` entries).
     pub context: &'a [[f32; SLICE_CONTEXT_DIM]],
+    /// Optional style tier (`0..num_style_tiers`), or `None` for unconditioned.
+    pub style_tier: Option<u8>,
 }
 
 impl<'a> BatchRow<'a> {
@@ -54,8 +57,20 @@ impl<'a> BatchRow<'a> {
             roster: &song.roster,
             slices: &song.slices[lo..hi],
             context: &context[lo..hi],
+            style_tier: None,
         }
     }
+
+    /// Attach an optional style tier to this row.
+    pub fn with_style_tier(mut self, style_tier: Option<u8>) -> Self {
+        self.style_tier = style_tier;
+        self
+    }
+}
+
+/// Convert an optional style tier into its embedding index (`0` = unconditioned, `t + 1` = tier `t`).
+pub fn style_tier_index(tier: Option<u8>) -> i32 {
+    tier.map_or(0, |t| t as i32 + 1)
 }
 
 /// A batch of step windows on a plain device.
@@ -120,6 +135,8 @@ pub struct SliceBatch {
     /// The positions of the active voices and the one `End` position after them are supervised.
     /// A roster of [`MAX_VOICES`] voices has no `End` position.
     pub roster_valid_bv: Tensor<2, Bool>,
+    /// Style tier embedding index per row (`0` = unconditioned, `t + 1` = tier `t`), `[b]`.
+    pub style_tier_b: Tensor<1, Int>,
 }
 
 impl SliceBatch {
@@ -186,6 +203,7 @@ impl SliceBatch {
         let mut r_active_host = vec![false; b * v];
         let mut r_target_host = vec![ROSTER_END_CLASS as i32; b * v];
         let mut r_valid_host = vec![false; b * v];
+        let mut style_host = vec![0i32; b];
 
         // The roster step sees the context of an empty song at beat tick 0.
         let start_context = SliceContextTracker::new().snapshot();
@@ -193,6 +211,7 @@ impl SliceBatch {
         for (row, r) in rows.iter().enumerate() {
             assert_eq!(r.slices.len(), r.context.len());
             assert!(r.roster.is_prefix(), "the active roster voices must form a prefix");
+            style_host[row] = style_tier_index(r.style_tier);
             let count = r.roster.active_count();
             for voice in 0..v {
                 let idx = row * v + voice;
@@ -298,6 +317,7 @@ impl SliceBatch {
             roster_active_bv: make_bv_bool(r_active_host),
             roster_target_bv: make_bv(r_target_host),
             roster_valid_bv: make_bv_bool(r_valid_host),
+            style_tier_b: Tensor::<1, Int>::from_data(TensorData::new(style_host, [b]), device),
         }
     }
 
@@ -312,6 +332,28 @@ impl SliceBatch {
                 roster: &s.roster,
                 slices: &s.slices,
                 context: c,
+                style_tier: None,
+            })
+            .collect();
+        Self::from_rows(&rows, true, max_events, device)
+    }
+
+    /// Pack whole [`SliceSong`] values with per-song style tiers into one [`SliceBatch`].
+    pub fn from_songs_with_tiers(
+        songs: &[(&SliceSong, Option<u8>)],
+        max_events: usize,
+        device: &Device,
+    ) -> Self {
+        let contexts: Vec<Vec<[f32; SLICE_CONTEXT_DIM]>> =
+            songs.iter().map(|(s, _)| s.causal_context()).collect();
+        let rows: Vec<BatchRow<'_>> = songs
+            .iter()
+            .zip(&contexts)
+            .map(|((s, tier), c)| BatchRow {
+                roster: &s.roster,
+                slices: &s.slices,
+                context: c,
+                style_tier: *tier,
             })
             .collect();
         Self::from_rows(&rows, true, max_events, device)
@@ -346,6 +388,7 @@ impl SliceBatch {
             roster_active_bv: self.roster_active_bv.clone(),
             roster_target_bv: self.roster_target_bv.clone(),
             roster_valid_bv: self.roster_valid_bv.clone(),
+            style_tier_b: self.style_tier_b.clone(),
         }
     }
 

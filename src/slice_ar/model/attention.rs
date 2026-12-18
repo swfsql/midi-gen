@@ -4,7 +4,7 @@
 //! causal mode (for the intra-slice decoder).
 //! Attention scores compute in `f32` so masking and softmax stay stable under `dev-f16`.
 
-use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::nn::{Dropout, DropoutConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
 use burn::tensor::{DType, TensorData};
 use burn_mamba::prelude::{GatedMlp, GatedMlpConfig};
@@ -167,11 +167,19 @@ pub struct TransformerBlockConfig {
     /// Include bias terms in linear projections when `true`.
     #[config(default = false)]
     pub has_bias: bool,
+    /// Residual dropout probability (`0.0` disables dropout).
+    #[config(default = 0.0)]
+    pub dropout: f64,
 }
 
 impl TransformerBlockConfig {
     /// Allocate and initialize [`TransformerBlock`] on `device`.
     pub fn init(&self, device: &Device) -> TransformerBlock {
+        assert!(
+            (0.0..1.0).contains(&self.dropout),
+            "dropout must be in [0.0, 1.0)"
+        );
+        let dropout = (self.dropout > 0.0).then(|| DropoutConfig::new(self.dropout).init());
         TransformerBlock {
             norm1: RmsNormConfig::new(self.d_model).init(device),
             attn: MultiHeadAttentionConfig::new(self.d_model, self.n_heads)
@@ -183,6 +191,7 @@ impl TransformerBlockConfig {
                 .with_multiple_of(1)
                 .with_has_proj_bias(self.has_bias)
                 .init(device),
+            dropout,
         }
     }
 }
@@ -198,14 +207,22 @@ pub struct TransformerBlock {
     pub norm2: RmsNorm,
     /// SwiGLU feed-forward sub-block.
     pub mlp: GatedMlp,
+    /// Optional residual dropout applied after attention and MLP during training.
+    pub dropout: Option<Dropout>,
 }
 
 impl TransformerBlock {
     /// Apply one Pre-LN attention and SwiGLU residual block to `x_nsd` (`[n, seq, d_model]`).
     pub fn forward(&self, x_nsd: Tensor<3>, key_pad_ns: Option<Tensor<2, Bool>>) -> Tensor<3> {
-        let h_nsd = self.attn.forward(self.norm1.forward(x_nsd.clone()), key_pad_ns);
+        let mut h_nsd = self.attn.forward(self.norm1.forward(x_nsd.clone()), key_pad_ns);
+        if let Some(drop) = &self.dropout {
+            h_nsd = drop.forward(h_nsd);
+        }
         let x_nsd = x_nsd + h_nsd;
-        let m_nsd = self.mlp.forward(self.norm2.forward(x_nsd.clone()));
+        let mut m_nsd = self.mlp.forward(self.norm2.forward(x_nsd.clone()));
+        if let Some(drop) = &self.dropout {
+            m_nsd = drop.forward(m_nsd);
+        }
         x_nsd + m_nsd
     }
 }

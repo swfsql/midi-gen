@@ -45,11 +45,15 @@ use crate::song::slice::{
 };
 use crate::utils::sanity::sanity as san;
 use attention::{TransformerBlock, TransformerBlockConfig};
-use batch::{ROSTER_CLASSES, SliceBatch};
+use batch::{ROSTER_CLASSES, SliceBatch, style_tier_index};
 use burn::module::{Initializer, Module, Param};
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::nn::{
+    Dropout, DropoutConfig, Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm,
+    RmsNormConfig,
+};
 use burn::prelude::*;
 use burn::tensor::TensorData;
+use burn_mamba::burn_stack::modules::LayerUntied;
 use burn_mamba::burn_stack::utils::ClassCursors;
 use burn_mamba::prelude::*;
 use loss::{SliceLogits, SliceLossOutput, slice_loss};
@@ -139,6 +143,21 @@ pub struct SliceArConfig {
     /// Residual scheme of the Mamba-3 layer stack.
     #[config(default = "ResidualsConfig::Standard")]
     pub residuals: ResidualsConfig,
+    /// Residual dropout rate inside inner Transformer blocks and at temporal stack boundaries.
+    #[config(default = 0.0)]
+    pub dropout: f64,
+    /// Number of style conditioning tiers (`0` disables style conditioning).
+    ///
+    /// When positive, the model allocates `num_style_tiers + 1` embeddings: index `0` is
+    /// unconditioned, and indices `1..=num_style_tiers` represent tiers `0..num_style_tiers`.
+    #[config(default = 0)]
+    pub num_style_tiers: usize,
+    /// Optional virtual layer count for weight-tied temporal stacks (`None` disables tying).
+    #[config(default = "None")]
+    pub n_virtual_layers: Option<usize>,
+    /// Parameter classes untied across virtual layers.
+    #[config(default = "Vec::new()")]
+    pub untied: Vec<LayerUntied>,
 }
 
 impl SliceArConfig {
@@ -150,14 +169,15 @@ impl SliceArConfig {
     /// Configure Multi-Gate Residuals over `n_stream` streams sized for [`Self::n_layer`].
     pub fn with_multi_gate_streams(self, n_stream: usize) -> Self {
         assert!(n_stream >= 2, "multi-gate residuals need at least 2 streams");
+        let total_layers = self.n_virtual_layers.unwrap_or(self.n_layer);
         assert!(
-            self.n_layer > n_stream - 1,
-            "n_layer ({}) must exceed n_stream - 1 ({})",
-            self.n_layer,
+            total_layers > n_stream - 1,
+            "total temporal layers ({}) must exceed n_stream - 1 ({})",
+            total_layers,
             n_stream - 1
         );
-        let mixing_layers = self.n_layer - (n_stream - 1);
-        let init_bias = MultiGateResidualConfig::depth_init_bias(mixing_layers, n_stream);
+        let mixing_layers = total_layers - (n_stream - 1);
+        let init_bias = MultiGateResidualConfig::depth_init_bias(mixing_layers);
         let init_bias_offset = -init_bias / (n_stream - 1) as f64;
         self.with_residuals(ResidualsConfig::MultiGate {
             n_stream,
@@ -199,14 +219,16 @@ impl SliceArConfig {
 
         let enc_cfg = TransformerBlockConfig::new(d_inner, self.inner_n_heads, self.inner_mlp_dim)
             .with_causal(false)
-            .with_has_bias(false);
+            .with_has_bias(false)
+            .with_dropout(self.dropout);
         let enc_layers = (0..self.n_enc_layers)
             .map(|_| enc_cfg.init(device))
             .collect();
 
         let dec_cfg = TransformerBlockConfig::new(d_inner, self.inner_n_heads, self.inner_mlp_dim)
             .with_causal(true)
-            .with_has_bias(false);
+            .with_has_bias(false)
+            .with_dropout(self.dropout);
         let dec_layers = (0..self.n_dec_layers)
             .map(|_| dec_cfg.init(device))
             .collect();
@@ -219,11 +241,11 @@ impl SliceArConfig {
                     .with_has_proj_bias(self.mamba_block.has_proj_bias)
             }))
             .with_residuals(self.residuals.clone())
-            .with_n_virtual_layers(None)
+            .with_n_virtual_layers(self.n_virtual_layers.map(|n| (n, Schedule::Cyclic)))
             .with_ignore_first_residual(false)
             .with_ignore_last_residual(false)
             .with_grad_horizon(None)
-            .with_untied(Vec::new())
+            .with_untied(self.untied.clone())
             .init(device);
 
         let heads = EventHeads {
@@ -285,17 +307,26 @@ impl SliceArConfig {
             }),
         };
 
+        assert!(
+            (0.0..1.0).contains(&self.dropout),
+            "dropout must be in [0.0, 1.0)"
+        );
+        let style_embed = (self.num_style_tiers > 0).then(|| make_emb(self.num_style_tiers + 1));
+        let temporal_dropout = (self.dropout > 0.0).then(|| DropoutConfig::new(self.dropout).init());
+
         SliceAr {
             event_embed,
             delta_embed: make_emb(DELTA_BINS),
             cls_token: emb_init().init([d_inner], device),
             roster_token: emb_init().init([d_inner], device),
+            style_embed,
             enc_ctx: make_ctx_proj(),
             enc_layers,
             enc_norm: RmsNormConfig::new(d_inner).init(device),
             enc_to_model: LinearConfig::new(d_inner, d_model)
                 .with_bias(true)
                 .init(device),
+            temporal_dropout,
             layers,
             norm_f: RmsNormConfig::new(d_model).init(device),
             delta_head: LinearConfig::new(d_model, DELTA_BINS)
@@ -717,6 +748,8 @@ pub struct SliceAr {
     /// Learned marker of the roster step in the encoder summary and the roster decoder
     /// (`[d_inner]`).
     pub roster_token: Param<Tensor<1>>,
+    /// Optional style-tier embedding table (`(num_style_tiers + 1) × d_inner`).
+    pub style_embed: Option<Embedding>,
     /// Optional causal musical context projections for the slice encoder.
     pub enc_ctx: ContextProj,
     /// Bidirectional intra-slice encoder blocks.
@@ -725,6 +758,8 @@ pub struct SliceAr {
     pub enc_norm: RmsNorm,
     /// Projection from encoder width `d_inner` to Mamba-3 width `d_model`.
     pub enc_to_model: Linear,
+    /// Optional dropout at temporal stack entry and exit during training.
+    pub temporal_dropout: Option<Dropout>,
     /// Temporal Mamba-3 layer stack with optional start latents.
     pub layers: Layers<Mamba3>,
     /// Final RMSNorm after the Mamba-3 stack.
@@ -763,6 +798,21 @@ impl SliceAr {
     /// Return `1` when the start latents fire on the next call, else `0`.
     pub fn primed_predictions(&self, cursors: &ClassCursors) -> usize {
         usize::from(self.start_latents() > 0 && cursors.stack == 0)
+    }
+
+    /// Return the embedded style vector `[b, 1, d_inner]` when style conditioning is active.
+    fn style_vec_batch(&self, style_tier_b: &Tensor<1, Int>) -> Option<Tensor<3>> {
+        let emb = self.style_embed.as_ref()?;
+        let [b] = style_tier_b.dims();
+        Some(emb.forward(style_tier_b.clone().reshape([b, 1])))
+    }
+
+    /// Return the embedded style vector `[b, 1, d_inner]` for a single tier across `b` rows.
+    fn style_vec_opt(&self, tier: Option<u8>, b: usize, device: &Device) -> Option<Tensor<3>> {
+        let emb = self.style_embed.as_ref()?;
+        let idx = style_tier_index(tier);
+        let t_b1 = int_tensor_2d(vec![idx; b], b, 1, device);
+        Some(emb.forward(t_b1))
     }
 
     /// Embed all event slots of `batch` once into `[b, m, k, d_inner]`.
@@ -818,6 +868,13 @@ impl SliceAr {
         let ctx_ns = batch.context_bms.clone().reshape([n, SLICE_CONTEXT_DIM]);
         if let Some(ctx_n1d) = self.enc_ctx.forward(&ctx_ns, d) {
             summary_n1d = summary_n1d + ctx_n1d;
+        }
+        if let Some(style_b1d) = self.style_vec_batch(&batch.style_tier_b) {
+            let style_n1d = style_b1d
+                .reshape([b, 1, 1, d])
+                .expand([b, m, 1, d])
+                .reshape([n, 1, d]);
+            summary_n1d = summary_n1d + style_n1d;
         }
 
         let mut x_nld = Tensor::cat(vec![summary_n1d, ev_nkd], 1);
@@ -887,6 +944,9 @@ impl SliceAr {
         if let Some(ctx_b1d) = self.enc_ctx.forward(&ctx_bs, d) {
             summary_b1d = summary_b1d + ctx_b1d;
         }
+        if let Some(style_b1d) = self.style_vec_batch(&batch.style_tier_b) {
+            summary_b1d = summary_b1d + style_b1d;
+        }
         let mut x_bld = Tensor::cat(vec![summary_b1d, keys_bvd], 1);
         let cls_unmasked_b1 = Tensor::<2, Bool>::from_data(
             TensorData::new(vec![false; b], [b, 1]),
@@ -908,13 +968,26 @@ impl SliceAr {
     /// Run the causal roster decoder over a teacher-forced prefix and return `[b, j, d_inner]`.
     ///
     /// `h_bd` is the temporal context that predicts the roster step. `prefix_bjd` holds the voice
-    /// keys of the first `j - 1` voices (`None` when `j = 1`). Output position `i` predicts voice
+    /// keys of the first `j - 1` voices (`None` when `j = 1`). `style_tier_b` supplies per-row
+    /// style indices when present, or unconditioned when `None`. Output position `i` predicts voice
     /// `i` or `End`.
-    pub fn roster_decoder_hidden(&self, h_bd: &Tensor<2>, prefix_bjd: Option<Tensor<3>>) -> Tensor<3> {
+    pub fn roster_decoder_hidden(
+        &self,
+        h_bd: &Tensor<2>,
+        prefix_bjd: Option<Tensor<3>>,
+        style_tier_b: Option<&Tensor<1, Int>>,
+    ) -> Tensor<3> {
         let [b, _d_model] = h_bd.dims();
         let d = self.d_inner;
-        let ctx_b1d = self.model_to_dec.forward(h_bd.clone()).reshape([b, 1, d])
+        let mut ctx_b1d = self.model_to_dec.forward(h_bd.clone()).reshape([b, 1, d])
             + self.roster_token.val().reshape([1, 1, d]).expand([b, 1, d]);
+        let style = match style_tier_b {
+            Some(tiers) => self.style_vec_batch(tiers),
+            None => self.style_vec_opt(None, b, &h_bd.device()),
+        };
+        if let Some(style_b1d) = style {
+            ctx_b1d = ctx_b1d + style_b1d;
+        }
         let seq_bjd = match prefix_bjd {
             Some(prefix) => Tensor::cat(vec![ctx_b1d, prefix], 1),
             None => ctx_b1d,
@@ -957,7 +1030,10 @@ impl SliceAr {
     ) -> (Tensor<3>, Vec<Mamba3Cache>) {
         let seq = inputs.seq_len;
         let primed = self.primed_predictions(cursors);
-        let s_bmd = self.encode_slices_with_embs(inputs, ev_bmkd);
+        let mut s_bmd = self.encode_slices_with_embs(inputs, ev_bmkd);
+        if let Some(drop) = &self.temporal_dropout {
+            s_bmd = drop.forward(s_bmd);
+        }
 
         let before = cursors.stack;
         let pad = inputs.has_padding.then(|| inputs.slice_pad_bm.clone());
@@ -978,7 +1054,10 @@ impl SliceAr {
             0 => x_bmd,
             k => x_bmd.narrow(1, k - primed, seq + primed),
         };
-        let h_bmd = self.norm_f.forward(x_bmd);
+        let mut h_bmd = self.norm_f.forward(x_bmd);
+        if let Some(drop) = &self.temporal_dropout {
+            h_bmd = drop.forward(h_bmd);
+        }
         san(&h_bmd);
         (h_bmd, caches)
     }
@@ -1060,7 +1139,8 @@ impl SliceAr {
             let d_model = h_bmd.dims()[2];
             let h0_bd = h_bmd.clone().narrow(1, 0, 1).reshape([b, d_model]);
             let prefix_bjd = keys_bvd.clone().narrow(1, 0, MAX_VOICES - 1);
-            let u_bvd = self.roster_decoder_hidden(&h0_bd, Some(prefix_bjd));
+            let u_bvd =
+                self.roster_decoder_hidden(&h0_bd, Some(prefix_bjd), Some(&targets.style_tier_b));
             self.heads.roster_head.forward(u_bvd)
         });
 
@@ -1072,6 +1152,13 @@ impl SliceAr {
         let dec_ctx_ns = targets.context_bms.clone().reshape([n, SLICE_CONTEXT_DIM]);
         if let Some(extra_n1d) = self.dec_ctx.forward(&dec_ctx_ns, d) {
             ctx_n1d = ctx_n1d + extra_n1d;
+        }
+        if let Some(style_b1d) = self.style_vec_batch(&targets.style_tier_b) {
+            let style_n1d = style_b1d
+                .reshape([b, 1, 1, d])
+                .expand([b, m, 1, d])
+                .reshape([n, 1, d]);
+            ctx_n1d = ctx_n1d + style_n1d;
         }
 
         let ev_nkd = ev_bmkd.reshape([n, k, d]);
@@ -1145,6 +1232,7 @@ impl SliceAr {
         delta_b: &[u8],
         context_bs: &[[f32; SLICE_CONTEXT_DIM]],
         prev_embs_bjd: Option<&Tensor<3>>,
+        style_tier: Option<u8>,
     ) -> Tensor<2> {
         let [b, _d_model] = h_bd.dims();
         assert_eq!(b, delta_b.len());
@@ -1168,6 +1256,9 @@ impl SliceAr {
         .cast(crate::PRECISION_D_TYPE);
         if let Some(extra_b1d) = self.dec_ctx.forward(&ctx_t_bs, d) {
             ctx_b1d = ctx_b1d + extra_b1d;
+        }
+        if let Some(style_b1d) = self.style_vec_opt(style_tier, b, &h_bd.device()) {
+            ctx_b1d = ctx_b1d + style_b1d;
         }
 
         let seq_bjd = match prev_embs_bjd {
