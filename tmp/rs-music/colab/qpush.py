@@ -15,7 +15,6 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.path.dirname(HERE)
-os.environ.setdefault("GDRIVE_DIR", "/shared/projects/burn-mamba/.gdrive")
 sys.path.insert(0, HERE)
 
 CHUNK = 4 * 1024 * 1024

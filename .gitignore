@@ -1,5 +1,7 @@
 /target
 .claude/
+.gdrive/
+.kaggle/
 .idea/
 .zed/
 bacon.toml
