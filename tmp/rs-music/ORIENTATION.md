@@ -69,10 +69,11 @@ Pipeline (`src/slice_ar/model/mod.rs`, spec in `.scratch/slice-ar/spec.md`):
   - **Colab `T4` (preferred)** (`~15 GB` VRAM): wired under `tmp/rs-music/colab/` (`gdrive.py`, `qpush.py`, `qpull.py`, `run_queue_fg.py`; Drive cache under `rs-music/{bin,corpus,out}` via local gitignored `.gdrive/` by path only; always prefer `--gpu T4` over `L4` for CU efficiency).
   - **Full-song single-window bucketing (`v0.12.0`)**: `length_buckets = [512, 768, 1024, 1536, 2048, 3072]` with `batch_slices = 2048..3072` fits **100% of all 391 train songs** (max `2,969` steps) into a single unbroken full-song backprop window at `~84%` padding efficiency on a 15 GB T4!
 - **Credential hygiene**: NEVER read or print any Kaggle tokens or Google Drive OAuth files (`.gdrive/*`, `/shared/projects/burn-mamba/.kaggle/access_token`). Only pass by path inside wrapper scripts.
-- **Repo rules (from `AGENTS.md` & `CODING_STANDARDS.md`)**:
+- **Repo & Stronghold git rules (from `AGENTS.md` & `CODING_STANDARDS.md`)**:
   - Run `scripts/check.sh` before every commit; tests run on `flex` only (never pass `backend-cuda` to tests).
   - Never run `cargo fmt`; edit files only with Edit/Write tools.
   - Bump minor version in `Cargo.toml` on breaking persisted config/record/CLI changes.
+  - **Keep `tmp/rs-music/` tracked in git** (docs, scripts, configs, stats reports, small summaries/metrics) so Web agents can read them on GitHub; keep heavy artifacts ignored (`bin/`, `runs/`, `kaggle/out/`, `colab/out/`, raw caches, credentials).
 
 ---
 
