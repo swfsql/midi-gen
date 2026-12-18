@@ -1,0 +1,5 @@
+== 20261218-035649 /tmp/rs-kaggle-push-20261218-035649
+./run_one.sh b1-base-c2d b1-base-c2d "$CORPUS_DIR"
+./run_one.sh b1-q4d-125 b1-q4d-125 "$CORPUS_DIR"
+./run_one.sh b1-notier-q4d b1-notier-q4d "$CORPUS_DIR"
+./run_one.sh b1-permv-q4d b1-permv-q4d "$CORPUS_DIR"

@@ -1,0 +1,60 @@
+{
+  "n_layer": 10,
+  "mamba_block": {
+    "d_model": 384,
+    "state_rank": 128,
+    "expand": 1,
+    "per_head_dim": 32,
+    "ngroups": 1,
+    "mimo_rank": 4,
+    "micro_steps": 1,
+    "tap_pattern": "HorizontalCarryOver",
+    "gain": "Projected",
+    "kalman_kappa_init": 0.01,
+    "tropical": "None",
+    "a_floor": 0.0001,
+    "dt_min": 0.001,
+    "dt_max": 0.1,
+    "dt_init_floor": 0.0001,
+    "dt_limit": [
+      0.0,
+      10.0
+    ],
+    "has_proj_bias": true,
+    "rotation_fraction": 0.125,
+    "has_outproj_norm": true,
+    "rotation": "Quaternion4D",
+    "rotation_range": 2.0,
+    "siso_specialization": true,
+    "siso_specialization_decode": true,
+    "untied": []
+  },
+  "scan_options": {
+    "ssd_path": "SerialRecalculated",
+    "chunk_len": 64,
+    "pathway": "SingleSsd"
+  },
+  "d_inner": 256,
+  "n_enc_layers": 2,
+  "n_dec_layers": 2,
+  "inner_n_heads": 4,
+  "inner_mlp_dim": 512,
+  "max_events_per_slice": 12,
+  "active_harmony": true,
+  "active_voices": true,
+  "beat_phase": true,
+  "start_latents": 4,
+  "mlp_dim": 768,
+  "residuals": {
+    "MultiGate": {
+      "n_stream": 4,
+      "init_bias": -2.4135664199285807,
+      "init_bias_offset": 0.8045221399761936,
+      "per_virtual_layer": true
+    }
+  },
+  "dropout": 0.1,
+  "num_style_tiers": 4,
+  "n_virtual_layers": null,
+  "untied": []
+}

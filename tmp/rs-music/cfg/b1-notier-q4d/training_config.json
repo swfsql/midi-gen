@@ -1,0 +1,77 @@
+{
+  "slice": {
+    "ppq": 24,
+    "max_events_per_slice": 12
+  },
+  "optimizer": {
+    "grad_clipping": {
+      "Norm": 1.0
+    },
+    "beta_1": 0.9,
+    "beta_2": 0.999,
+    "epsilon": 1e-05,
+    "weight_decay": 0.1,
+    "cautious_weight_decay": true,
+    "amsgrad": false
+  },
+  "run": {
+    "batch_size": 2,
+    "num_epochs": 500,
+    "seed": 42,
+    "randomize_seed": false,
+    "learning_rate": 0.0003,
+    "lr": {
+      "CosineAnnealing": {
+        "total_training_steps": 4000,
+        "max_lr": 0.0003,
+        "min_lr": 3e-05,
+        "warmup_training_steps": 200
+      }
+    },
+    "checkpoint_secs": 1200,
+    "checkpoint_history_limit": 1,
+    "max_runtime_secs": null,
+    "sample_song_file": "runescape-garden.mid"
+  },
+  "max_window_slices": 512,
+  "max_windows_per_song": null,
+  "sample_seed_slices": 32,
+  "sample_max_slices": 128,
+  "sample_temperature": 1.0,
+  "sample_top_p": 0.95,
+  "sample_teacher_forced": true,
+  "vram_cleanup_every": 8,
+  "val_songs": [
+    "runescape-forever.mid",
+    "runescape-garden.mid",
+    "runescape-scape original (aka old theme).mid",
+    "runescape-scape santa(aka chrismas theme).mid",
+    "runescape-wilderness3.mid",
+    "runescape-wonder.mid",
+    "runescape-rellekka.mid",
+    "runescape-null and void.mid",
+    "runescape-magical journey.mid",
+    "runescape-the other side.mid",
+    "runescape-reggae.mid",
+    "runescape-arabian 3.mid",
+    "runescape-wonderous.mid",
+    "runescape-sojourn.mid",
+    "runescape-landlubber.mid",
+    "runescape-everlasting fire.mid",
+    "runescape-find my way.mid",
+    "runescape-masquerade.mid",
+    "runescape-marzipan.mid",
+    "runescape-trouble brewing.mid",
+    "runescape-the galleon.mid",
+    "runescape-fire and brimstone.mid",
+    "runescape-fenkenstrain's refrain.mid",
+    "runescape-distant land.mid"
+  ],
+  "song_tiers": {},
+  "transpose_semitones": 5,
+  "permute_voices": false,
+  "style_dropout": 0.15,
+  "max_steps": 4000,
+  "sample_long_slices": 512,
+  "eval_val_at_checkpoints": true
+}
