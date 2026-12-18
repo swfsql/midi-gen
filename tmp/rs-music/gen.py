@@ -20,6 +20,8 @@ Key knobs:
     style_drop=0.15  ckpt_secs=900    ckpt_hist=2      max_runtime=none
     sample_song=runescape-garden.mid  sample_seed=32   sample_max=128
     long_slices=512  val=1            vram_cleanup=8   seed=42
+    buckets=none|512,768,1024,1536,2048,3072           batch_slices=0
+    tier_src=deconf|raw|mood
 """
 
 import json
@@ -29,6 +31,14 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPLIT_PATH = os.path.join(HERE, "val_split.json")
+DECONF_PATH = os.path.join(HERE, "stats", "deconfounded_split.json")
+META_PATH = os.path.join(HERE, "stats", "corpus_metadata.json")
+MOOD_IDS = {
+    "classic_melodic": 0,
+    "ambient_dungeon": 1,
+    "upbeat_combat": 2,
+    "exotic_folk_festive": 3,
+}
 
 
 def parse_opt_int(v):
@@ -125,10 +135,30 @@ def main():
     use_val = parse_bool(get("val", 1))
     vram_cleanup = int(get("vram_cleanup", 8))
     seed = int(get("seed", 42))
+    buckets_raw = get("buckets", "none")
+    if buckets_raw in (None, "none", "None", "null", ""):
+        length_buckets = []
+    else:
+        length_buckets = [int(x) for x in buckets_raw.split(",") if x.strip()]
+    batch_slices = int(get("batch_slices", 0))
 
     split = json.load(open(SPLIT_PATH, "r", encoding="utf-8"))
     val_songs = split["val_songs"] if use_val else []
-    song_tiers = split["song_tiers"] if tiers > 0 else {}
+    tier_src = get("tier_src", "deconf")
+    if tiers <= 0:
+        song_tiers = {}
+    elif tier_src == "raw":
+        song_tiers = split["song_tiers"]
+    elif tier_src == "deconf" and os.path.exists(DECONF_PATH):
+        song_tiers = json.load(open(DECONF_PATH, "r", encoding="utf-8"))["song_tiers"]
+    elif tier_src == "mood" and os.path.exists(META_PATH):
+        meta = json.load(open(META_PATH, "r", encoding="utf-8"))
+        song_tiers = {
+            s["file"]: MOOD_IDS.get(s.get("style_mood"), 0)
+            for s in meta["songs"]
+        }
+    else:
+        song_tiers = split["song_tiers"]
 
     total_layers = n_virtual if n_virtual is not None else n_layer
     model_cfg = {
@@ -228,6 +258,8 @@ def main():
         "max_steps": max_steps,
         "sample_long_slices": long_slices,
         "eval_val_at_checkpoints": use_val,
+        "length_buckets": length_buckets,
+        "batch_slices": batch_slices,
     }
 
     out_dir = os.path.join(HERE, "cfg", name)

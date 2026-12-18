@@ -12,6 +12,11 @@ tmp/rs-music/bin/
 tmp/rs-music/runs/
 tmp/rs-music/kaggle/out/
 tmp/rs-music/kaggle/pulled.txt
+tmp/rs-music/colab/out/
+tmp/rs-music/colab/pulled.txt
+tmp/rs-music/colab/*.log
 tmp/rs-music/__pycache__/
 tmp/rs-music/kaggle/__pycache__/
+tmp/rs-music/colab/__pycache__/
 tmp/rs-music/osrs_wiki_music.json
+tmp/rs-music/stats/wiki_pages_cache.json

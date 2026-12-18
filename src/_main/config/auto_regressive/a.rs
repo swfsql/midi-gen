@@ -146,4 +146,6 @@ pub fn training_config() -> TrainingConfig {
         .with_max_steps(None)
         .with_sample_long_slices(512)
         .with_eval_val_at_checkpoints(true)
+        .with_length_buckets(Vec::new())
+        .with_batch_slices(0)
 }

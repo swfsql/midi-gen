@@ -100,16 +100,26 @@ pub struct TrainingConfig {
     /// Evaluate the reserved validation split at each checkpoint when `true`.
     #[config(default = true)]
     pub eval_val_at_checkpoints: bool,
+
+    /// Sorted step-length buckets for single-window full-song batching (empty uses fixed windows).
+    #[config(default = "Vec::new()")]
+    pub length_buckets: Vec<usize>,
+
+    /// Target total steps per mini-batch across [`Self::length_buckets`] (`0` disables bucketing).
+    #[config(default = 0)]
+    pub batch_slices: usize,
 }
 
 impl TrainingConfig {
     /// Return the start slice index of window `i` under the 1-slice overlap rule.
     pub fn window_start(&self, i: usize) -> usize {
-        assert!(
-            self.max_window_slices >= 2,
-            "max_window_slices must be at least 2"
-        );
-        i * (self.max_window_slices - 1)
+        Self::window_start_for(i, self.max_window_slices)
+    }
+
+    /// Return the start step index of window `i` for a given `window_len`.
+    pub fn window_start_for(i: usize, window_len: usize) -> usize {
+        assert!(window_len >= 2, "window_len must be at least 2");
+        i * (window_len - 1)
     }
 }
 

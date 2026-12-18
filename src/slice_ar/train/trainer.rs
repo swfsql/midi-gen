@@ -354,13 +354,20 @@ fn augment_song(
     (out, eff_tier)
 }
 
+/// One scheduled training mini-batch and its padded window length in steps.
+struct EpochBatch {
+    indices: Vec<usize>,
+    window_len: usize,
+}
+
 /// Build uniform-size length-bucketed mini-batches of song indices for one corpus pass.
 fn build_epoch_batches_refs(
     songs: &[&SliceSong],
     batch_size: usize,
+    max_window_slices: usize,
     eff_len_cap: Option<usize>,
     rng: &mut ChaCha8Rng,
-) -> Vec<Vec<usize>> {
+) -> Vec<EpochBatch> {
     let batch_size = batch_size.max(1).min(songs.len().max(1));
     let mut order: Vec<usize> = (0..songs.len()).collect();
     order.shuffle(rng);
@@ -373,7 +380,7 @@ fn build_epoch_batches_refs(
 
     // Sort within megabatches of `16 * batch_size` songs so paired songs have similar lengths.
     let mega = batch_size * 16;
-    let mut batches: Vec<Vec<usize>> = Vec::with_capacity(songs.len().div_ceil(batch_size));
+    let mut batches: Vec<EpochBatch> = Vec::with_capacity(songs.len().div_ceil(batch_size));
     for chunk in order.chunks_mut(mega) {
         chunk.sort_by_key(|&idx| eff_len(idx));
         for group in chunk.chunks(batch_size) {
@@ -386,7 +393,61 @@ fn build_epoch_batches_refs(
                     break;
                 }
             }
-            batches.push(batch);
+            batches.push(EpochBatch {
+                indices: batch,
+                window_len: max_window_slices,
+            });
+        }
+    }
+    batches.shuffle(rng);
+    batches
+}
+
+/// Group songs into fixed step-length buckets sized by a constant `batch_slices` budget.
+fn build_bucketed_epoch_batches(
+    songs: &[&SliceSong],
+    length_buckets: &[usize],
+    batch_slices: usize,
+    eff_len_cap: Option<usize>,
+    rng: &mut ChaCha8Rng,
+) -> Vec<EpochBatch> {
+    let mut buckets = length_buckets.to_vec();
+    buckets.sort_unstable();
+    buckets.dedup();
+    assert!(!buckets.is_empty(), "length_buckets must not be empty");
+    assert!(buckets[0] >= 2, "each length bucket must be at least 2");
+
+    let mut by_bucket: Vec<Vec<usize>> = vec![Vec::new(); buckets.len()];
+    for (idx, song) in songs.iter().enumerate() {
+        let len = song.len() + 1;
+        let eff = eff_len_cap.map_or(len, |cap| len.min(cap));
+        let b_idx = buckets
+            .iter()
+            .position(|&b| eff <= b)
+            .unwrap_or(buckets.len() - 1);
+        by_bucket[b_idx].push(idx);
+    }
+
+    let mut batches: Vec<EpochBatch> = Vec::new();
+    for (&bucket_len, mut members) in buckets.iter().zip(by_bucket) {
+        if members.is_empty() {
+            continue;
+        }
+        members.shuffle(rng);
+        let bs = (batch_slices / bucket_len).max(1);
+        for group in members.chunks(bs) {
+            let mut batch = group.to_vec();
+            while batch.len() < bs {
+                if let Some(&extra) = members.choose(rng) {
+                    batch.push(extra);
+                } else {
+                    break;
+                }
+            }
+            batches.push(EpochBatch {
+                indices: batch,
+                window_len: bucket_len,
+            });
         }
     }
     batches.shuffle(rng);
@@ -514,22 +575,34 @@ impl<'a> Env<'a> {
             .config
             .max_windows_per_song
             .map(|w| w.saturating_mul(self.config.max_window_slices));
-        let batches = build_epoch_batches_refs(
-            &songs,
-            self.config.run.batch_size,
-            eff_len_cap,
-            &mut st.rng,
-        );
+        let batches = if !self.config.length_buckets.is_empty() && self.config.batch_slices > 0 {
+            build_bucketed_epoch_batches(
+                &songs,
+                &self.config.length_buckets,
+                self.config.batch_slices,
+                eff_len_cap,
+                &mut st.rng,
+            )
+        } else {
+            build_epoch_batches_refs(
+                &songs,
+                self.config.run.batch_size,
+                self.config.max_window_slices,
+                eff_len_cap,
+                &mut st.rng,
+            )
+        };
         let mut first_step_of_epoch = true;
 
-        for batch_indices in batches {
+        for eb in batches {
             let (next_model, outcome) = self.train_song_batch(
                 st,
                 model,
                 &songs,
                 &tiers,
                 contexts,
-                &batch_indices,
+                &eb.indices,
+                eb.window_len,
                 &mut first_step_of_epoch,
             );
             model = next_model;
@@ -548,7 +621,7 @@ impl<'a> Env<'a> {
         (model, EpochOutcome::Continue)
     }
 
-    /// Train one mini-batch of songs across windows up to `max_windows_per_song`.
+    /// Train one mini-batch of songs across windows of `window_len` steps.
     #[allow(clippy::too_many_arguments)]
     fn train_song_batch(
         &self,
@@ -558,6 +631,7 @@ impl<'a> Env<'a> {
         tiers: &[Option<u8>],
         contexts: &[Vec<[f32; SLICE_CONTEXT_DIM]>],
         batch_indices: &[usize],
+        window_len: usize,
         first_step_of_epoch: &mut bool,
     ) -> (SliceAr, EpochOutcome) {
         let b = batch_indices.len();
@@ -572,7 +646,7 @@ impl<'a> Env<'a> {
         }
 
         let mut caches: Vec<Mamba3Cache> = model.layers.zero_caches(b, &self.train_device);
-        let mut cursors = ClassCursors::new(max_len.max(self.config.max_window_slices));
+        let mut cursors = ClassCursors::new(max_len.max(window_len));
 
         for win_idx in 0.. {
             if self
@@ -582,11 +656,11 @@ impl<'a> Env<'a> {
             {
                 break;
             }
-            let start = self.config.window_start(win_idx);
+            let start = TrainingConfig::window_start_for(win_idx, window_len);
             if start + 2 > max_len {
                 break;
             }
-            let end = max_len.min(start + self.config.max_window_slices);
+            let end = max_len.min(start + window_len);
 
             let rows: Vec<BatchRow<'_>> = batch_indices
                 .iter()
@@ -606,7 +680,7 @@ impl<'a> Env<'a> {
                 &rows,
                 start == 0,
                 self.config.slice.max_events_per_slice,
-                self.config.max_window_slices,
+                window_len,
                 &self.plain_device,
             );
             let (out, next_caches) = model.forward_regression(&batch, caches, &mut cursors);
@@ -1050,4 +1124,54 @@ pub(super) fn run_training(
     }
     st.log_writer.flush();
     info!("Training loop stopped.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::song::slice::{Roster, Slice};
+    use rand::SeedableRng;
+    use std::collections::HashSet;
+
+    fn dummy_song(n_slices: usize) -> SliceSong {
+        SliceSong {
+            song_id: n_slices as u64,
+            roster: Roster::from_programs(&[0]),
+            slices: vec![
+                Slice {
+                    delta: 12,
+                    events: Vec::new(),
+                };
+                n_slices
+            ],
+        }
+    }
+
+    #[test]
+    fn bucketed_batches_cover_every_song_with_uniform_bucket_sizes() {
+        let owned = vec![
+            dummy_song(100),
+            dummy_song(200),
+            dummy_song(400),
+            dummy_song(600),
+            dummy_song(900),
+            dummy_song(1500),
+            dummy_song(2500),
+        ];
+        let refs: Vec<&SliceSong> = owned.iter().collect();
+        let buckets = [512, 1024, 2048, 3072];
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let batches = build_bucketed_epoch_batches(&refs, &buckets, 2048, None, &mut rng);
+
+        let mut seen = HashSet::new();
+        for eb in &batches {
+            let expected_bs = (2048 / eb.window_len).max(1);
+            assert_eq!(expected_bs, eb.indices.len());
+            for &idx in &eb.indices {
+                assert!(owned[idx].len() + 1 <= eb.window_len);
+                seen.insert(idx);
+            }
+        }
+        assert_eq!(owned.len(), seen.len(), "every song must appear in the epoch");
+    }
 }

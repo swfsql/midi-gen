@@ -113,3 +113,17 @@ Parsed all 556 YouTube entries from `tmp/OldScapeMusic-statistics.html` and link
   - `b1-q4d-125`: `Quaternion4D (rot_frac=0.125)`, `tiers=4`, `perm_v=0` (21.5M params) — fractional Quaternion A/B.
   - `b1-notier-q4d`: `Quaternion4D (rot_frac=0.125)`, `tiers=0`, `perm_v=0` — style-tier conditioning A/B.
   - `b1-permv-q4d`: `Quaternion4D (rot_frac=0.125)`, `tiers=4`, `perm_v=1` — voice-slot permutation A/B.
+
+---
+
+## Full OSRS Wiki Enrichment, Colab T4 Harness & v0.12.0 Bucketed Full-Song Batching (Gemini 4 Neon)
+
+- **100% OSRS Wiki enrichment (`tmp/rs-music/stats/REPORT.md`)**:
+  - Linked **415/415** tracks to `members`, `release_date`, `release_year`, `composer` (`407` Ian Taylor, `8` Adam Bond), `unlock`/region tags, and 4-way `style_mood` (`classic_melodic` `152`, `ambient_dungeon` `109`, `upbeat_combat` `81`, `exotic_folk_festive` `73`).
+  - Caught an exact duplicate MIDI (`runescape-nightwalk.mid` == `runescape-lightwalk.mid`), 9 membership-switch tracks (e.g. *Background* and *Parade* were formerly F2P), and strong release-era density drift (`15 Mar 2004`: `7.43` notes/beat → `2005`: `13.00` notes/beat).
+  - Built **de-confounded tiers** (`tmp/rs-music/stats/deconfounded_split.json`): `0.70 * pct_within_membership(adj_views) + 0.30 * pct_corpus(adj_like_rate)`, shifting Tier S from `51 F2P / 12 Members` to **`23 F2P / 40 Members`** while keeping our exact 24-song `val_songs` balanced (`4 S / 8 A / 7 B / 5 C`). `gen.py` now supports `tier_src=deconf|raw|mood`.
+- **v0.12.0 Full-Song Single-Window Length-Bucketed Batching**:
+  - Added `length_buckets` + `batch_slices` to `TrainingConfig` and `trainer.rs`.
+  - Because max song length after the drum-fix is **`2,969` steps** (mean `1,241`), 6 buckets `[512, 768, 1024, 1536, 2048, 3072]` at `batch_slices = 2048` (`311` steps/epoch, **`84.1%` efficiency**) or `3072` (`218` steps/epoch, **`83.6%` efficiency**) fit **100% of all 391 train songs in ONE unbroken full-song backprop pass** with zero `cache_detach` truncation and only 6 fixed CubeCL shapes — feasible today on 15 GB T4 GPUs (Kaggle or Colab)!
+- **Colab T4 Harness (`tmp/rs-music/colab/`)**:
+  - Wired `gdrive.py`, `qpush.py`, `qpull.py`, `run_queue_fg.py` (Drive cache under `rs-music/{bin,corpus,out}`, automatic `runtime.unassign()`, Drive token verified `refresh ok`). Prefer `--gpu T4` on Colab for CU efficiency.

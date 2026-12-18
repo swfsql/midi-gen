@@ -66,7 +66,8 @@ Pipeline (`src/slice_ar/model/mod.rs`, spec in `.scratch/slice-ar/spec.md`):
 - **Local GPU**: NVIDIA GeForce RTX 2060 (**6 GiB total**, **~4.6 GB VRAM cap** for `midi-gen` training; `cubecl.toml` pins `max_streams = 1` against a VRAM leak; `run.sh` restarts every `2h` via `max_runtime_secs = 7200` against a host RAM leak). **User runs local GPU jobs** so they can stop/resume freely.
 - **Cloud compute (agent-invoked!)**:
   - **Kaggle `T4 × 2`** (`~15 GB` VRAM × 2): wired under `tmp/rs-music/kaggle/` (`kg.sh`, `upload_corpus.sh`, `kpush.sh`, `kpull.sh`, `runner.py`, kernel `swfsql/rs-music-runner`, corpus dataset `swfsql/rs-midi-corpus`).
-  - **Colab `T4`/`L4`** (`~15–22 GB` VRAM): `/opt/venv/bin/colab` available if needed.
+  - **Colab `T4` (preferred)** (`~15 GB` VRAM): wired under `tmp/rs-music/colab/` (`gdrive.py`, `qpush.py`, `qpull.py`, `run_queue_fg.py`; Drive cache under `rs-music/{bin,corpus,out}` via `/shared/projects/burn-mamba/.gdrive` by path only; always prefer `--gpu T4` over `L4` for CU efficiency).
+  - **Full-song single-window bucketing (`v0.12.0`)**: `length_buckets = [512, 768, 1024, 1536, 2048, 3072]` with `batch_slices = 2048..3072` fits **100% of all 391 train songs** (max `2,969` steps) into a single unbroken full-song backprop window at `~84%` padding efficiency on a 15 GB T4!
 - **Credential hygiene**: NEVER read or print any Kaggle tokens or Google Drive OAuth files (e.g., `/shared/projects/burn-mamba/.kaggle/access_token`, `.gdrive/*`). Only pass by path inside wrapper scripts.
 - **Repo rules (from `AGENTS.md` & `CODING_STANDARDS.md`)**:
   - Run `scripts/check.sh` before every commit; tests run on `flex` only (never pass `backend-cuda` to tests).
